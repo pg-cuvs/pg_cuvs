@@ -6,6 +6,7 @@
 #include "cuvs_ipc.h"
 #include "cuvs_build_corpus.h"
 #include "cuvs_hnsw_build_common.h"
+#include "test_tmpdir.h"
 #include <assert.h>
 #include <pthread.h>
 #include <sched.h>
@@ -100,7 +101,8 @@ static void *daemon_mock(void *unused) {
         assert(write(c, "R", 1) == 1);
         assert(cuvs_fd_send(c, -1, &reply, sizeof(reply)) == 0);
     } else {
-        char path[] = "/tmp/pgcuvs-core-reply-XXXXXX";
+        char path[PATH_MAX];
+        test_tmp_path(path, sizeof(path), "pgcuvs-core-reply-XXXXXX");
         if (fixture_case == 25 || fixture_case == 29) /* reply only after the backend's idle work */
             SYNC_WAIT(__atomic_load_n(&idle_done, __ATOMIC_ACQUIRE));
         if (fixture_case == 26) /* reply only once the backend is inside its first idle unit */
@@ -165,7 +167,8 @@ static void *daemon_mock(void *unused) {
 }
 int main(void) {
     char dir[] = "/tmp/pgcuvs-core-ipc-XXXXXX", path[200];
-    char input[] = "/tmp/pgcuvs-core-input-XXXXXX";
+    char input[PATH_MAX];
+    test_tmp_path(input, sizeof(input), "pgcuvs-core-input-XXXXXX");
     accepts = mmap(NULL, sizeof(*accepts), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     assert(accepts != MAP_FAILED); *accepts = 0;
     assert(mkdtemp(dir));
