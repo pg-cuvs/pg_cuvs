@@ -6302,7 +6302,8 @@ cuvs_rls_heap_row(void *arg, uint64_t tid, Datum vec)
 
 static void
 cuvs_rls_exact_from_table(Oid heap_oid, Oid index_oid, uint32_t metric, const float *qbuf, int dim, int k,
-                          const int *pending, int npend, uint64_t *out_tids, float *out_dists)
+                          const int *pending, int npend, const uint64_t *keys, int64 nkeys,
+                          uint64_t *out_tids, float *out_dists)
 {
     CuvsRlsHeapPass hp;
 
@@ -6314,7 +6315,7 @@ cuvs_rls_exact_from_table(Oid heap_oid, Oid index_oid, uint32_t metric, const fl
     hp.metric = metric; hp.dim = dim; hp.k = k; hp.npend = npend; hp.qbuf = qbuf; hp.pending = pending;
     hp.out_tids = out_tids; hp.out_dists = out_dists;
     hp.have = (int *) palloc0((size_t) npend * sizeof(int));
-    cuvs_rls_foreach_vector(heap_oid, index_oid, cuvs_rls_heap_row, &hp);
+    cuvs_rls_foreach_vector(heap_oid, index_oid, keys, nkeys, cuvs_rls_heap_row, &hp);
     pfree(hp.have);
 }
 
@@ -6602,7 +6603,7 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
         if (from_table || cuvs_rls_brute_force_unusable(index_oid, true) ||
             !cuvs_rls_exact_from_daemon(heap_oid, index_oid, metric, qbuf, dim, k, fn, pending, npend,
                                         out_tids, out_dists))
-            cuvs_rls_exact_from_table(heap_oid, index_oid, metric, qbuf, dim, k, pending, npend,
+            cuvs_rls_exact_from_table(heap_oid, index_oid, metric, qbuf, dim, k, pending, npend, NULL, 0,
                                       out_tids, out_dists);
     }
 }
@@ -8374,8 +8375,14 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
 
         if (use_filter)
         {
-            int delta_merged = 0;
+            int  delta_merged = 0;
+            /* Rows added to the GPU index since the build, and a sharded index, are not in what a filtered
+             * search reads: the table answers for a caller the policy applies to. */
+            bool answer_from_table = rls && cuvs_rls_brute_force_unusable(index_oid, true);
 
+            rc = CUVS_STATUS_OK;
+            if (answer_from_table)
+                use_stream_bf = false;
             if (use_stream_bf)
             {
                 rc = cuvs_ipc_search_stream_bf(
@@ -8394,7 +8401,9 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
                 }
             }
 
-            if (!use_stream_bf)
+            if (answer_from_table)
+                rc = CUVS_STATUS_NO_VECTORS;      /* not asked: the table below answers */
+            else if (!use_stream_bf)
                 rc = cuvs_ipc_search_filtered(
                     cuvs_socket_path,
                     (uint32_t) MyDatabaseId,
@@ -8412,13 +8421,44 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
             {
                 int do_cpu = (cuvs_delta_search_mode == 1)
                           || (cuvs_delta_search_mode == 0 && !delta_merged);
-                if (do_cpu)
-                    cuvs_merge_delta_filtered(
-                        (Oid) index_oid, qvec->x, dim, k_fetch, metric,
-                        filter_arr, n_filter,
-                        tids_out, dists_out, &n_results);
-                cuvs_apply_tombstones_filtered(
-                    (Oid) index_oid, tids_out, dists_out, &n_results);
+
+                if (rls)
+                {
+                    /* For a caller the policy applies to: the base rows a committed delete removed go first
+                     * (a pending delta row may sit at the same TID), then the delta rows are merged in; a
+                     * delta file that cannot be used sends the call to the table. */
+                    cuvs_apply_tombstones_filtered((Oid) index_oid, tids_out, dists_out, &n_results);
+                    if (do_cpu &&
+                        !cuvs_merge_delta_filtered_soft((Oid) index_oid, qvec->x, dim, k_fetch, metric,
+                                                        filter_arr, n_filter, tids_out, dists_out,
+                                                        &n_results, true))
+                        rc = CUVS_STATUS_NO_VECTORS;
+                }
+                else
+                {
+                    if (do_cpu)
+                        cuvs_merge_delta_filtered(
+                            (Oid) index_oid, qvec->x, dim, k_fetch, metric,
+                            filter_arr, n_filter,
+                            tids_out, dists_out, &n_results);
+                    cuvs_apply_tombstones_filtered(
+                        (Oid) index_oid, tids_out, dists_out, &n_results);
+                }
+            }
+            /* A caller the policy applies to is never refused for a state of the index: the whitelist is
+             * already reduced to visible rows, and the table holds their vectors (an index with rows added
+             * since the build, no usable brute-force data, a sharded index). */
+            if (rls && (answer_from_table ||
+                        (rc != CUVS_STATUS_OK && cuvs_rls_daemon_has_no_answer(rc))))
+            {
+                int      one = 0;
+
+                cuvs_rls_exact_from_table(heap_oid, index_oid, metric, qvec->x, dim, k, &one, 1,
+                                          filter_arr, (int64) n_filter, tids_out, dists_out);
+                rc = CUVS_STATUS_OK;
+                n_results = 0;
+                for (int i = 0; i < k && tids_out[i] != 0; i++)
+                    n_results++;
             }
         }
         else if (rls)

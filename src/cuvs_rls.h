@@ -40,10 +40,11 @@ extern CuvsRlsScan *cuvs_rls_scan_begin(Oid heap_oid);
 extern bool cuvs_rls_scan_next(CuvsRlsScan *s, uint64_t *buf, int64 cap, int64 *n_out);
 extern void cuvs_rls_scan_end(CuvsRlsScan *s);
 
-/* Every row of the table visible to the caller, with the value of the index key (NULL keys skipped), one
+/* Every row of the table visible to the caller (only those named by `keys`, sorted or not, when it is not NULL), with the value of the index key (NULL keys skipped), one
  * call of `fn` per row: the table's own answer, for a state the GPU daemon cannot answer from (no
  * brute-force data for the index, a sharded index). `vec` is valid for the call only; fn may allocate. */
 typedef void (*CuvsRlsVectorFn)(void *arg, uint64_t tid, Datum vec);
-extern void cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, CuvsRlsVectorFn fn, void *arg);
+extern void cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64 nkeys,
+                                    CuvsRlsVectorFn fn, void *arg);
 
 #endif

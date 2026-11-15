@@ -28,7 +28,8 @@
 --                  all             alice owns every row (the policy hides nothing)
 --   queries        at 0 (all the nearest rows are bob's), at 2.4953 (next to alice's rows), at 1.20037
 --                  (alice's rows are among the 2000 nearest, but fewer than k are near)
---   paths          pg_cuvs_batch_search (the three queries in one call), cuvs_filtered_knn (each query)
+--   paths          pg_cuvs_batch_search (the three queries in one call), cuvs_filtered_knn without a whitelist
+--                  (each query), cuvs_filtered_knn with a whitelist of visible and hidden rows (each query)
 --
 -- Every cell is one boolean in rls_x_res; the checks at the end must all be true.
 --
@@ -87,14 +88,22 @@ DECLARE
   q    int;
   p    text;
   err  text;
+  keys bigint[];
 BEGIN
+  -- a whitelist that names visible and hidden rows, among them rows added since the build (computed by the
+  -- superuser, so the keys of the hidden rows are in it)
+  EXECUTE format($f$SELECT array_agg(k ORDER BY k) FROM
+      (SELECT (substring(ctid::text from '\((\d+),')::bigint << 16) | substring(ctid::text from ',(\d+)\)')::bigint AS k
+         FROM %I WHERE id < 40 OR id BETWEEN 1000 AND 1300 OR id >= 2400) s$f$, p_tbl) INTO keys;
   PERFORM set_config('cuvs.rls_exact_chunk_keys', p_chunk::text, true);
   PERFORM set_config('role', 'rls_x_alice', true);
   FOR q IN 0..2 LOOP
-    EXECUTE format($f$SELECT array_agg(id ORDER BY d, id) FROM
-                      (SELECT id, (v <-> %L::vector) + 0 AS d FROM %I ORDER BY (v <-> %L::vector) + 0, id LIMIT %s) x$f$,
-                   qs[q + 1], p_tbl, qs[q + 1], p_k) INTO want;
-    FOREACH p IN ARRAY ARRAY['batch', 'fknn'] LOOP
+    FOREACH p IN ARRAY CASE WHEN p_chunk = 1048576 THEN ARRAY['batch', 'fknn', 'keys'] ELSE ARRAY['batch', 'fknn'] END LOOP   -- a whitelist is not chunked
+      -- the oracle: the same caller's ORDER BY over the rows of the whitelist, or over all rows
+      EXECUTE format($f$SELECT array_agg(id ORDER BY d, id) FROM
+                        (SELECT id, (v <-> %L::vector) + 0 AS d FROM %I %s ORDER BY (v <-> %L::vector) + 0, id LIMIT %s) x$f$,
+                     qs[q + 1], p_tbl, CASE WHEN p = 'keys' THEN 'WHERE id < 40 OR id BETWEEN 1000 AND 1300 OR id >= 2400' ELSE '' END,
+                     qs[q + 1], p_k) INTO want;
       got := NULL; err := NULL;
       BEGIN
         IF p = 'batch' THEN
@@ -102,11 +111,16 @@ BEGIN
                             FROM pg_cuvs_batch_search(%L::regclass, %L::vector[], %s) b
                             JOIN %I t ON t.ctid = b.ctid WHERE b.query_idx = %s$f$,
                          p_tbl, qs, p_k, p_tbl, q) INTO got;
-        ELSE
+        ELSIF p = 'fknn' THEN
           EXECUTE format($f$SELECT array_agg(t.id ORDER BY b.distance, t.id)
                             FROM cuvs_filtered_knn(%L::regclass, %L::vector, NULL::bigint[], %s) b
                             JOIN %I t ON t.ctid = b.ctid$f$,
                          p_tbl || '_idx', qs[q + 1], p_k, p_tbl) INTO got;
+        ELSE
+          EXECUTE format($f$SELECT array_agg(t.id ORDER BY b.distance, t.id)
+                            FROM cuvs_filtered_knn(%L::regclass, %L::vector, %L::bigint[], %s) b
+                            JOIN %I t ON t.ctid = b.ctid$f$,
+                         p_tbl || '_idx', qs[q + 1], keys, p_k, p_tbl) INTO got;
         END IF;
       EXCEPTION WHEN OTHERS THEN
         err := SQLSTATE || ' ' || SQLERRM;
@@ -286,8 +300,8 @@ SELECT rls_x_finish(s, d) FROM unnest(ARRAY['built', 'cold-extend', 'warm-extend
  
 (44 rows)
 
--- 0. The grid ran: 11 states x 4 distributions x 2 values of k x 3 chunk sizes x 3 queries x 2 paths.
-SELECT count(*) = 11 * 4 * 2 * 3 * 3 * 2 AS grid_ran FROM rls_x_res;
+-- 0. The grid ran: 11 states x 4 distributions x 2 values of k x 3 queries x (3 chunk sizes x 2 paths + the whitelist path once).
+SELECT count(*) = 11 * 4 * 2 * 3 * (3 * 2 + 1) AS grid_ran FROM rls_x_res;
  grid_ran 
 ----------
  t
@@ -296,7 +310,7 @@ SELECT count(*) = 11 * 4 * 2 * 3 * 3 * 2 AS grid_ran FROM rls_x_res;
 -- ... and its answers are not empty where the caller can see rows (the checks are not vacuous).
 SELECT bool_and(CASE dist WHEN 'none' THEN want IS NULL
                           WHEN 'few'  THEN cardinality(want) BETWEEN 1 AND k - 1
-                          ELSE cardinality(want) = k END)
+                          ELSE CASE WHEN path = 'keys' THEN cardinality(want) >= 1 ELSE cardinality(want) = k END END)
        AS oracle_answers_have_the_expected_size
 FROM rls_x_res;
  oracle_answers_have_the_expected_size 

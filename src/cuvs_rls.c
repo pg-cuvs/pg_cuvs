@@ -103,24 +103,14 @@ cuvs_rls_table_name(Oid heap_oid)
     return quote_qualified_identifier(nsp, rel);
 }
 
-uint64_t *
-cuvs_rls_visible_of(Oid heap_oid, const uint64_t *keys, int64 n, int64 *n_out)
+/* The keys (block << 16 | offset) as a tid[] datum. */
+static Datum
+cuvs_rls_tid_array(const uint64_t *keys, int64 n)
 {
-    StringInfoData sql;
-    Datum         *elems;
-    ItemPointerData *ips;
-    ArrayType     *arr;
-    Oid            types[1] = {TIDARRAYOID};
-    Datum          values[1];
-    uint64_t      *out;
+    Datum           *elems = (Datum *) palloc((Size) n * sizeof(Datum));
+    ItemPointerData *ips = (ItemPointerData *) palloc((Size) n * sizeof(ItemPointerData));
+    ArrayType       *arr;
 
-    if (n <= 0)
-    {
-        *n_out = 0;
-        return (uint64_t *) palloc(sizeof(uint64_t));
-    }
-    elems = (Datum *) palloc((Size) n * sizeof(Datum));
-    ips = (ItemPointerData *) palloc((Size) n * sizeof(ItemPointerData));
     for (int64 i = 0; i < n; i++)
     {
         uint32_t blk;
@@ -131,13 +121,29 @@ cuvs_rls_visible_of(Oid heap_oid, const uint64_t *keys, int64 n, int64 *n_out)
         elems[i] = PointerGetDatum(&ips[i]);
     }
     arr = construct_array(elems, (int) n, TIDOID, sizeof(ItemPointerData), false, TYPALIGN_SHORT);
-    values[0] = PointerGetDatum(arr);
+    pfree(elems);
+    pfree(ips);
+    return PointerGetDatum(arr);
+}
+
+uint64_t *
+cuvs_rls_visible_of(Oid heap_oid, const uint64_t *keys, int64 n, int64 *n_out)
+{
+    StringInfoData sql;
+    Oid            types[1] = {TIDARRAYOID};
+    Datum          values[1];
+    uint64_t      *out;
+
+    if (n <= 0)
+    {
+        *n_out = 0;
+        return (uint64_t *) palloc(sizeof(uint64_t));
+    }
+    values[0] = cuvs_rls_tid_array(keys, n);
     initStringInfo(&sql);
     appendStringInfo(&sql, "SELECT ctid FROM ONLY %s WHERE ctid = ANY ($1)", cuvs_rls_table_name(heap_oid));
     out = cuvs_rls_spi_keys(sql.data, 1, types, values, n_out);
     pfree(sql.data);
-    pfree(elems);
-    pfree(ips);
     return out;
 }
 
@@ -226,12 +232,15 @@ cuvs_rls_index_key_text(Oid index_oid)
 }
 
 void
-cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, CuvsRlsVectorFn fn, void *arg)
+cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64 nkeys,
+                        CuvsRlsVectorFn fn, void *arg)
 {
     StringInfoData sql;
     Portal         portal;
     Oid            argtypes[1] = {OIDOID};
     Datum          argvalues[1];
+    Oid            keytypes[1] = {TIDARRAYOID};
+    Datum          keyvalues[1];
     char          *key = cuvs_rls_index_key_text(index_oid);
     char          *name = cuvs_rls_table_name(heap_oid);
     char          *pred = NULL;
@@ -245,9 +254,17 @@ cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, CuvsRlsVectorFn fn, void *a
         pred = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
     initStringInfo(&sql);
     appendStringInfo(&sql, "SELECT ctid, (%s) FROM ONLY %s", key, name);
+    if (keys != NULL)
+        appendStringInfoString(&sql, " WHERE ctid = ANY ($1)");
     if (pred != NULL)
-        appendStringInfo(&sql, " WHERE (%s)", pred);
-    portal = SPI_cursor_open_with_args(NULL, sql.data, 0, NULL, NULL, NULL, true, 0);
+        appendStringInfo(&sql, "%s(%s)", keys != NULL ? " AND " : " WHERE ", pred);
+    if (keys != NULL)
+    {
+        keyvalues[0] = cuvs_rls_tid_array(keys, nkeys > 0 ? nkeys : 0);
+        portal = SPI_cursor_open_with_args(NULL, sql.data, 1, keytypes, keyvalues, NULL, true, 0);
+    }
+    else
+        portal = SPI_cursor_open_with_args(NULL, sql.data, 0, NULL, NULL, NULL, true, 0);
     pfree(sql.data);
     for (;;)
     {
