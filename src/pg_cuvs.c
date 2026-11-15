@@ -6091,6 +6091,203 @@ cuvs_require_index_owner(Oid index_oid)
 }
 
 /* ----------------------------------------------------------------
+ * Row-level security for the functions that return rows of a table straight from the GPU index
+ * (pg_cuvs_batch_search, cuvs_filtered_knn without a filter). A caller the policy applies to must
+ * get the k nearest rows it may see, as an ORDER BY query would. PostgreSQL decides which rows those
+ * are (cuvs_rls_visible_*, SPI as the calling role under the statement's snapshot); this asks the
+ * GPU for more candidates than k and keeps the visible ones:
+ *   round 1  k * CUVS_RLS_OVERSAMPLE candidates (at most CUVS_RLS_CAP);
+ *   round 2  CUVS_RLS_CAP candidates, only for the queries whose full list left fewer than k visible;
+ *   exact    for the queries still short: the visible rows of the table (one scan, shared) become the
+ *            whitelist of a filtered brute-force search, which ranks exactly the rows the caller may see.
+ * A candidate list that is not full means the index has no more rows, so such a query is finished.
+ * The loop has at most two rounds and one exact pass, and every step can be cancelled.
+ * ---------------------------------------------------------------- */
+#define CUVS_RLS_OVERSAMPLE 4
+#define CUVS_RLS_CAP        2000      /* the largest k a caller may ask for */
+
+static void
+cuvs_rls_rc_error(int rc, Oid index_oid, int dim, const char *fn)
+{
+    switch (rc)
+    {
+        case CUVS_STATUS_CANCELED:
+            CHECK_FOR_INTERRUPTS();
+            ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED),
+                            errmsg("%s: search canceled", fn)));
+            break;
+        case CUVS_STATUS_NO_VECTORS:
+            ereport(ERROR,
+                    (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                     errmsg("%s: brute_force requires a .vectors sidecar that is missing or stale for this index", fn),
+                     errhint("REINDEX the index, or SET cuvs.search_mode='cagra'.")));
+            break;
+        case CUVS_STATUS_DIM_MISMATCH:
+            ereport(ERROR,
+                    (errcode(ERRCODE_DATA_EXCEPTION),
+                     errmsg("%s: query dim %d does not match the cagra index dimension", fn, dim)));
+            break;
+        case CUVS_STATUS_METRIC_MISMATCH:
+            ereport(ERROR,
+                    (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                     errmsg("%s: index built with a different metric than this query's operator class", fn),
+                     errhint("REINDEX the index.")));
+            break;
+        case CUVS_STATUS_STALE:
+            cuvs_report_stale(index_oid);
+            break;
+        case CUVS_STATUS_UNAVAILABLE:
+            ereport(ERROR,
+                    (errcode(ERRCODE_CONNECTION_FAILURE),
+                     errmsg("%s: GPU daemon unavailable", fn)));
+            break;
+        case CUVS_STATUS_NOT_FOUND:
+            ereport(ERROR,
+                    (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                     errmsg("%s: cagra index not loaded on the GPU daemon", fn),
+                     errhint("REINDEX the index to reload it on the daemon.")));
+            break;
+        default:
+            cuvs_report_proto_mismatch(rc);
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("%s: search failed (status %d)", fn, rc)));
+            break;
+    }
+}
+
+/* nq queries of `dim` floats in qbuf; out_tids / out_dists hold k slots per query, the visible
+ * neighbours first in distance order and zero after them. `batch` selects the batched IPC (the
+ * search mode of cuvs.search_mode), otherwise the single-query brute-force IPC of cuvs_filtered_knn. */
+static void
+cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const float *qbuf,
+                        int nq, int dim, int k, bool batch, const char *fn,
+                        uint64_t *out_tids, float *out_dists)
+{
+    int      *pending = (int *) palloc((size_t) nq * sizeof(int));
+    int       npend = nq;
+    int       kreq = Min(CUVS_RLS_CAP, k * CUVS_RLS_OVERSAMPLE);
+
+    memset(out_tids, 0, (size_t) nq * (size_t) k * sizeof(uint64_t));
+    memset(out_dists, 0, (size_t) nq * (size_t) k * sizeof(float));
+    for (int i = 0; i < nq; i++)
+        pending[i] = i;
+
+    for (int round = 0; round < 2 && npend > 0; round++)
+    {
+        float    *sub = (float *) palloc((size_t) npend * (size_t) dim * sizeof(float));
+        uint64_t *cand = (uint64_t *) palloc((size_t) npend * (size_t) kreq * sizeof(uint64_t));
+        float    *cdist = (float *) palloc((size_t) npend * (size_t) kreq * sizeof(float));
+        uint64_t *keys = (uint64_t *) palloc((size_t) npend * (size_t) kreq * sizeof(uint64_t));
+        uint32_t  kout = 0, latency_us = 0;
+        int64     nkeys = 0, nvis = 0;
+        uint64_t *vis;
+        int       rc;
+        int       nnext = 0;
+
+        for (int i = 0; i < npend; i++)
+            memcpy(sub + (size_t) i * dim, qbuf + (size_t) pending[i] * dim, (size_t) dim * sizeof(float));
+
+        if (batch)
+            rc = cuvs_ipc_search_batch(
+                cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
+                sub, (uint32_t) npend, dim, kreq, metric,
+                (uint32_t) cuvs_shard_overfetch, cuvs_parallel_fanout ? 1 : 0,
+                (uint32_t) cuvs_search_mode, (uint32_t) cuvs_bf_precision,
+                cand, cdist, &kout, &latency_us);
+        else
+        {
+            int n_results = 0, delta_merged = 0;
+
+            rc = cuvs_ipc_search(
+                cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
+                sub, dim, kreq, metric, 1, 0, 0, 1, (uint32_t) cuvs_bf_precision, 0, 0,
+                cand, cdist, &n_results, &latency_us, &delta_merged);
+            kout = (uint32_t) kreq;               /* one query: row stride = kreq */
+            for (int j = n_results; j < kreq; j++)
+                cand[j] = 0;
+        }
+        if (rc != CUVS_STATUS_OK)
+            cuvs_rls_rc_error(rc, index_oid, dim, fn);
+
+        for (int i = 0; i < npend; i++)
+            for (uint32_t j = 0; j < kout; j++)
+                if (cand[(size_t) i * kout + j] != 0)
+                    keys[nkeys++] = cand[(size_t) i * kout + j];
+        vis = cuvs_rls_visible_of(heap_oid, keys, nkeys, &nvis);
+
+        for (int i = 0; i < npend; i++)
+        {
+            int  q = pending[i];
+            int  got = 0;
+            uint32_t ncand = 0;
+
+            for (uint32_t j = 0; j < kout; j++)
+            {
+                uint64_t t = cand[(size_t) i * kout + j];
+
+                if (t == 0)
+                    continue;
+                ncand++;
+                if (got < k && cuvs_rls_key_in(vis, nvis, t))
+                {
+                    out_tids[(size_t) q * k + got] = t;
+                    out_dists[(size_t) q * k + got] = cdist[(size_t) i * kout + j];
+                    got++;
+                }
+            }
+            /* Short, and the list was full: the index may hold more candidates. */
+            if (got < k && ncand >= (uint32_t) kreq)
+                pending[nnext++] = q;
+        }
+        npend = nnext;
+        if (kreq >= CUVS_RLS_CAP)
+            break;
+        kreq = CUVS_RLS_CAP;
+        pfree(sub); pfree(cand); pfree(cdist); pfree(keys); pfree(vis);
+    }
+
+    if (npend > 0)
+    {
+        int64     nall = 0;
+        uint64_t *all = cuvs_rls_visible_all(heap_oid, &nall);
+
+        for (int i = 0; i < npend; i++)
+        {
+            int       q = pending[i];
+            int       n_results = 0, delta_merged = 0;
+            uint32_t  latency_us = 0;
+            int       rc;
+            uint64_t *tids = (uint64_t *) palloc((size_t) k * sizeof(uint64_t));
+            float    *dists = (float *) palloc((size_t) k * sizeof(float));
+
+            memset(out_tids + (size_t) q * k, 0, (size_t) k * sizeof(uint64_t));
+            memset(out_dists + (size_t) q * k, 0, (size_t) k * sizeof(float));
+            if (nall == 0)
+                continue;
+            rc = cuvs_ipc_search_filtered(
+                cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
+                qbuf + (size_t) q * dim, dim, k, metric, 1, (uint32_t) cuvs_bf_precision,
+                all, (uint32_t) nall, tids, dists, &n_results, &latency_us, &delta_merged,
+                0, cuvs_stream_bf_chunk_vectors);
+            if (rc != CUVS_STATUS_OK)
+                cuvs_rls_rc_error(rc, index_oid, dim, fn);
+            for (int j = 0, got = 0; j < n_results && got < k; j++)
+            {
+                if (tids[j] == 0)
+                    continue;
+                out_tids[(size_t) q * k + got] = tids[j];
+                out_dists[(size_t) q * k + got] = dists[j];
+                got++;
+            }
+            pfree(tids);
+            pfree(dists);
+            CHECK_FOR_INTERRUPTS();
+        }
+    }
+}
+
+/* ----------------------------------------------------------------
  * Phase 3M: pg_cuvs_batch_search(rel regclass, queries vector[], k int)
  *   RETURNS TABLE(query_idx int, ctid tid, distance float4)
  *
@@ -6133,6 +6330,8 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
                  errmsg("pg_cuvs_batch_search: k must be between 1 and 2000")));
 
     cuvs_require_table_select(table_oid);
+    /* A caller the table's row-level security policy applies to gets only rows the policy shows it. */
+    bool rls = cuvs_rls_applies_to_caller(table_oid);
 
     /* --- Resolve the USING cagra index on the table. --- */
     Relation  heapRel = table_open(table_oid, AccessShareLock);
@@ -6216,12 +6415,21 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
             uint64_t *tids = palloc((size_t) Q * (size_t) k * sizeof(uint64_t));
             float    *dists = palloc((size_t) Q * (size_t) k * sizeof(float));
             uint32_t  Kout = 0, latency_us = 0;
-            int rc = cuvs_ipc_search_batch(
-                cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
-                qbuf, (uint32_t) Q, dim, k, metric,
-                (uint32_t) cuvs_shard_overfetch, cuvs_parallel_fanout ? 1 : 0,
-                (uint32_t) cuvs_search_mode, (uint32_t) cuvs_bf_precision,
-                tids, dists, &Kout, &latency_us);
+            int rc = CUVS_STATUS_OK;
+
+            if (rls)
+            {
+                cuvs_rls_search_visible(table_oid, index_oid, metric, qbuf, Q, dim, k, true,
+                                        "pg_cuvs_batch_search", tids, dists);
+                Kout = (uint32_t) k;
+            }
+            else
+                rc = cuvs_ipc_search_batch(
+                    cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
+                    qbuf, (uint32_t) Q, dim, k, metric,
+                    (uint32_t) cuvs_shard_overfetch, cuvs_parallel_fanout ? 1 : 0,
+                    (uint32_t) cuvs_search_mode, (uint32_t) cuvs_bf_precision,
+                    tids, dists, &Kout, &latency_us);
 
             if (rc != CUVS_STATUS_OK)
             {

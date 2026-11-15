@@ -73,7 +73,7 @@ SELECT array_agg(((substring(ctid::text from '\((\d+),')::bigint << 16) | substr
 FROM rls_t_docs WHERE id BETWEEN 120 AND 180;
 -- Result tables. The callers write into them, so every role may.
 CREATE TABLE rls_t_res  (label text, caller name, path text, outcome text, n bigint);
-CREATE TABLE rls_t_ret  (label text, caller name, path text, tid tid);
+CREATE TABLE rls_t_ret  (label text, caller name, path text, tid tid, owner_name text);
 CREATE TABLE rls_t_seen (label text, caller name, id int);
 GRANT ALL ON rls_t_keys, rls_t_res, rls_t_ret, rls_t_seen TO PUBLIC;
 -- A user function that is not leakproof: it records every id it is called with.
@@ -86,7 +86,7 @@ CREATE FUNCTION rls_t_run(p_path text, p_sql text) RETURNS void LANGUAGE plpgsql
 DECLARE n bigint;
 BEGIN
   BEGIN
-    EXECUTE format('INSERT INTO rls_t_ret SELECT %L, current_user, %L, t FROM (%s) s(t)',
+    EXECUTE format('INSERT INTO rls_t_ret (label, caller, path, tid) SELECT %L, current_user, %L, t FROM (%s) s(t)',
                    current_setting('rls_t.label'), p_path, p_sql);
     GET DIAGNOSTICS n = ROW_COUNT;
     INSERT INTO rls_t_res VALUES (current_setting('rls_t.label'), current_user, p_path, 'rows', n);
@@ -129,13 +129,13 @@ BEGIN
   PERFORM rls_t_run('scan_flat',  format('SELECT ctid FROM rls_t_flat ORDER BY v <-> %s LIMIT 8', q));
   PERFORM rls_t_run('scan_ivf',   format('SELECT ctid FROM rls_t_ivf ORDER BY v <-> %s LIMIT 8', q));
 
-  cs := format('SELECT ctid FROM rls_t_docs WHERE rls_t_leaky(id) AND id < 40 ORDER BY v <-> %s LIMIT 100', q);
+  cs := format($f$SELECT ('(0,' || id || ')')::tid FROM rls_t_docs WHERE rls_t_leaky(id) AND id < 40 ORDER BY v <-> %s LIMIT 100$f$, q);
   PERFORM set_config('cuvs.filtered_knn_hook', 'on', true);
   PERFORM rls_t_plan('plan_cs_filtered', cs, 'CuvsFilteredScan');
   PERFORM rls_t_run('cs_filtered', cs);
   PERFORM set_config('cuvs.filtered_knn_hook', 'off', true);
 
-  bf := format('SELECT ctid FROM rls_t_noidx WHERE rls_t_leaky(id) AND id < 40 ORDER BY v <-> %s LIMIT 100', q);
+  bf := format($f$SELECT ('(0,' || id || ')')::tid FROM rls_t_noidx WHERE rls_t_leaky(id) AND id < 40 ORDER BY v <-> %s LIMIT 100$f$, q);
   PERFORM set_config('cuvs.gpu_bruteforce', 'on', true);
   PERFORM set_config('enable_seqscan', 'on', true);
   PERFORM rls_t_plan('plan_cs_transient', bf, 'CuvsTransientBF');
@@ -175,8 +175,28 @@ BEGIN
   ALTER TABLE rls_t_ivf   NO FORCE ROW LEVEL SECURITY;
   ALTER TABLE rls_t_noidx NO FORCE ROW LEVEL SECURITY;
 END $$;
+-- The owner of every row a path returned is read right after its state, before the next change of
+-- the data (a later DELETE would make a returned TID unresolvable).
+CREATE FUNCTION rls_t_judge() RETURNS void LANGUAGE sql AS $$
+  UPDATE rls_t_ret r SET owner_name = d.owner_name FROM rls_t_docs d
+   WHERE r.owner_name IS NULL AND d.ctid = r.tid AND r.path NOT IN ('scan_flat', 'scan_ivf', 'cs_filtered', 'cs_transient');
+  UPDATE rls_t_ret r SET owner_name = d.owner_name FROM rls_t_flat d
+   WHERE r.owner_name IS NULL AND d.ctid = r.tid AND r.path = 'scan_flat';
+  UPDATE rls_t_ret r SET owner_name = d.owner_name FROM rls_t_ivf d
+   WHERE r.owner_name IS NULL AND d.ctid = r.tid AND r.path = 'scan_ivf';
+  -- the two CustomScans return the id (as the offset of a tid): even ids are alice's, odd ones bob's
+  UPDATE rls_t_ret r
+     SET owner_name = CASE WHEN ((r.tid::text::point)[1])::int % 2 = 0 THEN 'rls_t_alice' ELSE 'rls_t_bob' END
+   WHERE r.owner_name IS NULL AND r.path IN ('cs_filtered', 'cs_transient');
+$$;
 SELECT rls_t_state('healthy');
  rls_t_state 
+-------------
+ 
+(1 row)
+
+SELECT rls_t_judge();
+ rls_t_judge 
 -------------
  
 (1 row)
@@ -190,6 +210,12 @@ SELECT rls_t_state('delta');
  
 (1 row)
 
+SELECT rls_t_judge();
+ rls_t_judge 
+-------------
+ 
+(1 row)
+
 -- Tombstones: rows next to the query are deleted.
 DELETE FROM rls_t_docs WHERE id BETWEEN 145 AND 155;
 SELECT rls_t_state('tombstone');
@@ -198,20 +224,14 @@ SELECT rls_t_state('tombstone');
  
 (1 row)
 
+SELECT rls_t_judge();
+ rls_t_judge 
+-------------
+ 
+(1 row)
+
 -- ---- What came back, as seen by a superuser ------------------------------
-CREATE VIEW rls_t_returned AS
-SELECT r.label, r.caller, r.path, d.owner_name
-FROM rls_t_ret r JOIN rls_t_docs d ON d.ctid = r.tid
-WHERE r.path NOT IN ('scan_flat', 'scan_ivf', 'cs_transient')
-UNION ALL
-SELECT r.label, r.caller, r.path, d.owner_name
-FROM rls_t_ret r JOIN rls_t_flat d ON d.ctid = r.tid WHERE r.path = 'scan_flat'
-UNION ALL
-SELECT r.label, r.caller, r.path, d.owner_name
-FROM rls_t_ret r JOIN rls_t_ivf d ON d.ctid = r.tid WHERE r.path = 'scan_ivf'
-UNION ALL
-SELECT r.label, r.caller, r.path, d.owner_name
-FROM rls_t_ret r JOIN rls_t_noidx d ON d.ctid = r.tid WHERE r.path = 'cs_transient';
+CREATE VIEW rls_t_returned AS SELECT label, caller, path, owner_name FROM rls_t_ret WHERE owner_name IS NOT NULL;
 -- The policy is owner_name = current_user, and the table owner and BYPASSRLS roles are not
 -- subject to it. 'Subject' callers: the label names alice, bob or the FORCEd owner.
 CREATE FUNCTION rls_t_subject(label text) RETURNS boolean LANGUAGE sql IMMUTABLE AS
@@ -228,6 +248,13 @@ SELECT bool_and(n > 0) AS healthy_scan_returns_rows
 FROM rls_t_res WHERE path = 'scan_cagra' AND label IN ('alice/healthy', 'bob/healthy', 'owner/healthy', 'admin/healthy', 'super/healthy');
  healthy_scan_returns_rows 
 ---------------------------
+ t
+(1 row)
+
+SELECT count(*) = 0 AS every_returned_row_was_judged
+FROM rls_t_ret WHERE owner_name IS NULL AND (label LIKE '%/healthy' OR label LIKE '%/delta');
+ every_returned_row_was_judged 
+-------------------------------
  t
 (1 row)
 
@@ -302,7 +329,7 @@ WHERE split_part(label, '/', 1) = 'alice_rsoff' AND path NOT LIKE 'plan_%' AND o
 SET client_min_messages = warning;
 DROP TABLE rls_t_docs, rls_t_flat, rls_t_ivf, rls_t_noidx, rls_t_keys, rls_t_res, rls_t_ret, rls_t_seen CASCADE;
 DROP FUNCTION rls_t_state(text), rls_t_all(text), rls_t_run(text, text), rls_t_plan(text, text, text),
-              rls_t_leaky(int), rls_t_subject(text);
+              rls_t_leaky(int), rls_t_subject(text), rls_t_judge();
 DROP ROLE rls_t_alice;
 DROP ROLE rls_t_bob;
 DROP ROLE rls_t_admin;
