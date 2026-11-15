@@ -654,16 +654,24 @@ only the rows the policy shows it, through every path.
 - The decision whether the policy applies is made after the table is locked (`AccessShareLock`, held to
   the end of the transaction as for a query), so a concurrent `ALTER TABLE ... ENABLE ROW LEVEL SECURITY`
   waits for the call instead of taking effect in the middle of it.
-- **Statistics.** `pg_cuvs_gpu_search_stats()` and `pg_stat_gpu_search` show a row only to a superuser, a
-  member of `pg_monitor`, and a role that has `SELECT` on the index's table and to which the table's
-  policy does not apply. The row carries the row count of the index and counters that move with every
-  search, and the number of searches a call makes depends on how many of the nearest rows the policy
-  hides; PostgreSQL withholds the statistics of a table from a role its policy applies to in the same way
-  (`pg_stats`). A change from earlier versions: a role that had neither `SELECT` nor `pg_monitor` saw
-  every row before. `pg_stat_gpu_cache` is a daemon-wide counter that sums the searches of all databases
-  and is not withheld; on an otherwise idle daemon a caller the policy applies to reads its `hits` before and
-  after a call and sees +1 when the nearest visible rows are among the first candidates and +3 when the
-  exact pass runs (measured).
+- **Statistics.** The per-index statistics (`pg_cuvs_gpu_search_stats()`, `pg_cuvs_gpu_fallback_stats()`,
+  `pg_cuvs_gpu_shard_stats()` and the views `pg_stat_gpu_search`, `pg_stat_gpu_fallback`,
+  `pg_stat_gpu_shards` over them) show a row to a superuser and to a member of `pg_monitor` or
+  `pg_read_all_stats`, and to any other role only for an index whose table it can `SELECT` and to which
+  the table's policy does not apply. A row carries counters that move with every search (and the row
+  count of the index), and the number of searches a call makes depends on how many of the nearest rows
+  the policy hides; PostgreSQL withholds the statistics of a table from a role its policy applies to in the
+  same way (`pg_stats`). `pg_cuvs_gpu_cache_stats()` and `pg_stat_gpu_cache` add up the searches of every
+  index and database, so no row belongs to an index a caller may see: they return rows to the first
+  group only (an empty result to others, not an error), because a caller the policy applies to could read
+  its `hits` before and after a call (+1 when the nearest visible rows are among the first candidates, +3
+  when the exact pass runs, measured). The four views are readable by every role. Changes from earlier
+  versions: before, a role with no grant could execute the functions and read every index of the database,
+  including the daemon-wide counters, but could not read any view (the views had no `GRANT`, so only the
+  owner and superusers could); now `ALTER EXTENSION pg_cuvs UPDATE` grants the views to every role, also on
+  a database installed with 0.1.0, and the functions return the rows above. `pg_cuvs_index_status()` and
+  `pg_cuvs_build_status()` keep their filter by ownership, with `pg_read_all_stats` members seeing every
+  row like `pg_monitor` members.
 
 **What a caller the policy applies to can still learn.** How many hidden rows lie near a query shows in
 how long a call takes. Measured on 20,000 rows, one query, `k = 10`, CPU shim, median of 15 calls, with the
@@ -758,7 +766,8 @@ NOTICE instead of finishing silently.
 
 ## 6. Observability views
 
-Four views back onto SRFs. All are **empty when the daemon is down** (except `pg_stat_gpu_fallback`,
+Four views back onto SRFs. They are readable by every role; the functions decide which rows a role sees
+(see "Row-level security and the GPU paths", Statistics). All are **empty when the daemon is down** (except `pg_stat_gpu_fallback`,
 which is backend-shmem sourced), so monitoring stays queryable. Counters reset on index
 rebuild/reload or daemon restart.
 
@@ -946,10 +955,10 @@ reservations, so an in-flight build never triggers reclaim by itself.
 | `pg_cuvs_pin(index regclass)` / `pg_cuvs_unpin(index regclass)` | index owner or superuser | Pin (loads first if needed) / unpin. A pin protects from every eviction path, lasts until the daemon restarts (it is recorded but not restored), survives `REINDEX` of the same index, and is not inherited by `REINDEX CONCURRENTLY` (new OID). Pinned bytes per GPU are capped by `--pin-max-pct` |
 | `pg_cuvs_unload(db_oid oid, index_oid oid)` / `pg_cuvs_unpin(db_oid oid, index_oid oid)` | superuser | Same for an index of another database (it may need unpin first) |
 | `pg_cuvs_reclaim_set(name text, value text)` | superuser | Change a reclaim parameter at runtime (§ 8.2) |
-| `pg_cuvs_index_status()` | everyone (rows filtered) | One row per resident, cold (snapshot warmup) or not-resident index: `index_name` (NULL for another database), `state`, `kind`, `gpu`, `vram_bytes`, `last_use`, `loaded_at`, `hits`, `pinned`, `in_use`, `protect_until`, `eligible`, `reclaim_exempt` (sidecar kind: `none`/`delta`/`tombstone`/`both`, read from the daemon's `index_dir`; an index with its own `index_dir` reloption shows `none`), `file_current`, `extend_count`, `warmup_state`, `evict_count`, `last_evict_at`, `last_evict_reason`, `last_build_self_replace`, `last_build_unloaded`. Non-privileged callers see only indexes of the current database that they own; superusers and `pg_monitor` members see the whole daemon |
+| `pg_cuvs_index_status()` | everyone (rows filtered) | One row per resident, cold (snapshot warmup) or not-resident index: `index_name` (NULL for another database), `state`, `kind`, `gpu`, `vram_bytes`, `last_use`, `loaded_at`, `hits`, `pinned`, `in_use`, `protect_until`, `eligible`, `reclaim_exempt` (sidecar kind: `none`/`delta`/`tombstone`/`both`, read from the daemon's `index_dir`; an index with its own `index_dir` reloption shows `none`), `file_current`, `extend_count`, `warmup_state`, `evict_count`, `last_evict_at`, `last_evict_reason`, `last_build_self_replace`, `last_build_unloaded`. Non-privileged callers see only indexes of the current database that they own; superusers and members of `pg_monitor` or `pg_read_all_stats` see the whole daemon |
 | `pg_cuvs_memory_status()` | superuser or `pg_monitor` | Per GPU: `budget_eff`, `resident_bytes`, `pending_bytes`, `pinned_bytes`, counts, `reclaim_mode`, `reclaim_f_bytes` and `reclaim_f_src` (`fixed`, `build:<db>:<idx>` or `none`), `last_reclaim_at`, `last_reclaim_trigger`, `reclaim_runs`, `reclaim_skip_sidecar`, `persist_failures`, evictions by reason and in total, `drops`, `history_dropped`, `peak_bytes` (pool peak) |
 
-| `pg_cuvs_build_status()` | everyone (rows filtered) | One row per in-flight CAGRA build that runs outside the daemon lock: `index_name`, `gpu`, `db_oid`, `index_oid`, `algo`, `path` (`single` or `multi`), `started_at` (wall clock when the build was admitted and reserved), `n`, `dim`, `final` (resident footprint), `scratch` (`reserved_n - final`), `reserved_n` (the N held in `pending_bytes` until the build ends), `policy` (`--cagra-build-overflow` passed to this build), `lw_ub` (the large_workspace upper bound this build added to `lw_pending`), `lw_ub_src` (`admission`: the value of this build's admission check; `none`: no admission check ran, `lw_ub` is NULL), `phase` (`building`). Same row filter as `pg_cuvs_index_status()`. A `CREATE INDEX` build's index is not visible to other sessions until commit, so only superusers and `pg_monitor` members see it; a `REINDEX` build is visible to the owner. Sharded CAGRA builds and IVF-PQ builds hold the daemon lock for the whole build and never appear; a status call made during one waits until it ends |
+| `pg_cuvs_build_status()` | everyone (rows filtered) | One row per in-flight CAGRA build that runs outside the daemon lock: `index_name`, `gpu`, `db_oid`, `index_oid`, `algo`, `path` (`single` or `multi`), `started_at` (wall clock when the build was admitted and reserved), `n`, `dim`, `final` (resident footprint), `scratch` (`reserved_n - final`), `reserved_n` (the N held in `pending_bytes` until the build ends), `policy` (`--cagra-build-overflow` passed to this build), `lw_ub` (the large_workspace upper bound this build added to `lw_pending`), `lw_ub_src` (`admission`: the value of this build's admission check; `none`: no admission check ran, `lw_ub` is NULL), `phase` (`building`). Same row filter as `pg_cuvs_index_status()`. A `CREATE INDEX` build's index is not visible to other sessions until commit, so only superusers and members of `pg_monitor` or `pg_read_all_stats` see it; a `REINDEX` build is visible to the owner. Sharded CAGRA builds and IVF-PQ builds hold the daemon lock for the whole build and never appear; a status call made during one waits until it ends |
 
 `pg_cuvs_memory_status()` also has these columns per GPU: `budget_bytes`
 (`--max-vram-mb`, 0 = unlimited), `quota_bytes` (the RMM pool quota, 0 = none),
