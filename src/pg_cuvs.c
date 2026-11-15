@@ -6098,10 +6098,12 @@ cuvs_require_index_owner(Oid index_oid)
  * GPU for more candidates than k and keeps the visible ones:
  *   round 1  k * CUVS_RLS_OVERSAMPLE candidates (at most CUVS_RLS_CAP);
  *   round 2  CUVS_RLS_CAP candidates, only for the queries whose full list left fewer than k visible;
- *   exact    for the queries still short: the visible rows of the table (one scan, shared) become the
- *            whitelist of a filtered brute-force search, which ranks exactly the rows the caller may see.
+ *   exact    for the queries still short: the visible rows of the table are streamed (one scan, shared) in
+ *            chunks, each the whitelist of a filtered brute-force search per query, and the best k of the
+ *            chunks are merged: the exact ranking of the rows the caller may see, in constant memory.
  * A candidate list that is not full means the index has no more rows, so such a query is finished.
- * The loop has at most two rounds and one exact pass, and every step can be cancelled.
+ * The loop has at most two rounds and one exact pass (a scan of the table; no size of table makes it
+ * fail), and every step can be cancelled.
  * ---------------------------------------------------------------- */
 #define CUVS_RLS_OVERSAMPLE 4
 #define CUVS_RLS_CAP        2000      /* the largest k a caller may ask for */
@@ -6154,6 +6156,49 @@ cuvs_rls_rc_error(int rc, Oid index_oid, int dim, const char *fn)
                      errmsg("%s: search failed (status %d)", fn, rc)));
             break;
     }
+}
+
+/* Merge the nearest-first list (nt, nd, nn) into the nearest-first running list (tids, dists, *have) of
+ * at most k entries, keeping the k nearest. Zero TIDs in the new list are skipped. */
+static void
+cuvs_rls_merge_topk(uint32_t metric, uint64_t *tids, float *dists, int *have, int k,
+                    const uint64_t *nt, const float *nd, int nn)
+{
+    uint64_t *mt = (uint64_t *) palloc((size_t) k * sizeof(uint64_t));
+    float    *md = (float *) palloc((size_t) k * sizeof(float));
+    int       a = 0, b = 0, m = 0;
+
+    while (m < k)
+    {
+        bool take_old;
+
+        while (b < nn && nt[b] == 0)
+            b++;
+        if (a >= *have && b >= nn)
+            break;
+        if (a >= *have)
+            take_old = false;
+        else if (b >= nn)
+            take_old = true;
+        else if (metric == CUVS_METRIC_IP)      /* larger dot = nearer */
+            take_old = dists[a] >= nd[b];
+        else
+            take_old = dists[a] <= nd[b];
+        if (take_old)
+        {
+            mt[m] = tids[a]; md[m] = dists[a]; a++;
+        }
+        else
+        {
+            mt[m] = nt[b]; md[m] = nd[b]; b++;
+        }
+        m++;
+    }
+    memcpy(tids, mt, (size_t) m * sizeof(uint64_t));
+    memcpy(dists, md, (size_t) m * sizeof(float));
+    *have = m;
+    pfree(mt);
+    pfree(md);
 }
 
 /* nq queries of `dim` floats in qbuf; out_tids / out_dists hold k slots per query, the visible
@@ -6249,41 +6294,46 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
 
     if (npend > 0)
     {
-        int64     nall = 0;
-        uint64_t *all = cuvs_rls_visible_all(heap_oid, &nall);
+        /* The exact pass: the visible rows of the table are streamed in chunks of CUVS_RLS_CHUNK_KEYS
+         * (cuvs_rls_chunk_keys) TIDs. Each chunk is the whitelist of one filtered brute-force search per
+         * query that is still short, and the running best k of the query absorbs the chunk's best k. The
+         * daemon's distances are on one scale, so the merged list is the exact ranking. Memory is one chunk
+         * and k slots per query whatever the size of the table. */
+        int64         chunk_cap = cuvs_rls_chunk_keys();
+        uint64_t     *chunk = (uint64_t *) palloc((size_t) chunk_cap * sizeof(uint64_t));
+        uint64_t     *tids = (uint64_t *) palloc((size_t) k * sizeof(uint64_t));
+        float        *dists = (float *) palloc((size_t) k * sizeof(float));
+        int          *have = (int *) palloc0((size_t) npend * sizeof(int));
+        int64         nchunk = 0;
+        CuvsRlsScan  *scan;
 
         for (int i = 0; i < npend; i++)
         {
-            int       q = pending[i];
-            int       n_results = 0, delta_merged = 0;
-            uint32_t  latency_us = 0;
-            int       rc;
-            uint64_t *tids = (uint64_t *) palloc((size_t) k * sizeof(uint64_t));
-            float    *dists = (float *) palloc((size_t) k * sizeof(float));
-
-            memset(out_tids + (size_t) q * k, 0, (size_t) k * sizeof(uint64_t));
-            memset(out_dists + (size_t) q * k, 0, (size_t) k * sizeof(float));
-            if (nall == 0)
-                continue;
-            rc = cuvs_ipc_search_filtered(
-                cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
-                qbuf + (size_t) q * dim, dim, k, metric, 1, (uint32_t) cuvs_bf_precision,
-                all, (uint32_t) nall, tids, dists, &n_results, &latency_us, &delta_merged,
-                0, cuvs_stream_bf_chunk_vectors);
-            if (rc != CUVS_STATUS_OK)
-                cuvs_rls_rc_error(rc, index_oid, dim, fn);
-            for (int j = 0, got = 0; j < n_results && got < k; j++)
-            {
-                if (tids[j] == 0)
-                    continue;
-                out_tids[(size_t) q * k + got] = tids[j];
-                out_dists[(size_t) q * k + got] = dists[j];
-                got++;
-            }
-            pfree(tids);
-            pfree(dists);
-            CHECK_FOR_INTERRUPTS();
+            memset(out_tids + (size_t) pending[i] * k, 0, (size_t) k * sizeof(uint64_t));
+            memset(out_dists + (size_t) pending[i] * k, 0, (size_t) k * sizeof(float));
         }
+        scan = cuvs_rls_scan_begin(heap_oid);
+        while (cuvs_rls_scan_next(scan, chunk, chunk_cap, &nchunk))
+        {
+            for (int i = 0; i < npend; i++)
+            {
+                int      q = pending[i];
+                int      n_results = 0, delta_merged = 0;
+                uint32_t latency_us = 0;
+                int      rc = cuvs_ipc_search_filtered(
+                    cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
+                    qbuf + (size_t) q * dim, dim, k, metric, 1, (uint32_t) cuvs_bf_precision,
+                    chunk, (uint32_t) nchunk, tids, dists, &n_results, &latency_us, &delta_merged,
+                    0, cuvs_stream_bf_chunk_vectors);
+
+                if (rc != CUVS_STATUS_OK)
+                    cuvs_rls_rc_error(rc, index_oid, dim, fn);
+                cuvs_rls_merge_topk(metric, out_tids + (size_t) q * k, out_dists + (size_t) q * k,
+                                    &have[i], k, tids, dists, n_results);
+                CHECK_FOR_INTERRUPTS();
+            }
+        }
+        cuvs_rls_scan_end(scan);
     }
 }
 

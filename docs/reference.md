@@ -616,11 +616,13 @@ only the rows the policy shows it, through every path.
   statement's snapshot, about the candidates the GPU returns. The GPU is asked for `k * 4` candidates per
   query (at most 2000); a query whose full candidate list leaves fewer than `k` visible rows is asked
   again for 2000; a query that is still short is ranked exactly over the rows the caller can see (one
-  scan of the table, whose visible TIDs become the whitelist of a filtered brute-force search). Such a
-  caller therefore gets `k` rows wherever it can see that many, and fewer only when it can see fewer.
-  The exact pass is limited to 64 Mi visible rows per call (`54000` above that) and needs an unsharded
-  index (a filtered search of a sharded index is refused). It, like every step, can be cancelled and
-  honors `statement_timeout`.
+  scan of the table, whose visible TIDs are streamed in chunks of 1 Mi, each the whitelist of a filtered
+  brute-force search whose best `k` are merged). Such a caller therefore gets `k` rows wherever it can see
+  that many, and fewer only when it can see fewer. The exact pass needs memory for one chunk (8 MiB) and
+  `k` slots per query whatever the size of the table, so no table makes the call fail; its cost is one scan
+  of the table plus one filtered search per chunk and per query that is still short, about that of an
+  exact brute-force search. It needs an unsharded index (a filtered search of a sharded index is
+  refused), can be cancelled at every step and honors `statement_timeout`.
 - A `filter_tids` argument is reduced to the keys of visible rows first: a key of a row the policy hides
   gives the same answer as no key at all, and a filter of hidden keys alone gives an empty answer.
 - Such a caller gets only rows that exist for its snapshot; a caller without a policy still gets the raw

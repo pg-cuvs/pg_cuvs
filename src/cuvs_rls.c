@@ -45,7 +45,7 @@ cuvs_rls_key_cmp(const void *a, const void *b)
  * statement that called the function (read_only = true takes the active snapshot as it is, so
  * the answer is the one the rest of the statement sees), and return the encoded TIDs sorted.
  * The rows are read through a cursor in chunks, so the only memory that grows with the
- * result is the 8-byte key array, which is capped. */
+ * result is the 8-byte key array, which cannot be longer than the keys asked about. */
 static uint64_t *
 cuvs_rls_spi_keys(const char *sql, int nargs, Oid *types, Datum *values, int64 *n_out)
 {
@@ -71,12 +71,6 @@ cuvs_rls_spi_keys(const char *sql, int nargs, Oid *types, Datum *values, int64 *
 
             if (isnull)
                 continue;
-            if (n >= CUVS_RLS_EXACT_MAX_ROWS)
-                ereport(ERROR,
-                        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-                         errmsg("pg_cuvs: more than %d rows are visible through the row-level security policy",
-                                CUVS_RLS_EXACT_MAX_ROWS),
-                         errhint("Narrow the table with a more selective policy, or search with an ORDER BY query, which applies the policy row by row.")));
             if (n == cap)
             {
                 cap *= 2;
@@ -145,17 +139,78 @@ cuvs_rls_visible_of(Oid heap_oid, const uint64_t *keys, int64 n, int64 *n_out)
     return out;
 }
 
-uint64_t *
-cuvs_rls_visible_all(Oid heap_oid, int64 *n_out)
+struct CuvsRlsScan
 {
+    Portal portal;
+    bool   done;
+};
+
+int64
+cuvs_rls_chunk_keys(void)
+{
+#ifdef CUVS_TEST_HOOKS
+    /* Test builds can shrink the chunk so a small table spans several. */
+    const char *e = getenv("PGCUVS_TEST_RLS_CHUNK");
+
+    if (e != NULL && e[0] != '\0' && atol(e) > 0)
+        return (int64) atol(e);
+#endif
+    return CUVS_RLS_CHUNK_KEYS;
+}
+
+CuvsRlsScan *
+cuvs_rls_scan_begin(Oid heap_oid)
+{
+    CuvsRlsScan   *s = (CuvsRlsScan *) palloc0(sizeof(CuvsRlsScan));
     StringInfoData sql;
-    uint64_t      *out;
 
     initStringInfo(&sql);
     appendStringInfo(&sql, "SELECT ctid FROM ONLY %s", cuvs_rls_table_name(heap_oid));
-    out = cuvs_rls_spi_keys(sql.data, 0, NULL, NULL, n_out);
+    if (SPI_connect() != SPI_OK_CONNECT)
+        elog(ERROR, "cuvs_rls: SPI_connect failed");
+    s->portal = SPI_cursor_open_with_args(NULL, sql.data, 0, NULL, NULL, NULL, true, 0);
     pfree(sql.data);
-    return out;
+    return s;
+}
+
+bool
+cuvs_rls_scan_next(CuvsRlsScan *s, uint64_t *buf, int64 cap, int64 *n_out)
+{
+    int64 n = 0;
+
+    while (n < cap && !s->done)
+    {
+        SPI_cursor_fetch(s->portal, true, (long) Min(8192, cap - n));
+        if (SPI_processed == 0)
+        {
+            s->done = true;
+            break;
+        }
+        for (uint64 i = 0; i < SPI_processed; i++)
+        {
+            bool        isnull;
+            Datum       d = SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull);
+            ItemPointer ip;
+
+            if (isnull)
+                continue;
+            ip = DatumGetItemPointer(d);
+            buf[n++] = cuvs_tid_encode(ItemPointerGetBlockNumber(ip), ItemPointerGetOffsetNumber(ip));
+        }
+        SPI_freetuptable(SPI_tuptable);
+        CHECK_FOR_INTERRUPTS();
+    }
+    qsort(buf, (size_t) n, sizeof(uint64_t), cuvs_rls_key_cmp);
+    *n_out = n;
+    return n > 0;
+}
+
+void
+cuvs_rls_scan_end(CuvsRlsScan *s)
+{
+    SPI_cursor_close(s->portal);
+    SPI_finish();
+    pfree(s);
 }
 
 bool
