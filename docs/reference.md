@@ -619,7 +619,8 @@ only the rows the policy shows it, through every path.
   whose full candidate list leaves fewer than `k` visible rows is asked again for 2000; a query that is
   still short is ranked exactly over the rows the caller can see (the exact pass below). Such a caller
   therefore gets `k` rows wherever it can see that many, and fewer only when it can see fewer. No state
-  of the index and no size of the table makes the call fail for this reason.
+  of the index and no size of the table makes the call fail for this reason, with or without a
+  `filter_tids` argument.
 - **The exact pass** streams the visible TIDs of the table through PostgreSQL once, in chunks of
   `cuvs.rls_exact_chunk_keys` (1 Mi TIDs, 8 MiB); each chunk is the whitelist of one filtered brute-force
   search per query that is still short, and the best `k` of the chunks are merged. It reads the same data
@@ -627,7 +628,9 @@ only the rows the policy shows it, through every path.
   delete removed) and the pending delta rows. Memory is one chunk and `k` slots per query whatever the
   size of the table. The cost is one scan of the table, one filtered search per chunk and query, and a
   round trip to the daemon that cannot be interrupted, so cancel and `statement_timeout` take effect
-  between daemon requests (a 300 ms timeout was measured to end a call after about 590 ms).
+  between daemon requests (a 300 ms timeout was measured to end a call after about 590 ms). The pass
+  that reads the table involves no daemon request and checks for interrupts every 1,024 rows, so cancel
+  and `statement_timeout` take effect at once there.
 - **When the daemon cannot answer** the pass reads the table instead: every visible row is streamed once
   through PostgreSQL and ranked on the CPU. The result is the same exact ranking, never an error; the cost
   is a scan of the visible rows plus one distance per visible row and short query, on the CPU (see the
@@ -640,11 +643,26 @@ only the rows the policy shows it, through every path.
   hidden rows lie near its query; `extend_count` of `pg_stat_gpu_search` (a privileged role) shows an
   operator that rows were added to the GPU index since its build.
 - The single-query function without a whitelist searches the brute-force data only, and the batched
-  function's `cuvs.search_mode = brute_force` does too; for a caller the policy applies to, the delta rows
-  are merged in and an index with rows added since the build is answered from the table. A caller the
-  policy does not apply to is unchanged: it gets the daemon's answer as before.
+  function's `cuvs.search_mode = brute_force` does too. For a caller the policy applies to, the delta rows
+  are merged in, and **an index with rows added since the build is answered from the table for every
+  call of such a caller, whether or not the policy hides any of the nearest rows**, until `REINDEX` or a
+  compaction that removes deleted rows (both bring `extend_count` back to 0). The reason is that those
+  rows are in the index graph but not in the brute-force data, which the daemon either keeps serving
+  without them or refuses to rebuild, so the daemon cannot give the exact ranking, and nothing the
+  backend can see tells the rows added since the build apart from the others without reading the table.
+  The cost is the table pass below. Measured on a 1.1 M-row table (4 dimensions, CPU shim) a call took
+  0.23-0.35 s, against 0.22-0.30 s for the daemon's pass on the shim; on a GPU the daemon's pass is
+  expected to be much shorter, so for a caller of this kind one INSERT turns every call into a scan of
+  the table until the index is rebuilt (not measured on a GPU). `cuvs.auto_compact` (background
+  `REINDEX` when `extend_count / n_vecs` passes `cuvs.auto_compact_threshold`) bounds how long that
+  lasts. A caller the policy does not apply to is unchanged: it gets the daemon's answer as before.
 - A `filter_tids` argument is reduced to the keys of visible rows first: a key of a row the policy hides
-  gives the same answer as no key at all, and a filter of hidden keys alone gives an empty answer.
+  gives the same answer as no key at all, and a filter of hidden keys alone gives an empty answer. The
+  filtered search is then asked of the daemon, with the tombstones applied before the delta rows are
+  merged in. In a state in which the daemon cannot answer it (rows added since the build, no usable
+  brute-force data, an unusable delta file, a sharded index), the rows named by the visible keys are read
+  from the table and ranked on the CPU, so the call returns the exact ranking instead of
+  `search failed (status 10)`. A caller the policy does not apply to still gets that error, as before.
 - Such a caller gets only rows that exist for its snapshot; a caller without a policy still gets the raw
   index candidates, as before (these functions do not check heap visibility).
 - With `row_security = off` a caller the policy applies to gets SQLSTATE `42501`, as for an ordinary query.
@@ -664,8 +682,8 @@ only the rows the policy shows it, through every path.
   same way (`pg_stats`). `pg_cuvs_gpu_cache_stats()` and `pg_stat_gpu_cache` add up the searches of every
   index and database, so no row belongs to an index a caller may see: they return rows to the first
   group only (an empty result to others, not an error), because a caller the policy applies to could read
-  its `hits` before and after a call (+1 when the nearest visible rows are among the first candidates, +3
-  when the exact pass runs, measured). The four views are readable by every role. Changes from earlier
+  its `hits` before and after a call (the step is +1, +2 or +3 depending on how many rounds the call needs
+  and on the state of the index, measured). The four views are readable by every role. Changes from earlier
   versions: before, a role with no grant could execute the functions and read every index of the database,
   including the daemon-wide counters, but could not read any view (the views had no `GRANT`, so only the
   owner and superusers could); now `ALTER EXTENSION pg_cuvs UPDATE` grants the views to every role, also on
