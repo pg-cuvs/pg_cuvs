@@ -6,11 +6,13 @@
 #include "miscadmin.h"
 #include "nodes/parsenodes.h"
 #include "storage/itemptr.h"
+#include "fmgr.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rls.h"
+#include "utils/ruleutils.h"
 #include "cuvs_util.h"
 #include "cuvs_rls.h"
 
@@ -148,14 +150,7 @@ struct CuvsRlsScan
 int64
 cuvs_rls_chunk_keys(void)
 {
-#ifdef CUVS_TEST_HOOKS
-    /* Test builds can shrink the chunk so a small table spans several. */
-    const char *e = getenv("PGCUVS_TEST_RLS_CHUNK");
-
-    if (e != NULL && e[0] != '\0' && atol(e) > 0)
-        return (int64) atol(e);
-#endif
-    return CUVS_RLS_CHUNK_KEYS;
+    return (int64) cuvs_rls_exact_chunk_keys;
 }
 
 CuvsRlsScan *
@@ -217,4 +212,63 @@ bool
 cuvs_rls_key_in(const uint64_t *sorted, int64 n, uint64_t key)
 {
     return n > 0 && bsearch(&key, sorted, (size_t) n, sizeof(uint64_t), cuvs_rls_key_cmp) != NULL;
+}
+
+/* The key expression of the index, as the text pg_get_indexdef gives it (a column name, quoted when it
+ * needs it, or an expression). */
+static char *
+cuvs_rls_index_key_text(Oid index_oid)
+{
+    Datum d = DirectFunctionCall3(pg_get_indexdef_ext, ObjectIdGetDatum(index_oid),
+                                  Int32GetDatum(1), BoolGetDatum(false));
+
+    return TextDatumGetCString(d);
+}
+
+void
+cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, CuvsRlsVectorFn fn, void *arg)
+{
+    StringInfoData sql;
+    Portal         portal;
+    Oid            argtypes[1] = {OIDOID};
+    Datum          argvalues[1];
+    char          *key = cuvs_rls_index_key_text(index_oid);
+    char          *name = cuvs_rls_table_name(heap_oid);
+    char          *pred = NULL;
+
+    if (SPI_connect() != SPI_OK_CONNECT)
+        elog(ERROR, "cuvs_rls: SPI_connect failed");
+    /* A partial index holds only the rows its predicate accepts. */
+    argvalues[0] = ObjectIdGetDatum(index_oid);
+    if (SPI_execute_with_args("SELECT pg_catalog.pg_get_expr(indpred, indrelid) FROM pg_catalog.pg_index WHERE indexrelid = $1",
+                              1, argtypes, argvalues, NULL, true, 1) == SPI_OK_SELECT && SPI_processed == 1)
+        pred = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+    initStringInfo(&sql);
+    appendStringInfo(&sql, "SELECT ctid, (%s) FROM ONLY %s", key, name);
+    if (pred != NULL)
+        appendStringInfo(&sql, " WHERE (%s)", pred);
+    portal = SPI_cursor_open_with_args(NULL, sql.data, 0, NULL, NULL, NULL, true, 0);
+    pfree(sql.data);
+    for (;;)
+    {
+        SPI_cursor_fetch(portal, true, 1024);
+        if (SPI_processed == 0)
+            break;
+        for (uint64 i = 0; i < SPI_processed; i++)
+        {
+            bool        tid_null, vec_null;
+            Datum       td = SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &tid_null);
+            Datum       vd = SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2, &vec_null);
+            ItemPointer ip;
+
+            if (tid_null || vec_null)
+                continue;
+            ip = DatumGetItemPointer(td);
+            fn(arg, cuvs_tid_encode(ItemPointerGetBlockNumber(ip), ItemPointerGetOffsetNumber(ip)), vd);
+        }
+        SPI_freetuptable(SPI_tuptable);
+        CHECK_FOR_INTERRUPTS();
+    }
+    SPI_cursor_close(portal);
+    SPI_finish();
 }

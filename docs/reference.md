@@ -223,6 +223,7 @@ co-deploy the extension and daemon (`make install && make install-server`).
 | `cuvs.stream_bf_chunk_vectors` | int | `262144` | 1–INT_MAX | USERSET | Vectors per GPU chunk in streaming BF (footprint only; result is exact for any chunking) |
 | `cuvs.filtered_knn_hook` | bool | `off` | — | USERSET | Enable the D-wedge Custom Scan hook (ADR-063 spike) |
 | `cuvs.max_batch_queries` | int | `1024` | 1–4096 | USERSET | Max query vectors per `pg_cuvs_batch_search` call |
+| `cuvs.rls_exact_chunk_keys` | int | `1048576` | 1–67108864 | SUSET | TIDs per chunk of the exact pass of a caller a row-level security policy applies to (8 bytes each; the pass needs memory for one chunk whatever the size of the table). The result does not depend on the value; see [Row-level security and the GPU paths](#row-level-security-and-the-gpu-paths) |
 
 ### Sharding (multi-GPU)
 
@@ -611,18 +612,37 @@ A caller a table's row-level security policy applies to (PostgreSQL's own rule: 
 role with `BYPASSRLS`, and not the table owner unless the table has `FORCE ROW LEVEL SECURITY`) gets
 only the rows the policy shows it, through every path.
 
-- `pg_cuvs_batch_search` and `cuvs_filtered_knn` return `(ctid, distance)` pairs of visible rows only.
-  PostgreSQL decides what is visible: the function asks it, as the calling role and under the
-  statement's snapshot, about the candidates the GPU returns. The GPU is asked for `k * 4` candidates per
-  query (at most 2000); a query whose full candidate list leaves fewer than `k` visible rows is asked
-  again for 2000; a query that is still short is ranked exactly over the rows the caller can see (one
-  scan of the table, whose visible TIDs are streamed in chunks of 1 Mi, each the whitelist of a filtered
-  brute-force search whose best `k` are merged). Such a caller therefore gets `k` rows wherever it can see
-  that many, and fewer only when it can see fewer. The exact pass needs memory for one chunk (8 MiB) and
-  `k` slots per query whatever the size of the table, so no table makes the call fail; its cost is one scan
-  of the table plus one filtered search per chunk and per query that is still short, about that of an
-  exact brute-force search. It needs an unsharded index (a filtered search of a sharded index is
-  refused), can be cancelled at every step and honors `statement_timeout`.
+- `pg_cuvs_batch_search` returns `(query_idx, ctid, distance)` and `cuvs_filtered_knn` returns
+  `(ctid, distance)`, in both cases for the rows visible to the caller only. PostgreSQL decides what is
+  visible: the function asks it, as the calling role and under the statement's snapshot, about the
+  candidates the GPU returns. The GPU is asked for `k * 4` candidates per query (at most 2000); a query
+  whose full candidate list leaves fewer than `k` visible rows is asked again for 2000; a query that is
+  still short is ranked exactly over the rows the caller can see (the exact pass below). Such a caller
+  therefore gets `k` rows wherever it can see that many, and fewer only when it can see fewer. No state
+  of the index and no size of the table makes the call fail for this reason.
+- **The exact pass** streams the visible TIDs of the table through PostgreSQL once, in chunks of
+  `cuvs.rls_exact_chunk_keys` (1 Mi TIDs, 8 MiB); each chunk is the whitelist of one filtered brute-force
+  search per query that is still short, and the best `k` of the chunks are merged. It reads the same data
+  as a call the policy does not apply to: the daemon's brute-force data, the tombstones (rows a committed
+  delete removed) and the pending delta rows. Memory is one chunk and `k` slots per query whatever the
+  size of the table. The cost is one scan of the table, one filtered search per chunk and query, and a
+  round trip to the daemon that cannot be interrupted, so cancel and `statement_timeout` take effect
+  between daemon requests (a 300 ms timeout was measured to end a call after about 590 ms).
+- **When the daemon cannot answer** the pass reads the table instead: every visible row is streamed once
+  through PostgreSQL and ranked on the CPU. The result is the same exact ranking, never an error; the cost
+  is a scan of the visible rows plus one distance per visible row and short query, on the CPU (see the
+  numbers below). The states are: rows added to the GPU index since the build (their vectors are in the
+  index graph but not in the `.vectors` sidecar the brute-force data comes from, which the daemon keeps
+  serving without them), no usable `.vectors` sidecar, a pending-delta file that cannot be used, and a
+  sharded index (the daemon refuses a filtered search of one; the CPU shim cannot build one, so this state
+  is checked by reading the code only). `REINDEX`, or a compaction, returns the
+  index to the GPU pass. The call raises no warning for this, so a notice cannot tell a caller how many
+  hidden rows lie near its query; `extend_count` of `pg_stat_gpu_search` (a privileged role) shows an
+  operator that rows were added to the GPU index since its build.
+- The single-query function without a whitelist searches the brute-force data only, and the batched
+  function's `cuvs.search_mode = brute_force` does too; for a caller the policy applies to, the delta rows
+  are merged in and an index with rows added since the build is answered from the table. A caller the
+  policy does not apply to is unchanged: it gets the daemon's answer as before.
 - A `filter_tids` argument is reduced to the keys of visible rows first: a key of a row the policy hides
   gives the same answer as no key at all, and a filter of hidden keys alone gives an empty answer.
 - Such a caller gets only rows that exist for its snapshot; a caller without a policy still gets the raw
