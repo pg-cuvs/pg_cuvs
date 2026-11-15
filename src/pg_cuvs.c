@@ -70,6 +70,7 @@
 #include "catalog/pg_amop.h"        /* AMOPOPID, Form_pg_amop, AMOP_ORDER (ADR-073 B metric) */
 #include "utils/catcache.h"         /* CatCList (SearchSysCacheList1) */
 #include "utils/acl.h"
+#include "utils/rls.h"
 #include "catalog/pg_authid.h"      /* ROLE_PG_MONITOR (I3-B status visibility) */
 #include "nodes/extensible.h"       /* CustomPath, CustomScan (Option A D-wedge) */
 #include "optimizer/paths.h"        /* set_rel_pathlist_hook */
@@ -6935,6 +6936,29 @@ pg_cuvs_hw_profile(PG_FUNCTION_ARGS)
     return (Datum) 0;
 }
 
+/*
+ * Which rows of pg_cuvs_gpu_search_stats() a caller may see.  The row of an index carries its row count
+ * (n_vecs) and counters that move with every search, and the number of searches a call of
+ * pg_cuvs_batch_search or cuvs_filtered_knn makes depends on how many of the rows nearest to the query a
+ * row-level security policy hides.  PostgreSQL withholds the statistics of a table from a role the table's
+ * policy applies to (the pg_stats view: `NOT row_security_active`), and from a role without SELECT on it;
+ * the same rule applies here.  A superuser and a pg_monitor member see every row, as in pg_cuvs_index_status.
+ */
+static bool
+cuvs_stats_row_visible(bool is_priv, Oid index_oid)
+{
+    Oid heap_oid;
+
+    if (is_priv)
+        return true;
+    heap_oid = IndexGetRelation(index_oid, true);
+    if (!OidIsValid(heap_oid))
+        return false;                   /* an index that no longer resolves */
+    if (pg_class_aclcheck(heap_oid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+        return false;
+    return check_enable_rls(heap_oid, InvalidOid, true) != RLS_ENABLED;
+}
+
 PG_FUNCTION_INFO_V1(pg_cuvs_gpu_search_stats);
 Datum
 pg_cuvs_gpu_search_stats(PG_FUNCTION_ARGS)
@@ -6946,6 +6970,7 @@ pg_cuvs_gpu_search_stats(PG_FUNCTION_ARGS)
     MemoryContext   oldcontext;
     CuvsIndexStats  stats[CUVS_MAX_TRACKED_INDEXES];
     int             n = 0;
+    bool            is_priv = cuvs_status_is_priv();
 
     if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
         ereport(ERROR,
@@ -6981,6 +7006,8 @@ pg_cuvs_gpu_search_stats(PG_FUNCTION_ARGS)
         char   *relname;
         double  avg_us;
 
+        if (!cuvs_stats_row_visible(is_priv, (Oid) s->index_oid))
+            continue;
         memset(nulls, 0, sizeof(nulls));
 
         values[0] = ObjectIdGetDatum((Oid) s->db_oid);
