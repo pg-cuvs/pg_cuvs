@@ -54,6 +54,7 @@
 #include "storage/bufmgr.h"
 #include "storage/fd.h"
 #include "storage/itemptr.h"
+#include "storage/lmgr.h"
 #include "storage/ipc.h"       /* shmem_request_hook, shmem_startup_hook */
 #include "storage/lwlock.h"    /* AddinShmemInitLock */
 #include "storage/shmem.h"     /* ShmemInitStruct, RequestAddinShmemSpace */
@@ -6648,7 +6649,11 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
                  errmsg("pg_cuvs_batch_search: k must be between 1 and 2000")));
 
     cuvs_require_table_select(table_oid);
-    /* A caller the table's row-level security policy applies to gets only rows the policy shows it. */
+    /* Lock first, then decide (held to the end of the transaction, as the lock of a query is): a concurrent
+     * ALTER TABLE ... ENABLE ROW LEVEL SECURITY waits for this call instead of slipping in between the
+     * decision and the search. A caller the table's row-level security policy applies to gets only rows the
+     * policy shows it. */
+    LockRelationOid(table_oid, AccessShareLock);
     bool rls = cuvs_rls_applies_to_caller(table_oid);
 
     /* --- Resolve the USING cagra index on the table. --- */
@@ -8198,7 +8203,9 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
     uint32_t metric = cuvs_index_metric(indexRel);
     Oid heap_oid = IndexGetRelation(index_oid, false);
     cuvs_require_table_select(heap_oid);
-    /* A caller the table's row-level security policy applies to gets only rows the policy shows it. */
+    /* Lock the table before deciding (see pg_cuvs_batch_search). A caller the table's row-level security
+     * policy applies to gets only rows the policy shows it. */
+    LockRelationOid(heap_oid, AccessShareLock);
     bool rls = cuvs_rls_applies_to_caller(heap_oid);
     index_close(indexRel, AccessShareLock);
 
