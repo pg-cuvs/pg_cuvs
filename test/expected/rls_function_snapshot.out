@@ -1,0 +1,36 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s1_snap s2_del s2_vac s1_again s1_commit s3_read
+step s1_snap: SELECT t.id FROM pg_cuvs_batch_search('iso_r'::regclass, ARRAY['[0.03,0,0,0]'::vector], 4) b
+                JOIN iso_r t ON t.ctid = b.ctid ORDER BY t.id;
+id
+--
+26
+28
+30
+32
+(4 rows)
+
+step s2_del: DELETE FROM iso_r WHERE id IN (28, 30);
+step s2_vac: VACUUM iso_r;
+step s1_again: SELECT t.id FROM pg_cuvs_batch_search('iso_r'::regclass, ARRAY['[0.03,0,0,0]'::vector], 4) b
+                JOIN iso_r t ON t.ctid = b.ctid ORDER BY t.id;
+id
+--
+26
+28
+30
+32
+(4 rows)
+
+step s1_commit: COMMIT;
+step s3_read: SELECT t.id FROM pg_cuvs_batch_search('iso_r'::regclass, ARRAY['[0.03,0,0,0]'::vector], 4) b
+               JOIN iso_r t ON t.ctid = b.ctid ORDER BY t.id;
+id
+--
+24
+26
+32
+34
+(4 rows)
+
