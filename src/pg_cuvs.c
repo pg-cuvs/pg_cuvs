@@ -94,6 +94,7 @@
 #include "cuvs_build_corpus.h"   /* ADR-057: leak-safe tiered build-corpus handoff */
 #include "hnsw_export.h"
 #include "cuvs_hnsw_scan.h"
+#include "cuvs_rls.h"
 #include "cuvs_hnsw_build.h"
 #include "cuvs_hnsw_build_common.h"
 #include "cuvs_status_text.h"   /* I3-B status text parsing */
@@ -8334,6 +8335,11 @@ cuvs_dwedge_add_path(PlannerInfo *root, RelOptInfo *rel,
         return;
     if (rel->baserestrictinfo == NIL)
         return;
+    /* This path evaluates the quals of the relation on every row itself. When a row-level
+     * security policy applies to the caller it would run an ordinary qual on rows the policy
+     * hides before the policy decides, so the planner does not get this path. */
+    if (cuvs_rls_plan_protected(rte))
+        return;
 
     cagra_am = get_am_oid("cagra", true);
     if (!OidIsValid(cagra_am))
@@ -8547,6 +8553,10 @@ cuvs_transient_bf_add_path(PlannerInfo *root, RelOptInfo *rel,
     if (cuvs_gpu_bruteforce != 2)
         return;
     if (rte->rtekind != RTE_RELATION || rel->reloptkind != RELOPT_BASEREL)
+        return;
+    /* Same reason as the filtered path: no path that evaluates the quals itself while a
+     * row-level security policy applies to the caller. */
+    if (cuvs_rls_plan_protected(rte))
         return;
 
     /* --- The provably-bounded single-table top-k shape (FATAL-k guards). --- */
