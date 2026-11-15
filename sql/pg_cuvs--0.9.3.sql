@@ -1022,3 +1022,11 @@ $$;
 COMMENT ON FUNCTION pg_cuvs_hnsw_connectivity_status(regclass) IS
  'Last build structural connectivity snapshot; does not track INSERT/DELETE/VACUUM and does not guarantee finite-ef recall. The check runs only when cuvs.hnsw_connectivity_check was on for the build: status is disabled when it was off and not_recorded for indexes built before the snapshot existed. A check that needs more than maintenance_work_mem continues in file-backed scratch, and is unavailable under a finite temp_file_limit.';
 -- CONN203 end
+
+-- Row-level security and the statistics views (0.9.3). The views only wrap the functions, and the
+-- functions decide what a caller sees: a superuser and a member of pg_monitor or pg_read_all_stats see
+-- every row; any other role sees the rows of indexes whose table it can SELECT and to which the table's
+-- row-level security policy does not apply; daemon-wide totals (pg_stat_gpu_cache) are shown to the
+-- first group only. The views were readable by their owner and superusers only; they are now
+-- readable by every role (an ALTER EXTENSION UPDATE from any earlier version grants them as well).
+GRANT SELECT ON pg_stat_gpu_search, pg_stat_gpu_cache, pg_stat_gpu_fallback, pg_stat_gpu_shards TO PUBLIC;

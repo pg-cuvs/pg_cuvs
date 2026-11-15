@@ -6937,12 +6937,15 @@ pg_cuvs_hw_profile(PG_FUNCTION_ARGS)
 }
 
 /*
- * Which rows of pg_cuvs_gpu_search_stats() a caller may see.  The row of an index carries its row count
+ * Which rows of the per-index statistics functions a caller may see (pg_cuvs_gpu_search_stats,
+ * pg_cuvs_gpu_fallback_stats, pg_cuvs_gpu_shard_stats).  The row of an index carries its row count
  * (n_vecs) and counters that move with every search, and the number of searches a call of
  * pg_cuvs_batch_search or cuvs_filtered_knn makes depends on how many of the rows nearest to the query a
  * row-level security policy hides.  PostgreSQL withholds the statistics of a table from a role the table's
  * policy applies to (the pg_stats view: `NOT row_security_active`), and from a role without SELECT on it;
- * the same rule applies here.  A superuser and a pg_monitor member see every row, as in pg_cuvs_index_status.
+ * the same rule applies here.  A superuser and a member of pg_monitor or pg_read_all_stats see every row.
+ * Daemon-wide totals that cannot be attributed to an index (pg_cuvs_gpu_cache_stats) are shown to those
+ * roles only.
  */
 static bool
 cuvs_stats_row_visible(bool is_priv, Oid index_oid)
@@ -7169,6 +7172,9 @@ pg_cuvs_gpu_cache_stats(PG_FUNCTION_ARGS)
     rsinfo->setDesc    = tupdesc;
     MemoryContextSwitchTo(oldcontext);
 
+    /* The counters add up the searches of every index and database: no row belongs to an index the caller
+     * could be allowed to see, and a caller reads the searches one call causes from the change in `hits`. */
+    if (cuvs_status_is_priv())
     {
         CuvsCacheStats rows[CUVS_MAX_GPUS];
         int n_rows = 0;
@@ -7247,6 +7253,7 @@ pg_cuvs_gpu_fallback_stats(PG_FUNCTION_ARGS)
     {
         CuvsFbSlot snap[CUVS_FB_SLOTS];
         int        i;
+        bool       is_priv = cuvs_status_is_priv();
 
         SpinLockAcquire(&g_fb->mutex);
         memcpy(snap, g_fb->slots, sizeof(snap));
@@ -7258,6 +7265,8 @@ pg_cuvs_gpu_fallback_stats(PG_FUNCTION_ARGS)
             bool  nulls[GPU_FB_NCOLS];
 
             if (snap[i].index_oid == InvalidOid || snap[i].db_oid != MyDatabaseId)
+                continue;
+            if (!cuvs_stats_row_visible(is_priv, snap[i].index_oid))
                 continue;
 
             memset(nulls, 0, sizeof(nulls));
@@ -7295,6 +7304,7 @@ pg_cuvs_gpu_shard_stats(PG_FUNCTION_ARGS)
     MemoryContext    oldcontext;
     CuvsShardStats  *rows;
     int              n = 0;
+    bool             is_priv = cuvs_status_is_priv();
 
     if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
         ereport(ERROR,
@@ -7328,6 +7338,8 @@ pg_cuvs_gpu_shard_stats(PG_FUNCTION_ARGS)
         bool    nulls[GPU_SHARD_NCOLS];
         char   *relname;
 
+        if (!cuvs_stats_row_visible(is_priv, (Oid) r->index_oid))
+            continue;
         memset(nulls, 0, sizeof(nulls));
         values[0] = ObjectIdGetDatum((Oid) r->db_oid);
         values[1] = ObjectIdGetDatum((Oid) r->index_oid);
@@ -7716,7 +7728,9 @@ pg_cuvs_gc_orphans(PG_FUNCTION_ARGS)
 static bool
 cuvs_status_is_priv(void)
 {
-    return superuser() || has_privs_of_role(GetUserId(), ROLE_PG_MONITOR);
+    /* pg_monitor is a member of pg_read_all_stats, so the second test covers both. */
+    return superuser() || has_privs_of_role(GetUserId(), ROLE_PG_MONITOR) ||
+           has_privs_of_role(GetUserId(), ROLE_PG_READ_ALL_STATS);
 }
 
 static void
