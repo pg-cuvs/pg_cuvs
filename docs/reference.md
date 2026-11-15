@@ -605,6 +605,34 @@ for limits, compatibility and estimate-vs-upper-bound caveats.
 | `pg_cuvs_last_search_latency_us()` / `_n_results()` / `_k()` / `_index()` / `_metric()` | int / int / int / oid / text | Process-local stats for the most recent scan in this backend; NULL if none |
 | `pg_cuvs_hw_profile()` | SETOF (gpu_name text, n_gpus int, total_vram_bytes bigint, link_bw_bytes_per_us float8, hbm_bw_bytes_per_us float8, gpu_bf_tput float8, ipc_rtt_us float8, measured_at_epoch bigint, probe_status int, source text, matches_running_daemon bool, cpu_dist_tput float8, gpu_cagra_lat_us float8) | The measured (or DEFAULT) hardware profile the daemon wrote at boot, consumed by the ADR-075 cost model. `source` = `measured` \| `default`; `probe_status` is a bitmask of which coefficients were measured; `matches_running_daemon` = false flags a stale profile (GPU swap / migration). Read-only, no CUDA/IPC |
 
+### Row-level security and the GPU paths
+
+A caller a table's row-level security policy applies to (PostgreSQL's own rule: not a superuser, not a
+role with `BYPASSRLS`, and not the table owner unless the table has `FORCE ROW LEVEL SECURITY`) gets
+only the rows the policy shows it, through every path.
+
+- `pg_cuvs_batch_search` and `cuvs_filtered_knn` return `(ctid, distance)` pairs of visible rows only.
+  PostgreSQL decides what is visible: the function asks it, as the calling role and under the
+  statement's snapshot, about the candidates the GPU returns. The GPU is asked for `k * 4` candidates per
+  query (at most 2000); a query whose full candidate list leaves fewer than `k` visible rows is asked
+  again for 2000; a query that is still short is ranked exactly over the rows the caller can see (one
+  scan of the table, whose visible TIDs become the whitelist of a filtered brute-force search). Such a
+  caller therefore gets `k` rows wherever it can see that many, and fewer only when it can see fewer.
+  The exact pass is limited to 64 Mi visible rows per call (`54000` above that) and needs an unsharded
+  index (a filtered search of a sharded index is refused). It, like every step, can be cancelled and
+  honors `statement_timeout`.
+- A `filter_tids` argument is reduced to the keys of visible rows first: a key of a row the policy hides
+  gives the same answer as no key at all, and a filter of hidden keys alone gives an empty answer.
+- Such a caller gets only rows that exist for its snapshot; a caller without a policy still gets the raw
+  index candidates, as before (these functions do not check heap visibility).
+- With `row_security = off` a caller the policy applies to gets SQLSTATE `42501`, as for an ordinary query.
+- The filtered and the transient brute-force CustomScans (`cuvs.filtered_knn_hook`,
+  `cuvs.gpu_bruteforce`) are not offered to the planner for a caller the policy applies to; the plan is
+  an ordinary one that applies the policy first. Callers the policy does not apply to are unchanged.
+
+A caller the policy applies to can still learn roughly how many hidden rows lie near a query from how long a
+call takes: the number of rounds, and whether the exact pass runs, depend on it.
+
 ### Internal / unsupported
 
 The extension also defines fault-injection and test-harness functions (GPU VRAM pre-allocation, OOM
