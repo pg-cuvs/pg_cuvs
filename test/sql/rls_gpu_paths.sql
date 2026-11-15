@@ -78,6 +78,16 @@ SELECT array_agg(((substring(ctid::text from '\((\d+),')::bigint << 16) | substr
        array_agg(ctid) AS tids
 FROM rls_t_docs WHERE id BETWEEN 120 AND 180;
 
+-- The same keys by owner, for the existence-oracle checks below.
+CREATE TABLE rls_t_keysets AS
+SELECT owner_name, array_agg(key ORDER BY key) AS keys
+FROM (SELECT owner_name,
+             ((substring(ctid::text from '\((\d+),')::bigint << 16) | substring(ctid::text from ',(\d+)\)')::bigint) AS key
+      FROM rls_t_docs WHERE id BETWEEN 120 AND 180) s
+GROUP BY owner_name;
+CREATE TABLE rls_t_keycheck (caller name, same_as_visible_only boolean, hidden_only_gives_nothing boolean);
+GRANT ALL ON rls_t_keysets, rls_t_keycheck TO PUBLIC;
+
 -- Result tables. The callers write into them, so every role may.
 CREATE TABLE rls_t_res  (label text, caller name, path text, outcome text, n bigint);
 CREATE TABLE rls_t_ret  (label text, caller name, path text, tid tid, owner_name text);
@@ -203,8 +213,35 @@ CREATE FUNCTION rls_t_judge() RETURNS void LANGUAGE sql AS $$
    WHERE r.owner_name IS NULL AND r.path IN ('cs_filtered', 'cs_transient');
 $$;
 
+-- A whitelist that also names keys of rows the policy hides must answer exactly like the whitelist with
+-- only the keys of the rows the caller can see; a whitelist of hidden keys alone gives nothing.
+CREATE FUNCTION rls_t_hidden_keys() RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+  own   bigint[];
+  other bigint[];
+  allk  bigint[];
+  a text; b text; n bigint;
+  q vector := '[0.15,0,0,0]'::vector;
+BEGIN
+  SELECT keys INTO own FROM rls_t_keysets WHERE owner_name = current_user;
+  SELECT array_agg(k ORDER BY k) INTO other FROM rls_t_keysets s, unnest(s.keys) k WHERE s.owner_name <> current_user;
+  allk := ARRAY(SELECT x FROM unnest(own || other) x ORDER BY x);
+  SELECT string_agg(f.ctid::text || ':' || f.distance::text, ',' ORDER BY f.ctid::text) INTO a
+    FROM cuvs_filtered_knn('rls_t_docs_idx'::regclass, q, allk, 8) f;
+  SELECT string_agg(f.ctid::text || ':' || f.distance::text, ',' ORDER BY f.ctid::text) INTO b
+    FROM cuvs_filtered_knn('rls_t_docs_idx'::regclass, q, own, 8) f;
+  SELECT count(*) INTO n FROM cuvs_filtered_knn('rls_t_docs_idx'::regclass, q, other, 8);
+  INSERT INTO rls_t_keycheck VALUES (current_user, a IS NOT NULL AND a = b, n = 0);
+END $$;
+
 SELECT rls_t_state('healthy');
 SELECT rls_t_judge();
+SET ROLE rls_t_alice;
+SELECT rls_t_hidden_keys();
+RESET ROLE;
+SET ROLE rls_t_bob;
+SELECT rls_t_hidden_keys();
+RESET ROLE;
 
 -- Pending delta rows: new rows next to the query, one per owner.
 INSERT INTO rls_t_docs SELECT g, CASE WHEN g % 2 = 0 THEN 'rls_t_alice' ELSE 'rls_t_bob' END, ARRAY[0.150 + (g - 1000) / 100000.0, 0, 0, 0]::vector
@@ -216,6 +253,30 @@ SELECT rls_t_judge();
 DELETE FROM rls_t_docs WHERE id BETWEEN 145 AND 155;
 SELECT rls_t_state('tombstone');
 SELECT rls_t_judge();
+
+-- ---- The policy hides every row near the query: the ranking over what the caller can see is exact ----
+-- 2500 rows; alice owns only the 11 rows with the largest ids, bob the rest. The 2000 candidates nearest
+-- to a query at 0 are all bob's, so the answer comes from the exact pass; a query at 2.4953 finds alice's
+-- rows among its candidates; k = 12 is more than the 11 rows alice can see.
+CREATE TABLE rls_t_far (id int, owner_name text, v vector(4));
+INSERT INTO rls_t_far SELECT g, CASE WHEN g >= 2490 THEN 'rls_t_alice' ELSE 'rls_t_bob' END, ARRAY[g / 1000.0, 0, 0, 0]::vector
+FROM generate_series(1, 2500) g;
+CREATE INDEX rls_t_far_idx ON rls_t_far USING cagra (v vector_l2_ops);
+ANALYZE rls_t_far;
+ALTER TABLE rls_t_far OWNER TO rls_t_owner;
+GRANT SELECT ON rls_t_far TO PUBLIC;
+ALTER TABLE rls_t_far ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own ON rls_t_far USING (owner_name = current_user);
+CREATE TABLE rls_t_far_ret (path text, qi int, tid tid);
+GRANT ALL ON rls_t_far_ret TO PUBLIC;
+SET ROLE rls_t_alice;
+INSERT INTO rls_t_far_ret SELECT 'batch8', query_idx, ctid
+  FROM pg_cuvs_batch_search('rls_t_far'::regclass, ARRAY['[0,0,0,0]'::vector, '[2.4953,0,0,0]'::vector], 8);
+INSERT INTO rls_t_far_ret SELECT 'batch12', query_idx, ctid
+  FROM pg_cuvs_batch_search('rls_t_far'::regclass, ARRAY['[0,0,0,0]'::vector], 12);
+INSERT INTO rls_t_far_ret SELECT 'fknn8', 0, ctid
+  FROM cuvs_filtered_knn('rls_t_far_idx'::regclass, '[0,0,0,0]'::vector, NULL::bigint[], 8);
+RESET ROLE;
 
 -- ---- What came back, as seen by a superuser ------------------------------
 CREATE VIEW rls_t_returned AS SELECT label, caller, path, owner_name FROM rls_t_ret WHERE owner_name IS NOT NULL;
@@ -272,11 +333,39 @@ SELECT count(*) = 0 AS row_security_off_raises_for_every_path
 FROM rls_t_res
 WHERE split_part(label, '/', 1) = 'alice_rsoff' AND path NOT LIKE 'plan_%' AND outcome <> 'error 42501';
 
+-- 7. A caller the policy applies to gets k rows when it can see that many (the candidates PostgreSQL
+--    drops are made up), for every function and state.
+SELECT count(*) = 0 AS subject_gets_k_rows
+FROM rls_t_res
+WHERE split_part(label, '/', 1) IN ('alice', 'bob') AND path IN ('batch', 'fknn_null', 'fknn_keys', 'fknn_tids') AND n <> 8;
+
+-- 8. A key of a row the policy hides cannot be told from no key: the answer with it equals the answer
+--    without it, and a whitelist of hidden keys alone is empty.
+SELECT count(*) = 2 AND bool_and(same_as_visible_only) AS hidden_keys_do_not_change_the_answer FROM rls_t_keycheck;
+SELECT count(*) = 2 AND bool_and(hidden_only_gives_nothing) AS only_hidden_keys_give_nothing FROM rls_t_keycheck;
+
+-- 9. When the policy hides all the nearest rows the answer is still the exact ranking of the rows
+--    the caller can see (the ids are compared with an exact query over the visible rows).
+WITH got AS (
+  SELECT r.path, r.qi, array_agg(d.id ORDER BY d.id) AS ids
+  FROM rls_t_far_ret r JOIN rls_t_far d ON d.ctid = r.tid GROUP BY r.path, r.qi
+), want(path, qi, ids) AS (
+  VALUES
+   ('batch8', 0, (SELECT array_agg(id ORDER BY id) FROM (SELECT id FROM rls_t_far WHERE owner_name = 'rls_t_alice' ORDER BY (v <-> '[0,0,0,0]'::vector) + 0 LIMIT 8) x)),
+   ('batch8', 1, (SELECT array_agg(id ORDER BY id) FROM (SELECT id FROM rls_t_far WHERE owner_name = 'rls_t_alice' ORDER BY (v <-> '[2.4953,0,0,0]'::vector) + 0 LIMIT 8) x)),
+   ('batch12', 0, (SELECT array_agg(id ORDER BY id) FROM (SELECT id FROM rls_t_far WHERE owner_name = 'rls_t_alice' ORDER BY (v <-> '[0,0,0,0]'::vector) + 0 LIMIT 12) x)),
+   ('fknn8', 0, (SELECT array_agg(id ORDER BY id) FROM (SELECT id FROM rls_t_far WHERE owner_name = 'rls_t_alice' ORDER BY (v <-> '[0,0,0,0]'::vector) + 0 LIMIT 8) x))
+)
+SELECT count(*) = 4 AND bool_and(g.ids = w.ids) AS far_answers_are_the_exact_visible_ranking
+FROM want w JOIN got g USING (path, qi);
+SELECT (SELECT count(*) FROM rls_t_far_ret WHERE path = 'batch12') = 11 AS fewer_visible_than_k_returns_them_all;
+
 -- ---- cleanup ----------------------------------------------------------------
 SET client_min_messages = warning;
-DROP TABLE rls_t_docs, rls_t_flat, rls_t_ivf, rls_t_noidx, rls_t_keys, rls_t_res, rls_t_ret, rls_t_seen CASCADE;
+DROP TABLE rls_t_docs, rls_t_flat, rls_t_ivf, rls_t_noidx, rls_t_far, rls_t_keys, rls_t_keysets, rls_t_keycheck,
+           rls_t_res, rls_t_ret, rls_t_seen, rls_t_far_ret CASCADE;
 DROP FUNCTION rls_t_state(text), rls_t_all(text), rls_t_run(text, text), rls_t_plan(text, text, text),
-              rls_t_leaky(int), rls_t_subject(text), rls_t_judge();
+              rls_t_leaky(int), rls_t_subject(text), rls_t_judge(), rls_t_hidden_keys();
 DROP ROLE rls_t_alice;
 DROP ROLE rls_t_bob;
 DROP ROLE rls_t_admin;

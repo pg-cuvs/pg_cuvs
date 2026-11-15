@@ -7880,6 +7880,8 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
     uint32_t metric = cuvs_index_metric(indexRel);
     Oid heap_oid = IndexGetRelation(index_oid, false);
     cuvs_require_table_select(heap_oid);
+    /* A caller the table's row-level security policy applies to gets only rows the policy shows it. */
+    bool rls = cuvs_rls_applies_to_caller(heap_oid);
     index_close(indexRel, AccessShareLock);
 
     /* --- Query vector. --- */
@@ -7912,6 +7914,29 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
         }
         else
             empty_filter = true;
+    }
+
+    /*
+     * A caller the policy applies to: the whitelist keeps only the keys of rows it can see, so a key
+     * of a row the policy hides cannot be probed. The result is then the one the visible keys alone
+     * would give, and a whitelist without a visible key answers like an empty one.
+     */
+    if (rls && filter_arr != NULL && n_filter > 0)
+    {
+        int64     n_visible = 0;
+        uint64_t *visible = cuvs_rls_visible_of(heap_oid, filter_arr, (int64) n_filter, &n_visible);
+
+        if (n_visible == 0)
+        {
+            empty_filter = true;
+            filter_arr = NULL;
+            n_filter = 0;
+        }
+        else
+        {
+            filter_arr = visible;
+            n_filter = (uint32_t) n_visible;
+        }
     }
 
     /*
@@ -8029,6 +8054,15 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
                 cuvs_apply_tombstones_filtered(
                     (Oid) index_oid, tids_out, dists_out, &n_results);
             }
+        }
+        else if (rls)
+        {
+            /* No whitelist and a policy that applies: the k nearest rows the caller can see. */
+            cuvs_rls_search_visible(heap_oid, index_oid, metric, qvec->x, 1, dim, k, false,
+                                    "cuvs_filtered_knn", tids_out, dists_out);
+            rc = CUVS_STATUS_OK;
+            for (int i = 0; i < k && tids_out[i] != 0; i++)
+                n_results++;
         }
         else
         {
