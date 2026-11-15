@@ -8232,6 +8232,20 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
                 (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
                  errmsg("cuvs_filtered_knn: k must be between 1 and 2000")));
 
+    /* --- The table first, then its index, as every query locks them. The lock is taken before the policy
+     * is looked at (below), held to the end of the transaction as a query's lock is: a concurrent
+     * ALTER TABLE ... ENABLE ROW LEVEL SECURITY waits for this call instead of slipping in between the
+     * decision and the search. --- */
+    {
+        Oid first_heap = IndexGetRelation(index_oid, true);
+
+        if (OidIsValid(first_heap))
+        {
+            cuvs_require_table_select(first_heap);
+            LockRelationOid(first_heap, AccessShareLock);
+        }
+    }
+
     /* --- Open index to validate and get metric. --- */
     Relation  indexRel = index_open(index_oid, AccessShareLock);
     Oid       cagra_am = get_am_oid("cagra", true);
@@ -8245,9 +8259,8 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
     uint32_t metric = cuvs_index_metric(indexRel);
     Oid heap_oid = IndexGetRelation(index_oid, false);
     cuvs_require_table_select(heap_oid);
-    /* Lock the table before deciding (see pg_cuvs_batch_search). A caller the table's row-level security
-     * policy applies to gets only rows the policy shows it. */
-    LockRelationOid(heap_oid, AccessShareLock);
+    /* The table is locked above, before this decision. A caller the table's row-level security policy
+     * applies to gets only rows the policy shows it. */
     bool rls = cuvs_rls_applies_to_caller(heap_oid);
     index_close(indexRel, AccessShareLock);
 
