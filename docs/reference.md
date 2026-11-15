@@ -651,9 +651,42 @@ only the rows the policy shows it, through every path.
 - The filtered and the transient brute-force CustomScans (`cuvs.filtered_knn_hook`,
   `cuvs.gpu_bruteforce`) are not offered to the planner for a caller the policy applies to; the plan is
   an ordinary one that applies the policy first. Callers the policy does not apply to are unchanged.
+- The decision whether the policy applies is made after the table is locked (`AccessShareLock`, held to
+  the end of the transaction as for a query), so a concurrent `ALTER TABLE ... ENABLE ROW LEVEL SECURITY`
+  waits for the call instead of taking effect in the middle of it.
+- **Statistics.** `pg_cuvs_gpu_search_stats()` and `pg_stat_gpu_search` show a row only to a superuser, a
+  member of `pg_monitor`, and a role that has `SELECT` on the index's table and to which the table's
+  policy does not apply. The row carries the row count of the index and counters that move with every
+  search, and the number of searches a call makes depends on how many of the nearest rows the policy
+  hides; PostgreSQL withholds the statistics of a table from a role its policy applies to in the same way
+  (`pg_stats`). A change from earlier versions: a role that had neither `SELECT` nor `pg_monitor` saw
+  every row before. `pg_stat_gpu_cache` is a daemon-wide counter that sums the searches of all databases
+  and is not withheld; on an otherwise idle daemon a caller the policy applies to reads its `hits` before and
+  after a call and sees +1 when the nearest visible rows are among the first candidates and +3 when the
+  exact pass runs (measured).
 
-A caller the policy applies to can still learn roughly how many hidden rows lie near a query from how long a
-call takes: the number of rounds, and whether the exact pass runs, depend on it.
+**What a caller the policy applies to can still learn.** How many hidden rows lie near a query shows in
+how long a call takes. Measured on 20,000 rows, one query, `k = 10`, CPU shim, median of 15 calls, with the
+nearest `h` rows hidden:
+
+| Nearest rows hidden | 0–30 | 300–1,990 | 2,100 or more |
+|---|---|---|---|
+| Daemon searches the call makes | 1 | 2 | 3 (the exact pass is the third) |
+| Median call time | 0.8–1.1 ms | 3.3–4.0 ms | 15.6–17.5 ms |
+
+The times are of that machine; the steps (one search, two, the exact pass) are the ones to expect. The
+count of searches is in `pg_cuvs_gpu_search_stats().search_count`, which a role the policy applies to cannot
+read (see Statistics above).
+
+**Cost of the exact pass.** A caller that owns fewer than `k` rows, or whose 2,000 nearest candidates are
+all hidden, reaches the exact pass on every call, and the pass reads the table with the policy as a filter:
+one serial scan through PostgreSQL, because a cursor cannot use a parallel plan. Measured on a 1.1 M-row
+table (8 dimensions, CPU shim), a role that owns 100 rows: 250–380 ms per call, whether or not there is
+an index on the policy column (PostgreSQL chooses a sequential scan for `owner_name = current_user` as
+it does for the role's own query, whose parallel scan took 67–81 ms). A role that owns 549,900 rows: the
+exact pass on the daemon took 0.75 s for one query and 1.9 s for four; the same index answered from the
+table (after an insert) took 0.27 s and 0.52 s. The cost follows the size of the table, not `k`.
+A role whose 2,000 nearest candidates are not hidden does not reach the pass; one round costs about 1 ms.
 
 ### Internal / unsupported
 
