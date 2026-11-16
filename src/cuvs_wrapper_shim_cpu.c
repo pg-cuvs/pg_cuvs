@@ -386,12 +386,17 @@ cuvs_bf_search_filtered(CuvsBfIndex index, const float *query_vec, int dim,
     return 0;
 }
 
+/* The real CAGRA search throws for more than 1024 results (cuVS topk limit); the shim refuses the same requests so that
+ * the tests find a caller that asks for more. The brute-force searches have no such limit. */
+#define SHIM_CAGRA_MAX_K 1024
+
 int
 cuvs_cagra_search(CuvsCagraIndex index, const float *query_vec, int dim,
                   int top_k, CuvsSearchResult *results, int device_id,
                   uint32_t itopk_size, uint32_t search_width)
 {
     (void)itopk_size; (void)search_width;
+    if (top_k > SHIM_CAGRA_MAX_K) return 1;
     return cuvs_bf_search((CuvsBfIndex)index, query_vec, dim, top_k, results, device_id);
 }
 
@@ -402,6 +407,7 @@ cuvs_cagra_search_filtered(CuvsCagraIndex index, const float *query_vec, int dim
                            int device_id, uint32_t itopk_size, uint32_t search_width)
 {
     (void)itopk_size; (void)search_width;
+    if (top_k > SHIM_CAGRA_MAX_K) return 1;
     return cuvs_bf_search_filtered((CuvsBfIndex)index, query_vec, dim, top_k,
                                   bitset_words, bitset_bits, results, device_id);
 }
@@ -424,6 +430,7 @@ int cuvs_cagra_search_batch(CuvsCagraIndex index, const float *queries,
                             uint32_t itopk_size, uint32_t search_width)
 {
     (void)device_id; (void)itopk_size; (void)search_width;
+    if (top_k > SHIM_CAGRA_MAX_K) return 1;   /* as the real CAGRA search: it cannot return more */
     return shim_search_batch((ShimIndex *)index, queries, n_queries, dim, top_k, results);
 }
 

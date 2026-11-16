@@ -6140,8 +6140,8 @@ cuvs_require_index_owner(Oid index_oid)
  * get the k nearest rows it may see, as an ORDER BY query would. PostgreSQL decides which rows those
  * are (cuvs_rls_visible_*, SPI as the calling role under the statement's snapshot); this asks the
  * GPU for more candidates than k and keeps the visible ones:
- *   round 1  k * CUVS_RLS_OVERSAMPLE candidates (at most CUVS_RLS_CAP);
- *   round 2  CUVS_RLS_CAP candidates, only for the queries whose full list left fewer than k visible;
+ *   round 1  k * CUVS_RLS_OVERSAMPLE candidates (at most the cap below);
+ *   round 2  the cap in candidates, only for the queries whose full list left fewer than k visible;
  *   exact    for the queries still short: the visible rows of the table are streamed (one scan, shared) in
  *            chunks, each the whitelist of a filtered brute-force search per query, and the best k of the
  *            chunks are merged: the exact ranking of the rows the caller may see, in constant memory.
@@ -6151,6 +6151,11 @@ cuvs_require_index_owner(Oid index_oid)
  * ---------------------------------------------------------------- */
 #define CUVS_RLS_OVERSAMPLE 4
 #define CUVS_RLS_CAP        2000      /* the largest k a caller may ask for */
+/* A CAGRA search returns at most 1024 results (cuVS: "topk must be lower than or equal to 1024"); a larger request
+ * makes the GPU search throw. The rounds below ask the CAGRA graph for candidates, so they stay within it; the
+ * brute-force data (the single-query path, the brute_force search mode) has no such limit. A call for more
+ * than the cap skips the rounds and goes to the exact pass. */
+#define CUVS_RLS_CAGRA_MAX_K 1024
 
 static void
 cuvs_rls_rc_error(int rc, Oid index_oid, int dim, const char *fn)
@@ -6482,7 +6487,8 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
 {
     int      *pending = (int *) palloc((size_t) nq * sizeof(int));
     int       npend = nq;
-    int       kreq = Min(CUVS_RLS_CAP, k * CUVS_RLS_OVERSAMPLE);
+    int       cap = (batch && cuvs_search_mode != 1) ? Min(CUVS_RLS_CAP, CUVS_RLS_CAGRA_MAX_K) : CUVS_RLS_CAP;
+    int       kreq = Min(cap, k * CUVS_RLS_OVERSAMPLE);
     int64_t   ntomb = (cuvs_max_delta_rows > 0) ? cuvs_tombstone_count(index_oid) : 0;
     /* A search through the brute-force data (always for the single-query path, and in the brute_force search
      * mode) cannot see the rows the daemon added to its GPU index since the build. */
@@ -6493,7 +6499,7 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
     for (int i = 0; i < nq; i++)
         pending[i] = i;
 
-    for (int round = 0; round < 2 && npend > 0 && !from_table; round++)
+    for (int round = 0; round < 2 && npend > 0 && !from_table && k <= cap; round++)
     {
         float    *sub = (float *) palloc((size_t) npend * (size_t) dim * sizeof(float));
         uint64_t *cand = (uint64_t *) palloc((size_t) npend * (size_t) kreq * sizeof(uint64_t));
@@ -6602,9 +6608,9 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
                 pending[nnext++] = q;
         }
         npend = nnext;
-        if (kreq >= CUVS_RLS_CAP)
+        if (kreq >= cap)
             break;
-        kreq = CUVS_RLS_CAP;
+        kreq = cap;
         pfree(sub); pfree(cand); pfree(cdist); pfree(keys); pfree(vis); pfree(ncand_of);
     }
 
