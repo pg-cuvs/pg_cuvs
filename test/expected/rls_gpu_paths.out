@@ -49,7 +49,7 @@ INSERT INTO rls_t_ivf   SELECT * FROM rls_t_docs;
 INSERT INTO rls_t_noidx SELECT * FROM rls_t_docs;
 CREATE INDEX rls_t_docs_idx ON rls_t_docs USING cagra (v vector_l2_ops);
 CREATE INDEX rls_t_flat_idx ON rls_t_flat USING flat (v vector_l2_ops);
-CREATE INDEX rls_t_ivf_idx  ON rls_t_ivf  USING ivfpq (v vector_l2_ops);
+CREATE INDEX rls_t_ivf_idx  ON rls_t_ivf  USING ivfpq (v vector_l2_ops) WITH (n_lists = 4, pq_bits = 8, pq_dim = 2);
 ANALYZE rls_t_docs; ANALYZE rls_t_flat; ANALYZE rls_t_ivf; ANALYZE rls_t_noidx;
 ALTER TABLE rls_t_docs   OWNER TO rls_t_owner;
 ALTER TABLE rls_t_flat   OWNER TO rls_t_owner;
