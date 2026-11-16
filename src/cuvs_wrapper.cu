@@ -617,6 +617,9 @@ cuvs_metric_code(cuvs::distance::DistanceType dt)
     }
 }
 
+/* The most results one CAGRA search can return (cuVS: topk <= 1024). */
+#define CUVS_CAGRA_MAX_K 1024
+
 /* TAIL CONTRACT (cuvs_wrapper.h, #103): fill results[from, to) with the padding
  * sentinel. Every search entry point that clamps top_k to the corpus size calls
  * this for the slots the corpus cannot fill, so a successful search always
@@ -1395,6 +1398,14 @@ cuvs_cagra_search_filtered(
                              d_bs_data.data_handle(), bitset_bits);
         auto prefilter = cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>(bv);
 
+        /* cuVS throws for a CAGRA search of more than 1024 results ("topk must be lower than or equal to 1024"), and on
+         * a GPU the daemon was seen to abort in a later cudaFree after such an exception (RTX A6000, CUDA 12.4, cuVS 26.04,
+         * the same on 0.9.3 main). Refuse the request here, with the same status, before cuVS is called. */
+        if (bk > CUVS_CAGRA_MAX_K) {
+            fprintf(stderr, "[cuvs_cagra_search] refused: a CAGRA search returns at most %d results, %d asked\n",
+                    CUVS_CAGRA_MAX_K, bk);
+            return 1;
+        }
         cuvs::neighbors::cagra::search_params sparams;
         sparams.itopk_size = cuvs_cagra_itopk_size(itopk_size, (uint32_t) bk);
         if (search_width) sparams.search_width = search_width;
@@ -1653,6 +1664,14 @@ cuvs_cagra_search(
         auto d_indices   = raft::make_device_matrix<uint32_t, int64_t>(res, 1, bk);
         auto d_distances = raft::make_device_matrix<float,    int64_t>(res, 1, bk);
 
+        /* cuVS throws for a CAGRA search of more than 1024 results ("topk must be lower than or equal to 1024"), and on
+         * a GPU the daemon was seen to abort in a later cudaFree after such an exception (RTX A6000, CUDA 12.4, cuVS 26.04,
+         * the same on 0.9.3 main). Refuse the request here, with the same status, before cuVS is called. */
+        if (bk > CUVS_CAGRA_MAX_K) {
+            fprintf(stderr, "[cuvs_cagra_search] refused: a CAGRA search returns at most %d results, %d asked\n",
+                    CUVS_CAGRA_MAX_K, bk);
+            return 1;
+        }
         cuvs::neighbors::cagra::search_params sparams;
         /* Keep the legacy automatic buffer when unset, and always cover the
          * actual dispatch k (including shard/tombstone overfetch). */
@@ -1746,6 +1765,14 @@ cuvs_cagra_search_batch(
         auto d_indices   = raft::make_device_matrix<uint32_t, int64_t>(res, Q, bk);
         auto d_distances = raft::make_device_matrix<float,    int64_t>(res, Q, bk);
 
+        /* cuVS throws for a CAGRA search of more than 1024 results ("topk must be lower than or equal to 1024"), and on
+         * a GPU the daemon was seen to abort in a later cudaFree after such an exception (RTX A6000, CUDA 12.4, cuVS 26.04,
+         * the same on 0.9.3 main). Refuse the request here, with the same status, before cuVS is called. */
+        if (bk > CUVS_CAGRA_MAX_K) {
+            fprintf(stderr, "[cuvs_cagra_search] refused: a CAGRA search returns at most %d results, %d asked\n",
+                    CUVS_CAGRA_MAX_K, bk);
+            return 1;
+        }
         cuvs::neighbors::cagra::search_params sparams;
         sparams.itopk_size = cuvs_cagra_itopk_size(itopk_size, (uint32_t) bk);
         if (search_width) sparams.search_width = search_width;
