@@ -6360,7 +6360,7 @@ cuvs_rls_brute_force_unusable(Oid index_oid, bool include_sharded)
     return st.n_extended > 0 || (include_sharded && st.shard_count >= 2);
 }
 
-/* How many rows the daemon's index holds, graph rows added since the build included; INT64_MAX when it cannot say.
+/* How many rows the daemon's graph holds (rows added since the build included); INT64_MAX when it cannot say.
  * A candidate list shorter than the request is "everything the index has" only when it is as long as this: an
  * approximate (CAGRA) search may stop short of the request while the index holds more rows. */
 static int64_t
@@ -6372,7 +6372,7 @@ cuvs_rls_index_rows(Oid index_oid)
     if (cuvs_ipc_stats(cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid, &st, 1, &n) != CUVS_STATUS_OK ||
         n < 1)
         return INT64_MAX;
-    return st.n_vecs + st.n_extended;
+    return st.n_vecs;           /* the daemon counts the rows added since the build in n_vecs */
 }
 
 /* Rows the daemon returned for one query (zero TIDs are empty slots): drop the ones a committed delete
