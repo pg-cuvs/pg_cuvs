@@ -202,6 +202,7 @@ jobs:
           # REGRESS_TIER2_ONLY: CAGRA->pgvector HNSW graph export, a real-GPU concern).
           make installcheck-tier1 || { echo "===== regression.diffs ====="; cat test/regression.diffs; false; }
           make installcheck-isolation || { echo "===== isolation diffs ====="; cat test/output_iso/regression.diffs 2>/dev/null; cat test/regression.diffs 2>/dev/null; false; }
+          make installcheck-shortlist || { echo "===== short candidate lists: regression.diffs ====="; cat test/regression.diffs; false; }
 
       # The ACE receipt / readback mutations (Makefile: test-hnsw-ace-quality-mutations)
       # build test-hnsw-converter, which needs the PostgreSQL server headers and Linux libc
