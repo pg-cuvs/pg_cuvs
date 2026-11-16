@@ -71,7 +71,10 @@ exists for 0.9.0.
   an empty result (no error) to every other role; before, `pg_cuvs_memory_status()` raised
   `permission denied` for members of `pg_read_all_stats`. `pg_cuvs_index_status()` and
   `pg_cuvs_build_status()` show a role the indexes it owns, except for the owner of a table with
-  `FORCE ROW LEVEL SECURITY`, who gets no row for its own index.
+  `FORCE ROW LEVEL SECURITY`, who gets no row for its own index; a superuser and every member of
+  `pg_monitor` or `pg_read_all_stats` see every row (before, only members of `pg_monitor`). The list
+  `builds` in `SHOW cuvs.rmm_pool_status`, which names the indexes being built in every database, follows
+  the same rule: members of `pg_read_all_stats` now get it, every other role gets `null` as before.
 - The four views `pg_stat_gpu_search`, `pg_stat_gpu_cache`, `pg_stat_gpu_fallback` and
   `pg_stat_gpu_shards` are readable by every role (`PUBLIC` has `SELECT`); the functions behind
   them filter the rows. Before, the views had no `GRANT` and only their owner and superusers
