@@ -8,8 +8,9 @@
 #     answer before;
 #   * a new snapshot after the DELETE does not get them, and the k rows are made up from further candidates.
 #
-# alice owns the even ids. The 4 nearest alice rows to the probe are 30, 28, 32, 26; after 28 and 30 are
-# deleted they are 32, 26, 34, 24.
+# alice owns the even ids. The 4 nearest alice rows to the probe are 30, 32, 28, 34; after 28 and 30 are
+# deleted they are 32, 34, 26, 36. The probe is not midway between two rows (0.03 is, between 24 and 36): a
+# GPU computes the distance in single precision, and a tie in exact arithmetic is decided by its rounding.
 
 setup
 {
@@ -38,9 +39,9 @@ teardown
 
 session s1
 setup     { BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL ROLE iso_rls_alice; }
-step s1_snap  { SELECT t.id FROM pg_cuvs_batch_search('iso_r'::regclass, ARRAY['[0.03,0,0,0]'::vector], 4) b
+step s1_snap  { SELECT t.id FROM pg_cuvs_batch_search('iso_r'::regclass, ARRAY['[0.0301,0,0,0]'::vector], 4) b
                 JOIN iso_r t ON t.ctid = b.ctid ORDER BY t.id; }
-step s1_again { SELECT t.id FROM pg_cuvs_batch_search('iso_r'::regclass, ARRAY['[0.03,0,0,0]'::vector], 4) b
+step s1_again { SELECT t.id FROM pg_cuvs_batch_search('iso_r'::regclass, ARRAY['[0.0301,0,0,0]'::vector], 4) b
                 JOIN iso_r t ON t.ctid = b.ctid ORDER BY t.id; }
 step s1_commit { COMMIT; }
 
@@ -50,7 +51,7 @@ step s2_vac { VACUUM iso_r; }
 
 session s3
 setup     { SET ROLE iso_rls_alice; }
-step s3_read { SELECT t.id FROM pg_cuvs_batch_search('iso_r'::regclass, ARRAY['[0.03,0,0,0]'::vector], 4) b
+step s3_read { SELECT t.id FROM pg_cuvs_batch_search('iso_r'::regclass, ARRAY['[0.0301,0,0,0]'::vector], 4) b
                JOIN iso_r t ON t.ctid = b.ctid ORDER BY t.id; }
 
 permutation s1_snap s2_del s2_vac s1_again s1_commit s3_read
