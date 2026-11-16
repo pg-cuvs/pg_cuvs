@@ -4867,6 +4867,14 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
                     /* Phase 3L: brute_force requested but the .vectors sidecar is
                      * missing or stale. User/config error — fail loudly with
                      * guidance rather than silently returning ANN/no rows. */
+                    if (k > CUVS_CAGRA_MAX_K && cuvs_search_mode != 1)
+                        ereport(ERROR,
+                                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                 errmsg("pg_cuvs: cuvs.k = %d is more than a CAGRA search returns (%d), and the "
+                                        "brute-force data that answers such a scan is missing or stale for this index",
+                                        k, CUVS_CAGRA_MAX_K),
+                                 errhint("REINDEX the index to (re)build the brute-force vector sidecar, or SET cuvs.k to %d or less.",
+                                         CUVS_CAGRA_MAX_K)));
                     ereport(ERROR,
                             (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                              errmsg("pg_cuvs: brute_force search requires a .vectors "
@@ -6154,8 +6162,7 @@ cuvs_require_index_owner(Oid index_oid)
 /* A CAGRA search returns at most 1024 results (cuVS: "topk must be lower than or equal to 1024"); a larger request
  * makes the GPU search throw. The rounds below ask the CAGRA graph for candidates, so they stay within it; the
  * brute-force data (the single-query path, the brute_force search mode) has no such limit. A call for more
- * than the cap skips the rounds and goes to the exact pass. */
-#define CUVS_RLS_CAGRA_MAX_K 1024
+ * than the cap skips the rounds and goes to the exact pass. (CUVS_CAGRA_MAX_K is in cuvs_wrapper.h.) */
 
 static void
 cuvs_rls_rc_error(int rc, Oid index_oid, int dim, const char *fn)
@@ -6502,7 +6509,7 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
 {
     int      *pending = (int *) palloc((size_t) nq * sizeof(int));
     int       npend = nq;
-    int       cap = (batch && cuvs_search_mode != 1) ? Min(CUVS_RLS_CAP, CUVS_RLS_CAGRA_MAX_K) : CUVS_RLS_CAP;
+    int       cap = (batch && cuvs_search_mode != 1) ? Min(CUVS_RLS_CAP, CUVS_CAGRA_MAX_K) : CUVS_RLS_CAP;
     int       kreq = Min(cap, k * CUVS_RLS_OVERSAMPLE);
     int64_t   ntomb = (cuvs_max_delta_rows > 0) ? cuvs_tombstone_count(index_oid) : 0;
     int64_t   n_index = INT64_MAX;
@@ -6804,6 +6811,13 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
                 switch (rc)
                 {
                     case CUVS_STATUS_NO_VECTORS:
+                        if (k > CUVS_CAGRA_MAX_K && cuvs_search_mode != 1)
+                            ereport(ERROR,
+                                    (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                     errmsg("pg_cuvs_batch_search: k = %d is more than a CAGRA search returns (%d), and the "
+                                            "brute-force data that answers such a call is missing or stale for this index",
+                                            k, CUVS_CAGRA_MAX_K),
+                                     errhint("REINDEX the index, or ask for k = %d or less.", CUVS_CAGRA_MAX_K)));
                         ereport(ERROR,
                                 (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                                  errmsg("pg_cuvs_batch_search: brute_force requires a .vectors "

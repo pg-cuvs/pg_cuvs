@@ -387,8 +387,14 @@ cuvs_bf_search_filtered(CuvsBfIndex index, const float *query_vec, int dim,
 }
 
 /* The real CAGRA search throws for more than 1024 results (cuVS topk limit); the shim refuses the same requests so that
- * the tests find a caller that asks for more. The brute-force searches have no such limit. */
-#define SHIM_CAGRA_MAX_K 1024
+ * the tests find a caller that asks for more. The request is first reduced to the number of rows the corpus has, as the
+ * wrapper does. The brute-force searches have no such limit. */
+static int shim_cagra_too_many(CuvsCagraIndex index, int top_k)
+{
+    const ShimIndex *ix = (const ShimIndex *)index;
+    int bk = (ix && (int64_t)top_k > ix->n) ? (int)ix->n : top_k;
+    return bk > CUVS_CAGRA_MAX_K;
+}
 
 int
 cuvs_cagra_search(CuvsCagraIndex index, const float *query_vec, int dim,
@@ -396,7 +402,7 @@ cuvs_cagra_search(CuvsCagraIndex index, const float *query_vec, int dim,
                   uint32_t itopk_size, uint32_t search_width)
 {
     (void)itopk_size; (void)search_width;
-    if (top_k > SHIM_CAGRA_MAX_K) return 1;
+    if (shim_cagra_too_many(index, top_k)) return 1;
     return cuvs_bf_search((CuvsBfIndex)index, query_vec, dim, top_k, results, device_id);
 }
 
@@ -407,7 +413,7 @@ cuvs_cagra_search_filtered(CuvsCagraIndex index, const float *query_vec, int dim
                            int device_id, uint32_t itopk_size, uint32_t search_width)
 {
     (void)itopk_size; (void)search_width;
-    if (top_k > SHIM_CAGRA_MAX_K) return 1;
+    if (shim_cagra_too_many(index, top_k)) return 1;
     return cuvs_bf_search_filtered((CuvsBfIndex)index, query_vec, dim, top_k,
                                   bitset_words, bitset_bits, results, device_id);
 }
@@ -433,7 +439,7 @@ int cuvs_cagra_search_batch(CuvsCagraIndex index, const float *queries,
     const char *cap = getenv("CUVS_SHIM_CAGRA_RETURN_AT_MOST");
 
     (void)device_id; (void)itopk_size; (void)search_width;
-    if (top_k > SHIM_CAGRA_MAX_K) return 1;   /* as the real CAGRA search: it cannot return more */
+    if (shim_cagra_too_many(index, top_k)) return 1;   /* as the real CAGRA search: it cannot return more */
     rc = shim_search_batch((ShimIndex *)index, queries, n_queries, dim, top_k, results);
     /* Test double: an approximate graph search may return fewer results than asked although the index holds more
      * (seen on an RTX A6000); with this set, a query gets at most that many, the rest is padding. */

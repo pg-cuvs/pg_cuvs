@@ -617,9 +617,6 @@ cuvs_metric_code(cuvs::distance::DistanceType dt)
     }
 }
 
-/* The most results one CAGRA search can return (cuVS: topk <= 1024). */
-#define CUVS_CAGRA_MAX_K 1024
-
 /* TAIL CONTRACT (cuvs_wrapper.h, #103): fill results[from, to) with the padding
  * sentinel. Every search entry point that clamps top_k to the corpus size calls
  * this for the slots the corpus cannot fill, so a successful search always

@@ -114,6 +114,15 @@ exists for 0.9.0.
 
 ### Fixed
 
+- A request for more results than a CAGRA search can return (1,024; cuVS throws for more) is
+  answered instead of killing the GPU daemon. `pg_cuvs_batch_search` with `k` above 1,024, an index
+  scan with `cuvs.k` above 1,024, the sharded form and the prefiltered form are answered by the
+  daemon exactly, from the brute-force data of the index, as `cuvs.search_mode = 'brute_force'`
+  does; the documented range of `k` and `cuvs.k` (1 to 2,000) holds. When that data is missing or
+  stale (rows were added to the graph since the build and the index was then unloaded) the call
+  fails with an error that says what is wrong (more than a CAGRA search returns, no brute-force
+  data) and that the circuit breaker does not count; `REINDEX` the index or ask for 1,024 or fewer.
+  A GPU build before this one made cuVS throw, and the daemon exited, on the same request.
 - A GPU build without `CUVS_SDK_SOURCE_INCLUDE` failed to link with
   `ld: .../librapids_logger.so: error adding symbols: DSO missing from command line`.
   The wrapper expands `RMM_LOG_*`, which call `rapids_logger::logger::log`, and
