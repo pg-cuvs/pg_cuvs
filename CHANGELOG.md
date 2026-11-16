@@ -45,8 +45,10 @@ exists for 0.9.0.
 <!-- PUBLICATION-SLOT -->
 - `pg_cuvs_batch_search` and `cuvs_filtered_knn` answer a caller a row-level security policy
   applies to (not a superuser, not `BYPASSRLS`, not the table owner unless the table has
-  `FORCE ROW LEVEL SECURITY`) with the rows that caller can see only, ranked as an
-  `ORDER BY` query would rank them: `k` rows wherever the caller can see that many. A caller
+  `FORCE ROW LEVEL SECURITY`) with the rows that caller can see only, ranked by distance:
+  `k` rows wherever the caller can see that many. The ranking is exact when the call ends in the
+  exact pass or is answered from the table, and otherwise that of the approximate CAGRA search
+  that every caller gets, restricted to the rows this caller can see. A caller
   the policy does not apply to is unchanged. Cost for the first kind of caller: a call asks
   the daemon for `k * 4` candidates per query, asks again for more (at most 1,024 for a CAGRA search,
   2,000 for brute force) for a query that is still short, and ranks the visible rows exactly for one that
@@ -93,8 +95,6 @@ exists for 0.9.0.
   code.
 - `pg_cuvs_reset_circuit(index)` requires ownership of the index (or a superuser). Before, any
   role could clear another user's circuit breaker, and the `NOTICE` named the index OID.
-
-### Changed
 
 - A pg_cuvs built without `CUVS_SDK_SOURCE_INCLUDE` no longer refuses ACE
   (`build_algo='ace'`, and `auto` when it spills to ACE). It hands the requested
