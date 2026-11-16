@@ -46,10 +46,33 @@ SELECT rls_r_try(r) FROM unnest(ARRAY['rls_r_owner', 'rls_r_alice', 'rls_r_nogra
 RESET client_min_messages;
 SELECT caller, outcome FROM rls_r_outcome ORDER BY caller;
 
+-- An OID that is no index is an error for every caller, a superuser included (as for pg_cuvs_load, pin and
+-- unload): 42P01 when no relation has it, 42809 for a table.
+CREATE TABLE rls_r_bad (caller text, target text, sqlstate text);
+GRANT ALL ON rls_r_bad TO PUBLIC;
+CREATE FUNCTION rls_r_try_bad(p_caller text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE t text;
+BEGIN
+  EXECUTE 'SET LOCAL ROLE ' || p_caller;
+  FOREACH t IN ARRAY ARRAY['no relation', 'a table'] LOOP
+    BEGIN
+      PERFORM pg_cuvs_reset_circuit(CASE t WHEN 'no relation' THEN 999999999::oid::regclass ELSE 'rls_r_t'::regclass END);
+      INSERT INTO rls_r_bad VALUES (p_caller, t, 'no error');
+    EXCEPTION WHEN OTHERS THEN
+      INSERT INTO rls_r_bad VALUES (p_caller, t, SQLSTATE);
+    END;
+  END LOOP;
+  RESET ROLE;
+END $$;
+SET client_min_messages = warning;
+SELECT rls_r_try_bad(r) FROM unnest(ARRAY['rls_r_owner', 'rls_r_nogrant', 'postgres']) r;
+RESET client_min_messages;
+SELECT caller, target, sqlstate FROM rls_r_bad ORDER BY caller, target;
+
 -- ---- cleanup ----
 SET client_min_messages = warning;
-DROP TABLE rls_r_t, rls_r_outcome CASCADE;
-DROP FUNCTION rls_r_try(text);
+DROP TABLE rls_r_t, rls_r_outcome, rls_r_bad CASCADE;
+DROP FUNCTION rls_r_try(text), rls_r_try_bad(text);
 DROP ROLE rls_r_owner;
 DROP ROLE rls_r_alice;
 DROP ROLE rls_r_nogrant;
