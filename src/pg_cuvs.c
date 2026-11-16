@@ -8005,6 +8005,16 @@ cuvs_status_index_info(Oid relid, char **qualname, bool *owns)
         found = true;
     }
     ReleaseSysCache(tup);
+    /* An owner a row-level security policy applies to (FORCE ROW LEVEL SECURITY) is a caller the policy hides
+     * rows from: it does not get the counters of its own index either, which move with the rounds a call needs
+     * (see cuvs_stats_row_visible). */
+    if (found && *owns && !superuser())
+    {
+        Oid heap_oid = IndexGetRelation(relid, true);
+
+        if (OidIsValid(heap_oid) && check_enable_rls(heap_oid, InvalidOid, true) == RLS_ENABLED)
+            *owns = false;
+    }
     return found;
 }
 
@@ -8095,10 +8105,15 @@ PG_FUNCTION_INFO_V1(pg_cuvs_memory_status);
 Datum
 pg_cuvs_memory_status(PG_FUNCTION_ARGS)
 {
+    /* Daemon-wide totals: rows for a superuser and for a member of pg_monitor or pg_read_all_stats; an empty
+     * result, not an error, for everyone else (the same rule as pg_cuvs_gpu_cache_stats). */
     if (!cuvs_status_is_priv())
-        ereport(ERROR,
-                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-                 errmsg("must be superuser or a member of pg_monitor to call pg_cuvs_memory_status")));
+    {
+        TupleDesc empty_desc;
+
+        (void) cuvs_status_srf_begin(fcinfo, &empty_desc);
+        return (Datum) 0;
+    }
     cuvs_status_emit(fcinfo, CUVS_OP_MEMORY_STATUS,
                      CUVS_MEMORY_STATUS_COLS CUVS_MEMORY_STATUS_COLS_I3E,
                      CUVS_MEMORY_STATUS_NCOLS + CUVS_MEMORY_STATUS_NCOLS_I3E,

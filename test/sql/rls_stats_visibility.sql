@@ -13,9 +13,12 @@
 --                                                                         policy does not apply
 --   daemon-wide totals (pg_cuvs_gpu_cache_stats, the view pg_stat_gpu_cache)   the first group only
 --
+-- pg_cuvs_index_status() and pg_cuvs_build_status() filter by ownership and by the same policy test;
+-- pg_cuvs_memory_status() is a daemon-wide total: rows for the first group, no row (no error) for the rest.
 -- The four views are readable by every role (they only wrap the functions).
 --
---   rls_s_owner     owns the tables; the policy does not apply (no FORCE)
+--   rls_s_owner     owns the two tables; the policy does not apply (no FORCE)
+--   rls_s_fowner    owns a third table with FORCE ROW LEVEL SECURITY: the policy applies to its owner
 --   rls_s_alice     SELECT on both tables; the policy of the first applies
 --   rls_s_selonly   SELECT on the table without a policy only
 --   rls_s_nogrant   no privilege on the tables
@@ -32,6 +35,7 @@ SET client_min_messages = warning;
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_cuvs;
 DROP ROLE IF EXISTS rls_s_owner;
+DROP ROLE IF EXISTS rls_s_fowner;
 DROP ROLE IF EXISTS rls_s_alice;
 DROP ROLE IF EXISTS rls_s_selonly;
 DROP ROLE IF EXISTS rls_s_nogrant;
@@ -40,6 +44,7 @@ DROP ROLE IF EXISTS rls_s_monitor;
 DROP ROLE IF EXISTS rls_s_readall;
 RESET client_min_messages;
 CREATE ROLE rls_s_owner;
+CREATE ROLE rls_s_fowner;
 CREATE ROLE rls_s_alice;
 CREATE ROLE rls_s_selonly;
 CREATE ROLE rls_s_nogrant;
@@ -51,14 +56,21 @@ CREATE TABLE rls_s_pol   (id int, owner_name text, v vector(4));
 CREATE TABLE rls_s_plain (id int, owner_name text, v vector(4));
 INSERT INTO rls_s_pol   SELECT g, CASE WHEN g % 2 = 0 THEN 'rls_s_alice' ELSE 'rls_s_owner' END, ARRAY[g / 100.0, 0, 0, 0]::vector FROM generate_series(1, 200) g;
 INSERT INTO rls_s_plain SELECT * FROM rls_s_pol;
+CREATE TABLE rls_s_force (id int, owner_name text, v vector(4));
+INSERT INTO rls_s_force SELECT * FROM rls_s_pol;
 CREATE INDEX rls_s_pol_idx   ON rls_s_pol   USING cagra (v vector_l2_ops);
 CREATE INDEX rls_s_plain_idx ON rls_s_plain USING cagra (v vector_l2_ops);
+CREATE INDEX rls_s_force_idx ON rls_s_force USING cagra (v vector_l2_ops);
 ALTER TABLE rls_s_pol   OWNER TO rls_s_owner;
 ALTER TABLE rls_s_plain OWNER TO rls_s_owner;
-GRANT SELECT ON rls_s_pol TO rls_s_alice, rls_s_admin;
+ALTER TABLE rls_s_force OWNER TO rls_s_fowner;
+GRANT SELECT ON rls_s_pol, rls_s_force TO rls_s_alice, rls_s_admin;
 GRANT SELECT ON rls_s_plain TO rls_s_alice, rls_s_admin, rls_s_selonly;
 ALTER TABLE rls_s_pol ENABLE ROW LEVEL SECURITY;
 CREATE POLICY own ON rls_s_pol USING (owner_name = current_user);
+ALTER TABLE rls_s_force ENABLE ROW LEVEL SECURITY;
+ALTER TABLE rls_s_force FORCE ROW LEVEL SECURITY;
+CREATE POLICY own ON rls_s_force USING (owner_name = current_user);
 
 -- Something to count: one search and one planner fallback of each index.
 SET ROLE rls_s_owner;
@@ -68,12 +80,15 @@ SET enable_cuvs = off; SET enable_seqscan = off;
 EXPLAIN (COSTS OFF) SELECT id FROM rls_s_pol ORDER BY v <-> '[1,0,0,0]' LIMIT 3;
 EXPLAIN (COSTS OFF) SELECT id FROM rls_s_plain ORDER BY v <-> '[1,0,0,0]' LIMIT 3;
 RESET enable_cuvs; RESET enable_seqscan;
+SET ROLE rls_s_fowner;
+SELECT count(*) FROM pg_cuvs_batch_search('rls_s_force'::regclass, ARRAY['[0,0,0,0]'::vector], 3);
 RESET ROLE;
 
 CREATE TABLE rls_s_seen (caller text, source text, what text);
 GRANT ALL ON rls_s_seen TO PUBLIC;
 CREATE FUNCTION rls_s_name(i oid) RETURNS text LANGUAGE sql STABLE AS
-$$ SELECT CASE i WHEN 'rls_s_pol_idx'::regclass THEN 'policy' WHEN 'rls_s_plain_idx'::regclass THEN 'plain' END $$;
+$$ SELECT CASE i WHEN 'rls_s_pol_idx'::regclass THEN 'policy' WHEN 'rls_s_plain_idx'::regclass THEN 'plain'
+                 WHEN 'rls_s_force_idx'::regclass THEN 'force' END $$;
 
 -- What one caller reads through each function and each view.
 CREATE FUNCTION rls_s_read(p_caller text) RETURNS void LANGUAGE plpgsql AS $$
@@ -92,6 +107,12 @@ BEGIN
   INSERT INTO rls_s_seen
     SELECT p_caller, 'view pg_stat_gpu_fallback', coalesce(string_agg(rls_s_name(index_oid), ',' ORDER BY rls_s_name(index_oid)), '-')
     FROM pg_stat_gpu_fallback WHERE rls_s_name(index_oid) IS NOT NULL;
+  INSERT INTO rls_s_seen
+    SELECT p_caller, 'index_status()', coalesce(string_agg(rls_s_name(i.index_oid), ',' ORDER BY rls_s_name(i.index_oid)), '-')
+    FROM (SELECT s.index_name::regclass::oid AS index_oid FROM pg_cuvs_index_status() s WHERE s.index_name IS NOT NULL) i
+    WHERE rls_s_name(i.index_oid) IS NOT NULL;
+  SELECT count(*) INTO n FROM pg_cuvs_memory_status();
+  INSERT INTO rls_s_seen VALUES (p_caller, 'memory_status()', CASE WHEN n > 0 THEN 'rows' ELSE 'none' END);
   SELECT count(*) INTO n FROM pg_stat_gpu_cache;
   INSERT INTO rls_s_seen VALUES (p_caller, 'view pg_stat_gpu_cache', CASE WHEN n > 0 THEN 'rows' ELSE 'none' END);
   SELECT count(*) INTO n FROM pg_cuvs_gpu_cache_stats();
@@ -101,7 +122,7 @@ BEGIN
   RESET ROLE;
 END $$;
 
-SELECT rls_s_read(r) FROM unnest(ARRAY['rls_s_owner', 'rls_s_alice', 'rls_s_selonly', 'rls_s_nogrant', 'rls_s_admin',
+SELECT rls_s_read(r) FROM unnest(ARRAY['rls_s_owner', 'rls_s_fowner', 'rls_s_alice', 'rls_s_selonly', 'rls_s_nogrant', 'rls_s_admin',
                                        'rls_s_monitor', 'rls_s_readall', 'postgres']) r;
 
 -- Who sees which table's statistics.
@@ -122,9 +143,10 @@ RESET ROLE;
 
 -- ---- cleanup ----
 SET client_min_messages = warning;
-DROP TABLE rls_s_pol, rls_s_plain, rls_s_seen CASCADE;
+DROP TABLE rls_s_pol, rls_s_plain, rls_s_force, rls_s_seen CASCADE;
 DROP FUNCTION rls_s_read(text), rls_s_name(oid);
 DROP ROLE rls_s_owner;
+DROP ROLE rls_s_fowner;
 DROP ROLE rls_s_alice;
 DROP ROLE rls_s_selonly;
 DROP ROLE rls_s_nogrant;
