@@ -429,9 +429,24 @@ int cuvs_cagra_search_batch(CuvsCagraIndex index, const float *queries,
                             CuvsSearchResult *results, int device_id,
                             uint32_t itopk_size, uint32_t search_width)
 {
+    int rc;
+    const char *cap = getenv("CUVS_SHIM_CAGRA_RETURN_AT_MOST");
+
     (void)device_id; (void)itopk_size; (void)search_width;
     if (top_k > SHIM_CAGRA_MAX_K) return 1;   /* as the real CAGRA search: it cannot return more */
-    return shim_search_batch((ShimIndex *)index, queries, n_queries, dim, top_k, results);
+    rc = shim_search_batch((ShimIndex *)index, queries, n_queries, dim, top_k, results);
+    /* Test double: an approximate graph search may return fewer results than asked although the index holds more
+     * (seen on an RTX A6000); with this set, a query gets at most that many, the rest is padding. */
+    if (rc == 0 && cap && atoi(cap) > 0 && top_k > atoi(cap)) {
+        int keep = atoi(cap);
+        ShimIndex *ix = (ShimIndex *)index;
+        for (int q = 0; q < n_queries; q++)
+            for (int j = keep; j < top_k; j++) {
+                results[(size_t)q * top_k + j].item_id = CUVS_PAD_ITEM_ID;
+                results[(size_t)q * top_k + j].distance = cuvs_pad_distance(ix->metric);
+            }
+    }
+    return rc;
 }
 
 int cuvs_bf_search_batch(CuvsBfIndex index, const float *queries, int n_queries,

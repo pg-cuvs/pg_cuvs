@@ -48,8 +48,9 @@ exists for 0.9.0.
   `FORCE ROW LEVEL SECURITY`) with the rows that caller can see only, ranked as an
   `ORDER BY` query would rank them: `k` rows wherever the caller can see that many. A caller
   the policy does not apply to is unchanged. Cost for the first kind of caller: a call asks
-  the daemon for `k * 4` candidates per query (at most 2,000), asks again for 2,000 for a
-  query that is still short, and ranks the visible rows exactly for one that is still short.
+  the daemon for `k * 4` candidates per query, asks again for more (at most 1,024 for a CAGRA search,
+  2,000 for brute force) for a query that is still short, and ranks the visible rows exactly for one that
+  is still short; a candidate list that an approximate search cut short is not used.
   After rows were added to the index (an `INSERT` since the build) every such call is
   answered by reading the table, until `REINDEX` or a compaction that removes deleted rows;
   measured on a 1.1 M-row table (4 dimensions, CPU shim) a call took 0.23-0.35 s against

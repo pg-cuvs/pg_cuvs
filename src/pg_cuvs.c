@@ -6360,6 +6360,21 @@ cuvs_rls_brute_force_unusable(Oid index_oid, bool include_sharded)
     return st.n_extended > 0 || (include_sharded && st.shard_count >= 2);
 }
 
+/* How many rows the daemon's index holds, graph rows added since the build included; INT64_MAX when it cannot say.
+ * A candidate list shorter than the request is "everything the index has" only when it is as long as this: an
+ * approximate (CAGRA) search may stop short of the request while the index holds more rows. */
+static int64_t
+cuvs_rls_index_rows(Oid index_oid)
+{
+    CuvsIndexStats st;
+    int            n = 0;
+
+    if (cuvs_ipc_stats(cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid, &st, 1, &n) != CUVS_STATUS_OK ||
+        n < 1)
+        return INT64_MAX;
+    return st.n_vecs + st.n_extended;
+}
+
 /* Rows the daemon returned for one query (zero TIDs are empty slots): drop the ones a committed delete
  * removed from the index (the tombstones, as for any other path), and zero the tail. Returns the number of
  * non-empty slots before the drop. */
@@ -6490,6 +6505,7 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
     int       cap = (batch && cuvs_search_mode != 1) ? Min(CUVS_RLS_CAP, CUVS_RLS_CAGRA_MAX_K) : CUVS_RLS_CAP;
     int       kreq = Min(cap, k * CUVS_RLS_OVERSAMPLE);
     int64_t   ntomb = (cuvs_max_delta_rows > 0) ? cuvs_tombstone_count(index_oid) : 0;
+    int64_t   n_index = INT64_MAX;
     /* A search through the brute-force data (always for the single-query path, and in the brute_force search
      * mode) cannot see the rows the daemon added to its GPU index since the build. */
     bool      from_table = (!batch || cuvs_search_mode == 1) && cuvs_rls_brute_force_unusable(index_oid, false);
@@ -6498,6 +6514,8 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
     memset(out_dists, 0, (size_t) nq * (size_t) k * sizeof(float));
     for (int i = 0; i < nq; i++)
         pending[i] = i;
+    if (!from_table && k <= cap)
+        n_index = cuvs_rls_index_rows(index_oid);
 
     for (int round = 0; round < 2 && npend > 0 && !from_table && k <= cap; round++)
     {
@@ -6590,6 +6608,14 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
              * visible rows the second time) */
             memset(out_tids + (size_t) q * k, 0, (size_t) k * sizeof(uint64_t));
             memset(out_dists + (size_t) q * k, 0, (size_t) k * sizeof(float));
+            /* A list that is neither as long as the request nor every row of the index is not a nearest-first prefix
+             * of the index (an approximate search stopped short): the visible rows in it, and the pending rows merged
+             * into it, are not the nearest ones. It decides nothing; the next round or the exact pass does. */
+            if (ncand_of[i] < kreq && ncand_of[i] < n_index)
+            {
+                pending[nnext++] = q;
+                continue;
+            }
             for (uint32_t j = 0; j < kout; j++)
             {
                 uint64_t t = cand[(size_t) i * kout + j];
@@ -6603,8 +6629,9 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
                     got++;
                 }
             }
-            /* Short, and the list was full: the index may hold more candidates. */
-            if (got < k && ncand_of[i] >= kreq)
+            /* Short, and the list does not hold every row of the index: it may hold more candidates (a full list says
+             * so, and so does a short list of an approximate search). */
+            if (got < k && ncand_of[i] < n_index)
                 pending[nnext++] = q;
         }
         npend = nnext;

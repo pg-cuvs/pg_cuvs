@@ -621,9 +621,12 @@ only the rows the policy shows it, through every path.
 - `pg_cuvs_batch_search` returns `(query_idx, ctid, distance)` and `cuvs_filtered_knn` returns
   `(ctid, distance)`, in both cases for the rows visible to the caller only. PostgreSQL decides what is
   visible: the function asks it, as the calling role and under the statement's snapshot, about the
-  candidates the GPU returns. The GPU is asked for `k * 4` candidates per query (at most 2000); a query
-  whose full candidate list leaves fewer than `k` visible rows is asked again for 2000; a query that is
-  still short is ranked exactly over the rows the caller can see (the exact pass below). Such a caller
+  candidates the GPU returns. The GPU is asked for `k * 4` candidates per query, then for more; the request
+  is at most 2000 for the brute-force data (the single-query function, `cuvs.search_mode = brute_force`) and
+  at most 1024 for a CAGRA search, which cannot return more (a call for more than that skips the rounds).
+  A query whose candidate list is full and leaves fewer than `k` visible rows is asked again; a list that
+  is neither as long as the request nor every row of the index (an approximate search stopped short) is not
+  used at all. A query that is still short is ranked exactly over the rows the caller can see (the exact pass below). Such a caller
   therefore gets `k` rows wherever it can see that many, and fewer only when it can see fewer. No state
   of the index and no size of the table makes the call fail for this reason, with or without a
   `filter_tids` argument.
