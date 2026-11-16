@@ -1072,6 +1072,7 @@ cuvs_append_reclaim_status(StringInfo json)
 }
 
 static bool cuvs_status_is_priv(void);   /* I3-E: defined with the status SRFs */
+static void cuvs_require_index_owner(Oid index_oid);
 
 static const char *
 cuvs_rmm_pool_status_show(void)
@@ -5950,6 +5951,9 @@ pg_cuvs_reset_circuit(PG_FUNCTION_ARGS)
 {
     Oid index_oid = PG_GETARG_OID(0);
 
+    /* The breaker is this backend's own, but the call names an index and says that it exists in its NOTICE:
+     * as for unload, load and pin, only the owner of the index (and a superuser) may. */
+    cuvs_require_index_owner(index_oid);
     cuvs_circuit_reset((uint32_t)index_oid);
 
     ereport(NOTICE,
