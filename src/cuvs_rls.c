@@ -1,7 +1,12 @@
 /* Row-level security decisions shared by the GPU result paths (see cuvs_rls.h). */
 #include "postgres.h"
+#include "access/genam.h"
 #include "access/htup_details.h"
+#include "access/table.h"
+#include "access/tableam.h"
+#include "catalog/index.h"
 #include "catalog/pg_type.h"
+#include "executor/executor.h"
 #include "executor/spi.h"
 #include "miscadmin.h"
 #include "nodes/parsenodes.h"
@@ -12,7 +17,9 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rls.h"
+#include "utils/guc.h"
 #include "utils/ruleutils.h"
+#include "utils/snapmgr.h"
 #include "cuvs_util.h"
 #include "cuvs_rls.h"
 
@@ -222,42 +229,55 @@ cuvs_rls_key_in(const uint64_t *sorted, int64 n, uint64_t key)
 
 /* The key expression of the index, as the text pg_get_indexdef gives it (a column name, quoted when it
  * needs it, or an expression). */
-static char *
-cuvs_rls_index_key_text(Oid index_oid)
-{
-    Datum d = DirectFunctionCall3(pg_get_indexdef_ext, ObjectIdGetDatum(index_oid),
-                                  Int32GetDatum(1), BoolGetDatum(false));
+/* The expressions and the predicate of an index are functions of the table owner. They are evaluated as the owner, in a security-restricted
+ * operation and with changes of settings undone at the end, as an index build evaluates them; never with the privileges and the search_path of
+ * the caller. (What the caller may see is decided by its own query, below, and by nothing here.) */
+typedef struct RlsOwnerContext { Oid userid; int sec_context; int nest_level; } RlsOwnerContext;
 
-    return TextDatumGetCString(d);
+static void
+rls_owner_enter(Relation heap, RlsOwnerContext *c)
+{
+    GetUserIdAndSecContext(&c->userid, &c->sec_context);
+    SetUserIdAndSecContext(heap->rd_rel->relowner, c->sec_context | SECURITY_RESTRICTED_OPERATION);
+    c->nest_level = NewGUCNestLevel();
 }
+
+static void
+rls_owner_leave(const RlsOwnerContext *c)
+{
+    AtEOXact_GUC(false, c->nest_level);
+    SetUserIdAndSecContext(c->userid, c->sec_context);
+}
+
+#define CUVS_RLS_VECTOR_BATCH 1024
 
 void
 cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64 nkeys,
                         CuvsRlsVectorFn fn, void *arg)
 {
-    StringInfoData sql;
-    Portal         portal;
-    Oid            argtypes[1] = {OIDOID};
-    Datum          argvalues[1];
-    Oid            keytypes[1] = {TIDARRAYOID};
-    Datum          keyvalues[1];
-    char          *key = cuvs_rls_index_key_text(index_oid);
-    char          *name = cuvs_rls_table_name(heap_oid);
-    char          *pred = NULL;
+    StringInfoData  sql;
+    Portal          portal;
+    Oid             keytypes[1] = {TIDARRAYOID};
+    Datum           keyvalues[1];
+    char           *name = cuvs_rls_table_name(heap_oid);
+    Relation        heap = table_open(heap_oid, AccessShareLock);
+    Relation        index = index_open(index_oid, AccessShareLock);
+    IndexInfo      *ii = BuildIndexInfo(index);
+    EState         *estate = CreateExecutorState();
+    ExprContext    *econtext = GetPerTupleExprContext(estate);
+    TupleTableSlot *slot = table_slot_create(heap, NULL);
+    ExprState      *pred = (ii->ii_Predicate != NIL) ? ExecPrepareQual(ii->ii_Predicate, estate) : NULL;
+    Snapshot        snap = GetActiveSnapshot();     /* the one a read-only SPI query uses: the statement's */
+    ItemPointerData *tids = (ItemPointerData *) palloc(CUVS_RLS_VECTOR_BATCH * sizeof(ItemPointerData));
 
     if (SPI_connect() != SPI_OK_CONNECT)
         elog(ERROR, "cuvs_rls: SPI_connect failed");
-    /* A partial index holds only the rows its predicate accepts. */
-    argvalues[0] = ObjectIdGetDatum(index_oid);
-    if (SPI_execute_with_args("SELECT pg_catalog.pg_get_expr(indpred, indrelid) FROM pg_catalog.pg_index WHERE indexrelid = $1",
-                              1, argtypes, argvalues, NULL, true, 1) == SPI_OK_SELECT && SPI_processed == 1)
-        pred = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+    /* Which rows the caller may see is the caller's own query: policies and privileges apply as for any statement of it. It returns the
+     * TIDs only; no text of the index definition goes into it. */
     initStringInfo(&sql);
-    appendStringInfo(&sql, "SELECT ctid, (%s) FROM ONLY %s", key, name);
+    appendStringInfo(&sql, "SELECT ctid FROM ONLY %s", name);
     if (keys != NULL)
         appendStringInfoString(&sql, " WHERE ctid = ANY ($1)");
-    if (pred != NULL)
-        appendStringInfo(&sql, "%s(%s)", keys != NULL ? " AND " : " WHERE ", pred);
     if (keys != NULL)
     {
         keyvalues[0] = cuvs_rls_tid_array(keys, nkeys > 0 ? nkeys : 0);
@@ -268,24 +288,53 @@ cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64
     pfree(sql.data);
     for (;;)
     {
-        SPI_cursor_fetch(portal, true, 1024);
-        if (SPI_processed == 0)
-            break;
-        for (uint64 i = 0; i < SPI_processed; i++)
-        {
-            bool        tid_null, vec_null;
-            Datum       td = SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &tid_null);
-            Datum       vd = SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2, &vec_null);
-            ItemPointer ip;
+        RlsOwnerContext octx;
+        uint64          n;
 
-            if (tid_null || vec_null)
-                continue;
-            ip = DatumGetItemPointer(td);
-            fn(arg, cuvs_tid_encode(ItemPointerGetBlockNumber(ip), ItemPointerGetOffsetNumber(ip)), vd);
+        SPI_cursor_fetch(portal, true, CUVS_RLS_VECTOR_BATCH);
+        n = SPI_processed;
+        if (n == 0)
+            break;
+        for (uint64 i = 0; i < n; i++)
+        {
+            bool        isnull;
+            Datum       td = SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull);
+
+            if (isnull)
+                ItemPointerSetInvalid(&tids[i]);
+            else
+                tids[i] = *DatumGetItemPointer(td);
         }
         SPI_freetuptable(SPI_tuptable);
+
+        /* the vector of each row: the owner's expressions, on the version of the row this statement sees */
+        rls_owner_enter(heap, &octx);
+        for (uint64 i = 0; i < n; i++)
+        {
+            Datum       values[INDEX_MAX_KEYS];
+            bool        isnull[INDEX_MAX_KEYS];
+
+            if (!ItemPointerIsValid(&tids[i]))
+                continue;
+            ResetExprContext(econtext);
+            if (!table_tuple_fetch_row_version(heap, &tids[i], snap, slot))
+                continue;
+            econtext->ecxt_scantuple = slot;
+            if (pred != NULL && !ExecQual(pred, econtext))
+                continue;
+            FormIndexDatum(ii, slot, estate, values, isnull);
+            if (isnull[0])
+                continue;
+            fn(arg, cuvs_tid_encode(ItemPointerGetBlockNumber(&tids[i]), ItemPointerGetOffsetNumber(&tids[i])), values[0]);
+        }
+        rls_owner_leave(&octx);
         CHECK_FOR_INTERRUPTS();
     }
     SPI_cursor_close(portal);
     SPI_finish();
+    ExecDropSingleTupleTableSlot(slot);
+    FreeExecutorState(estate);
+    pfree(tids);
+    index_close(index, AccessShareLock);
+    table_close(heap, AccessShareLock);
 }
