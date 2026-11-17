@@ -42,7 +42,66 @@ exists for 0.9.0.
 
 ### Changed
 
+- A pg_cuvs built without `CUVS_SDK_SOURCE_INCLUDE` no longer refuses ACE
+  (`build_algo='ace'`, and `auto` when it spills to ACE). It hands the requested
+  partition count to the patched cuVS SDK and records it in the HNSW receipt as
+  requested only: `pg_cuvs_hnsw_build_info()` reports `ace_partitions_origin` as
+  `requested_effective_not_guaranteed`, `ace_local_nn_descent_iterations` as
+  `not_guaranteed` for two requested partitions from 1e6 rows, and `CREATE INDEX`
+  raises a NOTICE that says how to turn the guarantee on; a GPU build prints one
+  line about it when it compiles `src/cuvs_wrapper.cu` without the variable. A pg_cuvs built with
+  `CUVS_SDK_SOURCE_INCLUDE` is unchanged: the effective count is computed twice,
+  an unstable plan refuses the build, and the origin stays
+  `same_SDK_stable_explicit_plan`. The patched `libcuvs.so` is required either way;
+  a plain one is still refused before the build. The mark is a bit of the receipt's
+  `route_flags` (receipt size and version unchanged, no SQL change); an earlier
+  version's `pg_cuvs_hnsw_build_info()` rejects an index carrying it as an invalid
+  receipt.
+
+### Fixed
+
+- A request for more results than a CAGRA search can return (1,024; cuVS throws for more) is
+  answered instead of killing the GPU daemon. `pg_cuvs_batch_search` with `k` above 1,024, an index
+  scan with `cuvs.k` above 1,024, the sharded form and the prefiltered form are answered by the
+  daemon exactly, from the brute-force data of the index, as `cuvs.search_mode = 'brute_force'`
+  does; the documented range of `k` and `cuvs.k` (1 to 2,000) holds. When that data is missing or
+  stale (rows were added to the graph since the build and the index was then unloaded) the call
+  fails with an error that says what is wrong (more than a CAGRA search returns, no brute-force
+  data) and that the circuit breaker does not count; `REINDEX` the index or ask for 1,024 or fewer.
+  A GPU build before this one made cuVS throw, and the daemon exited, on the same request.
+- A GPU build without `CUVS_SDK_SOURCE_INCLUDE` failed to link with
+  `ld: .../librapids_logger.so: error adding symbols: DSO missing from command line`.
+  The wrapper expands `RMM_LOG_*`, which call `rapids_logger::logger::log`, and
+  `libcuvs.so` and `librmm.so` need `librapids_logger.so` only indirectly, which `ld`
+  does not follow; the Makefile named `-lrapids_logger` only inside the
+  `CUVS_SDK_SOURCE_INCLUDE` branch. It is now a separate `CUVS_LOGGER_LINK` on the
+  extension and daemon link lines of every GPU build (not the CPU shim), and a
+  hand-written `CUVS_SO_LINK` / `CUVS_SERVER_LINK` keeps it. Seen on a GPU host on
+  2026-11-15 with the planner off; the same link succeeded once the library was named.
+- Building with the patched cuVS SDK planner (`CUVS_SDK_SOURCE_INCLUDE` set, as the
+  HNSW/ACE paths require) failed to compile `src/cuvs_wrapper.cu`: the planner pulls in
+  the patched `cagra_build.cuh`, whose RAFT `map_offset` kernel calls a constexpr host
+  function from device code, and nvcc rejects that without `--expt-relaxed-constexpr`.
+  The planner flags now pass it, as the SDK's own build does. Builds without the
+  planner are unchanged. 0.9.1 and 0.9.2 have the same defect.
+
+### Security
+
 <!-- PUBLICATION-SLOT -->
+- **Row-level security and the GPU search functions. Affected: every release up to and including 0.9.2. Fixed in the release that
+  contains this entry.** Until then `pg_cuvs_batch_search()` and `cuvs_filtered_knn()` did not apply a row-level security policy
+  to what they returned, and the statistics functions listed below showed every index of the database to every role. Until the
+  update can be installed, a database that uses row-level security on a table with a pg_cuvs index can take the functions away
+  from the roles the policy applies to: `REVOKE EXECUTE ON FUNCTION pg_cuvs_batch_search(regclass, vector[], integer),
+  cuvs_filtered_knn(regclass, vector, bigint[], integer), cuvs_filtered_knn(regclass, vector, tid[], integer),
+  pg_cuvs_gpu_search_stats(), pg_cuvs_gpu_fallback_stats(), pg_cuvs_gpu_shard_stats(), pg_cuvs_gpu_cache_stats(),
+  pg_cuvs_memory_status(), pg_cuvs_index_status(), pg_cuvs_build_status() FROM PUBLIC`, and `GRANT EXECUTE` on them to the roles
+  that need them (the table owner and `BYPASSRLS` roles lose `EXECUTE` too, and index scans, which apply the policy, are not
+  affected). The statement fixes the functions, not the views: a `REVOKE` on a view is undone by `ALTER EXTENSION pg_cuvs UPDATE` (see below).
+- **Availability of the GPU daemon. Affected: GPU builds up to and including 0.9.2.** A search that asked for more than 1,024 results
+  from a CAGRA index could make cuVS throw and stop the GPU daemon for every backend; any role that could run such a search
+  could do it. Such searches are now answered exactly (see Fixed). Until then, take `EXECUTE` on `pg_cuvs_batch_search()` away from
+  roles that should not be able to stop the daemon; `cuvs.k` is a setting every role can change.
 - `pg_cuvs_batch_search` and `cuvs_filtered_knn` answer a caller a row-level security policy
   applies to (not a superuser, not `BYPASSRLS`, not the table owner unless the table has
   `FORCE ROW LEVEL SECURITY`) with the rows that caller can see only, ranked by distance:
@@ -95,49 +154,6 @@ exists for 0.9.0.
   code.
 - `pg_cuvs_reset_circuit(index)` requires ownership of the index (or a superuser). Before, any
   role could clear another user's circuit breaker, and the `NOTICE` named the index OID.
-
-- A pg_cuvs built without `CUVS_SDK_SOURCE_INCLUDE` no longer refuses ACE
-  (`build_algo='ace'`, and `auto` when it spills to ACE). It hands the requested
-  partition count to the patched cuVS SDK and records it in the HNSW receipt as
-  requested only: `pg_cuvs_hnsw_build_info()` reports `ace_partitions_origin` as
-  `requested_effective_not_guaranteed`, `ace_local_nn_descent_iterations` as
-  `not_guaranteed` for two requested partitions from 1e6 rows, and `CREATE INDEX`
-  raises a NOTICE that says how to turn the guarantee on; a GPU build prints one
-  line about it when it compiles `src/cuvs_wrapper.cu` without the variable. A pg_cuvs built with
-  `CUVS_SDK_SOURCE_INCLUDE` is unchanged: the effective count is computed twice,
-  an unstable plan refuses the build, and the origin stays
-  `same_SDK_stable_explicit_plan`. The patched `libcuvs.so` is required either way;
-  a plain one is still refused before the build. The mark is a bit of the receipt's
-  `route_flags` (receipt size and version unchanged, no SQL change); an earlier
-  version's `pg_cuvs_hnsw_build_info()` rejects an index carrying it as an invalid
-  receipt.
-
-### Fixed
-
-- A request for more results than a CAGRA search can return (1,024; cuVS throws for more) is
-  answered instead of killing the GPU daemon. `pg_cuvs_batch_search` with `k` above 1,024, an index
-  scan with `cuvs.k` above 1,024, the sharded form and the prefiltered form are answered by the
-  daemon exactly, from the brute-force data of the index, as `cuvs.search_mode = 'brute_force'`
-  does; the documented range of `k` and `cuvs.k` (1 to 2,000) holds. When that data is missing or
-  stale (rows were added to the graph since the build and the index was then unloaded) the call
-  fails with an error that says what is wrong (more than a CAGRA search returns, no brute-force
-  data) and that the circuit breaker does not count; `REINDEX` the index or ask for 1,024 or fewer.
-  A GPU build before this one made cuVS throw, and the daemon exited, on the same request.
-- A GPU build without `CUVS_SDK_SOURCE_INCLUDE` failed to link with
-  `ld: .../librapids_logger.so: error adding symbols: DSO missing from command line`.
-  The wrapper expands `RMM_LOG_*`, which call `rapids_logger::logger::log`, and
-  `libcuvs.so` and `librmm.so` need `librapids_logger.so` only indirectly, which `ld`
-  does not follow; the Makefile named `-lrapids_logger` only inside the
-  `CUVS_SDK_SOURCE_INCLUDE` branch. It is now a separate `CUVS_LOGGER_LINK` on the
-  extension and daemon link lines of every GPU build (not the CPU shim), and a
-  hand-written `CUVS_SO_LINK` / `CUVS_SERVER_LINK` keeps it. Seen on a GPU host on
-  2026-11-15 with the planner off; the same link succeeded once the library was named.
-- Building with the patched cuVS SDK planner (`CUVS_SDK_SOURCE_INCLUDE` set, as the
-  HNSW/ACE paths require) failed to compile `src/cuvs_wrapper.cu`: the planner pulls in
-  the patched `cagra_build.cuh`, whose RAFT `map_offset` kernel calls a constexpr host
-  function from device code, and nvcc rejects that without `--expt-relaxed-constexpr`.
-  The planner flags now pass it, as the SDK's own build does. Builds without the
-  planner are unchanged. 0.9.1 and 0.9.2 have the same defect.
 
 ## [0.9.2] - 2026-11-15
 
