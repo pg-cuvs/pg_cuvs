@@ -122,6 +122,12 @@ exists for 0.9.0.
   caller gets SQLSTATE `42501`, as for an ordinary query. How long a call takes still shows
   roughly how many of the nearest rows the policy hides (see `docs/reference.md`,
   "Row-level security and the GPU paths").
+- When `pg_cuvs_batch_search` and `cuvs_filtered_knn` read the table for a caller a policy applies to, the expressions and the predicate
+  of the index run as the owner of the table, in a security-restricted operation, with `search_path = pg_catalog, pg_temp` and with
+  the changes they make to settings undone afterwards, and are read from the catalog and not from a tree a session cached. **An index
+  function that uses the name of a function, operator or table without its schema (a SQL function calling `l2_normalize(v)`, a
+  `plpgsql` body reading a table of its schema) now fails with `... does not exist` in this pass**: name the schema, or give the function
+  a `SET search_path` clause.
 - The filtered and the transient brute-force CustomScans (`cuvs.filtered_knn_hook`,
   `cuvs.gpu_bruteforce`, both experimental) are not offered to the planner for a caller a
   row-level security policy applies to; the plan applies the policy first.

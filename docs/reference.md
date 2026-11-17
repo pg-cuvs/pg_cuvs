@@ -636,6 +636,16 @@ only the rows the policy shows it, through every path.
   the candidates of a CAGRA search by the next. The second answer is as approximate as a plain CAGRA search of the same depth
   (1024 results) is for that query: on 250,000 x 768 vectors, with half of the rows hidden in a pattern that hides the nearest
   ones, the recall of such calls was recorded between 0.5 and 1.0, and none was more than 0.10 below that of the plain search.
+- **Whose privileges the index functions run with.** When the table itself is read (the exact pass without usable brute-force data, a
+  table the graph does not hold), the expressions and the predicate of the index are evaluated as the owner of the table, in a
+  security-restricted operation, with `search_path` set to `pg_catalog, pg_temp` (the value PostgreSQL 17 gives a maintenance
+  operation) and with the changes the function makes to settings undone when it returns; never with the privileges of the caller. The
+  expressions are read from the catalog and prepared for the call, not taken from the tree a session cached when it first used the
+  index. Which rows are visible is still decided by the caller's own query. **An index function that calls a function, operator or
+  table of its owner's schema without naming the schema now fails with `... does not exist` in this pass** (qualify the name, or give the
+  function a `SET search_path` clause); an index build does the same from PostgreSQL 17 on. Settings the caller has made, such as
+  a custom variable the function reads, are still seen by the function, and an unqualified table name that a temporary table of the caller can
+  answer is answered by that table: neither raises privileges, both change what the function sees.
 - **The exact pass** streams the visible TIDs of the table through PostgreSQL once, in chunks of
   `cuvs.rls_exact_chunk_keys` (1 Mi TIDs, 8 MiB); each chunk is the whitelist of one filtered brute-force
   search per query that is still short, and the best `k` of the chunks are merged. It reads the same data

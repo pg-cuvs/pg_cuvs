@@ -5,11 +5,16 @@
 #include "access/table.h"
 #include "access/tableam.h"
 #include "catalog/index.h"
+#include "catalog/pg_index.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
 #include "executor/spi.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
+#include "nodes/readfuncs.h"
+#include "optimizer/optimizer.h"
 #include "storage/itemptr.h"
 #include "fmgr.h"
 #include "utils/array.h"
@@ -20,6 +25,7 @@
 #include "utils/guc.h"
 #include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 #include "cuvs_util.h"
 #include "cuvs_rls.h"
 
@@ -230,8 +236,11 @@ cuvs_rls_key_in(const uint64_t *sorted, int64 n, uint64_t key)
 /* The key expression of the index, as the text pg_get_indexdef gives it (a column name, quoted when it
  * needs it, or an expression). */
 /* The expressions and the predicate of an index are functions of the table owner. They are evaluated as the owner, in a security-restricted
- * operation and with changes of settings undone at the end, as an index build evaluates them; never with the privileges and the search_path of
- * the caller. (What the caller may see is decided by its own query, below, and by nothing here.) */
+ * operation, with a search_path that names no schema of the caller (pg_catalog, pg_temp: the value PostgreSQL 17 gives a maintenance operation) and
+ * with changes of settings undone at the end; never with the privileges of the caller. A name an owner's function uses without a schema is
+ * looked up in that path, so a function of the caller's schema of the same name is not what runs; a function that relies on such a name fails, as
+ * an index build does from PostgreSQL 17 on. The settings the caller has made are otherwise in force, as they are for an index build.
+ * (What the caller may see is decided by its own query, below, and by nothing here.) */
 typedef struct RlsOwnerContext { Oid userid; int sec_context; int nest_level; } RlsOwnerContext;
 
 static void
@@ -240,6 +249,7 @@ rls_owner_enter(Relation heap, RlsOwnerContext *c)
     GetUserIdAndSecContext(&c->userid, &c->sec_context);
     SetUserIdAndSecContext(heap->rd_rel->relowner, c->sec_context | SECURITY_RESTRICTED_OPERATION);
     c->nest_level = NewGUCNestLevel();
+    (void) set_config_option("search_path", "pg_catalog, pg_temp", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
 }
 
 static void
@@ -250,6 +260,54 @@ rls_owner_leave(const RlsOwnerContext *c)
 }
 
 #define CUVS_RLS_VECTOR_BATCH 1024
+
+/* The expressions and the predicate of the index, read from the catalog and made ready here, in the owner's context, and not taken from the
+ * relcache. The relcache keeps them as the first session that opened the index made them, and a function of the owner's that is a plain SQL
+ * function is inlined with the search_path of that session: a caller who planned a statement on the table with a path of its own would leave the
+ * tree bound to its functions. */
+static void
+rls_fresh_index_trees(Relation index, IndexInfo *ii)
+{
+    HeapTuple   tup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(RelationGetRelid(index)));
+    Datum       d;
+    bool        isnull;
+
+    if (!HeapTupleIsValid(tup))
+        elog(ERROR, "cache lookup failed for index %u", RelationGetRelid(index));
+    if (ii->ii_Expressions != NIL)
+    {
+        d = SysCacheGetAttr(INDEXRELID, tup, Anum_pg_index_indexprs, &isnull);
+        if (!isnull)
+        {
+            char       *str = TextDatumGetCString(d);
+            List       *exprs = (List *) stringToNode(str);
+
+            fix_opfuncids((Node *) exprs);
+            exprs = (List *) eval_const_expressions(NULL, (Node *) exprs);
+            fix_opfuncids((Node *) exprs);
+            ii->ii_Expressions = exprs;
+            ii->ii_ExpressionsState = NIL;
+            pfree(str);
+        }
+    }
+    if (ii->ii_Predicate != NIL)
+    {
+        d = SysCacheGetAttr(INDEXRELID, tup, Anum_pg_index_indpred, &isnull);
+        if (!isnull)
+        {
+            char       *str = TextDatumGetCString(d);
+            Node       *pred = (Node *) stringToNode(str);
+
+            pred = eval_const_expressions(NULL, pred);
+            ii->ii_Predicate = make_ands_implicit((Expr *) pred);
+            fix_opfuncids((Node *) ii->ii_Predicate);
+            ii->ii_PredicateState = NULL;
+            pfree(str);
+        }
+    }
+    ReleaseSysCache(tup);
+}
+
 
 void
 cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64 nkeys,
@@ -262,11 +320,11 @@ cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64
     char           *name = cuvs_rls_table_name(heap_oid);
     Relation        heap = table_open(heap_oid, AccessShareLock);
     Relation        index = index_open(index_oid, AccessShareLock);
-    IndexInfo      *ii = BuildIndexInfo(index);
+    IndexInfo      *ii = NULL;
     EState         *estate = CreateExecutorState();
     ExprContext    *econtext = GetPerTupleExprContext(estate);
     TupleTableSlot *slot = table_slot_create(heap, NULL);
-    ExprState      *pred = (ii->ii_Predicate != NIL) ? ExecPrepareQual(ii->ii_Predicate, estate) : NULL;
+    ExprState      *pred = NULL;
     Snapshot        snap = GetActiveSnapshot();     /* the one a read-only SPI query uses: the statement's */
     ItemPointerData *tids = (ItemPointerData *) palloc(CUVS_RLS_VECTOR_BATCH * sizeof(ItemPointerData));
 
@@ -309,6 +367,14 @@ cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64
 
         /* the vector of each row: the owner's expressions, on the version of the row this statement sees */
         rls_owner_enter(heap, &octx);
+        if (ii == NULL)
+        {
+            /* in the owner's context, so that a name an owner's function uses without a schema is looked up in the owner's path */
+            ii = BuildIndexInfo(index);
+            rls_fresh_index_trees(index, ii);
+            if (ii->ii_Predicate != NIL)
+                pred = ExecPrepareQual(ii->ii_Predicate, estate);
+        }
         for (uint64 i = 0; i < n; i++)
         {
             Datum       values[INDEX_MAX_KEYS];
