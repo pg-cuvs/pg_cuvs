@@ -630,6 +630,11 @@ only the rows the policy shows it, through every path.
   therefore gets `k` rows wherever it can see that many, and fewer only when it can see fewer. No state
   of the index and no size of the table makes the call fail for this reason, with or without a
   `filter_tids` argument.
+  **Which way a call ends can differ between two calls of the same query.** A CAGRA search is randomised and can return
+  fewer results than asked; such a list is not used, and the call goes to the exact pass. A query whose nearest rows are
+  all hidden, so that its visible rows lie far down the ranking, can therefore be answered exactly by one call and from
+  the candidates of a CAGRA search by the next: the second answer is as approximate as any CAGRA answer at that depth
+  (recall 0.7 to 0.9 was recorded for such queries on 250,000 x 768 vectors).
 - **The exact pass** streams the visible TIDs of the table through PostgreSQL once, in chunks of
   `cuvs.rls_exact_chunk_keys` (1 Mi TIDs, 8 MiB); each chunk is the whitelist of one filtered brute-force
   search per query that is still short, and the best `k` of the chunks are merged. It reads the same data
