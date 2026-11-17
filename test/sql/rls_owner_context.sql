@@ -51,6 +51,25 @@ SELECT (SELECT count(*) FROM got) AS rows,
 SELECT count(*) AS rows, count(*) FILTER (WHERE ctid NOT IN (SELECT ctid FROM ro_t)) AS hidden
   FROM cuvs_filtered_knn('ro_idx'::regclass, '[0.5,0.2,0,0]'::vector, NULL::bigint[], 1100);
 RESET ROLE;
+-- a table and a schema whose names need quoting, and an index definition with quotes and a semicolon in its text: nothing of it is put into a query
+DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO ro_owner', current_database()); END $$;
+SET ROLE ro_owner;
+CREATE SCHEMA "Ro S;""x";
+CREATE TABLE "Ro S;""x"."T;--""y" (id int, owner_name text, "V;'z" vector(4));
+INSERT INTO "Ro S;""x"."T;--""y" SELECT g, CASE WHEN g % 2 = 0 THEN 'ro_alice' ELSE 'ro_other' END, ARRAY[g / 3000.0, 0, 0, 0]::vector FROM generate_series(1, 3000) g;
+CREATE INDEX ro_q ON "Ro S;""x"."T;--""y" USING cagra (("V;'z"::vector(4)) vector_l2_ops) WHERE owner_name <> 'a;b''c';
+GRANT USAGE ON SCHEMA "Ro S;""x" TO PUBLIC;
+GRANT SELECT ON "Ro S;""x"."T;--""y" TO PUBLIC;
+ALTER TABLE "Ro S;""x"."T;--""y" ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own ON "Ro S;""x"."T;--""y" USING (owner_name = current_user);
+INSERT INTO "Ro S;""x"."T;--""y" VALUES (7000, 'ro_alice', '[0.5,0,0,0]');
+RESET ROLE;
+SET ROLE ro_alice;
+SELECT count(*) AS rows, count(*) FILTER (WHERE ctid NOT IN (SELECT ctid FROM "Ro S;""x"."T;--""y")) AS hidden
+  FROM pg_cuvs_batch_search('"Ro S;""x"."T;--""y"'::regclass, ARRAY['[0.5,0,0,0]'::vector], 1100);
+RESET ROLE;
+DROP SCHEMA "Ro S;""x" CASCADE;
+DO $$ BEGIN EXECUTE format('REVOKE CREATE ON DATABASE %I FROM ro_owner', current_database()); END $$;
 DROP TABLE ro_t;
 DROP FUNCTION ro_vec(vector), ro_keep(int);
 REVOKE CREATE ON SCHEMA public FROM ro_owner;
