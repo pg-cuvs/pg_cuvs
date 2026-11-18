@@ -21,16 +21,28 @@ GRANT SELECT ON rs_t TO PUBLIC;
 ALTER TABLE rs_t ENABLE ROW LEVEL SECURITY;
 CREATE POLICY own ON rs_t USING (owner_name = current_user);
 
-CREATE FUNCTION rs_check(p_k int, p_q text) RETURNS boolean LANGUAGE plpgsql AS $$
-DECLARE got int[]; want int[];
+-- The answer is compared by the distances of its rows, not by their ids: two rows whose distances to the query are exactly equal
+-- (ids 1898 and 1902 for the query [0.95,0,0,0]) are both a right answer where they cross the border of the k results, and
+-- which of the two an approximate search returns differs between builds of the same index. A wrong answer (a row that is not
+-- visible, a row too far, a row twice, fewer rows) has other distances.
+CREATE FUNCTION rs_dists(p_ids int[], p_q text) RETURNS float8[] LANGUAGE sql AS $$
+  SELECT array_agg(v <-> p_q::vector ORDER BY v <-> p_q::vector) FROM rs_t WHERE id = ANY (p_ids)
+$$;
+CREATE FUNCTION rs_same_as_heap(p_ids int[], p_k int, p_q text) RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE want float8[];
 BEGIN
-  SELECT array_agg(t.id ORDER BY b.distance, t.id) INTO got
-    FROM pg_cuvs_batch_search('rs_t'::regclass, ARRAY[p_q::vector], p_k) b JOIN rs_t t ON t.ctid = b.ctid;
-  SELECT array_agg(id ORDER BY d, id) INTO want
-    FROM (SELECT id, v <-> p_q::vector AS d FROM rs_t ORDER BY v <-> p_q::vector, id LIMIT p_k) x;
-  RETURN got IS NOT DISTINCT FROM want;
+  SELECT array_agg(d ORDER BY d) INTO want
+    FROM (SELECT v <-> p_q::vector AS d FROM rs_t ORDER BY v <-> p_q::vector LIMIT p_k) x;
+  RETURN cardinality(p_ids) = p_k AND rs_dists(p_ids, p_q) IS NOT DISTINCT FROM want;
 END $$;
-GRANT EXECUTE ON FUNCTION rs_check(int, text) TO PUBLIC;
+CREATE FUNCTION rs_check(p_k int, p_q text) RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE got int[];
+BEGIN
+  SELECT array_agg(t.id) INTO got
+    FROM pg_cuvs_batch_search('rs_t'::regclass, ARRAY[p_q::vector], p_k) b JOIN rs_t t ON t.ctid = b.ctid;
+  RETURN rs_same_as_heap(got, p_k, p_q);
+END $$;
+GRANT EXECUTE ON FUNCTION rs_dists(int[], text), rs_same_as_heap(int[], int, text), rs_check(int, text) TO PUBLIC;
 
 SET ROLE rs_alice;
 -- nearest visible rows are far from the origin: all of the nearest 1024 are hidden
@@ -39,7 +51,16 @@ SELECT k, rs_check(k, '[0,0,0,0]') AS exact FROM (VALUES (4), (8), (10), (12)) s
 SELECT k, rs_check(k, '[0.65,0,0,0]') AS exact FROM (VALUES (4), (8), (12)) s(k) ORDER BY k;
 -- next to the visible rows: nothing special, the same answer
 SELECT k, rs_check(k, '[0.95,0,0,0]') AS exact FROM (VALUES (4), (8), (12)) s(k) ORDER BY k;
+-- the comparison itself: the tie partner of the border row is the same answer, a row farther away or a row twice is not
+SELECT rs_same_as_heap(ARRAY[1900, 1899, 1901, 1898], 4, '[0.95,0,0,0]') AS heap_ids,
+       rs_same_as_heap(ARRAY[1900, 1899, 1901, 1902], 4, '[0.95,0,0,0]') AS tie_partner,
+       rs_same_as_heap(ARRAY[1900, 1899, 1901, 1903], 4, '[0.95,0,0,0]') AS farther,
+       rs_same_as_heap(ARRAY[1900, 1899, 1901, 1901], 4, '[0.95,0,0,0]') AS twice,
+       rs_same_as_heap(ARRAY[1900, 1899, 1901], 4, '[0.95,0,0,0]') AS fewer,
+       rs_same_as_heap(ARRAY[1900, 1899, 1901, 1200], 4, '[0.95,0,0,0]') AS not_visible;
 RESET ROLE;
 DROP TABLE rs_t;
 DROP FUNCTION rs_check(int, text);
+DROP FUNCTION rs_same_as_heap(int[], int, text);
+DROP FUNCTION rs_dists(int[], text);
 DROP ROLE rs_alice;
