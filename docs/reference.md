@@ -644,8 +644,15 @@ only the rows the policy shows it, through every path.
   index. Which rows are visible is still decided by the caller's own query. **An index function that calls a function, operator or
   table of its owner's schema without naming the schema now fails with `... does not exist` in this pass** (qualify the name, or give the
   function a `SET search_path` clause); an index build does the same from PostgreSQL 17 on. Settings the caller has made, such as
-  a custom variable the function reads, are still seen by the function, and an unqualified table name that a temporary table of the caller can
-  answer is answered by that table: neither raises privileges, both change what the function sees.
+  a custom variable the function reads, are still seen by the function. **The caller's temporary schema is the one place `search_path`
+  cannot keep out of the lookup:** PostgreSQL searches it first for a relation name and a type name that no schema is given for (not for a
+  function, an operator or a collation), so a temporary view or domain of the caller could answer a name the owner's function uses without a
+  schema, and the functions of that object would run as the owner. **While the calling session has a relation or a type in its temporary schema
+  (a temporary table, view, sequence or domain, whatever its name), a call that has to evaluate the expressions or the predicate of the index ends
+  with `ERROR: pg_cuvs: cannot search with index "..." while this session has temporary relations or types`** (SQLSTATE 0A000; checked before every
+  chunk of rows the pass evaluates). Drop the temporary objects of the session, run the call in a session that has none, or use an ordinary
+  `ORDER BY` query on the table, whose expressions the executor evaluates with the caller's rights. A session that has made temporary objects and
+  dropped them all is not refused, and an index with no expression and no predicate is never refused: no function of the owner runs for it.
 - **The exact pass** streams the visible TIDs of the table through PostgreSQL once, in chunks of
   `cuvs.rls_exact_chunk_keys` (1 Mi TIDs, 8 MiB); each chunk is the whitelist of one filtered brute-force
   search per query that is still short, and the best `k` of the chunks are merged. It reads the same data

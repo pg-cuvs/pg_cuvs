@@ -127,7 +127,12 @@ exists for 0.9.0.
   the changes they make to settings undone afterwards, and are read from the catalog and not from a tree a session cached. **An index
   function that uses the name of a function, operator or table without its schema (a SQL function calling `l2_normalize(v)`, a
   `plpgsql` body reading a table of its schema) now fails with `... does not exist` in this pass**: name the schema, or give the function
-  a `SET search_path` clause.
+  a `SET search_path` clause. The temporary schema of the calling session is searched first for a relation or type name without a schema
+  whatever the `search_path` says, so a temporary view or domain of the caller could answer a name the owner's function uses and have its own
+  functions run as the owner: **while the calling session has a relation or a type in its temporary schema, such a call ends with an error
+  that names the cause** (`cannot search with index "..." while this session has temporary relations or types`, SQLSTATE 0A000). Drop the
+  temporary objects, use a session that has none, or use an ordinary `ORDER BY` query. An index with no expression and no predicate is not
+  affected.
 - The filtered and the transient brute-force CustomScans (`cuvs.filtered_knn_hook`,
   `cuvs.gpu_bruteforce`, both experimental) are not offered to the planner for a caller a
   row-level security policy applies to; the plan applies the policy first.

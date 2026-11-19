@@ -2,9 +2,12 @@
 #include "postgres.h"
 #include "access/genam.h"
 #include "access/htup_details.h"
+#include "access/skey.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "catalog/index.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_class.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
@@ -18,6 +21,7 @@
 #include "storage/itemptr.h"
 #include "fmgr.h"
 #include "utils/array.h"
+#include "utils/fmgroids.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -233,6 +237,70 @@ cuvs_rls_key_in(const uint64_t *sorted, int64 n, uint64_t key)
     return n > 0 && bsearch(&key, sorted, (size_t) n, sizeof(uint64_t), cuvs_rls_key_cmp) != NULL;
 }
 
+/* The expressions and the predicate of an index are functions of the table owner. The one name lookup the search_path of the owner's context
+ * (pg_catalog, pg_temp) cannot keep away from the caller is the session's own temporary schema: PostgreSQL puts it first in every path that does
+ * not name it (namespace.c, recomputeNamespacePath), and the lookup of a relation name (RelnameGetRelid) and of a type name
+ * (TypenameGetTypidExtended) searches it, so a view or a domain the caller made there answers a name an owner's function uses without a schema, and
+ * the functions it calls run as the owner. The lookup of a function, an operator, an operator class and family, a collation, a conversion, a
+ * statistics object and the text search objects skips that schema. So the session's temporary schema is a hole exactly when it holds a relation or
+ * a type; a session that has none, or has not made a temporary object at all, has nothing for a name to resolve to.
+ * An index with an expression or a predicate evaluated while the session has either is refused, not evaluated. Both conditions are read from the
+ * catalogs with the snapshot that sees the session's own changes of the current command too (SnapshotSelf), a superset of what a lookup sees. */
+static bool
+rls_temp_schema_has_row(Oid catalog, AttrNumber nsp_attno, Oid nsp)
+{
+    Relation    rel = table_open(catalog, AccessShareLock);
+    ScanKeyData key;
+    SysScanDesc scan;
+    bool        found;
+
+    ScanKeyInit(&key, nsp_attno, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(nsp));
+    scan = systable_beginscan(rel, InvalidOid, false, SnapshotSelf, 1, &key);
+    found = HeapTupleIsValid(systable_getnext(scan));
+    systable_endscan(scan);
+    table_close(rel, AccessShareLock);
+    return found;
+}
+
+bool
+cuvs_rls_session_has_temp_names(void)
+{
+    Oid     temp_ns, temp_toast_ns;
+
+    GetTempNamespaceState(&temp_ns, &temp_toast_ns);
+    if (!OidIsValid(temp_ns))
+        return false;
+    return rls_temp_schema_has_row(RelationRelationId, Anum_pg_class_relnamespace, temp_ns) ||
+           rls_temp_schema_has_row(TypeRelationId, Anum_pg_type_typnamespace, temp_ns);
+}
+
+/* Does evaluating the key of this index run functions of the owner (an expression or a predicate)?  A plain column index evaluates nothing. Read
+ * from the pg_index row, not from the relcache's trees: building those evaluates constants in the caller's session. */
+bool
+cuvs_rls_index_runs_owner_code(Relation index)
+{
+    return !heap_attisnull(index->rd_indextuple, Anum_pg_index_indexprs, NULL) ||
+           !heap_attisnull(index->rd_indextuple, Anum_pg_index_indpred, NULL);
+}
+
+/* Called before every entry into the owner's context, once for each chunk of rows (the caller's own query that decides which rows it may see runs
+ * between the chunks, and can make a temporary object). Ends the call with an error that names the cause and what to do. */
+static void
+rls_refuse_temp_names(Relation index)
+{
+    if (!cuvs_rls_index_runs_owner_code(index) || !cuvs_rls_session_has_temp_names())
+        return;
+    ereport(ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("pg_cuvs: cannot search with index \"%s\" while this session has temporary relations or types",
+                    RelationGetRelationName(index)),
+             errdetail("The expressions or the predicate of the index are the table owner's functions and run with the owner's rights, and a name such a "
+                       "function uses without a schema is looked up in this session's temporary schema first, where a temporary view or type of the "
+                       "session could answer it."),
+             errhint("Drop the temporary tables, views and types of this session, or run the search in a session that has none, or use an ordinary "
+                     "ORDER BY query on the table, which evaluates the index expression with the caller's rights.")));
+}
+
 /* The key expression of the index, as the text pg_get_indexdef gives it (a column name, quoted when it
  * needs it, or an expression). */
 /* The expressions and the predicate of an index are functions of the table owner. They are evaluated as the owner, in a security-restricted
@@ -366,6 +434,7 @@ cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64
         SPI_freetuptable(SPI_tuptable);
 
         /* the vector of each row: the owner's expressions, on the version of the row this statement sees */
+        rls_refuse_temp_names(index);
         rls_owner_enter(heap, &octx);
         if (ii == NULL)
         {

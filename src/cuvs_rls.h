@@ -3,6 +3,7 @@
 
 #include "postgres.h"
 #include "nodes/parsenodes.h"
+#include "utils/rel.h"
 
 /* Is the calling role subject to row-level security on the table?  The decision is
  * PostgreSQL's own (check_enable_rls): false for a role with BYPASSRLS, a superuser and a
@@ -46,5 +47,11 @@ extern void cuvs_rls_scan_end(CuvsRlsScan *s);
 typedef void (*CuvsRlsVectorFn)(void *arg, uint64_t tid, Datum vec);
 extern void cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64 nkeys,
                                     CuvsRlsVectorFn fn, void *arg);
+
+/* Does the session's temporary schema hold a relation or a type (the two kinds of name a lookup finds there for a name without a schema)?
+ * And does evaluating the key of the index run the owner's functions (an expression or a predicate)? The table pass refuses to evaluate
+ * the second while the first is true: see cuvs_rls.c. */
+extern bool cuvs_rls_session_has_temp_names(void);
+extern bool cuvs_rls_index_runs_owner_code(Relation index);
 
 #endif
