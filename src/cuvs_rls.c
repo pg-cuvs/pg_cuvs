@@ -2,12 +2,9 @@
 #include "postgres.h"
 #include "access/genam.h"
 #include "access/htup_details.h"
-#include "access/skey.h"
 #include "access/table.h"
 #include "access/tableam.h"
 #include "catalog/index.h"
-#include "catalog/namespace.h"
-#include "catalog/pg_class.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
@@ -21,7 +18,6 @@
 #include "storage/itemptr.h"
 #include "fmgr.h"
 #include "utils/array.h"
-#include "utils/fmgroids.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -237,145 +233,33 @@ cuvs_rls_key_in(const uint64_t *sorted, int64 n, uint64_t key)
     return n > 0 && bsearch(&key, sorted, (size_t) n, sizeof(uint64_t), cuvs_rls_key_cmp) != NULL;
 }
 
-/* The expressions and the predicate of an index are functions of the table owner. The one name lookup the search_path of the owner's context
- * (pg_catalog, pg_temp) cannot keep away from the caller is the session's own temporary schema: PostgreSQL puts it first in every path that does
- * not name it (namespace.c, recomputeNamespacePath), and the lookup of a relation name (RelnameGetRelid) and of a type name
- * (TypenameGetTypidExtended) searches it, so a view or a domain the caller made there answers a name an owner's function uses without a schema, and
- * the functions it calls run as the owner. The lookup of a function, an operator, an operator class and family, a collation, a conversion, a
- * statistics object and the text search objects skips that schema. So the session's temporary schema is a hole exactly when it holds a relation or
- * a type; a session that has none, or has not made a temporary object at all, has nothing for a name to resolve to.
- * An index with an expression or a predicate evaluated while the session has either is refused, not evaluated. Both conditions are read from the
- * catalogs with the snapshot that sees the session's own changes of the current command too (SnapshotSelf), a superset of what a lookup sees. */
-static bool
-rls_temp_schema_has_row(Oid catalog, AttrNumber nsp_attno, Oid nsp)
-{
-    Relation    rel = table_open(catalog, AccessShareLock);
-    ScanKeyData key;
-    SysScanDesc scan;
-    bool        found;
-
-    ScanKeyInit(&key, nsp_attno, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(nsp));
-    scan = systable_beginscan(rel, InvalidOid, false, SnapshotSelf, 1, &key);
-    found = HeapTupleIsValid(systable_getnext(scan));
-    systable_endscan(scan);
-    table_close(rel, AccessShareLock);
-    return found;
-}
-
+/* Does the key of this index run a function (an expression or a predicate)? Read from the pg_index row. A plain column index evaluates
+ * nothing: its key is the column of the heap tuple. */
 bool
-cuvs_rls_session_has_temp_names(void)
-{
-    Oid     temp_ns, temp_toast_ns;
-
-    GetTempNamespaceState(&temp_ns, &temp_toast_ns);
-    if (!OidIsValid(temp_ns))
-        return false;
-    return rls_temp_schema_has_row(RelationRelationId, Anum_pg_class_relnamespace, temp_ns) ||
-           rls_temp_schema_has_row(TypeRelationId, Anum_pg_type_typnamespace, temp_ns);
-}
-
-/* Does evaluating the key of this index run functions of the owner (an expression or a predicate)?  A plain column index evaluates nothing. Read
- * from the pg_index row, not from the relcache's trees: building those evaluates constants in the caller's session. */
-bool
-cuvs_rls_index_runs_owner_code(Relation index)
+cuvs_rls_index_has_user_code(Relation index)
 {
     return !heap_attisnull(index->rd_indextuple, Anum_pg_index_indexprs, NULL) ||
            !heap_attisnull(index->rd_indextuple, Anum_pg_index_indpred, NULL);
 }
 
-/* Called before every entry into the owner's context, once for each chunk of rows (the caller's own query that decides which rows it may see runs
- * between the chunks, and can make a temporary object). Ends the call with an error that names the cause and what to do. */
+/* The expressions and the predicate of an index are the table owner's functions. A call that does not carry them in a query of its own does not
+ * evaluate them, with the rights of the caller or any other: the vectors the index stores answer (cuvs_rls_exact_from_daemon), and where they
+ * cannot, the call ends here with an error that says so. */
 static void
-rls_refuse_temp_names(Relation index)
+rls_refuse_user_code(Relation index)
 {
-    if (!cuvs_rls_index_runs_owner_code(index) || !cuvs_rls_session_has_temp_names())
-        return;
     ereport(ERROR,
             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-             errmsg("pg_cuvs: cannot search with index \"%s\" while this session has temporary relations or types",
+             errmsg("pg_cuvs: index \"%s\" has an expression or a predicate, and the vectors it stores cannot answer this call now",
                     RelationGetRelationName(index)),
-             errdetail("The expressions or the predicate of the index are the table owner's functions and run with the owner's rights, and a name such a "
-                       "function uses without a schema is looked up in this session's temporary schema first, where a temporary view or type of the "
-                       "session could answer it."),
-             errhint("Drop the temporary tables, views and types of this session, or run the search in a session that has none, or use an ordinary "
-                     "ORDER BY query on the table, which evaluates the index expression with the caller's rights.")));
-}
-
-/* The key expression of the index, as the text pg_get_indexdef gives it (a column name, quoted when it
- * needs it, or an expression). */
-/* The expressions and the predicate of an index are functions of the table owner. They are evaluated as the owner, in a security-restricted
- * operation, with a search_path that names no schema of the caller (pg_catalog, pg_temp: the value PostgreSQL 17 gives a maintenance operation) and
- * with changes of settings undone at the end; never with the privileges of the caller. A name an owner's function uses without a schema is
- * looked up in that path, so a function of the caller's schema of the same name is not what runs; a function that relies on such a name fails, as
- * an index build does from PostgreSQL 17 on. The settings the caller has made are otherwise in force, as they are for an index build.
- * (What the caller may see is decided by its own query, below, and by nothing here.) */
-typedef struct RlsOwnerContext { Oid userid; int sec_context; int nest_level; } RlsOwnerContext;
-
-static void
-rls_owner_enter(Relation heap, RlsOwnerContext *c)
-{
-    GetUserIdAndSecContext(&c->userid, &c->sec_context);
-    SetUserIdAndSecContext(heap->rd_rel->relowner, c->sec_context | SECURITY_RESTRICTED_OPERATION);
-    c->nest_level = NewGUCNestLevel();
-    (void) set_config_option("search_path", "pg_catalog, pg_temp", PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
-}
-
-static void
-rls_owner_leave(const RlsOwnerContext *c)
-{
-    AtEOXact_GUC(false, c->nest_level);
-    SetUserIdAndSecContext(c->userid, c->sec_context);
+             errdetail("The call names no expression of its own, so the expressions and the predicate of the index are not evaluated for it. "
+                       "The stored vectors cannot answer for the rows this role may see when a row was added to the graph after the build, "
+                       "when there is no usable .vectors file, or when the index is sharded."),
+             errhint("REINDEX the index so that its stored vectors are usable, or query the table with ORDER BY <index expression> <-> <vector> "
+                     "LIMIT k, which evaluates the expression with the caller's rights.")));
 }
 
 #define CUVS_RLS_VECTOR_BATCH 1024
-
-/* The expressions and the predicate of the index, read from the catalog and made ready here, in the owner's context, and not taken from the
- * relcache. The relcache keeps them as the first session that opened the index made them, and a function of the owner's that is a plain SQL
- * function is inlined with the search_path of that session: a caller who planned a statement on the table with a path of its own would leave the
- * tree bound to its functions. */
-static void
-rls_fresh_index_trees(Relation index, IndexInfo *ii)
-{
-    HeapTuple   tup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(RelationGetRelid(index)));
-    Datum       d;
-    bool        isnull;
-
-    if (!HeapTupleIsValid(tup))
-        elog(ERROR, "cache lookup failed for index %u", RelationGetRelid(index));
-    if (ii->ii_Expressions != NIL)
-    {
-        d = SysCacheGetAttr(INDEXRELID, tup, Anum_pg_index_indexprs, &isnull);
-        if (!isnull)
-        {
-            char       *str = TextDatumGetCString(d);
-            List       *exprs = (List *) stringToNode(str);
-
-            fix_opfuncids((Node *) exprs);
-            exprs = (List *) eval_const_expressions(NULL, (Node *) exprs);
-            fix_opfuncids((Node *) exprs);
-            ii->ii_Expressions = exprs;
-            ii->ii_ExpressionsState = NIL;
-            pfree(str);
-        }
-    }
-    if (ii->ii_Predicate != NIL)
-    {
-        d = SysCacheGetAttr(INDEXRELID, tup, Anum_pg_index_indpred, &isnull);
-        if (!isnull)
-        {
-            char       *str = TextDatumGetCString(d);
-            Node       *pred = (Node *) stringToNode(str);
-
-            pred = eval_const_expressions(NULL, pred);
-            ii->ii_Predicate = make_ands_implicit((Expr *) pred);
-            fix_opfuncids((Node *) ii->ii_Predicate);
-            ii->ii_PredicateState = NULL;
-            pfree(str);
-        }
-    }
-    ReleaseSysCache(tup);
-}
-
 
 void
 cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64 nkeys,
@@ -388,14 +272,17 @@ cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64
     char           *name = cuvs_rls_table_name(heap_oid);
     Relation        heap = table_open(heap_oid, AccessShareLock);
     Relation        index = index_open(index_oid, AccessShareLock);
-    IndexInfo      *ii = NULL;
+    IndexInfo      *ii;
     EState         *estate = CreateExecutorState();
     ExprContext    *econtext = GetPerTupleExprContext(estate);
     TupleTableSlot *slot = table_slot_create(heap, NULL);
-    ExprState      *pred = NULL;
     Snapshot        snap = GetActiveSnapshot();     /* the one a read-only SPI query uses: the statement's */
     ItemPointerData *tids = (ItemPointerData *) palloc(CUVS_RLS_VECTOR_BATCH * sizeof(ItemPointerData));
 
+    /* an expression or a predicate would be the owner's function: not evaluated for this call (see rls_refuse_user_code) */
+    if (cuvs_rls_index_has_user_code(index))
+        rls_refuse_user_code(index);
+    ii = BuildIndexInfo(index);
     if (SPI_connect() != SPI_OK_CONNECT)
         elog(ERROR, "cuvs_rls: SPI_connect failed");
     /* Which rows the caller may see is the caller's own query: policies and privileges apply as for any statement of it. It returns the
@@ -414,7 +301,6 @@ cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64
     pfree(sql.data);
     for (;;)
     {
-        RlsOwnerContext octx;
         uint64          n;
 
         SPI_cursor_fetch(portal, true, CUVS_RLS_VECTOR_BATCH);
@@ -433,17 +319,7 @@ cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64
         }
         SPI_freetuptable(SPI_tuptable);
 
-        /* the vector of each row: the owner's expressions, on the version of the row this statement sees */
-        rls_refuse_temp_names(index);
-        rls_owner_enter(heap, &octx);
-        if (ii == NULL)
-        {
-            /* in the owner's context, so that a name an owner's function uses without a schema is looked up in the owner's path */
-            ii = BuildIndexInfo(index);
-            rls_fresh_index_trees(index, ii);
-            if (ii->ii_Predicate != NIL)
-                pred = ExecPrepareQual(ii->ii_Predicate, estate);
-        }
+        /* the vector of each row: the column of the row version this statement sees */
         for (uint64 i = 0; i < n; i++)
         {
             Datum       values[INDEX_MAX_KEYS];
@@ -455,14 +331,11 @@ cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64
             if (!table_tuple_fetch_row_version(heap, &tids[i], snap, slot))
                 continue;
             econtext->ecxt_scantuple = slot;
-            if (pred != NULL && !ExecQual(pred, econtext))
-                continue;
             FormIndexDatum(ii, slot, estate, values, isnull);
             if (isnull[0])
                 continue;
             fn(arg, cuvs_tid_encode(ItemPointerGetBlockNumber(&tids[i]), ItemPointerGetOffsetNumber(&tids[i])), values[0]);
         }
-        rls_owner_leave(&octx);
         CHECK_FOR_INTERRUPTS();
     }
     SPI_cursor_close(portal);

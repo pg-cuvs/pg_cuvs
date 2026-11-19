@@ -636,23 +636,14 @@ only the rows the policy shows it, through every path.
   the candidates of a CAGRA search by the next. The second answer is as approximate as a plain CAGRA search of the same depth
   (1024 results) is for that query: on 250,000 x 768 vectors, with half of the rows hidden in a pattern that hides the nearest
   ones, the recall of such calls was recorded between 0.5 and 1.0, and none was more than 0.10 below that of the plain search.
-- **Whose privileges the index functions run with.** When the table itself is read (the exact pass without usable brute-force data, a
-  table the graph does not hold), the expressions and the predicate of the index are evaluated as the owner of the table, in a
-  security-restricted operation, with `search_path` set to `pg_catalog, pg_temp` (the value PostgreSQL 17 gives a maintenance
-  operation) and with the changes the function makes to settings undone when it returns; never with the privileges of the caller. The
-  expressions are read from the catalog and prepared for the call, not taken from the tree a session cached when it first used the
-  index. Which rows are visible is still decided by the caller's own query. **An index function that calls a function, operator or
-  table of its owner's schema without naming the schema now fails with `... does not exist` in this pass** (qualify the name, or give the
-  function a `SET search_path` clause); an index build does the same from PostgreSQL 17 on. Settings the caller has made, such as
-  a custom variable the function reads, are still seen by the function. **The caller's temporary schema is the one place `search_path`
-  cannot keep out of the lookup:** PostgreSQL searches it first for a relation name and a type name that no schema is given for (not for a
-  function, an operator or a collation), so a temporary view or domain of the caller could answer a name the owner's function uses without a
-  schema, and the functions of that object would run as the owner. **While the calling session has a relation or a type in its temporary schema
-  (a temporary table, view, sequence or domain, whatever its name), a call that has to evaluate the expressions or the predicate of the index ends
-  with `ERROR: pg_cuvs: cannot search with index "..." while this session has temporary relations or types`** (SQLSTATE 0A000; checked before every
-  chunk of rows the pass evaluates). Drop the temporary objects of the session, run the call in a session that has none, or use an ordinary
-  `ORDER BY` query on the table, whose expressions the executor evaluates with the caller's rights. A session that has made temporary objects and
-  dropped them all is not refused, and an index with no expression and no predicate is never refused: no function of the owner runs for it.
+- **Index expressions and predicates.** The expressions and the predicate of an index are functions of the table owner. A call of
+  `pg_cuvs_batch_search` or `cuvs_filtered_knn` names no expression of its own, so it does not evaluate them, with the rights of the caller or
+  with any other: the vectors the index stores answer (the daemon's brute-force data and the pending delta rows). When they cannot, and the
+  table itself must be read (a row the graph holds but the brute-force data does not, no usable `.vectors` file, a sharded index), an
+  index on a plain column is read from the column of the rows the caller sees, and **an index with an expression or a predicate ends the
+  call with `ERROR: pg_cuvs: index "..." has an expression or a predicate, and the vectors it stores cannot answer this call now`** (SQLSTATE
+  0A000). `REINDEX` the index so that its stored vectors are usable, or query the table with `ORDER BY <index expression> <-> <vector> LIMIT k`,
+  whose expression the executor evaluates with the caller's rights. Which rows are visible is still decided by the caller's own query.
 - **The exact pass** streams the visible TIDs of the table through PostgreSQL once, in chunks of
   `cuvs.rls_exact_chunk_keys` (1 Mi TIDs, 8 MiB); each chunk is the whitelist of one filtered brute-force
   search per query that is still short, and the best `k` of the chunks are merged. It reads the same data

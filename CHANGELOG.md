@@ -122,17 +122,12 @@ exists for 0.9.0.
   caller gets SQLSTATE `42501`, as for an ordinary query. How long a call takes still shows
   roughly how many of the nearest rows the policy hides (see `docs/reference.md`,
   "Row-level security and the GPU paths").
-- When `pg_cuvs_batch_search` and `cuvs_filtered_knn` read the table for a caller a policy applies to, the expressions and the predicate
-  of the index run as the owner of the table, in a security-restricted operation, with `search_path = pg_catalog, pg_temp` and with
-  the changes they make to settings undone afterwards, and are read from the catalog and not from a tree a session cached. **An index
-  function that uses the name of a function, operator or table without its schema (a SQL function calling `l2_normalize(v)`, a
-  `plpgsql` body reading a table of its schema) now fails with `... does not exist` in this pass**: name the schema, or give the function
-  a `SET search_path` clause. The temporary schema of the calling session is searched first for a relation or type name without a schema
-  whatever the `search_path` says, so a temporary view or domain of the caller could answer a name the owner's function uses and have its own
-  functions run as the owner: **while the calling session has a relation or a type in its temporary schema, such a call ends with an error
-  that names the cause** (`cannot search with index "..." while this session has temporary relations or types`, SQLSTATE 0A000). Drop the
-  temporary objects, use a session that has none, or use an ordinary `ORDER BY` query. An index with no expression and no predicate is not
-  affected.
+- `pg_cuvs_batch_search` and `cuvs_filtered_knn` never evaluate the expressions or the predicate of an index: a call names no expression of
+  its own, and the expressions are functions of the table owner. When the table itself must be read for a caller a policy applies to (the
+  exact pass without usable brute-force data, a table the graph does not hold), the pass reads the column of the rows the caller sees, and
+  **an index with an expression or a predicate ends the call with an error** (SQLSTATE 0A000, hint: `REINDEX` the index so that its stored
+  vectors are usable, or query the table with `ORDER BY <index expression> <-> <vector> LIMIT k`, which evaluates the expression with the
+  caller's rights). An index on a plain column is not affected, and the call is not refused when the stored vectors can answer.
 - The filtered and the transient brute-force CustomScans (`cuvs.filtered_knn_hook`,
   `cuvs.gpu_bruteforce`, both experimental) are not offered to the planner for a caller a
   row-level security policy applies to; the plan applies the policy first.

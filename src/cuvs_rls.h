@@ -48,10 +48,8 @@ typedef void (*CuvsRlsVectorFn)(void *arg, uint64_t tid, Datum vec);
 extern void cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64 nkeys,
                                     CuvsRlsVectorFn fn, void *arg);
 
-/* Does the session's temporary schema hold a relation or a type (the two kinds of name a lookup finds there for a name without a schema)?
- * And does evaluating the key of the index run the owner's functions (an expression or a predicate)? The table pass refuses to evaluate
- * the second while the first is true: see cuvs_rls.c. */
-extern bool cuvs_rls_session_has_temp_names(void);
-extern bool cuvs_rls_index_runs_owner_code(Relation index);
+/* Does the key of the index run a function, an expression or a predicate? cuvs_rls_foreach_vector reads the column of a plain column index and
+ * ends the call with an error (0A000) for any other, since it names no expression of its own. */
+extern bool cuvs_rls_index_has_user_code(Relation index);
 
 #endif

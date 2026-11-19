@@ -334,10 +334,9 @@ SELECT count(*) = 0 AS every_cell_is_the_exact_ranking FROM rls_x_res WHERE NOT 
  t
 (1 row)
 
--- 3. A partial index holds only the rows its predicate accepts; the answer from the table is limited to them.
---    alice owns 1200, 1203, 1500 and the farthest 11 rows, but the index covers ids below 2400 only; a row
---    inserted after the build (id -5, next to the query) makes the daemon's brute-force data incomplete, so
---    the table answers.
+-- 3. A partial index has a predicate, a function of the table owner that a call naming no expression of its own does not evaluate. The index
+--    covers ids below 2400 only; a row inserted after the build (id -5, next to the query) makes the daemon's brute-force data incomplete, so
+--    the table would have to answer, and the call ends with an error (0A000) instead.
 CREATE TABLE rls_x_partial (id int, owner_name text, v vector(4));
 INSERT INTO rls_x_partial SELECT g, rls_x_owner_of(g, 'mixed'), ARRAY[g / 1000.0, 0, 0, 0]::vector FROM generate_series(1, 2500) g;
 CREATE INDEX rls_x_partial_idx ON rls_x_partial USING cagra (v vector_l2_ops) WHERE id < 2400;
@@ -348,18 +347,14 @@ ALTER TABLE rls_x_partial ENABLE ROW LEVEL SECURITY;
 CREATE POLICY own ON rls_x_partial USING (owner_name = current_user);
 INSERT INTO rls_x_partial VALUES (-5, 'rls_x_alice', ARRAY[-0.005, 0, 0, 0]::vector);
 SET ROLE rls_x_alice;
-SELECT (SELECT array_agg(t.id ORDER BY b.distance, t.id)
-        FROM pg_cuvs_batch_search('rls_x_partial'::regclass, ARRAY['[0,0,0,0]'::vector], 8) b
-        JOIN rls_x_partial t ON t.ctid = b.ctid)
-     = (SELECT array_agg(id ORDER BY d, id) FROM
-          (SELECT id, (v <-> '[0,0,0,0]'::vector) + 0 AS d FROM rls_x_partial WHERE id < 2400
-           ORDER BY (v <-> '[0,0,0,0]'::vector) + 0, id LIMIT 8) x)
-     AS partial_index_is_respected;
- partial_index_is_respected 
-----------------------------
- t
-(1 row)
-
+DO $$
+BEGIN
+  PERFORM 1 FROM pg_cuvs_batch_search('rls_x_partial'::regclass, ARRAY['[0,0,0,0]'::vector], 8);
+  RAISE NOTICE 'partial index: no error';
+EXCEPTION WHEN feature_not_supported THEN
+  RAISE NOTICE 'partial index: 0A000';
+END $$;
+NOTICE:  partial index: 0A000
 RESET ROLE;
 -- What failed, if anything (empty when the checks above hold).
 SELECT state, dist, k, chunk, path, q, err, got, want FROM rls_x_res WHERE err IS NOT NULL OR NOT ok ORDER BY 1, 2, 3, 4, 5, 6;
