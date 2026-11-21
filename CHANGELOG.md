@@ -88,8 +88,8 @@ exists for 0.9.0.
 ### Security
 
 <!-- PUBLICATION-SLOT -->
-- **Row-level security and the GPU search functions. Affected: every release up to and including 0.9.2. Fixed in the release that
-  contains this entry.** Until then `pg_cuvs_batch_search()` and `cuvs_filtered_knn()` did not apply a row-level security policy
+- **Row-level security and the GPU search functions. Affected: 0.9.1 and 0.9.2 (0.1.0 has none of the functions below). Fixed in the
+  release that contains this entry.** Until then `pg_cuvs_batch_search()` and `cuvs_filtered_knn()` did not apply a row-level security policy
   to what they returned, and the statistics functions listed below showed every index of the database to every role. Until the
   update can be installed, a database that uses row-level security on a table with a pg_cuvs index can take the functions away
   from the roles the policy applies to: `REVOKE EXECUTE ON FUNCTION pg_cuvs_batch_search(regclass, vector[], integer),
@@ -98,7 +98,7 @@ exists for 0.9.0.
   pg_cuvs_memory_status(), pg_cuvs_index_status(), pg_cuvs_build_status() FROM PUBLIC`, and `GRANT EXECUTE` on them to the roles
   that need them (the table owner and `BYPASSRLS` roles lose `EXECUTE` too, and index scans, which apply the policy, are not
   affected). The statement fixes the functions, not the views: a `REVOKE` on a view is undone by `ALTER EXTENSION pg_cuvs UPDATE` (see below).
-- **Availability of the GPU daemon. Affected: GPU builds up to and including 0.9.2.** A search that asked for more than 1,024 results
+- **Availability of the GPU daemon. Affected: GPU builds of 0.9.1 and 0.9.2.** A search that asked for more than 1,024 results
   from a CAGRA index could make cuVS throw and stop the GPU daemon for every backend; any role that could run such a search
   could do it. Such searches are now answered exactly (see Fixed). Until then, take `EXECUTE` on `pg_cuvs_batch_search()` away from
   roles that should not be able to stop the daemon; `cuvs.k` is a setting every role can change.
