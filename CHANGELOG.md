@@ -35,6 +35,10 @@ exists for 0.9.0.
   100,000 x 96 (Seq Scan + top-N Sort 11 ms) and 284 ms over 1,000,000 x 96 (143 ms).
   Tested on PostgreSQL 16 CPU only, not on GPU builds, other pgvector versions or in
   GitHub Actions at the time of writing.
+- `cuvs.rls_exact_chunk_keys` (int, default `1048576`, SUSET): TIDs per chunk of the exact
+  pass that `pg_cuvs_batch_search` and `cuvs_filtered_knn` run for a caller a row-level
+  security policy applies to. The result does not depend on the value; the memory of the
+  pass is one chunk (8 bytes per TID) whatever the size of the table.
 
 ### Changed
 
@@ -63,6 +67,15 @@ exists for 0.9.0.
   `CROSS JOIN LATERAL ... ORDER BY ... LIMIT` form, which follows HOT chains.
   `docs/reference.md` also notes the brute_force cache defects #237 and #239. The
   functions are unchanged.
+- A request for more results than a CAGRA search can return (1,024; cuVS throws for more) is
+  answered instead of killing the GPU daemon. `pg_cuvs_batch_search` with `k` above 1,024, an index
+  scan with `cuvs.k` above 1,024, the sharded form and the prefiltered form are answered by the
+  daemon exactly, from the brute-force data of the index, as `cuvs.search_mode = 'brute_force'`
+  does; the documented range of `k` and `cuvs.k` (1 to 2,000) holds. When that data is missing or
+  stale (rows were added to the graph since the build and the index was then unloaded) the call
+  fails with an error that says what is wrong (more than a CAGRA search returns, no brute-force
+  data) and that the circuit breaker does not count; `REINDEX` the index or ask for 1,024 or fewer.
+  A GPU build before this one made cuVS throw, and the daemon exited, on the same request.
 - A GPU build without `CUVS_SDK_SOURCE_INCLUDE` failed to link with
   `ld: .../librapids_logger.so: error adding symbols: DSO missing from command line`.
   The wrapper expands `RMM_LOG_*`, which call `rapids_logger::logger::log`, and
@@ -78,6 +91,86 @@ exists for 0.9.0.
   function from device code, and nvcc rejects that without `--expt-relaxed-constexpr`.
   The planner flags now pass it, as the SDK's own build does. Builds without the
   planner are unchanged. 0.9.1 and 0.9.2 have the same defect.
+
+### Security
+
+<!-- PUBLICATION-SLOT -->
+- **Row-level security and the GPU search functions. Affected: 0.9.1 and 0.9.2 (0.1.0 has none of the functions below). Fixed in the
+  release that contains this entry.** Until then `pg_cuvs_batch_search()` and `cuvs_filtered_knn()` did not apply a row-level security policy
+  to what they returned, and `pg_cuvs_gpu_search_stats()`, `pg_cuvs_gpu_fallback_stats()`, `pg_cuvs_gpu_shard_stats()` and
+  `pg_cuvs_gpu_cache_stats()` showed every index of the database to every role (`pg_cuvs_memory_status()` was limited to
+  `pg_monitor`, and `pg_cuvs_index_status()` and `pg_cuvs_build_status()` showed a role the indexes it owns). Until the
+  update can be installed, a database that uses row-level security on a table with a pg_cuvs index can take the functions away
+  from the roles the policy applies to: `REVOKE EXECUTE ON FUNCTION pg_cuvs_batch_search(regclass, vector[], integer),
+  cuvs_filtered_knn(regclass, vector, bigint[], integer), cuvs_filtered_knn(regclass, vector, tid[], integer),
+  pg_cuvs_gpu_search_stats(), pg_cuvs_gpu_fallback_stats(), pg_cuvs_gpu_shard_stats(), pg_cuvs_gpu_cache_stats(),
+  pg_cuvs_memory_status(), pg_cuvs_index_status(), pg_cuvs_build_status() FROM PUBLIC`, and `GRANT EXECUTE` on them to the roles
+  that need them (the table owner and `BYPASSRLS` roles lose `EXECUTE` too, and index scans, which apply the policy, are not
+  affected). The statement fixes the functions, not the views: a `REVOKE` on a view is undone by `ALTER EXTENSION pg_cuvs UPDATE` (see below).
+- **Availability of the GPU daemon. Affected: GPU builds of 0.9.1 and 0.9.2.** A search that asked for more than 1,024 results
+  from a CAGRA index could make cuVS throw and stop the GPU daemon for every backend; any role that could run such a search
+  could do it. Such searches are now answered exactly (see Fixed). Until then, take `EXECUTE` on `pg_cuvs_batch_search()` away from
+  roles that should not be able to stop the daemon; `cuvs.k` is a setting every role can change.
+- `pg_cuvs_batch_search` and `cuvs_filtered_knn` answer a caller a row-level security policy
+  applies to (not a superuser, not `BYPASSRLS`, not the table owner unless the table has
+  `FORCE ROW LEVEL SECURITY`) with the rows that caller can see only, ranked by distance:
+  `k` rows wherever the caller can see that many. The ranking is exact when the call ends in the
+  exact pass or is answered from the table, and otherwise that of the approximate CAGRA search
+  that every caller gets, restricted to the rows this caller can see. A caller
+  the policy does not apply to is unchanged. Cost for the first kind of caller: a call asks
+  the daemon for `k * 4` candidates per query, asks again for more (at most 1,024 for a CAGRA search,
+  2,000 for brute force) for a query that is still short, and ranks the visible rows exactly for one that
+  is still short; a candidate list that an approximate search cut short is not used.
+  After rows were added to the index (an `INSERT` since the build) every such call is
+  answered by reading the table, until `REINDEX` or a compaction that removes deleted rows;
+  measured on a 1.1 M-row table (4 dimensions, CPU shim) a call took 0.23-0.35 s against
+  0.22-0.30 s for the daemon's pass. On an NVIDIA A100 (250,000 rows of 768 dimensions, each value measured once) a call
+  of such a caller took 352 ms and 657 ms in two runs before an INSERT and 872 ms and 866 ms after it, against about 2 ms
+  for a caller no policy applies to. `cuvs.auto_compact` bounds
+  how long this lasts. When the daemon cannot answer a filtered search (rows added since the
+  build, no usable `.vectors` file, an unusable delta file, a sharded index) the call reads
+  the table instead of raising `search failed (status 10)`. With `row_security = off` such a
+  caller gets SQLSTATE `42501`, as for an ordinary query. How long a call takes still shows
+  roughly how many of the nearest rows the policy hides (see `docs/reference.md`,
+  "Row-level security and the GPU paths").
+- `pg_cuvs_batch_search` and `cuvs_filtered_knn` never evaluate the expressions or the predicate of an index: a call names no expression of
+  its own, and the expressions are functions of the table owner. When the table itself must be read for a caller a policy applies to (the
+  exact pass without usable brute-force data, a table the graph does not hold), the pass reads the column of the rows the caller sees, and
+  **an index with an expression or a predicate ends the call with an error** (SQLSTATE 0A000, hint: `REINDEX` the index so that its stored
+  vectors are usable, or query the table with `ORDER BY <index expression> <-> <vector> LIMIT k`, which evaluates the expression with the
+  caller's rights). An index on a plain column is not affected, and the call is not refused when the stored vectors can answer.
+- The filtered and the transient brute-force CustomScans (`cuvs.filtered_knn_hook`,
+  `cuvs.gpu_bruteforce`, both experimental) are not offered to the planner for a caller a
+  row-level security policy applies to; the plan applies the policy first.
+- `pg_cuvs_batch_search` and `cuvs_filtered_knn` lock the table (`AccessShareLock`, held to
+  the end of the transaction, as a query holds it) before they open the index, and decide
+  whether the policy applies after that. A concurrent `ALTER TABLE ... ENABLE/DISABLE ROW LEVEL
+  SECURITY` therefore waits for a running call instead of taking effect in the middle of it,
+  and the two functions take locks in the order an index scan takes them.
+- Statistics: `pg_cuvs_gpu_search_stats()`, `pg_cuvs_gpu_fallback_stats()` and
+  `pg_cuvs_gpu_shard_stats()` (and the views `pg_stat_gpu_search`, `pg_stat_gpu_fallback`,
+  `pg_stat_gpu_shards`) return a row to a superuser and to members of `pg_monitor` or
+  `pg_read_all_stats`, and to any other role only for an index whose table it can `SELECT`
+  and to which the table's policy does not apply. `pg_cuvs_gpu_cache_stats()`,
+  `pg_stat_gpu_cache` and `pg_cuvs_memory_status()` return rows to the first group only and
+  an empty result (no error) to every other role; before, `pg_cuvs_memory_status()` raised
+  `permission denied` for members of `pg_read_all_stats`. `pg_cuvs_index_status()` and
+  `pg_cuvs_build_status()` show a role the indexes it owns, except for the owner of a table with
+  `FORCE ROW LEVEL SECURITY`, who gets no row for its own index; a superuser and every member of
+  `pg_monitor` or `pg_read_all_stats` see every row (before, only members of `pg_monitor`). The list
+  `builds` in `SHOW cuvs.rmm_pool_status`, which names the indexes being built in every database, follows
+  the same rule: members of `pg_read_all_stats` now get it, every other role gets `null` as before.
+- The four views `pg_stat_gpu_search`, `pg_stat_gpu_cache`, `pg_stat_gpu_fallback` and
+  `pg_stat_gpu_shards` are readable by every role (`PUBLIC` has `SELECT`); the functions behind
+  them filter the rows. Before, the views had no `GRANT` and only their owner and superusers
+  could read them, while any role could execute the functions. **`ALTER EXTENSION pg_cuvs
+  UPDATE` grants `SELECT` on the four views to `PUBLIC` again, so a `REVOKE` an operator ran
+  on them is undone; run it again after the update if the views must stay closed.** A grant to
+  a named role is kept. The update script is applied in each database with
+  `ALTER EXTENSION pg_cuvs UPDATE`; sessions opened after the library is replaced use the new
+  code.
+- `pg_cuvs_reset_circuit(index)` requires ownership of the index (or a superuser). Before, any
+  role could clear another user's circuit breaker, and the `NOTICE` named the index OID.
 
 ## [0.9.2] - 2026-11-15
 

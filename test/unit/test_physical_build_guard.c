@@ -12,13 +12,14 @@ size_t fixture_raw_free(int dev);
 #undef main
 #undef cuvs_vram_raw_free_bytes_on
 #include <assert.h>
+#include "test_tmpdir.h"
 #include <sys/un.h>
 size_t fixture_raw_free(int dev) { (void)dev; return raw_free; }
 extern void cuvs_shim_lw_reset(void);
 extern uint32_t cuvs_shim_lw_calls(uint32_t);
 #define N 32
 #define DIM 8
-static char tmpdir[256];
+static char tmpdir[PATH_MAX];
 static void
 fill_corpus(char *mem)
 {
@@ -255,7 +256,7 @@ int main(void)
     assert(cuvs_build_physical_refuse(CUVS_BUILD_PHYSICAL_FLOOR_BYTES-1));
     assert(!cuvs_build_physical_refuse(CUVS_BUILD_PHYSICAL_FLOOR_BYTES));
     assert(!cuvs_build_physical_refuse(UINT64_MAX));
-    snprintf(tmpdir,sizeof(tmpdir),"/tmp/physical-build-XXXXXX");assert(mkdtemp(tmpdir));
+    test_tmp_path(tmpdir,sizeof(tmpdir),"physical-build-XXXXXX");assert(mkdtemp(tmpdir));
     snprintf(g_index_dir,sizeof(g_index_dir),"%s/idx",tmpdir);
     g_n_gpus=1;g_max_vram_per_gpu[0]=(size_t)64<<30;
     g_indexes=calloc(g_max_indexes,sizeof(IndexEntry));g_cold_indexes=calloc(g_max_indexes,sizeof(ColdIndexEntry));

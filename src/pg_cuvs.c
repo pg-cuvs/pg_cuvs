@@ -54,6 +54,7 @@
 #include "storage/bufmgr.h"
 #include "storage/fd.h"
 #include "storage/itemptr.h"
+#include "storage/lmgr.h"
 #include "storage/ipc.h"       /* shmem_request_hook, shmem_startup_hook */
 #include "storage/lwlock.h"    /* AddinShmemInitLock */
 #include "storage/shmem.h"     /* ShmemInitStruct, RequestAddinShmemSpace */
@@ -69,6 +70,7 @@
 #include "catalog/pg_amop.h"        /* AMOPOPID, Form_pg_amop, AMOP_ORDER (ADR-073 B metric) */
 #include "utils/catcache.h"         /* CatCList (SearchSysCacheList1) */
 #include "utils/acl.h"
+#include "utils/rls.h"
 #include "catalog/pg_authid.h"      /* ROLE_PG_MONITOR (I3-B status visibility) */
 #include "nodes/extensible.h"       /* CustomPath, CustomScan (Option A D-wedge) */
 #include "optimizer/paths.h"        /* set_rel_pathlist_hook */
@@ -94,6 +96,7 @@
 #include "cuvs_build_corpus.h"   /* ADR-057: leak-safe tiered build-corpus handoff */
 #include "hnsw_export.h"
 #include "cuvs_hnsw_scan.h"
+#include "cuvs_rls.h"
 #include "cuvs_hnsw_build.h"
 #include "cuvs_hnsw_build_common.h"
 #include "cuvs_status_text.h"   /* I3-B status text parsing */
@@ -153,6 +156,7 @@ int   cuvs_bf_precision            = 0;    /* 0=float32 (default), 1=float16 (Ph
 int   cuvs_bf_batch_wait_us        = 0;    /* daemon BF micro-batch window μs; 0=off (Phase 3L) */
 int   cuvs_cagra_batch_wait_us     = 0;    /* daemon CAGRA micro-batch window μs; 0=off (#160) */
 int   cuvs_max_batch_queries       = 1024; /* pg_cuvs_batch_search Q cap (Phase 3M) */
+int   cuvs_rls_exact_chunk_keys    = CUVS_RLS_CHUNK_KEYS; /* TIDs per chunk of the row-level-security exact pass */
 bool  cuvs_filtered_knn_hook_enabled = false; /* ADR-063 Option A custom scan hook */
 /* Phase 4C: background auto-compaction */
 bool   cuvs_auto_compact                = false;
@@ -1068,6 +1072,7 @@ cuvs_append_reclaim_status(StringInfo json)
 }
 
 static bool cuvs_status_is_priv(void);   /* I3-E: defined with the status SRFs */
+static void cuvs_manual_check_index(Oid relid);
 
 static const char *
 cuvs_rmm_pool_status_show(void)
@@ -1526,6 +1531,19 @@ _PG_init(void)
         &cuvs_max_batch_queries,
         1024, 1, 4096,
         PGC_USERSET,
+        0, NULL, NULL, NULL);
+
+    DefineCustomIntVariable(
+        "cuvs.rls_exact_chunk_keys",
+        "TIDs per chunk of the exact pass for a caller a row-level security policy applies to.",
+        "pg_cuvs_batch_search and cuvs_filtered_knn answer a caller the table's policy applies to from "
+        "the rows PostgreSQL shows that caller. When the nearest candidates are not enough, the visible "
+        "rows are streamed in chunks of this many TIDs (8 bytes each), each searched on the GPU and "
+        "merged, so the memory of the pass does not grow with the table. Lower values trade speed "
+        "for memory; the result does not depend on the value.",
+        &cuvs_rls_exact_chunk_keys,
+        CUVS_RLS_CHUNK_KEYS, 1, 1 << 26,
+        PGC_SUSET,
         0, NULL, NULL, NULL);
 
     DefineCustomIntVariable(
@@ -4397,11 +4415,12 @@ cuvs_tid_in_filter(uint64_t enc_tid, const uint64_t *filter_arr, uint32_t n_filt
 /* Filtered variant of cuvs_merge_delta: only delta rows whose TID is in
  * filter_arr (sorted, length n_filter) are merged. Operates directly on
  * caller-supplied tids_out/dists_out/*n_results arrays (no CuvsScanState). */
-static void
-cuvs_merge_delta_filtered(Oid index_oid, const float *query,
-                          int dim, int k, uint32_t metric,
-                          const uint64_t *filter_arr, uint32_t n_filter,
-                          uint64_t *tids_out, float *dists_out, int *n_results)
+static bool
+cuvs_merge_delta_filtered_soft(Oid index_oid, const float *query,
+                               int dim, int k, uint32_t metric,
+                               const uint64_t *filter_arr, uint32_t n_filter,
+                               uint64_t *tids_out, float *dists_out, int *n_results,
+                               bool soft)
 {
     char            path[MAXPGPATH];
     int             fd;
@@ -4416,7 +4435,7 @@ cuvs_merge_delta_filtered(Oid index_oid, const float *query,
     cuvs_delta_path(index_oid, path, sizeof(path));
     fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
     if (fd < 0)
-        return;
+        return true;
 
     /* ADR-077: shared lock (see cuvs_merge_delta) — wait out a concurrent
      * writer's LOCK_EX so we never read a torn append. Released on fd close. */
@@ -4434,6 +4453,8 @@ cuvs_merge_delta_filtered(Oid index_oid, const float *query,
         || base_crc != hdr.base_tids_crc32)
     {
         CloseTransientFile(fd);
+        if (soft)
+            return false;
         ereport(ERROR,
                 (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                  errmsg("pg_cuvs: delta sidecar unusable mid-scan; "
@@ -4442,7 +4463,7 @@ cuvs_merge_delta_filtered(Oid index_oid, const float *query,
     if (hdr.n_rows == 0)
     {
         CloseTransientFile(fd);
-        return;
+        return true;
     }
 
     n_base  = *n_results;
@@ -4464,6 +4485,10 @@ cuvs_merge_delta_filtered(Oid index_oid, const float *query,
         if (cuvs_pread_all(fd, off, recbuf, rec_bytes) != 0)
         {
             CloseTransientFile(fd);
+            pfree(recbuf);
+            pfree(cands);
+            if (soft)
+                return false;
             ereport(ERROR,
                     (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                      errmsg("pg_cuvs: delta record read failed mid-scan; "
@@ -4492,6 +4517,17 @@ cuvs_merge_delta_filtered(Oid index_oid, const float *query,
     }
     *n_results = out;
     pfree(cands);
+    return true;
+}
+
+static void
+cuvs_merge_delta_filtered(Oid index_oid, const float *query,
+                          int dim, int k, uint32_t metric,
+                          const uint64_t *filter_arr, uint32_t n_filter,
+                          uint64_t *tids_out, float *dists_out, int *n_results)
+{
+    (void) cuvs_merge_delta_filtered_soft(index_oid, query, dim, k, metric, filter_arr, n_filter,
+                                          tids_out, dists_out, n_results, false);
 }
 
 /* Filtered variant of cuvs_apply_tombstones: operates on caller arrays. */
@@ -4831,6 +4867,14 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
                     /* Phase 3L: brute_force requested but the .vectors sidecar is
                      * missing or stale. User/config error — fail loudly with
                      * guidance rather than silently returning ANN/no rows. */
+                    if (k > CUVS_CAGRA_MAX_K && cuvs_search_mode != 1)
+                        ereport(ERROR,
+                                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                 errmsg("pg_cuvs: cuvs.k = %d is more than a CAGRA search returns (%d), and the "
+                                        "brute-force data that answers such a scan is missing or stale for this index",
+                                        k, CUVS_CAGRA_MAX_K),
+                                 errhint("REINDEX the index to (re)build the brute-force vector sidecar, or SET cuvs.k to %d or less.",
+                                         CUVS_CAGRA_MAX_K)));
                     ereport(ERROR,
                             (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                              errmsg("pg_cuvs: brute_force search requires a .vectors "
@@ -5920,6 +5964,10 @@ pg_cuvs_reset_circuit(PG_FUNCTION_ARGS)
 {
     Oid index_oid = PG_GETARG_OID(0);
 
+    /* The breaker is this backend's own, but the call names an index and says that it exists in its NOTICE:
+     * as for unload, load and pin, only the owner of the index (and a superuser) may, and an OID that is not
+     * an index is an error for every caller (42P01 when there is none, 42809 for another relation). */
+    cuvs_manual_check_index(index_oid);
     cuvs_circuit_reset((uint32_t)index_oid);
 
     ereport(NOTICE,
@@ -6095,6 +6143,522 @@ cuvs_require_index_owner(Oid index_oid)
 }
 
 /* ----------------------------------------------------------------
+ * Row-level security for the functions that return rows of a table straight from the GPU index
+ * (pg_cuvs_batch_search, cuvs_filtered_knn without a filter). A caller the policy applies to must
+ * get the k nearest rows it may see, as an ORDER BY query would. PostgreSQL decides which rows those
+ * are (cuvs_rls_visible_*, SPI as the calling role under the statement's snapshot); this asks the
+ * GPU for more candidates than k and keeps the visible ones:
+ *   round 1  k * CUVS_RLS_OVERSAMPLE candidates (at most the cap below);
+ *   round 2  the cap in candidates, only for the queries whose full list left fewer than k visible;
+ *   exact    for the queries still short: the visible rows of the table are streamed (one scan, shared) in
+ *            chunks, each the whitelist of a filtered brute-force search per query, and the best k of the
+ *            chunks are merged: the exact ranking of the rows the caller may see, in constant memory.
+ * A candidate list that is not full means the index has no more rows, so such a query is finished.
+ * The loop has at most two rounds and one exact pass (a scan of the table; no size of table makes it
+ * fail), and every step can be cancelled.
+ * ---------------------------------------------------------------- */
+#define CUVS_RLS_OVERSAMPLE 4
+#define CUVS_RLS_CAP        2000      /* the largest k a caller may ask for */
+/* A CAGRA search returns at most 1024 results (cuVS: "topk must be lower than or equal to 1024"); a larger request
+ * makes the GPU search throw. The rounds below ask the CAGRA graph for candidates, so they stay within it; the
+ * brute-force data (the single-query path, the brute_force search mode) has no such limit. A call for more
+ * than the cap skips the rounds and goes to the exact pass. (CUVS_CAGRA_MAX_K is in cuvs_wrapper.h.) */
+
+static void
+cuvs_rls_rc_error(int rc, Oid index_oid, int dim, const char *fn)
+{
+    switch (rc)
+    {
+        case CUVS_STATUS_CANCELED:
+            CHECK_FOR_INTERRUPTS();
+            ereport(ERROR, (errcode(ERRCODE_QUERY_CANCELED),
+                            errmsg("%s: search canceled", fn)));
+            break;
+        case CUVS_STATUS_NO_VECTORS:
+            ereport(ERROR,
+                    (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                     errmsg("%s: brute_force requires a .vectors sidecar that is missing or stale for this index", fn),
+                     errhint("REINDEX the index, or SET cuvs.search_mode='cagra'.")));
+            break;
+        case CUVS_STATUS_DIM_MISMATCH:
+            ereport(ERROR,
+                    (errcode(ERRCODE_DATA_EXCEPTION),
+                     errmsg("%s: query dim %d does not match the cagra index dimension", fn, dim)));
+            break;
+        case CUVS_STATUS_METRIC_MISMATCH:
+            ereport(ERROR,
+                    (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                     errmsg("%s: index built with a different metric than this query's operator class", fn),
+                     errhint("REINDEX the index.")));
+            break;
+        case CUVS_STATUS_STALE:
+            cuvs_report_stale(index_oid);
+            break;
+        case CUVS_STATUS_UNAVAILABLE:
+            ereport(ERROR,
+                    (errcode(ERRCODE_CONNECTION_FAILURE),
+                     errmsg("%s: GPU daemon unavailable", fn)));
+            break;
+        case CUVS_STATUS_NOT_FOUND:
+            ereport(ERROR,
+                    (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                     errmsg("%s: cagra index not loaded on the GPU daemon", fn),
+                     errhint("REINDEX the index to reload it on the daemon.")));
+            break;
+        default:
+            cuvs_report_proto_mismatch(rc);
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("%s: search failed (status %d)", fn, rc)));
+            break;
+    }
+}
+
+/* Merge the nearest-first list (nt, nd, nn) into the nearest-first running list (tids, dists, *have) of
+ * at most k entries, keeping the k nearest. Zero TIDs in the new list are skipped. */
+static void
+cuvs_rls_merge_topk(uint32_t metric, uint64_t *tids, float *dists, int *have, int k,
+                    const uint64_t *nt, const float *nd, int nn)
+{
+    uint64_t *mt = (uint64_t *) palloc((size_t) k * sizeof(uint64_t));
+    float    *md = (float *) palloc((size_t) k * sizeof(float));
+    int       a = 0, b = 0, m = 0;
+
+    while (m < k)
+    {
+        bool take_old;
+
+        while (b < nn && nt[b] == 0)
+            b++;
+        if (a >= *have && b >= nn)
+            break;
+        if (a >= *have)
+            take_old = false;
+        else if (b >= nn)
+            take_old = true;
+        else if (metric == CUVS_METRIC_IP)      /* larger dot = nearer */
+            take_old = dists[a] >= nd[b];
+        else
+            take_old = dists[a] <= nd[b];
+        if (take_old)
+        {
+            mt[m] = tids[a]; md[m] = dists[a]; a++;
+        }
+        else
+        {
+            mt[m] = nt[b]; md[m] = nd[b]; b++;
+        }
+        m++;
+    }
+    memcpy(tids, mt, (size_t) m * sizeof(uint64_t));
+    memcpy(dists, md, (size_t) m * sizeof(float));
+    *have = m;
+    pfree(mt);
+    pfree(md);
+}
+
+/* Offer one candidate to the nearest-first running list (tids, dists, *have) of at most k entries. */
+static void
+cuvs_rls_topk_offer(uint32_t metric, uint64_t *tids, float *dists, int *have, int k,
+                    uint64_t tid, float dist)
+{
+    int pos = *have;
+
+    if (pos == k)
+    {
+        bool nearer = (metric == CUVS_METRIC_IP) ? (dist > dists[k - 1]) : (dist < dists[k - 1]);
+
+        if (!nearer)
+            return;
+        pos = k - 1;
+    }
+    else
+        (*have)++;
+    /* slide the farther entries down; the entry at `pos` is the one replaced or the new last one */
+    while (pos > 0)
+    {
+        bool before = (metric == CUVS_METRIC_IP) ? (dist > dists[pos - 1]) : (dist < dists[pos - 1]);
+
+        if (!before)
+            break;
+        tids[pos] = tids[pos - 1];
+        dists[pos] = dists[pos - 1];
+        pos--;
+    }
+    tids[pos] = tid;
+    dists[pos] = dist;
+}
+
+/* The exact pass answered by the table itself: the state of the queries still short is every row the caller
+ * can see, streamed once through PostgreSQL (policy and snapshot as for any query of the caller), each row
+ * offered to the running k nearest of every query. Memory is k slots per query. */
+typedef struct CuvsRlsHeapPass
+{
+    uint32_t     metric;
+    int          dim, k, npend;
+    const float *qbuf;
+    const int   *pending;
+    uint64_t    *out_tids;
+    float       *out_dists;
+    int         *have;
+} CuvsRlsHeapPass;
+
+static void
+cuvs_rls_heap_row(void *arg, uint64_t tid, Datum vec)
+{
+    CuvsRlsHeapPass *hp = (CuvsRlsHeapPass *) arg;
+    PgVector        *v = DatumGetPgVector(vec);
+
+    if ((int) v->dim == hp->dim)
+        for (int i = 0; i < hp->npend; i++)
+        {
+            int q = hp->pending[i];
+
+            cuvs_rls_topk_offer(hp->metric, hp->out_tids + (size_t) q * hp->k,
+                                hp->out_dists + (size_t) q * hp->k, &hp->have[i], hp->k, tid,
+                                cuvs_cpu_distance(hp->metric, hp->qbuf + (size_t) q * hp->dim, v->x, hp->dim));
+        }
+    if ((Pointer) v != DatumGetPointer(vec))
+        pfree(v);
+}
+
+static void
+cuvs_rls_exact_from_table(Oid heap_oid, Oid index_oid, uint32_t metric, const float *qbuf, int dim, int k,
+                          const int *pending, int npend, const uint64_t *keys, int64 nkeys,
+                          uint64_t *out_tids, float *out_dists)
+{
+    CuvsRlsHeapPass hp;
+
+    for (int i = 0; i < npend; i++)
+    {
+        memset(out_tids + (size_t) pending[i] * k, 0, (size_t) k * sizeof(uint64_t));
+        memset(out_dists + (size_t) pending[i] * k, 0, (size_t) k * sizeof(float));
+    }
+    hp.metric = metric; hp.dim = dim; hp.k = k; hp.npend = npend; hp.qbuf = qbuf; hp.pending = pending;
+    hp.out_tids = out_tids; hp.out_dists = out_dists;
+    hp.have = (int *) palloc0((size_t) npend * sizeof(int));
+    cuvs_rls_foreach_vector(heap_oid, index_oid, keys, nkeys, cuvs_rls_heap_row, &hp);
+    pfree(hp.have);
+}
+
+/* A status in which the daemon says it has no answer for this index in this state, not that the request is
+ * wrong: no brute-force data (`.vectors` missing or stale, e.g. after rows were added since the build),
+ * a sharded index (filtered search is not implemented for it), no memory. The table holds the answer then. */
+static bool
+cuvs_rls_daemon_has_no_answer(int rc)
+{
+    return rc == CUVS_STATUS_NO_VECTORS || rc == CUVS_STATUS_OOM_FALLBACK || rc == CUVS_STATUS_ERROR;
+}
+
+/* Is the daemon's brute-force data of the index incomplete or unusable for a filtered search?  Rows added to
+ * the GPU index since the build (extend) are in its graph but not in the `.vectors` sidecar the brute-force
+ * data is built from, and the daemon keeps answering from the data it holds (or, once that is dropped, has
+ * none); a sharded index refuses a filtered search. The table is the complete answer for both.
+ * `include_sharded` is false for the single-query path, whose search is unfiltered. */
+static bool
+cuvs_rls_brute_force_unusable(Oid index_oid, bool include_sharded)
+{
+    CuvsIndexStats st;
+    int            n = 0;
+
+    if (cuvs_ipc_stats(cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid, &st, 1, &n) != CUVS_STATUS_OK ||
+        n < 1)
+        return false;           /* unknown: the search itself reports what is wrong */
+    return st.n_extended > 0 || (include_sharded && st.shard_count >= 2);
+}
+
+/* How many rows the daemon's graph holds (rows added since the build included); INT64_MAX when it cannot say.
+ * A candidate list shorter than the request is "everything the index has" only when it is as long as this: an
+ * approximate (CAGRA) search may stop short of the request while the index holds more rows. */
+static int64_t
+cuvs_rls_index_rows(Oid index_oid)
+{
+    CuvsIndexStats st;
+    int            n = 0;
+
+    if (cuvs_ipc_stats(cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid, &st, 1, &n) != CUVS_STATUS_OK ||
+        n < 1)
+        return INT64_MAX;
+    return st.n_vecs;           /* the daemon counts the rows added since the build in n_vecs */
+}
+
+/* Rows the daemon returned for one query (zero TIDs are empty slots): drop the ones a committed delete
+ * removed from the index (the tombstones, as for any other path), and zero the tail. Returns the number of
+ * non-empty slots before the drop. */
+static int
+cuvs_rls_drop_tombstoned(Oid index_oid, uint64_t *t, float *d, uint32_t n)
+{
+    int m = 0, before;
+
+    for (uint32_t j = 0; j < n; j++)
+        if (t[j] != 0)
+        {
+            t[m] = t[j];
+            d[m] = d[j];
+            m++;
+        }
+    before = m;
+    cuvs_apply_tombstones_filtered(index_oid, t, d, &m);
+    for (uint32_t j = (uint32_t) m; j < n; j++)
+        t[j] = 0;
+    return before;
+}
+
+/* The pending delta rows (inserted since the build) are not in the daemon's brute-force data: merge them in
+ * on the CPU as the filtered path does. False when the delta file cannot be used. */
+static bool
+cuvs_rls_merge_delta(Oid index_oid, const float *q, int dim, int k, uint32_t metric,
+                     const uint64_t *filter, uint32_t n_filter,
+                     uint64_t *tids, float *dists, int *n_results, int delta_merged)
+{
+    int do_cpu = (cuvs_delta_search_mode == 1) || (cuvs_delta_search_mode == 0 && !delta_merged);
+
+    if (cuvs_max_delta_rows <= 0 || !do_cpu)
+        return true;
+    return cuvs_merge_delta_filtered_soft(index_oid, q, dim, k, metric, filter, n_filter,
+                                          tids, dists, n_results, true);
+}
+
+/* Exact pass through the daemon: the visible rows of the table are streamed in chunks of
+ * cuvs_rls_chunk_keys() TIDs. Each chunk is the whitelist of one filtered brute-force search per query that
+ * is still short (the daemon's base rows, the tombstones applied, the pending delta rows merged in, as for
+ * a caller the policy does not apply to), and the running best k of the query absorbs the chunk's best k.
+ * The daemon's distances are on one scale, so the merged list is the exact ranking. Memory is one chunk and
+ * k slots per query whatever the size of the table.
+ * Returns false, with nothing left open, when the daemon has no answer (cuvs_rls_daemon_has_no_answer). */
+static bool
+cuvs_rls_exact_from_daemon(Oid heap_oid, Oid index_oid, uint32_t metric, const float *qbuf, int dim, int k,
+                           const char *fn, const int *pending, int npend,
+                           uint64_t *out_tids, float *out_dists)
+{
+    int64         chunk_cap = cuvs_rls_chunk_keys();
+    int           k_fetch = cuvs_k_with_tombstone_slack(index_oid, k);
+    uint64_t     *chunk = (uint64_t *) palloc((size_t) Min(chunk_cap, (int64) INT_MAX) * sizeof(uint64_t));
+    uint64_t     *tids = (uint64_t *) palloc((size_t) k_fetch * sizeof(uint64_t));
+    float        *dists = (float *) palloc((size_t) k_fetch * sizeof(float));
+    int          *have = (int *) palloc0((size_t) npend * sizeof(int));
+    int64         nchunk = 0;
+    CuvsRlsScan  *scan;
+    bool          answered = true;
+
+    for (int i = 0; i < npend; i++)
+    {
+        memset(out_tids + (size_t) pending[i] * k, 0, (size_t) k * sizeof(uint64_t));
+        memset(out_dists + (size_t) pending[i] * k, 0, (size_t) k * sizeof(float));
+    }
+    scan = cuvs_rls_scan_begin(heap_oid);
+    while (answered && cuvs_rls_scan_next(scan, chunk, chunk_cap, &nchunk))
+    {
+        for (int i = 0; i < npend; i++)
+        {
+            int      q = pending[i];
+            int      n_results = 0, delta_merged = 0;
+            uint32_t latency_us = 0;
+            int      rc = cuvs_ipc_search_filtered(
+                cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
+                qbuf + (size_t) q * dim, dim, k_fetch, metric, 1, (uint32_t) cuvs_bf_precision,
+                chunk, (uint32_t) nchunk, tids, dists, &n_results, &latency_us, &delta_merged,
+                0, cuvs_stream_bf_chunk_vectors);
+
+            if (cuvs_rls_daemon_has_no_answer(rc))
+            {
+                answered = false;
+                break;
+            }
+            if (rc != CUVS_STATUS_OK)
+            {
+                cuvs_rls_rc_error(rc, index_oid, dim, fn);
+                continue;
+            }
+            /* the base rows first: a tombstone names the row that was in the index at that TID, and the
+             * delta rows are the ones added after it */
+            if (k_fetch > k)                      /* the slack exists only while tombstones do */
+            {
+                uint32_t nr = (uint32_t) n_results;
+
+                (void) cuvs_rls_drop_tombstoned(index_oid, tids, dists, nr);
+                n_results = 0;
+                for (uint32_t j = 0; j < nr && tids[j] != 0; j++)
+                    n_results++;
+            }
+            if (!cuvs_rls_merge_delta(index_oid, qbuf + (size_t) q * dim, dim, k_fetch, metric,
+                                      chunk, (uint32_t) nchunk, tids, dists, &n_results, delta_merged))
+            {
+                answered = false;
+                break;
+            }
+            cuvs_rls_merge_topk(metric, out_tids + (size_t) q * k, out_dists + (size_t) q * k,
+                                &have[i], k, tids, dists, n_results);
+            CHECK_FOR_INTERRUPTS();
+        }
+    }
+    cuvs_rls_scan_end(scan);
+    pfree(chunk); pfree(tids); pfree(dists); pfree(have);
+    return answered;
+}
+
+/* nq queries of `dim` floats in qbuf; out_tids / out_dists hold k slots per query, the visible
+ * neighbours first in distance order and zero after them. `batch` selects the batched IPC (the
+ * search mode of cuvs.search_mode), otherwise the single-query brute-force IPC of cuvs_filtered_knn.
+ * A state in which the daemon has no brute-force answer for the index (cuvs_rls_daemon_has_no_answer) is
+ * answered from the table, as an ordinary query of the caller would be: exact, slower, never an error. */
+static void
+cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const float *qbuf,
+                        int nq, int dim, int k, bool batch, const char *fn,
+                        uint64_t *out_tids, float *out_dists)
+{
+    int      *pending = (int *) palloc((size_t) nq * sizeof(int));
+    int       npend = nq;
+    int       cap = (batch && cuvs_search_mode != 1) ? Min(CUVS_RLS_CAP, CUVS_CAGRA_MAX_K) : CUVS_RLS_CAP;
+    int       kreq = Min(cap, k * CUVS_RLS_OVERSAMPLE);
+    int64_t   ntomb = (cuvs_max_delta_rows > 0) ? cuvs_tombstone_count(index_oid) : 0;
+    int64_t   n_index = INT64_MAX;
+    /* A search through the brute-force data (always for the single-query path, and in the brute_force search
+     * mode) cannot see the rows the daemon added to its GPU index since the build. */
+    bool      from_table = (!batch || cuvs_search_mode == 1) && cuvs_rls_brute_force_unusable(index_oid, false);
+
+    memset(out_tids, 0, (size_t) nq * (size_t) k * sizeof(uint64_t));
+    memset(out_dists, 0, (size_t) nq * (size_t) k * sizeof(float));
+    for (int i = 0; i < nq; i++)
+        pending[i] = i;
+    if (!from_table && k <= cap)
+        n_index = cuvs_rls_index_rows(index_oid);
+
+    for (int round = 0; round < 2 && npend > 0 && !from_table && k <= cap; round++)
+    {
+        float    *sub = (float *) palloc((size_t) npend * (size_t) dim * sizeof(float));
+        uint64_t *cand = (uint64_t *) palloc((size_t) npend * (size_t) kreq * sizeof(uint64_t));
+        float    *cdist = (float *) palloc((size_t) npend * (size_t) kreq * sizeof(float));
+        uint64_t *keys = (uint64_t *) palloc((size_t) npend * (size_t) kreq * sizeof(uint64_t));
+        uint32_t  kout = 0, latency_us = 0;
+        int64     nkeys = 0, nvis = 0;
+        uint64_t *vis;
+        int       rc;
+        int       nnext = 0;
+        int       delta_merged = 0;
+        int      *ncand_of = (int *) palloc((size_t) npend * sizeof(int));
+
+        for (int i = 0; i < npend; i++)
+            memcpy(sub + (size_t) i * dim, qbuf + (size_t) pending[i] * dim, (size_t) dim * sizeof(float));
+
+        if (batch)
+            rc = cuvs_ipc_search_batch(
+                cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
+                sub, (uint32_t) npend, dim, kreq, metric,
+                (uint32_t) cuvs_shard_overfetch, cuvs_parallel_fanout ? 1 : 0,
+                (uint32_t) cuvs_search_mode, (uint32_t) cuvs_bf_precision,
+                cand, cdist, &kout, &latency_us);
+        else
+        {
+            int n_results = 0;
+
+            rc = cuvs_ipc_search(
+                cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
+                sub, dim, kreq, metric, 1, 0, 0, 1, (uint32_t) cuvs_bf_precision, 0, 0,
+                cand, cdist, &n_results, &latency_us, &delta_merged);
+            kout = (uint32_t) kreq;               /* one query: row stride = kreq */
+            for (int j = n_results; rc == CUVS_STATUS_OK && j < kreq; j++)
+                cand[j] = 0;
+        }
+        if (!batch && cuvs_rls_daemon_has_no_answer(rc))
+        {
+            from_table = true;                    /* the single-query path always asks the brute-force data */
+            break;
+        }
+        if (rc != CUVS_STATUS_OK)
+            cuvs_rls_rc_error(rc, index_oid, dim, fn);
+
+        /* Per query: the base rows a committed delete removed are dropped first (a tombstone names the row
+         * that was in the index at that TID; a pending delta row may sit at the same TID), then the pending
+         * delta rows are merged in, as for a call the policy does not apply to. The batched search does not
+         * look at the delta sidecar at all. */
+        {
+            bool delta_ok = true;
+
+            for (int i = 0; i < npend && delta_ok; i++)
+            {
+                uint64_t *rt = cand + (size_t) i * kout;
+                float    *rd = cdist + (size_t) i * kout;
+                int       n = 0;
+
+                for (uint32_t j = 0; j < kout; j++)
+                    if (rt[j] != 0)
+                    {
+                        rt[n] = rt[j];
+                        rd[n] = rd[j];
+                        n++;
+                    }
+                ncand_of[i] = n;                  /* a full list means the index may hold more */
+                if (ntomb > 0)
+                    cuvs_apply_tombstones_filtered(index_oid, rt, rd, &n);
+                delta_ok = cuvs_rls_merge_delta(index_oid, sub + (size_t) i * dim, dim, (int) kout, metric,
+                                                NULL, 0, rt, rd, &n, batch ? 0 : delta_merged);
+                for (uint32_t j = (uint32_t) n; j < kout; j++)
+                    rt[j] = 0;
+                for (uint32_t j = 0; j < (uint32_t) n; j++)
+                    keys[nkeys++] = rt[j];
+            }
+            if (!delta_ok)
+            {
+                from_table = true;                /* the delta file cannot be used */
+                break;
+            }
+        }
+        vis = cuvs_rls_visible_of(heap_oid, keys, nkeys, &nvis);
+
+        for (int i = 0; i < npend; i++)
+        {
+            int  q = pending[i];
+            int  got = 0;
+
+            /* this round's list replaces the previous one whole (an approximate search can return fewer
+             * visible rows the second time) */
+            memset(out_tids + (size_t) q * k, 0, (size_t) k * sizeof(uint64_t));
+            memset(out_dists + (size_t) q * k, 0, (size_t) k * sizeof(float));
+            /* A list that is neither as long as the request nor every row of the index is not a nearest-first prefix
+             * of the index (an approximate search stopped short): the visible rows in it, and the pending rows merged
+             * into it, are not the nearest ones. It decides nothing; the next round or the exact pass does. */
+            if (ncand_of[i] < kreq && ncand_of[i] < n_index)
+            {
+                pending[nnext++] = q;
+                continue;
+            }
+            for (uint32_t j = 0; j < kout; j++)
+            {
+                uint64_t t = cand[(size_t) i * kout + j];
+
+                if (t == 0)
+                    continue;
+                if (got < k && cuvs_rls_key_in(vis, nvis, t))
+                {
+                    out_tids[(size_t) q * k + got] = t;
+                    out_dists[(size_t) q * k + got] = cdist[(size_t) i * kout + j];
+                    got++;
+                }
+            }
+            /* Short, and the list does not hold every row of the index: it may hold more candidates (a full list says
+             * so, and so does a short list of an approximate search). */
+            if (got < k && ncand_of[i] < n_index)
+                pending[nnext++] = q;
+        }
+        npend = nnext;
+        if (kreq >= cap)
+            break;
+        kreq = cap;
+        pfree(sub); pfree(cand); pfree(cdist); pfree(keys); pfree(vis); pfree(ncand_of);
+    }
+
+    if (npend > 0)
+    {
+        if (from_table || cuvs_rls_brute_force_unusable(index_oid, true) ||
+            !cuvs_rls_exact_from_daemon(heap_oid, index_oid, metric, qbuf, dim, k, fn, pending, npend,
+                                        out_tids, out_dists))
+            cuvs_rls_exact_from_table(heap_oid, index_oid, metric, qbuf, dim, k, pending, npend, NULL, 0,
+                                      out_tids, out_dists);
+    }
+}
+
+/* ----------------------------------------------------------------
  * Phase 3M: pg_cuvs_batch_search(rel regclass, queries vector[], k int)
  *   RETURNS TABLE(query_idx int, ctid tid, distance float4)
  *
@@ -6137,6 +6701,12 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
                  errmsg("pg_cuvs_batch_search: k must be between 1 and 2000")));
 
     cuvs_require_table_select(table_oid);
+    /* Lock first, then decide (held to the end of the transaction, as the lock of a query is): a concurrent
+     * ALTER TABLE ... ENABLE ROW LEVEL SECURITY waits for this call instead of slipping in between the
+     * decision and the search. A caller the table's row-level security policy applies to gets only rows the
+     * policy shows it. */
+    LockRelationOid(table_oid, AccessShareLock);
+    bool rls = cuvs_rls_applies_to_caller(table_oid);
 
     /* --- Resolve the USING cagra index on the table. --- */
     Relation  heapRel = table_open(table_oid, AccessShareLock);
@@ -6220,18 +6790,34 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
             uint64_t *tids = palloc((size_t) Q * (size_t) k * sizeof(uint64_t));
             float    *dists = palloc((size_t) Q * (size_t) k * sizeof(float));
             uint32_t  Kout = 0, latency_us = 0;
-            int rc = cuvs_ipc_search_batch(
-                cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
-                qbuf, (uint32_t) Q, dim, k, metric,
-                (uint32_t) cuvs_shard_overfetch, cuvs_parallel_fanout ? 1 : 0,
-                (uint32_t) cuvs_search_mode, (uint32_t) cuvs_bf_precision,
-                tids, dists, &Kout, &latency_us);
+            int rc = CUVS_STATUS_OK;
+
+            if (rls)
+            {
+                cuvs_rls_search_visible(table_oid, index_oid, metric, qbuf, Q, dim, k, true,
+                                        "pg_cuvs_batch_search", tids, dists);
+                Kout = (uint32_t) k;
+            }
+            else
+                rc = cuvs_ipc_search_batch(
+                    cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
+                    qbuf, (uint32_t) Q, dim, k, metric,
+                    (uint32_t) cuvs_shard_overfetch, cuvs_parallel_fanout ? 1 : 0,
+                    (uint32_t) cuvs_search_mode, (uint32_t) cuvs_bf_precision,
+                    tids, dists, &Kout, &latency_us);
 
             if (rc != CUVS_STATUS_OK)
             {
                 switch (rc)
                 {
                     case CUVS_STATUS_NO_VECTORS:
+                        if (k > CUVS_CAGRA_MAX_K && cuvs_search_mode != 1)
+                            ereport(ERROR,
+                                    (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                     errmsg("pg_cuvs_batch_search: k = %d is more than a CAGRA search returns (%d), and the "
+                                            "brute-force data that answers such a call is missing or stale for this index",
+                                            k, CUVS_CAGRA_MAX_K),
+                                     errhint("REINDEX the index, or ask for k = %d or less.", CUVS_CAGRA_MAX_K)));
                         ereport(ERROR,
                                 (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                                  errmsg("pg_cuvs_batch_search: brute_force requires a .vectors "
@@ -6408,6 +6994,32 @@ pg_cuvs_hw_profile(PG_FUNCTION_ARGS)
     return (Datum) 0;
 }
 
+/*
+ * Which rows of the per-index statistics functions a caller may see (pg_cuvs_gpu_search_stats,
+ * pg_cuvs_gpu_fallback_stats, pg_cuvs_gpu_shard_stats).  The row of an index carries its row count
+ * (n_vecs) and counters that move with every search, and the number of searches a call of
+ * pg_cuvs_batch_search or cuvs_filtered_knn makes depends on how many of the rows nearest to the query a
+ * row-level security policy hides.  PostgreSQL withholds the statistics of a table from a role the table's
+ * policy applies to (the pg_stats view: `NOT row_security_active`), and from a role without SELECT on it;
+ * the same rule applies here.  A superuser and a member of pg_monitor or pg_read_all_stats see every row.
+ * Daemon-wide totals that cannot be attributed to an index (pg_cuvs_gpu_cache_stats) are shown to those
+ * roles only.
+ */
+static bool
+cuvs_stats_row_visible(bool is_priv, Oid index_oid)
+{
+    Oid heap_oid;
+
+    if (is_priv)
+        return true;
+    heap_oid = IndexGetRelation(index_oid, true);
+    if (!OidIsValid(heap_oid))
+        return false;                   /* an index that no longer resolves */
+    if (pg_class_aclcheck(heap_oid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+        return false;
+    return check_enable_rls(heap_oid, InvalidOid, true) != RLS_ENABLED;
+}
+
 PG_FUNCTION_INFO_V1(pg_cuvs_gpu_search_stats);
 Datum
 pg_cuvs_gpu_search_stats(PG_FUNCTION_ARGS)
@@ -6419,6 +7031,7 @@ pg_cuvs_gpu_search_stats(PG_FUNCTION_ARGS)
     MemoryContext   oldcontext;
     CuvsIndexStats  stats[CUVS_MAX_TRACKED_INDEXES];
     int             n = 0;
+    bool            is_priv = cuvs_status_is_priv();
 
     if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
         ereport(ERROR,
@@ -6454,6 +7067,8 @@ pg_cuvs_gpu_search_stats(PG_FUNCTION_ARGS)
         char   *relname;
         double  avg_us;
 
+        if (!cuvs_stats_row_visible(is_priv, (Oid) s->index_oid))
+            continue;
         memset(nulls, 0, sizeof(nulls));
 
         values[0] = ObjectIdGetDatum((Oid) s->db_oid);
@@ -6615,6 +7230,9 @@ pg_cuvs_gpu_cache_stats(PG_FUNCTION_ARGS)
     rsinfo->setDesc    = tupdesc;
     MemoryContextSwitchTo(oldcontext);
 
+    /* The counters add up the searches of every index and database: no row belongs to an index the caller
+     * could be allowed to see, and a caller reads the searches one call causes from the change in `hits`. */
+    if (cuvs_status_is_priv())
     {
         CuvsCacheStats rows[CUVS_MAX_GPUS];
         int n_rows = 0;
@@ -6693,6 +7311,7 @@ pg_cuvs_gpu_fallback_stats(PG_FUNCTION_ARGS)
     {
         CuvsFbSlot snap[CUVS_FB_SLOTS];
         int        i;
+        bool       is_priv = cuvs_status_is_priv();
 
         SpinLockAcquire(&g_fb->mutex);
         memcpy(snap, g_fb->slots, sizeof(snap));
@@ -6704,6 +7323,8 @@ pg_cuvs_gpu_fallback_stats(PG_FUNCTION_ARGS)
             bool  nulls[GPU_FB_NCOLS];
 
             if (snap[i].index_oid == InvalidOid || snap[i].db_oid != MyDatabaseId)
+                continue;
+            if (!cuvs_stats_row_visible(is_priv, snap[i].index_oid))
                 continue;
 
             memset(nulls, 0, sizeof(nulls));
@@ -6741,6 +7362,7 @@ pg_cuvs_gpu_shard_stats(PG_FUNCTION_ARGS)
     MemoryContext    oldcontext;
     CuvsShardStats  *rows;
     int              n = 0;
+    bool             is_priv = cuvs_status_is_priv();
 
     if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
         ereport(ERROR,
@@ -6774,6 +7396,8 @@ pg_cuvs_gpu_shard_stats(PG_FUNCTION_ARGS)
         bool    nulls[GPU_SHARD_NCOLS];
         char   *relname;
 
+        if (!cuvs_stats_row_visible(is_priv, (Oid) r->index_oid))
+            continue;
         memset(nulls, 0, sizeof(nulls));
         values[0] = ObjectIdGetDatum((Oid) r->db_oid);
         values[1] = ObjectIdGetDatum((Oid) r->index_oid);
@@ -7162,7 +7786,9 @@ pg_cuvs_gc_orphans(PG_FUNCTION_ARGS)
 static bool
 cuvs_status_is_priv(void)
 {
-    return superuser() || has_privs_of_role(GetUserId(), ROLE_PG_MONITOR);
+    /* pg_monitor is a member of pg_read_all_stats, so the second test covers both. */
+    return superuser() || has_privs_of_role(GetUserId(), ROLE_PG_MONITOR) ||
+           has_privs_of_role(GetUserId(), ROLE_PG_READ_ALL_STATS);
 }
 
 static void
@@ -7436,6 +8062,16 @@ cuvs_status_index_info(Oid relid, char **qualname, bool *owns)
         found = true;
     }
     ReleaseSysCache(tup);
+    /* An owner a row-level security policy applies to (FORCE ROW LEVEL SECURITY) is a caller the policy hides
+     * rows from: it does not get the counters of its own index either, which move with the rounds a call needs
+     * (see cuvs_stats_row_visible). */
+    if (found && *owns && !superuser())
+    {
+        Oid heap_oid = IndexGetRelation(relid, true);
+
+        if (OidIsValid(heap_oid) && check_enable_rls(heap_oid, InvalidOid, true) == RLS_ENABLED)
+            *owns = false;
+    }
     return found;
 }
 
@@ -7526,10 +8162,15 @@ PG_FUNCTION_INFO_V1(pg_cuvs_memory_status);
 Datum
 pg_cuvs_memory_status(PG_FUNCTION_ARGS)
 {
+    /* Daemon-wide totals: rows for a superuser and for a member of pg_monitor or pg_read_all_stats; an empty
+     * result, not an error, for everyone else (the same rule as pg_cuvs_gpu_cache_stats). */
     if (!cuvs_status_is_priv())
-        ereport(ERROR,
-                (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-                 errmsg("must be superuser or a member of pg_monitor to call pg_cuvs_memory_status")));
+    {
+        TupleDesc empty_desc;
+
+        (void) cuvs_status_srf_begin(fcinfo, &empty_desc);
+        return (Datum) 0;
+    }
     cuvs_status_emit(fcinfo, CUVS_OP_MEMORY_STATUS,
                      CUVS_MEMORY_STATUS_COLS CUVS_MEMORY_STATUS_COLS_I3E,
                      CUVS_MEMORY_STATUS_NCOLS + CUVS_MEMORY_STATUS_NCOLS_I3E,
@@ -7663,6 +8304,20 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
                 (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
                  errmsg("cuvs_filtered_knn: k must be between 1 and 2000")));
 
+    /* --- The table first, then its index, as every query locks them. The lock is taken before the policy
+     * is looked at (below), held to the end of the transaction as a query's lock is: a concurrent
+     * ALTER TABLE ... ENABLE ROW LEVEL SECURITY waits for this call instead of slipping in between the
+     * decision and the search. --- */
+    {
+        Oid first_heap = IndexGetRelation(index_oid, true);
+
+        if (OidIsValid(first_heap))
+        {
+            cuvs_require_table_select(first_heap);
+            LockRelationOid(first_heap, AccessShareLock);
+        }
+    }
+
     /* --- Open index to validate and get metric. --- */
     Relation  indexRel = index_open(index_oid, AccessShareLock);
     Oid       cagra_am = get_am_oid("cagra", true);
@@ -7676,6 +8331,9 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
     uint32_t metric = cuvs_index_metric(indexRel);
     Oid heap_oid = IndexGetRelation(index_oid, false);
     cuvs_require_table_select(heap_oid);
+    /* The table is locked above, before this decision. A caller the table's row-level security policy
+     * applies to gets only rows the policy shows it. */
+    bool rls = cuvs_rls_applies_to_caller(heap_oid);
     index_close(indexRel, AccessShareLock);
 
     /* --- Query vector. --- */
@@ -7708,6 +8366,29 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
         }
         else
             empty_filter = true;
+    }
+
+    /*
+     * A caller the policy applies to: the whitelist keeps only the keys of rows it can see, so a key
+     * of a row the policy hides cannot be probed. The result is then the one the visible keys alone
+     * would give, and a whitelist without a visible key answers like an empty one.
+     */
+    if (rls && filter_arr != NULL && n_filter > 0)
+    {
+        int64     n_visible = 0;
+        uint64_t *visible = cuvs_rls_visible_of(heap_oid, filter_arr, (int64) n_filter, &n_visible);
+
+        if (n_visible == 0)
+        {
+            empty_filter = true;
+            filter_arr = NULL;
+            n_filter = 0;
+        }
+        else
+        {
+            filter_arr = visible;
+            n_filter = (uint32_t) n_visible;
+        }
     }
 
     /*
@@ -7779,8 +8460,14 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
 
         if (use_filter)
         {
-            int delta_merged = 0;
+            int  delta_merged = 0;
+            /* Rows added to the GPU index since the build, and a sharded index, are not in what a filtered
+             * search reads: the table answers for a caller the policy applies to. */
+            bool answer_from_table = rls && cuvs_rls_brute_force_unusable(index_oid, true);
 
+            rc = CUVS_STATUS_OK;
+            if (answer_from_table)
+                use_stream_bf = false;
             if (use_stream_bf)
             {
                 rc = cuvs_ipc_search_stream_bf(
@@ -7799,7 +8486,9 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
                 }
             }
 
-            if (!use_stream_bf)
+            if (answer_from_table)
+                rc = CUVS_STATUS_NO_VECTORS;      /* not asked: the table below answers */
+            else if (!use_stream_bf)
                 rc = cuvs_ipc_search_filtered(
                     cuvs_socket_path,
                     (uint32_t) MyDatabaseId,
@@ -7817,14 +8506,54 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
             {
                 int do_cpu = (cuvs_delta_search_mode == 1)
                           || (cuvs_delta_search_mode == 0 && !delta_merged);
-                if (do_cpu)
-                    cuvs_merge_delta_filtered(
-                        (Oid) index_oid, qvec->x, dim, k_fetch, metric,
-                        filter_arr, n_filter,
-                        tids_out, dists_out, &n_results);
-                cuvs_apply_tombstones_filtered(
-                    (Oid) index_oid, tids_out, dists_out, &n_results);
+
+                if (rls)
+                {
+                    /* For a caller the policy applies to: the base rows a committed delete removed go first
+                     * (a pending delta row may sit at the same TID), then the delta rows are merged in; a
+                     * delta file that cannot be used sends the call to the table. */
+                    cuvs_apply_tombstones_filtered((Oid) index_oid, tids_out, dists_out, &n_results);
+                    if (do_cpu &&
+                        !cuvs_merge_delta_filtered_soft((Oid) index_oid, qvec->x, dim, k_fetch, metric,
+                                                        filter_arr, n_filter, tids_out, dists_out,
+                                                        &n_results, true))
+                        rc = CUVS_STATUS_NO_VECTORS;
+                }
+                else
+                {
+                    if (do_cpu)
+                        cuvs_merge_delta_filtered(
+                            (Oid) index_oid, qvec->x, dim, k_fetch, metric,
+                            filter_arr, n_filter,
+                            tids_out, dists_out, &n_results);
+                    cuvs_apply_tombstones_filtered(
+                        (Oid) index_oid, tids_out, dists_out, &n_results);
+                }
             }
+            /* A caller the policy applies to is never refused for a state of the index: the whitelist is
+             * already reduced to visible rows, and the table holds their vectors (an index with rows added
+             * since the build, no usable brute-force data, a sharded index). */
+            if (rls && (answer_from_table ||
+                        (rc != CUVS_STATUS_OK && cuvs_rls_daemon_has_no_answer(rc))))
+            {
+                int      one = 0;
+
+                cuvs_rls_exact_from_table(heap_oid, index_oid, metric, qvec->x, dim, k, &one, 1,
+                                          filter_arr, (int64) n_filter, tids_out, dists_out);
+                rc = CUVS_STATUS_OK;
+                n_results = 0;
+                for (int i = 0; i < k && tids_out[i] != 0; i++)
+                    n_results++;
+            }
+        }
+        else if (rls)
+        {
+            /* No whitelist and a policy that applies: the k nearest rows the caller can see. */
+            cuvs_rls_search_visible(heap_oid, index_oid, metric, qvec->x, 1, dim, k, false,
+                                    "cuvs_filtered_knn", tids_out, dists_out);
+            rc = CUVS_STATUS_OK;
+            for (int i = 0; i < k && tids_out[i] != 0; i++)
+                n_results++;
         }
         else
         {
@@ -8339,6 +9068,11 @@ cuvs_dwedge_add_path(PlannerInfo *root, RelOptInfo *rel,
         return;
     if (rel->baserestrictinfo == NIL)
         return;
+    /* This path evaluates the quals of the relation on every row itself. When a row-level
+     * security policy applies to the caller it would run an ordinary qual on rows the policy
+     * hides before the policy decides, so the planner does not get this path. */
+    if (cuvs_rls_plan_protected(rte))
+        return;
 
     cagra_am = get_am_oid("cagra", true);
     if (!OidIsValid(cagra_am))
@@ -8552,6 +9286,10 @@ cuvs_transient_bf_add_path(PlannerInfo *root, RelOptInfo *rel,
     if (cuvs_gpu_bruteforce != 2)
         return;
     if (rte->rtekind != RTE_RELATION || rel->reloptkind != RELOPT_BASEREL)
+        return;
+    /* Same reason as the filtered path: no path that evaluates the quals itself while a
+     * row-level security policy applies to the caller. */
+    if (cuvs_rls_plan_protected(rte))
         return;
 
     /* --- The provably-bounded single-table top-k shape (FATAL-k guards). --- */

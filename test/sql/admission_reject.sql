@@ -102,6 +102,10 @@ FROM pg_temp.ar_expect(
     'CREATE INDEX ar_prespool ON ar_items USING cagra (embedding vector_l2_ops)',
     'AR0','54000','BUILD',1,1);
 
+-- The budget is the daemon's, not this test's: put it back to none, so that the tests and isolation specs that run after this one in the
+-- same daemon (tables of a few thousand rows) are not refused by the 144000 bytes above.
+SELECT pg_cuvs_set_vram_budget(0);
+
 DROP TABLE ar_items;
 DROP TABLE ar_shard;
 DROP TABLE ar_a;

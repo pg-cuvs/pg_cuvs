@@ -324,7 +324,7 @@ sq "SELECT pg_cuvs_unpin('$RN1')" >/dev/null
 check "non-owner unload refused" sh -c "su pg -c \"psql -h /tmp -X -At -d postgres -U bob -c \\\"SELECT pg_cuvs_unload('$RN1')\\\"\" 2>&1 | grep -q 'must be owner'"
 check "non-superuser reclaim_set refused" sh -c "su pg -c \"psql -h /tmp -X -At -d postgres -U bob -c \\\"SELECT pg_cuvs_reclaim_set('evict-hit-cap','7')\\\"\" 2>&1 | grep -q 'permission denied'"
 check "non-owner sees no rows of others in index_status" sh -c "[ \"\$(su pg -c \"psql -h /tmp -X -At -d postgres -U bob -c 'SELECT count(*) FROM pg_cuvs_index_status()'\")\" = 0 ]"
-check "non-privileged memory_status refused" sh -c "su pg -c \"psql -h /tmp -X -At -d postgres -U bob -c 'SELECT * FROM pg_cuvs_memory_status()'\" 2>&1 | grep -q 'permission denied'"
+check "non-privileged memory_status returns no row (and no error)" sh -c "[ \"\$(su pg -c \"psql -h /tmp -X -At -d postgres -U bob -c 'SELECT count(*) FROM pg_cuvs_memory_status()'\" 2>&1)\" = 0 ]"
 # session B reads SHOW, session A changes a knob, the same session B reads again
 cat > /tmp/xsess.sql <<'EOSQL'
 SHOW cuvs.rmm_pool_status;
