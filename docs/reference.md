@@ -676,7 +676,9 @@ only the rows the policy shows it, through every path.
   The cost is the table pass below. Measured on a 1.1 M-row table (4 dimensions, CPU shim) a call took
   0.23-0.35 s, against 0.22-0.30 s for the daemon's pass on the shim; on a GPU the daemon's pass is
   expected to be much shorter, so for a caller of this kind one INSERT turns every call into a scan of
-  the table until the index is rebuilt (not measured on a GPU). `cuvs.auto_compact` (background
+  the table until the index is rebuilt. On an NVIDIA A100 (250,000 rows of 768 dimensions, each value measured once) such a
+  call took 352 ms and 657 ms in two runs before an INSERT and 872 ms and 866 ms after it, against about 2 ms for a caller
+  no policy applies to. `cuvs.auto_compact` (background
   `REINDEX` when `extend_count / n_vecs` passes `cuvs.auto_compact_threshold`) bounds how long that
   lasts. A caller the policy does not apply to is unchanged: it gets the daemon's answer as before.
 - A `filter_tids` argument is reduced to the keys of visible rows first: a key of a row the policy hides

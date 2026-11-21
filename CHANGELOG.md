@@ -90,7 +90,9 @@ exists for 0.9.0.
 <!-- PUBLICATION-SLOT -->
 - **Row-level security and the GPU search functions. Affected: 0.9.1 and 0.9.2 (0.1.0 has none of the functions below). Fixed in the
   release that contains this entry.** Until then `pg_cuvs_batch_search()` and `cuvs_filtered_knn()` did not apply a row-level security policy
-  to what they returned, and the statistics functions listed below showed every index of the database to every role. Until the
+  to what they returned, and `pg_cuvs_gpu_search_stats()`, `pg_cuvs_gpu_fallback_stats()`, `pg_cuvs_gpu_shard_stats()` and
+  `pg_cuvs_gpu_cache_stats()` showed every index of the database to every role (`pg_cuvs_memory_status()` was limited to
+  `pg_monitor`, and `pg_cuvs_index_status()` and `pg_cuvs_build_status()` showed a role the indexes it owns). Until the
   update can be installed, a database that uses row-level security on a table with a pg_cuvs index can take the functions away
   from the roles the policy applies to: `REVOKE EXECUTE ON FUNCTION pg_cuvs_batch_search(regclass, vector[], integer),
   cuvs_filtered_knn(regclass, vector, bigint[], integer), cuvs_filtered_knn(regclass, vector, tid[], integer),
@@ -115,7 +117,9 @@ exists for 0.9.0.
   After rows were added to the index (an `INSERT` since the build) every such call is
   answered by reading the table, until `REINDEX` or a compaction that removes deleted rows;
   measured on a 1.1 M-row table (4 dimensions, CPU shim) a call took 0.23-0.35 s against
-  0.22-0.30 s for the daemon's pass, and not measured on a GPU. `cuvs.auto_compact` bounds
+  0.22-0.30 s for the daemon's pass. On an NVIDIA A100 (250,000 rows of 768 dimensions, each value measured once) a call
+  of such a caller took 352 ms and 657 ms in two runs before an INSERT and 872 ms and 866 ms after it, against about 2 ms
+  for a caller no policy applies to. `cuvs.auto_compact` bounds
   how long this lasts. When the daemon cannot answer a filtered search (rows added since the
   build, no usable `.vectors` file, an unusable delta file, a sharded index) the call reads
   the table instead of raising `search failed (status 10)`. With `row_security = off` such a
