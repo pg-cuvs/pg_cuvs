@@ -19,6 +19,8 @@ static int fixture_unlink(const char *path);
 #include <sys/wait.h>
 
 static const uint32_t db = 1, idx = 2, dim = 2;
+/* the build identity (index and heap relfilenodes) every request carries, as the backend stamps it (entry_current) */
+static const uint32_t idx_rfn = 9002, heap_rfn = 16384;
 static const float base_vecs[] = {1, 0, 2, 0, 3, 0, 4, 0};
 static const float replacement_vecs[] = {1, 0, 2, 0, 3, 0, 9, 0};
 static const uint64_t base_tids[] = {101, 102, 103, 104};
@@ -100,7 +102,8 @@ build(const char *dir, const float *vecs, const uint64_t *tids)
 {
     CuvsCmdFrame cmd = {.op = CUVS_OP_BUILD, .db_oid = db, .index_oid = idx,
                         .dim = dim, .n_vecs = 4, .metric = CUVS_METRIC_L2,
-                        .graph_degree = 2};
+                        .graph_degree = 2, .index_relfilenode = idx_rfn,
+                        .heap_relfilenode = heap_rfn};
     ExtraSearchRoot root = {.fd = -1};
     const char *io_dir = extra_search_build_dir(&cmd, dir, &root);
     char final[512], tmp[576];
@@ -151,7 +154,8 @@ run_compact_in(const char *index_dir)
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
     assert(cuvs_fd_send(sockets[0], -1, dir, sizeof(dir)) == 0);
-    CuvsCmdFrame cmd = {.op = CUVS_OP_COMPACT, .db_oid = db, .index_oid = idx};
+    CuvsCmdFrame cmd = {.op = CUVS_OP_COMPACT, .db_oid = db, .index_oid = idx,
+                        .index_relfilenode = idx_rfn, .heap_relfilenode = heap_rfn};
     handle_compact(sockets[1], &cmd);
     return reply_status(sockets);
 }
@@ -176,7 +180,8 @@ run_extend(uint64_t tid, float first)
     char dir[256] = {0};
     snprintf(dir, sizeof(dir), "%s", g_index_dir);
     CuvsCmdFrame cmd = {.op = CUVS_OP_EXTEND, .db_oid = db, .index_oid = idx,
-                        .dim = dim, .n_vecs = 1};
+                        .dim = dim, .n_vecs = 1, .index_relfilenode = idx_rfn,
+                        .heap_relfilenode = heap_rfn};
     snprintf(cmd.shm_key, sizeof(cmd.shm_key), "/bf-extend-%ld", (long)getpid());
     int fd = shm_open(cmd.shm_key, O_CREAT | O_EXCL | O_RDWR, 0600);
     assert(fd >= 0);
@@ -484,7 +489,8 @@ assert_stale_compact_blocks_reuse(void)
     int sockets[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
     CuvsCmdFrame cmd = {.op = CUVS_OP_SEARCH, .db_oid = db, .index_oid = idx,
-                        .dim = dim, .metric = CUVS_METRIC_L2, .k = 1};
+                        .dim = dim, .metric = CUVS_METRIC_L2, .k = 1,
+                        .index_relfilenode = idx_rfn, .heap_relfilenode = heap_rfn};
     handle_search(sockets[1], &cmd);
     assert(reply_status(sockets) == CUVS_STATUS_STALE);
 }
@@ -690,6 +696,13 @@ main(int argc, char **argv)
     assert(g_indexes);
     g_n_gpus = 1;
     g_peer_uid = getuid();
+    /* the build record the backend writes next to the index files: a build loaded again from disk takes its identity from it */
+    char record[512];
+    relfilenode_file_path(record, sizeof(record), dir, db, idx);
+    FILE *record_file = fopen(record, "w");
+    assert(record_file);
+    fprintf(record_file, "%u 1 %u 0\n", heap_rfn, idx_rfn);
+    assert(fclose(record_file) == 0);
 
     if (strcmp(argv[1], "reused-tid") == 0)
         reused_tid_after_reload();
@@ -737,6 +750,7 @@ main(int argc, char **argv)
     assert(unlink(path) == 0);
     vectors_file_path(path, sizeof(path), dir, db, idx);
     assert(unlink(path) == 0 || errno == ENOENT);
+    assert(unlink(record) == 0);
     assert(rmdir(dir) == 0);
     printf("PASS legacy BF sidecar: %s\n", argv[1]);
     return 0;

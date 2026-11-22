@@ -40,7 +40,7 @@ DATA           = sql/pg_cuvs--0.1.0.sql \
                  sql/pg_cuvs--0.9.2--0.9.3.sql \
                  sql/pg_cuvs--0.9.3.sql
 MODULE_big     = pg_cuvs
-REGRESS        = smoke upgrade_path cpu_fallback edge_cases cpu_hnsw_fallback build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing hnsw_insert_shift hnsw_layer_status hnsw_build_m hnsw_build_ef hnsw_source_conversion hnsw_source_maintenance hnsw_source_conversion_file pg_cuvs_hnsw metrics brute_force brute_force_after_extend brute_force_after_compact pg_cuvs_batch reloption_dir gc_orphans release_hardening pending_delta delta_recall build_params drop_subxact partition_prune filter_comparison prefilter_short_fill_guard ivfpq_smoke ivfpq_drop_release cagra_streaming cagra_dynbatch cagra_search_params auto_compact extend_vram_fallback stream_bf_recall fallback_stat vram_accounting build_lock flat_smoke transient_bf hw_profile routing_golden routing_golden_measured multi_vector daemon_uid_owner unordered_scan null_query_vector rmm_pool admission_reject compact_graph_degree compact_width_notice
+REGRESS        = smoke upgrade_path cpu_fallback edge_cases cpu_hnsw_fallback build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing hnsw_insert_shift hnsw_layer_status hnsw_build_m hnsw_build_ef hnsw_source_conversion hnsw_source_maintenance hnsw_source_conversion_file pg_cuvs_hnsw metrics brute_force brute_force_after_extend brute_force_after_compact pg_cuvs_batch reloption_dir gc_orphans release_hardening pending_delta delta_recall build_params drop_subxact partition_prune filter_comparison prefilter_short_fill_guard ivfpq_smoke ivfpq_drop_release empty_build_stale build_identity build_identity_legacy build_identity_hnsw cagra_streaming cagra_dynbatch cagra_search_params auto_compact extend_vram_fallback stream_bf_recall fallback_stat vram_accounting build_lock flat_smoke transient_bf hw_profile routing_golden routing_golden_measured multi_vector daemon_uid_owner unordered_scan null_query_vector rmm_pool admission_reject compact_graph_degree compact_width_notice
 REGRESS_OPTS   = --inputdir=test --outputdir=test
 
 # Tier-1 CI (CPU-reference shim, PGCUVS_CPU_SHIM=1) runs a SUBSET of REGRESS.
@@ -50,7 +50,7 @@ REGRESS_OPTS   = --inputdir=test --outputdir=test
 #     structure; a Tier-2 / real-GPU concern).
 #   compact_graph_degree — the width of the compacted CAGRA graph (#261); the shim
 #     keeps no graph and writes its own index file format.
-REGRESS_TIER2_ONLY = build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing hnsw_insert_shift hnsw_build_m hnsw_build_ef hnsw_source_conversion_file pg_cuvs_hnsw routing_golden_measured compact_graph_degree
+REGRESS_TIER2_ONLY = build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing hnsw_insert_shift hnsw_build_m hnsw_build_ef hnsw_source_conversion_file pg_cuvs_hnsw routing_golden_measured compact_graph_degree build_identity_hnsw
 REGRESS_TIER1      = $(filter-out $(REGRESS_TIER2_ONLY),$(REGRESS))
 
 # #124: build_oom, build_multi_oom, build_oom_evict_to_fit, and extend_cuda_oom
@@ -74,7 +74,7 @@ REGRESS_FAULT  = build_oom build_multi_oom build_oom_evict_to_fit extend_cuda_oo
 # pg_regress cannot express: snapshot-aware tombstone filtering and write/query
 # interleaving. Specs live in test/specs/*.spec, expected in test/expected/*.out.
 # The daemon + GPU must be up, same as REGRESS.
-ISOLATION      = drop_concurrently_notice drop_concurrently_dead_index build_hnsw_lock_order delta_tombstone_snapshot delta_interleaving reindex_concurrent_delete flat_tombstone_snapshot flat_delta_interleaving flat_reindex_concurrent_delete
+ISOLATION      = drop_concurrently_notice drop_concurrently_dead_index build_hnsw_lock_order delta_tombstone_snapshot delta_interleaving reindex_concurrent_delete flat_tombstone_snapshot flat_delta_interleaving flat_reindex_concurrent_delete build_identity_cross
 ISOLATION_OPTS = --inputdir=test --outputdir=test
 # Specs that need a real GPU daemon (the CPU shim cannot build an HNSW graph from the heap), kept out of ISOLATION so that
 # the tier1-shim CI job's installcheck-isolation does not run them; run them with installcheck-isolation-gpu.
@@ -168,6 +168,8 @@ ifeq ($(CUVS_PAGE_FORMAT),1)
 PG_CPPFLAGS += -DCUVS_PAGE_FORMAT
 endif
 PG_CPPFLAGS += $(CUVS_FOLD_PRODUCT_CPPFLAGS)
+# A statement added before the body of an unbraced if silently moves out of it; -Wall warns, this fails.
+PG_CFLAGS     += -Werror=misleading-indentation
 # -Wl,-rpath embeds the cuVS lib path so postmaster finds libcuvs.so
 # without LD_LIBRARY_PATH being set (ADR-007).
 SHLIB_LINK     = $(CUVS_SO_LINK) $(CUVS_LOGGER_LINK) $(CUVS_SDK_PLAN_LINK) $(CUVS_FOLD_LINK) \
@@ -249,7 +251,7 @@ SERVER_OBJS    = src/pg_cuvs_server.o src/cuvs_ipc.o src/cuvs_util.o
 SERVER_BIN     = pg_cuvs_server
 
 CC             ?= gcc
-SERVER_CFLAGS  = -O2 -g -Wall -Wextra -I./src \
+SERVER_CFLAGS  = -O2 -g -Wall -Wextra -Werror=misleading-indentation -I./src \
                  -I$(CUVS_INCLUDE) -I$(CUVS_RAPIDS_INCLUDE) -std=gnu11 \
                  -D_POSIX_C_SOURCE=200809L
 # Optional sanitizer/debug hooks for the daemon (e.g. CI ASAN job passes
@@ -1508,6 +1510,25 @@ test-hnsw-upper: test/unit/test_hnsw_upper.c src/cuvs_hnsw_upper.c src/cuvs_hnsw
 test-unit: test-hnsw-upper
 EXTRA_CLEAN += test-hnsw-upper
 .PHONY: test-hnsw-upper
+
+test-unit: test-build-identity-daemon
+# the restart cases (an UNLOGGED index after a crash restart, an in-place TRUNCATE committed with COMMIT PREPARED) restart a
+# disposable cluster: BI_PGDATA, BI_SOCK and BI_IDX name it, its daemon socket and its index_dir. Not part of installcheck.
+.PHONY: test-build-identity-restart test-build-identity-mutations
+test-build-identity-restart:
+	python3 -I test/build_identity_unlogged_restart.py $(BI_PGDATA) $(BI_SOCK) $(BI_IDX)
+	python3 -I test/build_identity_prepared.py $(BI_PGDATA) $(BI_SOCK) $(BI_IDX)
+# Builds each mutant with the CPU shim and runs build_identity, build_identity_cross and test-build-identity-daemon (as root in the
+# CPU CI container, with no cluster running).
+test-build-identity-mutations:
+	python3 -I test/build_identity_mutations.py
+test-build-identity-daemon:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
+		test/unit/test_build_identity_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
+	./$@
 test-admission-contract-mutations: test-physical-build-mutations
 endif
 test-physical-build-guard:

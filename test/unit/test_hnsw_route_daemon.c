@@ -1381,7 +1381,9 @@ test_extend_after_wait(bool exposed, bool relocate)
 {
     const size_t old_rows = 131072, new_rows = 153600;
     ExtendPressure call = {.request.cmd = {.op = CUVS_OP_EXTEND, .db_oid = 1, .index_oid = 9,
-                                            .dim = 960, .n_vecs = new_rows}, .relocate = relocate};
+                                            .dim = 960, .n_vecs = new_rows,
+                                            .index_relfilenode = 9009, .heap_relfilenode = 16384},
+                           .relocate = relocate};
     size_t vec_bytes = new_rows * call.request.cmd.dim * sizeof(float);
     size_t bytes = vec_bytes + new_rows * sizeof(uint64_t);
     char dir[CUVS_PAGE_INDEX_DIR_SIZE] = {0};
@@ -1394,7 +1396,8 @@ test_extend_after_wait(bool exposed, bool relocate)
     if (relocate)
         g_max_vram_per_gpu[1] = 2048 * MiB;
     g_resident = (IndexEntry) {.valid = 1, .db_oid = 1, .index_oid = 9, .gpu_device_id = 0,
-        .handle = &extend_handle, .n_vecs = old_rows, .dim = 960, .graph_degree = 64, .vram_bytes = 512 * MiB};
+        .handle = &extend_handle, .n_vecs = old_rows, .dim = 960, .graph_degree = 64, .vram_bytes = 512 * MiB,
+        .index_rfn = 9009, .heap_rfn = 16384};   /* the build identity the request carries */
     g_resident.tids = malloc(old_rows * sizeof(uint64_t));
     assert(g_resident.tids);
     for (size_t i = 0; i < old_rows; ++i)

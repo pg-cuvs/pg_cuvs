@@ -16,6 +16,11 @@ typedef struct CuvsCagraRelCache
 {
     bool        page_format;
     bool        stale_sent;
+    /* the build identity of a legacy build (pg_cuvs.c, cuvs_build_current_ex), judged once per relcache life */
+    bool        identity_checked;    /* identity_current holds a result */
+    bool        identity_current;
+    int         identity_reason;     /* CuvsIdentityReason of that result */
+    bool        identity_noticed;    /* the NOTICE for a build that is not current was considered in this relcache life */
 #ifdef CUVS_PAGE_FORMAT
     uint64      index_nonce;
     BlockNumber tail;
