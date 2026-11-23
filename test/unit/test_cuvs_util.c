@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stddef.h>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -1288,7 +1289,7 @@ test_delta_format(void)
     h.n_rows = n;
     ASSERT(h.magic == CUVS_DELTA_MAGIC, "init magic");
     ASSERT(h.version == CUVS_DELTA_VERSION, "init version");
-    ASSERT(h.reserved == 0, "init reserved zero");
+    ASSERT(h.absorbed_tids_crc32 == 0, "init absorbed crc zero");
     ASSERT(h.base_tids_crc32 == base_crc, "init generation token");
 
     FILE *f = tmpfile();
@@ -1354,7 +1355,7 @@ test_tombstone_format(void)
     h.n_entries = n;
     ASSERT(h.magic == CUVS_TOMBSTONE_MAGIC, "init magic");
     ASSERT(h.version == CUVS_TOMBSTONE_VERSION, "init version");
-    ASSERT(h.reserved == 0, "init reserved zero");
+    ASSERT(h.absorbed_tids_crc32 == 0, "init absorbed crc zero");
     ASSERT(h.base_tids_crc32 == base_crc, "init generation token");
 
     FILE *f = tmpfile();
@@ -1390,8 +1391,11 @@ test_tombstone_format(void)
     b.version = 99u;
     ASSERT(cuvs_tombstone_validate(&b, (int64_t)(n * (int64_t) rec)) == -1, "reject bad version");
     cuvs_tombstone_header_init(&b, base_crc); b.n_entries = n;
-    b.reserved = 1u;
-    ASSERT(cuvs_tombstone_validate(&b, (int64_t)(n * (int64_t) rec)) == -1, "reject reserved != 0");
+    b.absorbed_tids_crc32 = 1u;
+    ASSERT(cuvs_tombstone_validate(&b, (int64_t)(n * (int64_t) rec)) == 0,
+           "accept a compaction's absorbed crc (older versions refuse it)");
+    ASSERT(offsetof(CuvsTombstoneHeader, absorbed_tids_crc32) == 20,
+           "absorbed crc is where older versions read reserved");
     cuvs_tombstone_header_init(&b, base_crc); b.n_entries = -1;
     ASSERT(cuvs_tombstone_validate(&b, 0) == -1, "reject negative n_entries");
 
@@ -1421,6 +1425,52 @@ test_tombstone_bounds(void)
     ASSERT(cuvs_tombstone_positions_hold(&h, grown, 5) == 1, "bound: appended to");
     ASSERT(cuvs_tombstone_positions_hold(&h, compacted, 3) == 0, "bound: renumbered");
     ASSERT(cuvs_tombstone_positions_hold(&h, base, 2) == 0, "bound: shorter than its base");
+}
+
+/* A tombstone a compaction left behind: absorbed only when its crc is the .tids on disk and no journal
+ * row continues that .tids (a compaction that removed only unsaved rows saves the same .tids). */
+static void
+test_tombstone_absorbed(void)
+{
+    CuvsTombstoneHeader h;
+
+    cuvs_tombstone_header_init(&h, 0x1111u);
+    ASSERT(cuvs_tombstone_absorbed(&h, 0x1111u, 0) == 0, "absorbed: no mark");
+    ASSERT(cuvs_tombstone_absorbed(&h, 0u, 0) == 0, "absorbed: no mark, crc 0");
+    h.absorbed_tids_crc32 = 0x2222u;
+    ASSERT(cuvs_tombstone_absorbed(&h, 0x2222u, 0) == 1, "absorbed: saved, file left behind");
+    ASSERT(cuvs_tombstone_absorbed(&h, 0x1111u, 0) == 0, "absorbed: the save did not happen");
+    ASSERT(cuvs_tombstone_absorbed(&h, 0x2222u, 1) == 0, "absorbed: same .tids, journal rows stand");
+}
+
+/* The pair file: an intact one matches only the files it names. */
+static void
+test_pair_file(void)
+{
+    CuvsPair p, now;
+    unsigned char buf[sizeof(CuvsPair) + 1];
+
+    ASSERT(sizeof(CuvsPair) == 64, "pair is 64 bytes");
+    ASSERT(CUVS_PAIR_MAGIC != CUVS_TIDS_MAGIC && CUVS_PAIR_MAGIC != CUVS_XLOG_MAGIC, "pair magic");
+    cuvs_pair_init(&p, 400, 0xABCDu, 123456u, 1700000000, 123456789, 42u);
+    memcpy(buf, &p, sizeof(p));
+    cuvs_pair_init(&now, 400, 0xABCDu, 123456u, 1700000000, 123456789, 42u);
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 1, "pair: same files");
+    ASSERT(cuvs_pair_matches(buf, sizeof(p) - 1, &now) == 0, "pair: short file");
+    ASSERT(cuvs_pair_matches(buf, sizeof(p) + 1, &now) == 0, "pair: long file");
+    cuvs_pair_init(&now, 403, 0xABCDu, 123456u, 1700000000, 123456789, 42u);
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 0, "pair: other n_vecs");
+    cuvs_pair_init(&now, 400, 0xABCEu, 123456u, 1700000000, 123456789, 42u);
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 0, "pair: other .tids crc");
+    cuvs_pair_init(&now, 400, 0xABCDu, 123457u, 1700000000, 123456789, 42u);
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 0, "pair: other .cagra size");
+    cuvs_pair_init(&now, 400, 0xABCDu, 123456u, 1700000000, 123456788, 42u);
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 0, "pair: .cagra put back (mtime ns)");
+    cuvs_pair_init(&now, 400, 0xABCDu, 123456u, 1700000000, 123456789, 43u);
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 0, "pair: other .cagra inode");
+    cuvs_pair_init(&now, 400, 0xABCDu, 123456u, 1700000000, 123456789, 42u);
+    buf[9] ^= 1;
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 0, "pair: damaged");
 }
 
 /* Build a journal of n records (ids first..first+n-1, durable = durable[i]) after a header for the
@@ -1734,6 +1784,8 @@ main(void)
     test_delta_format();
     test_tombstone_format();
     test_tombstone_bounds();
+    test_tombstone_absorbed();
+    test_pair_file();
     test_xlog_scan();
     test_first_unique_tids();
     test_lat_histogram();

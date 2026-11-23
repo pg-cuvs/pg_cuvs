@@ -2254,6 +2254,46 @@ cuvs_tombstone_path(Oid index_oid, char *buf, size_t buflen)
              cuvs_resolve_index_dir(index_oid), (uint32_t) MyDatabaseId, (uint32_t) index_oid);
 }
 
+static int cuvs_pread_all(int fd, off_t off, void *buf, size_t len);
+
+/* Does a record of the extend journal continue the .tids whose body_crc32 is tids_crc? true when it
+ * cannot tell (an unreadable journal), so a tombstone is then kept. Header and size only. */
+static bool
+cuvs_xlog_has_rows(Oid index_oid, uint32_t tids_crc)
+{
+    char            path[MAXPGPATH];
+    int             fd;
+    off_t           fsize;
+    CuvsXlogHeader  h;
+    bool            rows = true;
+
+    snprintf(path, sizeof(path), "%s/%u_%u.xlog",
+             cuvs_resolve_index_dir(index_oid), (uint32_t) MyDatabaseId, (uint32_t) index_oid);
+    fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
+    if (fd < 0)
+        return errno != ENOENT;
+    fsize = lseek(fd, 0, SEEK_END);
+    if (fsize == 0)
+        rows = false;
+    else if (fsize >= (off_t) sizeof(h) && cuvs_pread_all(fd, 0, &h, sizeof(h)) == 0
+             && cuvs_xlog_header_ok(&h))
+        rows = h.base_tids_crc32 == tids_crc
+               && (size_t) fsize >= sizeof(h) + cuvs_xlog_record_bytes(h.dim);
+    CloseTransientFile(fd);
+    return rows;
+}
+
+/* A tombstone a compaction left behind after saving its records away (cuvs_tombstone_absorbed): it
+ * filters nothing and is dropped by the next VACUUM. tids_crc = body_crc32 of the .tids on disk. Reads
+ * the journal only when the file carries that compaction's mark for this .tids. */
+static bool
+cuvs_tombstone_left_behind(Oid index_oid, const CuvsTombstoneHeader *hdr, uint32_t tids_crc)
+{
+    if (hdr->absorbed_tids_crc32 == 0 || hdr->absorbed_tids_crc32 != tids_crc)
+        return false;
+    return cuvs_tombstone_absorbed(hdr, tids_crc, cuvs_xlog_has_rows(index_oid, tids_crc) ? 1 : 0);
+}
+
 static void
 cuvs_tombstone_unlink(Oid index_oid)
 {
@@ -2287,10 +2327,13 @@ cuvs_index_tombstone_unusable(Oid index_oid)
 
     if (cuvs_tombstone_validate(&hdr, (int64_t) fsize - (int64_t) sizeof(hdr)) != 0)
         return true;
+    if (!cuvs_read_tids_crc(index_oid, &base_crc))
+        return true;
+    if (cuvs_tombstone_left_behind(index_oid, &hdr, base_crc))
+        return false;
     if (hdr.n_entries > (int64_t) cuvs_max_delta_rows)
         return true;
-    if (!cuvs_read_tids_crc(index_oid, &base_crc)
-        || base_crc != hdr.base_tids_crc32)
+    if (base_crc != hdr.base_tids_crc32)
         return true;
     return false;
 }
@@ -2328,6 +2371,8 @@ cuvs_tombstone_count(Oid index_oid)
     if (!cuvs_read_tids_crc(index_oid, &base_crc)
         || base_crc != hdr.base_tids_crc32)
         return 0;       /* belongs to a previous base build */
+    if (cuvs_tombstone_left_behind(index_oid, &hdr, base_crc))
+        return 0;       /* a compaction saved its records away */
     return hdr.n_entries;
 }
 
@@ -4718,7 +4763,8 @@ cuvs_apply_tombstones(CuvsScanState *ss, Oid index_oid)
         || cuvs_tombstone_validate(&hdr, (int64_t) fsize - (int64_t) sizeof(hdr)) != 0
         || !cuvs_read_tids_crc(index_oid, &base_crc)
         || base_crc != hdr.base_tids_crc32
-        || hdr.n_entries == 0)
+        || hdr.n_entries == 0
+        || cuvs_tombstone_left_behind(index_oid, &hdr, base_crc))
     {
         CloseTransientFile(fd);
         return;
@@ -5018,7 +5064,8 @@ cuvs_apply_tombstones_filtered(Oid index_oid,
         || cuvs_tombstone_validate(&hdr, (int64_t) fsize - (int64_t) sizeof(hdr)) != 0
         || !cuvs_read_tids_crc(index_oid, &base_crc)
         || base_crc != hdr.base_tids_crc32
-        || hdr.n_entries == 0)
+        || hdr.n_entries == 0
+        || cuvs_tombstone_left_behind(index_oid, &hdr, base_crc))
     {
         CloseTransientFile(fd);
         return;
@@ -7295,11 +7342,14 @@ cuvs_xlog_tids(const char *dir, Oid index_oid, const CuvsTidsHeader *thdr, uint6
     return xs.n_rows;
 }
 
-/* Before VACUUM adds to a .tombstone: drop one whose bounds are positions of an earlier numbering (a
- * compaction or a build absorbed its records and the file stayed behind). base_tids is the body of
- * the .tids VACUUM read. Returns false when it cannot tell (caller marks stale). */
+/* Before VACUUM adds to a .tombstone: drop one a compaction left behind after saving its records away
+ * (cuvs_tombstone_absorbed), and one whose bounds are positions of an earlier numbering (a compaction
+ * or a build absorbed its records and the file stayed behind). base_tids is the body of the .tids
+ * VACUUM read, n_xlog the journal rows that continue it. Returns false when it cannot tell (caller
+ * marks stale). */
 static bool
-cuvs_tombstone_begin(Relation indexRel, const CuvsTidsHeader *thdr, const uint64_t *base_tids)
+cuvs_tombstone_begin(Relation indexRel, const CuvsTidsHeader *thdr, const uint64_t *base_tids,
+                     int64_t n_xlog)
 {
     char                 path[MAXPGPATH];
     int                  fd;
@@ -7317,7 +7367,8 @@ cuvs_tombstone_begin(Relation indexRel, const CuvsTidsHeader *thdr, const uint64
     }
     if (cuvs_pread_all(fd, 0, &hdr, sizeof(hdr)) == 0
         && hdr.magic == CUVS_TOMBSTONE_MAGIC && hdr.version == CUVS_TOMBSTONE_VERSION
-        && !cuvs_tombstone_positions_hold(&hdr, base_tids, thdr->n_vecs))
+        && (cuvs_tombstone_absorbed(&hdr, thdr->body_crc32, n_xlog)
+            || !cuvs_tombstone_positions_hold(&hdr, base_tids, thdr->n_vecs)))
         ok = unlink(path) == 0;
     flock(fd, LOCK_UN);
     CloseTransientFile(fd);
@@ -7459,7 +7510,7 @@ cuvs_ambulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
             n_total_vecs = bound;
             if (bound > (int64_t) UINT32_MAX)
                 bound = 0;                      /* cannot be recorded: remove by TID */
-            all_ok = cuvs_tombstone_begin(indexRel, &thdr, base_tids);
+            all_ok = cuvs_tombstone_begin(indexRel, &thdr, base_tids, n_xlog);
             for (int64_t i = 0; all_ok && i < thdr.n_vecs + n_xlog; i++)
             {
                 uint64_t tid = i < thdr.n_vecs ? base_tids[i] : xlog_tids[i - thdr.n_vecs];

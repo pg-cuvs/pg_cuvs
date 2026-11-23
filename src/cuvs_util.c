@@ -1107,7 +1107,7 @@ cuvs_tombstone_header_init(CuvsTombstoneHeader *h, uint32_t base_tids_crc32)
     h->version         = CUVS_TOMBSTONE_VERSION;
     h->n_entries       = 0;
     h->base_tids_crc32 = base_tids_crc32;
-    h->reserved        = 0;
+    h->absorbed_tids_crc32 = 0;
     h->base_n_vecs     = 0;
 }
 
@@ -1119,6 +1119,45 @@ cuvs_tombstone_positions_hold(const CuvsTombstoneHeader *h, const uint64_t *tids
     if (n_vecs < 0 || h->base_n_vecs > (uint64_t) n_vecs)
         return 0;
     return cuvs_crc32(tids, (size_t) h->base_n_vecs * sizeof(uint64_t)) == h->base_tids_crc32;
+}
+
+int
+cuvs_tombstone_absorbed(const CuvsTombstoneHeader *h, uint32_t tids_crc32, int64_t journal_rows)
+{
+    return h->absorbed_tids_crc32 != 0 && h->absorbed_tids_crc32 == tids_crc32 && journal_rows == 0;
+}
+
+/* ----------------------------------------------------------------
+ * Pair file (see cuvs_util.h)
+ * ---------------------------------------------------------------- */
+void
+cuvs_pair_init(CuvsPair *p, int64_t tids_n_vecs, uint32_t tids_body_crc32, uint64_t cagra_size,
+               int64_t cagra_mtime_sec, int64_t cagra_mtime_nsec, uint64_t cagra_ino)
+{
+    memset(p, 0, sizeof(*p));
+    p->magic            = CUVS_PAIR_MAGIC;
+    p->version          = CUVS_PAIR_VERSION;
+    p->tids_n_vecs      = tids_n_vecs;
+    p->tids_body_crc32  = tids_body_crc32;
+    p->cagra_size       = cagra_size;
+    p->cagra_mtime_sec  = cagra_mtime_sec;
+    p->cagra_mtime_nsec = cagra_mtime_nsec;
+    p->cagra_ino        = cagra_ino;
+    p->crc              = cuvs_crc32(p, offsetof(CuvsPair, crc));
+}
+
+int
+cuvs_pair_matches(const void *buf, size_t len, const CuvsPair *now)
+{
+    CuvsPair p;
+
+    if (len != sizeof(p))
+        return 0;
+    memcpy(&p, buf, sizeof(p));
+    if (p.magic != CUVS_PAIR_MAGIC || p.version != CUVS_PAIR_VERSION
+        || p.crc != cuvs_crc32(&p, offsetof(CuvsPair, crc)))
+        return 0;
+    return memcmp(&p, now, sizeof(p)) == 0;
 }
 
 /* ----------------------------------------------------------------
@@ -1290,7 +1329,7 @@ cuvs_tombstone_validate(const CuvsTombstoneHeader *h, int64_t body_bytes)
 {
     if (h->magic != CUVS_TOMBSTONE_MAGIC)   return -1;
     if (h->version != CUVS_TOMBSTONE_VERSION) return -1;
-    if (h->reserved != 0)                    return -1;
+    /* absorbed_tids_crc32 may be set (older versions refuse it: see cuvs_util.h) */
     if (h->n_entries < 0 || h->n_entries > CUVS_TIDS_MAX_VECS) return -1;
     if (body_bytes < 0)                      return -1;
     if ((uint64_t)body_bytes != (uint64_t)h->n_entries * sizeof(CuvsTombstoneRecord))
@@ -1307,8 +1346,6 @@ cuvs_tombstone_read_header(FILE *f, CuvsTombstoneHeader *out)
     if (h.magic != CUVS_TOMBSTONE_MAGIC)
         return -1;
     if (h.version != CUVS_TOMBSTONE_VERSION)
-        return -1;
-    if (h.reserved != 0)
         return -1;
     if (out)
         *out = h;

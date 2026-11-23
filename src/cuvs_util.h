@@ -462,6 +462,15 @@ int cuvs_delta_read_header(FILE *f, CuvsDeltaHeader *out);
  * (base_tids_crc32, base_n_vecs): while the first base_n_vecs positions still
  * have that crc32, the bounds are positions of the current numbering. Files
  * written by older versions have zeros there; their records are applied by TID.
+ *
+ * A compaction absorbs the records into the files it saves, then removes the
+ * file. Before its save it writes the body_crc32 of the .tids it is about to
+ * save into absorbed_tids_crc32 (fsynced), so a file left behind by an end of
+ * the daemon between the save and the unlink can be told from one whose save
+ * never happened: the records were absorbed when that crc is the .tids on disk
+ * and no journal row continues it (cuvs_tombstone_absorbed). The field was
+ * "reserved, must be 0" before; older versions refuse a file that has it set,
+ * take the index as unusable and plan on the CPU, never apply stale bounds.
  * ---------------------------------------------------------------- */
 #define CUVS_TOMBSTONE_MAGIC   0x424D4F54u  /* 'TOMB' little-endian */
 #define CUVS_TOMBSTONE_VERSION 1u
@@ -471,7 +480,8 @@ typedef struct CuvsTombstoneHeader {
     uint32_t version;
     int64_t  n_entries;
     uint32_t base_tids_crc32;
-    uint32_t reserved;          /* must be 0 */
+    uint32_t absorbed_tids_crc32; /* body_crc32 of the .tids a compaction is saving; 0 = none
+                                   * (older versions: reserved, must be 0) */
     uint64_t base_n_vecs;       /* rows of the .tids under base_tids_crc32; 0 = not recorded */
 } CuvsTombstoneHeader;          /* 32 bytes */
 
@@ -505,6 +515,51 @@ cuvs_tombstone_bound(const CuvsTombstoneRecord *r)
  * file: its records carry no bounds either) or when the first base_n_vecs entries still have
  * base_tids_crc32; 0 when the numbering was renumbered since (a compaction or a build). Pure. */
 int  cuvs_tombstone_positions_hold(const CuvsTombstoneHeader *h, const uint64_t *tids, int64_t n_vecs);
+
+/* Did a compaction save its files and leave this file behind? 1 when absorbed_tids_crc32 is set, equals
+ * tids_crc32 (the .tids on disk) and journal_rows (records of the journal that continue that .tids) is 0:
+ * the records are in no file any more and the file is dropped. While the journal still holds rows for that
+ * .tids the save did not happen (a compaction that removed only rows no save had written leaves the .tids
+ * as it was) and the records stand. A crc32 of 0 cannot be told from "none" and is never absorbed. Pure. */
+int  cuvs_tombstone_absorbed(const CuvsTombstoneHeader *h, uint32_t tids_crc32, int64_t journal_rows);
+
+/* ----------------------------------------------------------------
+ * Pair file "<db>_<idx>.pair" (daemon-written).
+ *
+ * A save and a build rename the .tids and then the .cagra; an end of the daemon
+ * between the two, or a .cagra put back from another copy, leaves files that do
+ * not belong together, and the graph's item ids then name other TIDs. After
+ * both renames and the directory fsync the daemon writes this file (tmp + fsync
+ * + rename) naming the pair: the .tids n_vecs and body_crc32, and the size,
+ * nanosecond mtime and inode of the .cagra. load_index refuses a single CAGRA
+ * index whose .pair does not match the files (it is marked stale; REINDEX
+ * rebuilds it) and loads one without a .pair as before (files written by older
+ * versions). An end of the daemon after the renames and before the new .pair
+ * also leaves a mismatch, so a good pair can be marked stale too. Sharded,
+ * IVF-PQ and flat indexes have no .pair. LITTLE-ENDIAN ONLY, like .tids.
+ * ---------------------------------------------------------------- */
+#define CUVS_PAIR_MAGIC   0x52494150u   /* 'PAIR' little-endian */
+#define CUVS_PAIR_VERSION 1u
+
+typedef struct CuvsPair {
+    uint32_t magic;
+    uint32_t version;
+    int64_t  tids_n_vecs;
+    uint32_t tids_body_crc32;
+    uint32_t reserved;          /* 0 */
+    uint64_t cagra_size;
+    int64_t  cagra_mtime_sec;
+    int64_t  cagra_mtime_nsec;
+    uint64_t cagra_ino;
+    uint32_t crc;               /* crc32 of the bytes above */
+    uint32_t pad;               /* 0 */
+} CuvsPair;                     /* 64 bytes */
+
+void cuvs_pair_init(CuvsPair *p, int64_t tids_n_vecs, uint32_t tids_body_crc32, uint64_t cagra_size,
+                    int64_t cagra_mtime_sec, int64_t cagra_mtime_nsec, uint64_t cagra_ino);
+/* 1 when buf[0..len) is an intact .pair (magic, version, crc) naming exactly the files described by
+ * *now (built with cuvs_pair_init); 0 otherwise. Pure. */
+int  cuvs_pair_matches(const void *buf, size_t len, const CuvsPair *now);
 
 /* ----------------------------------------------------------------
  * Extend journal "<db>_<idx>.xlog" (daemon-written, read by VACUUM too).

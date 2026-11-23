@@ -1227,6 +1227,8 @@ warmup_dequeue(WarmupJob *out)
 
 /* Forward declarations for warmup worker. */
 static int  load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq);
+static void pair_file_path(char *out, size_t outlen,
+                           const char *dir, uint32_t db_oid, uint32_t index_oid);
 static void build_rev_tid_map(IndexEntry *e);  /* 3O: TID→item_id reverse map */
 
 /* Returns with g_index_mutex held. Recheck after a concurrent publication
@@ -1323,6 +1325,13 @@ warmup_worker_thread(void *arg)
         {
             pthread_mutex_unlock(&g_index_mutex);
             continue;
+        }
+
+        /* The downloaded copy supersedes the local pair marker. */
+        {
+            char pp[512];
+            pair_file_path(pp, sizeof(pp), g_index_dir, job.db_oid, job.index_oid);
+            unlink(pp);
         }
 
         if (load_index(job.db_oid, job.index_oid, CUVS_RQ_LOAD_WARMUP) != 0)
@@ -2076,6 +2085,14 @@ invalidate_hnsw_source(const char *dir, uint32_t db, uint32_t index)
     return rc;
 }
 
+/* The pair file naming the .tids and .cagra that belong together (format in cuvs_util.h). */
+static void
+pair_file_path(char *out, size_t outlen,
+               const char *dir, uint32_t db_oid, uint32_t index_oid)
+{
+    snprintf(out, outlen, "%s/%u_%u.pair", dir, db_oid, index_oid);
+}
+
 /* 3P: IVF-PQ serialized index. */
 static void
 ivfpq_file_path(char *out, size_t outlen,
@@ -2491,7 +2508,10 @@ xlog_sync(int fd)
 
 /* The journal no longer continues e: every row is in the files (a save) or a build replaced them.
  * A journal left behind by a crash before this unlink does not match the new .tids and is not
- * replayed. tids_crc = body_crc32 of the .tids now on disk for e (0 with base_n 0: no journal). */
+ * replayed, except after a compaction that removed only rows no save had written: the .tids it saves
+ * is the one the journal continues, and the journal's rows are replayed at the positions they had.
+ * The tombstone, which a journal row keeps from being taken as absorbed, still names the dead ones.
+ * tids_crc = body_crc32 of the .tids now on disk for e (0 with base_n 0: no journal). */
 static void
 xlog_reset(IndexEntry *e, int64_t base_n, uint32_t tids_crc)
 {
@@ -2516,7 +2536,7 @@ static struct { uint32_t db_oid, index_oid, tids_crc; int fails; } g_xlog_replay
 static int
 xlog_replay_failed(uint32_t db_oid, uint32_t index_oid, uint32_t tids_crc)
 {
-    int free_slot = 0;
+    int free_slot = -1;
 
     for (int i = 0; i < 64; i++)
     {
@@ -2533,6 +2553,8 @@ xlog_replay_failed(uint32_t db_oid, uint32_t index_oid, uint32_t tids_crc)
         if (g_xlog_replay_fails[i].fails == 0)
             free_slot = i;
     }
+    if (free_slot < 0)
+        return 1;       /* every slot counts another index: this one is not counted (it stays unloaded) */
     g_xlog_replay_fails[free_slot].db_oid    = db_oid;
     g_xlog_replay_fails[free_slot].index_oid = index_oid;
     g_xlog_replay_fails[free_slot].tids_crc  = tids_crc;
@@ -2559,6 +2581,128 @@ touch_stale_file(uint32_t db_oid, uint32_t index_oid)
     fd = open(path, O_WRONLY | O_CREAT, 0600);
     if (fd >= 0)
         close(fd);
+}
+
+/* The .pair for the .cagra at cagra_path as it is now and a .tids of (n_vecs, tids_crc). -1 when the
+ * .cagra cannot be stat'ed. */
+static int
+pair_describe(const char *cagra_path, int64_t n_vecs, uint32_t tids_crc, CuvsPair *out)
+{
+    struct stat st;
+
+    if (stat(cagra_path, &st) != 0)
+        return -1;
+    cuvs_pair_init(out, n_vecs, tids_crc, (uint64_t) st.st_size, (int64_t) st.st_mtim.tv_sec,
+                   (int64_t) st.st_mtim.tv_nsec, (uint64_t) st.st_ino);
+    return 0;
+}
+
+/* Write "<dir>/<db>_<idx>.pair" for the .tids (n_vecs, tids_crc) and the .cagra now in dir: tmp, fsync,
+ * rename, directory fsync. Called after both renames and the directory fsync of a save or a build. On
+ * failure the previous .pair is removed (it names the files that were replaced), so the index loads
+ * unchecked, as one written by an older version. */
+static void
+pair_write(const char *dir, uint32_t db_oid, uint32_t index_oid, int64_t n_vecs, uint32_t tids_crc)
+{
+    char     cagra[512], path[512], tmp[576];
+    CuvsPair p;
+    int      fd, ok = 0;
+
+    index_file_path(cagra, sizeof(cagra), dir, db_oid, index_oid);
+    pair_file_path(path, sizeof(path), dir, db_oid, index_oid);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (pair_describe(cagra, n_vecs, tids_crc, &p) == 0
+        && (fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644)) >= 0)
+    {
+        ok = write(fd, &p, sizeof(p)) == (ssize_t) sizeof(p) && fsync(fd) == 0;
+        ok &= close(fd) == 0;
+        ok = ok && rename(tmp, path) == 0;
+    }
+    if (!ok)
+    {
+        LOG_WARN("pg_cuvs_server: %u/%u: writing %s failed errno=%d (%s); the pair is not checked at load\n",
+                 db_oid, index_oid, path, errno, strerror(errno));
+        unlink(tmp);
+        unlink(path);
+    }
+    fd = open(dir, O_RDONLY);
+    if (fd >= 0) { fsync(fd); close(fd); }
+}
+
+/* Before a compaction's save: write the body_crc32 of the .tids it is about to save into the tombstone
+ * header (cuvs_util.h) and fsync it, under the flock VACUUM's appends take. -1 on any failure. */
+static int
+tombstone_mark_absorbing(const char *path, uint32_t new_tids_crc)
+{
+    CuvsTombstoneHeader h;
+    int                 fd = open(path, O_RDWR);
+    int                 ok = 0;
+
+    if (fd < 0)
+        return -1;
+    if (flock(fd, LOCK_EX) == 0)
+    {
+        if (pread(fd, &h, sizeof(h), 0) == (ssize_t) sizeof(h)
+            && h.magic == CUVS_TOMBSTONE_MAGIC && h.version == CUVS_TOMBSTONE_VERSION)
+        {
+            h.absorbed_tids_crc32 = new_tids_crc;
+            ok = pwrite(fd, &h, sizeof(h), 0) == (ssize_t) sizeof(h) && fsync(fd) == 0;
+        }
+        flock(fd, LOCK_UN);
+    }
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+/* Drop the tombstone in g_index_dir when a compaction saved its records away and the file stayed
+ * behind (cuvs_tombstone_absorbed): tids_crc is the .tids on disk, journal_rows the journal records
+ * that continue it. Checked again under the flock, so a file VACUUM has just started stays. */
+static void
+tombstone_drop_absorbed(uint32_t db_oid, uint32_t index_oid, uint32_t tids_crc, int64_t journal_rows)
+{
+    char                path[512];
+    CuvsTombstoneHeader h;
+    int                 fd;
+
+    snprintf(path, sizeof(path), "%s/%u_%u.tombstone", g_index_dir, db_oid, index_oid);
+    fd = open(path, O_RDWR);
+    if (fd < 0)
+        return;
+    if (flock(fd, LOCK_EX) == 0)
+    {
+        if (pread(fd, &h, sizeof(h), 0) == (ssize_t) sizeof(h)
+            && h.magic == CUVS_TOMBSTONE_MAGIC && h.version == CUVS_TOMBSTONE_VERSION
+            && cuvs_tombstone_absorbed(&h, tids_crc, journal_rows) && unlink(path) == 0)
+            LOG_INFO("pg_cuvs_server: %u/%u: dropped a tombstone a saved compaction left behind\n",
+                     db_oid, index_oid);
+        flock(fd, LOCK_UN);
+    }
+    close(fd);
+}
+
+/* Does the .pair in g_index_dir name the .tids (n_vecs, tids_crc) and the .cagra on disk? 1 yes or no
+ * .pair (an index written by an older version), 0 no, -1 cannot tell (the .pair cannot be read). */
+static int
+pair_check(uint32_t db_oid, uint32_t index_oid, int64_t n_vecs, uint32_t tids_crc)
+{
+    char          cagra[512], path[512];
+    unsigned char buf[sizeof(CuvsPair) + 1];
+    CuvsPair      now;
+    ssize_t       got;
+    int           fd;
+
+    pair_file_path(path, sizeof(path), g_index_dir, db_oid, index_oid);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return errno == ENOENT ? 1 : -1;
+    got = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (got < 0)
+        return -1;
+    index_file_path(cagra, sizeof(cagra), g_index_dir, db_oid, index_oid);
+    if (pair_describe(cagra, n_vecs, tids_crc, &now) != 0)
+        return 0;
+    return cuvs_pair_matches(buf, (size_t) got, &now);
 }
 
 /* ----------------------------------------------------------------
@@ -3175,6 +3319,11 @@ save_index(IndexEntry *e)
                 idx_tmp, idx_final, errno, strerror(errno));
         unlink(tids_final);
         unlink(idx_tmp);
+        {
+            char pp[512];   /* the .pair named the files just removed */
+            pair_file_path(pp, sizeof(pp), g_index_dir, e->db_oid, e->index_oid);
+            unlink(pp);
+        }
         return -1;
     }
     int dir_fd = open(g_index_dir, O_RDONLY);
@@ -3184,9 +3333,13 @@ save_index(IndexEntry *e)
         bind_hnsw_source(g_index_dir, hnsw_final, tids_final, &old_binding.graph) != 0)
         LOG_WARN("save_index: cannot renew the HNSW binding for %u/%u\n", e->db_oid, e->index_oid);
 
-    /* Every row is in the files now: the journal goes (after both renames, so a crash before this
-     * point still has the old pair and its journal). */
-    xlog_reset(e, e->n_vecs, cuvs_crc32(e->tids, (size_t) e->n_vecs * sizeof(uint64_t)));
+    /* Every row is in the files now: the journal goes. An end of the daemon between the two renames
+     * leaves the new .tids with the old .cagra (and the journal of the old .tids, which no longer
+     * matches); the .pair, written last, names the new pair, so load_index refuses the mixed one and
+     * marks the index stale. Files without a .pair (an older version wrote them) are not checked. */
+    uint32_t saved_crc = cuvs_crc32(e->tids, (size_t) e->n_vecs * sizeof(uint64_t));
+    xlog_reset(e, e->n_vecs, saved_crc);
+    pair_write(g_index_dir, e->db_oid, e->index_oid, e->n_vecs, saved_crc);
     e->file_current = 1;   /* I-FC (iii) */
     LOG_INFO("pg_cuvs_server: saved index %u/%u (%lld vecs)\n",
             e->db_oid, e->index_oid, (long long)e->n_vecs);
@@ -3623,13 +3776,41 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
     int64_t        xl_replay = 0;
 
     memset(&xs, 0, sizeof(xs));
+
+    /* A single CAGRA index whose .pair does not name these files: a save or a build ended between its
+     * renames, or a file was put back from another copy. Its graph's item ids would name other TIDs. */
+    if (access(idx_path, F_OK) == 0)
+    {
+        int pc = pair_check(db_oid, index_oid, n_vecs, thdr.body_crc32);
+
+        if (pc < 0)
+        {
+            LOG_WARN("pg_cuvs_server: %u/%u: cannot read the .pair errno=%d (%s); not loaded\n",
+                     db_oid, index_oid, errno, strerror(errno));
+            free(tids);
+            return -1;
+        }
+        if (pc == 0)
+        {
+            LOG_ERROR("pg_cuvs_server: %u/%u: the .cagra and .tids on disk are not the pair the last save "
+                      "or build wrote; not loaded, the index is marked stale (REINDEX it)\n",
+                      db_oid, index_oid);
+            touch_stale_file(db_oid, index_oid);
+            free(tids);
+            return -1;
+        }
+    }
+
     xlog_file_path(xlog_path, sizeof(xlog_path), g_index_dir, db_oid, index_oid);
     xbuf = xlog_slurp(xlog_path, &xlog_len);
-    if (!xbuf && errno != ENOENT)
+    int xlog_err = xbuf ? 0 : errno;
+    if (!xbuf && xlog_err != ENOENT && access(idx_path, F_OK) != 0)
+        xlog_err = ENOENT;  /* no .cagra: an IVF-PQ index, which has no EXTEND and no journal */
+    if (!xbuf && xlog_err != ENOENT)
     {
         /* says nothing about the journal: not loaded now, never as "no journal" */
         LOG_WARN("pg_cuvs_server: %u/%u: cannot read the extend journal errno=%d (%s); not loaded\n",
-                 db_oid, index_oid, errno, strerror(errno));
+                 db_oid, index_oid, xlog_err, strerror(xlog_err));
         free(tids);
         return -1;
     }
@@ -3713,8 +3894,9 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
         }
     }
 
-    /* Replay the journal's rows in one call (cuVS copies the dataset on every extend call), in
-     * chunks of 64 so the graph matches the one EXTEND built row by row. */
+    /* Replay the journal's rows in one call (cuVS copies the dataset on every extend call), with
+     * max_chunk_size 64: cuVS links them to the graph 64 at a time. The result is not the graph the
+     * acknowledged EXTENDs built (their batches differ), only one that holds the same rows. */
     if (handle && xl_replay > 0)
     {
         size_t    rb    = cuvs_xlog_record_bytes(dim);
@@ -3830,6 +4012,11 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
         e->xlog_synced   = xl_replay;
         e->xlog_broken   = xs.cls == CUVS_XLOG_CORRUPT;
         e->xlog_epoch    = xlog_next_epoch();
+
+        /* A tombstone a compaction left behind after its save (the daemon ended before the unlink): drop
+         * it now, before an EXTEND can journal a row that reuses a slot it names. */
+        if (xs.cls != CUVS_XLOG_CORRUPT)
+            tombstone_drop_absorbed(db_oid, index_oid, thdr.body_crc32, xl_replay);
     }
 
     /* Restore staleness from the .stale sidecar so a daemon restart does not
@@ -9949,7 +10136,13 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
                   "recovering tids to avoid mismatch\n",
                 idx_tmp, idx_final, errno, strerror(errno));
         if (!root)
+        {
+            char pp[512];
+
             unlink(tids_final);
+            pair_file_path(pp, sizeof(pp), io_dir, cmd->db_oid, cmd->index_oid);
+            unlink(pp);
+        }
         goto persist_fail;
     }
     graph_published = true;
@@ -10007,6 +10200,9 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
         xlog_file_path(xlog_path, sizeof(xlog_path), g_index_dir, cmd->db_oid, cmd->index_oid);
         unlink(xlog_path);
     }
+    /* Name the new pair (see save_index). Sharded, IVF-PQ and flat builds write no .pair. */
+    pair_write(io_dir, cmd->db_oid, cmd->index_oid, cmd->n_vecs,
+               cuvs_crc32(new_tids, (size_t) cmd->n_vecs * sizeof(uint64_t)));
 
     /* A failed or missing .vectors stage leaves BF unavailable for this
      * newly committed base. All changes to its final name happen here. */
@@ -10128,7 +10324,7 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
         existing->n_extended = 0;      /* REINDEX resets the extend counter */
         /* I-FC (i): build saved its files first, but eviction saves/reloads
          * through g_index_dir only, so a per-index index_dir is never current. */
-        existing->file_current = strcmp(save_dir, g_index_dir) == 0;
+        existing->file_current = same_dir(save_dir, g_index_dir);
         extra_search_attest_directory(existing, attested_root);
         /* EXTEND journals the rows only when the files are where load_index reads them */
         if (same_dir(save_dir, g_index_dir))
@@ -10202,7 +10398,7 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
         build_rev_tid_map(e);
         reset_entry_stats(e);
         e->graph_degree = (int)cmd->graph_degree;  /* for extend/compact VRAM est */
-        e->file_current = strcmp(save_dir, g_index_dir) == 0;   /* I-FC (i), as above */
+        e->file_current = same_dir(save_dir, g_index_dir);   /* I-FC (i), as above */
         extra_search_attest_directory(e, attested_root);
         if (same_dir(save_dir, g_index_dir))   /* the journal, as above */
             xlog_reset(e, cmd->n_vecs, cuvs_crc32(new_tids, (size_t) cmd->n_vecs * sizeof(uint64_t)));
@@ -11194,6 +11390,7 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
              CUVS_HNSW_SOURCE_SUFFIX); unlink(p);
 
     xlog_file_path(p, sizeof(p), g_index_dir, db, idx);      unlink(p); /* .xlog */
+    pair_file_path(p, sizeof(p), directory, db, idx);        unlink(p); /* .pair */
     /* Shard artifacts have contiguous ids; stop at the first missing one. */
     for (uint32_t s = 0; s < CUVS_SHARDS_MAX; s++)
     {
@@ -13597,6 +13794,17 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     /* The bounds are positions of the numbering of g_index_dir, where save_index and load_index keep
      * the files and the journal. An index with its own directory is compacted by TID, as before. */
     int by_tid = !same_dir(save_dir, g_index_dir);
+    if (!by_tid && cuvs_tombstone_absorbed(&thdr, e->xlog_base_crc, e->xlog_rows))
+    {
+        /* an earlier compaction saved these records away and the file stayed behind */
+        tombstone_drop_absorbed(cmd->db_oid, cmd->index_oid, e->xlog_base_crc, e->xlog_rows);
+        pthread_mutex_unlock(&g_index_mutex);
+        free(dead_tids);
+        CuvsReplyHeader ok = {0};
+        ok.status = CUVS_STATUS_OK;
+        send_all(client_fd, &ok, sizeof(ok));
+        return;
+    }
     if (!by_tid && !cuvs_tombstone_positions_hold(&thdr, e->tids, e->n_vecs))
     {
         /* renumbered since the records were written: their bounds name other items */
@@ -13724,6 +13932,21 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
         if (compact_notice[0])
             cuvs_notice_append(failed.notice_out, sizeof(failed.notice_out), compact_notice, "The original index and tombstones are retained.");
         send_foreground_reply(client_fd, &failed);
+        return;
+    }
+
+    /* Mark the tombstone with the .tids the save will write, so a file left behind by an end of the
+     * daemon after the save and before the unlink below is known as absorbed. An index with its own
+     * directory is compacted by TID and is not marked. */
+    if (!by_tid
+        && tombstone_mark_absorbing(tombstone_path,
+                                    cuvs_crc32(new_tids, (size_t) new_n * sizeof(uint64_t))) != 0)
+    {
+        cuvs_cagra_free(new_handle, (int)e->gpu_device_id);
+        free(new_tids);
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
+                        "cannot mark the tombstone before the save; not compacted");
         return;
     }
 
