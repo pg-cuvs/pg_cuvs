@@ -251,13 +251,19 @@ exists for 0.9.0.
   returned for the new row in its slot.
 - A compaction that saved its graph and then ended before it removed its tombstone (a
   crash, `SIGKILL`) left the tombstone behind, and the next compaction applied its
-  records again: a new row in the dead row's slot was removed from the graph. A
-  compaction now writes the checksum of the `.tids` it is about to save into the
-  tombstone header before the save; a tombstone whose checksum is the `.tids` on disk,
-  with no journal rows for that `.tids`, was already absorbed and is dropped by the next
-  load, VACUUM or compaction, and filters nothing at search. That header field was
-  reserved and zero before: an older version refuses a tombstone with it set and plans
-  that index on the CPU until a compaction or a REINDEX removes the file.
+  records again: a new row in the dead row's slot was removed from the graph. Before the
+  save a compaction now writes `<db>_<idx>.absorbed` beside the index files (the
+  checksum of the `.tids` it is about to save; tmp, fsync, rename, directory fsync), and
+  after the save it removes the tombstone and then that file. The tombstone itself is
+  not written by the daemon (it belongs to the backend, which may run as another user),
+  and its format is unchanged. A tombstone is already absorbed when the `.absorbed`
+  names the `.tids` on disk and no journal row continues that `.tids`: it is dropped by
+  the next load, VACUUM or compaction, together with the `.absorbed`, and filters
+  nothing at search. A `.absorbed` that cannot be read is no mark. VACUUM removes a
+  `.absorbed` it finds without a tombstone before it starts a new one; DROP, a build
+  and `pg_cuvs_gc_orphans` remove it too. An older version ignores the `.absorbed`
+  file: after an end of the daemon between the save and the unlinks it applies the
+  tombstone left behind again, as before this change.
 - A save or a build renames the `.tids` and then the `.cagra`. When the daemon ended
   between the two renames, or a `.cagra` was put back from another copy (for example the
   one from before a REINDEX that read the heap in another order), the daemon loaded files

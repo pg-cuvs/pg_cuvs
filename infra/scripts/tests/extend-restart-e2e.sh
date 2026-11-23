@@ -15,7 +15,8 @@
 #   failed_save_twice       two compactions that cannot save, then rows and a SIGKILL:
 #                           the answers are the heap's
 #   compact_left_tombstone  the compaction saved and the daemon ended before it removed
-#                           the tombstone: a row in the dead row's slot is still found
+#                           the tombstone and its .absorbed: a row in the dead row's slot
+#                           is still found
 #   between_renames         a SIGTERM save, then the old .cagra and the old journal are
 #                           put back (a stop between the two renames): marked stale, no
 #                           answer is wrong
@@ -328,13 +329,17 @@ case_own_dir() {
 
 journal_of() { echo "$R/idx/${DB}_$(q -c "SELECT '${T}_i'::regclass::oid").xlog"; }
 stale_of()   { echo "$R/idx/${DB}_$(q -c "SELECT '${T}_i'::regclass::oid").stale"; }
+# The nearest rows are compared by their distances (3 decimals), not their ids: two rows at the same
+# distance may be cut either way by the LIMIT. A row that should not be there moves a distance.
+nearest() {         # nearest <x> <n> <SET ...>: the distances of the n nearest rows, nearest first
+    q -c "$3" -c "SET enable_bitmapscan = off" \
+      -c "SELECT string_agg(round(d::numeric, 3)::text, ',' ORDER BY d) FROM (SELECT v <-> '[$1,1,0,0]'::vector d FROM $T ORDER BY v <-> '[$1,1,0,0]'::vector LIMIT $2) s"
+}
 expect2() {         # expect2 <x>: the two nearest rows by the index scan are the heap's (no copy twice)
     local got want
 
-    got=$(q -c "SET enable_seqscan = off" -c "SET enable_bitmapscan = off" \
-            -c "SELECT string_agg(id::text, ',') FROM (SELECT id FROM $T ORDER BY v <-> '[$1,1,0,0]'::vector LIMIT 2) s")
-    want=$(q -c "SET enable_indexscan = off" \
-             -c "SELECT string_agg(id::text, ',') FROM (SELECT id FROM $T ORDER BY v <-> '[$1,1,0,0]'::vector LIMIT 2) s")
+    got=$(nearest "$1" 2 "SET enable_seqscan = off")
+    want=$(nearest "$1" 2 "SET enable_indexscan = off")
     SEEN="$SEEN x=$1:got=$got,want=$want"
     [ "$got" = "$want" ] || WRONG=1
 }
@@ -425,7 +430,7 @@ case_fault_replay() {
 
 # The crash windows below are emulated by putting files back as they were at that moment.
 file_of()  { echo "$R/idx/${DB}_$(q -c "SELECT '${T}_i'::regclass::oid").$1"; }
-expect9() {         # expect9 <x> [any]: the nine nearest rows by the index scan are the heap's;
+expect9() {         # expect9 <x> [any]: the nine nearest rows by the index scan are the heap's (nearest);
                     # with "any" the plan may be on the CPU (a stale index)
     local got want plan
 
@@ -437,10 +442,8 @@ expect9() {         # expect9 <x> [any]: the nine nearest rows by the index scan
             *) SEEN="$SEEN x=$1:no_index_plan"; WRONG=1; return ;;
         esac
     fi
-    got=$(q -c "SET enable_seqscan = off" -c "SET enable_bitmapscan = off" \
-            -c "SELECT string_agg(id::text, ',' ORDER BY d, id) FROM (SELECT id, v <-> '[$1,1,0,0]'::vector d FROM $T ORDER BY v <-> '[$1,1,0,0]'::vector LIMIT 9) s")
-    want=$(q -c "SET enable_indexscan = off" \
-             -c "SELECT string_agg(id::text, ',' ORDER BY d, id) FROM (SELECT id, v <-> '[$1,1,0,0]'::vector d FROM $T ORDER BY v <-> '[$1,1,0,0]'::vector LIMIT 9) s")
+    got=$(nearest "$1" 9 "SET enable_seqscan = off")
+    want=$(nearest "$1" 9 "SET enable_indexscan = off")
     [ "$got" = "$want" ] || { SEEN="$SEEN x=$1:got=$got,want=$want"; WRONG=1; return; }
     SEEN="$SEEN x=$1:same"
 }
@@ -498,11 +501,13 @@ case_compact_left_tombstone() {
     need "VACUUM wrote no tombstone" cp "$tomb" "$R/tomb.copy"
     compact
     need "the compaction left its tombstone" [ ! -e "$tomb" ]
+    need "the compaction left its absorbed mark" [ ! -e "$(file_of absorbed)" ]
     stop_daemon KILL
-    # the file as it was between the save and the unlink: marked (offset 20) with the body_crc32 of
-    # the .tids the save wrote (offset 24 of its header)
-    python3 -I -c "import sys; t=open(sys.argv[1],'rb').read(28); f=open(sys.argv[2],'r+b'); f.seek(20); f.write(t[24:28])" \
-        "$(file_of tids)" "$R/tomb.copy"
+    # the files as they were between the save and the unlinks: the tombstone, and the .absorbed
+    # naming the .tids the save wrote (magic 'ABSB', version 1, the body_crc32 at offset 24 of the
+    # .tids header, crc32 of those 12 bytes)
+    python3 -I -c "import struct, sys, zlib; t=open(sys.argv[1],'rb').read(28); b=struct.pack('<II', 0x42534241, 1)+t[24:28]; open(sys.argv[2],'wb').write(b+struct.pack('<I', zlib.crc32(b)))" \
+        "$(file_of tids)" "$(file_of absorbed)"
     cp "$R/tomb.copy" "$tomb"
     rm -f "$R/tomb.copy"
     start_daemon

@@ -13,7 +13,7 @@ M = [
     ("requester dropped from a call", "ensure_vram(needed, dev, CUVS_RQ_BUILD_SHARD, NULL, &al)", "ensure_vram(needed, dev)"),
     ("EXTEND keeps file_current", "    e->file_current = 0;   /* I-FC (1): graph now differs from the files */\n", ""),
     ("save_index does not set file_current", "    e->file_current = 1;   /* I-FC (iii) */\n", ""),
-    ("REINDEX branch skips file_current", "        existing->file_current = strcmp(save_dir, g_index_dir) == 0;\n", ""),
+    ("REINDEX branch skips file_current", "        existing->file_current = same_dir(save_dir, g_index_dir);\n", ""),
     ("load sets file_current before reset", "    reset_entry_stats(e);\n    /* I3-B defect 3",
      "    e->file_current = handle != NULL;\n    reset_entry_stats(e);\n    /* I3-B defect 3"),
     ("S6: IVF-PQ build admits as LOAD", "    int admit_rc = ensure_vram(needed, target_gpu, CUVS_RQ_BUILD_IVFPQ, &rej, &al);",

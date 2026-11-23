@@ -1289,7 +1289,7 @@ test_delta_format(void)
     h.n_rows = n;
     ASSERT(h.magic == CUVS_DELTA_MAGIC, "init magic");
     ASSERT(h.version == CUVS_DELTA_VERSION, "init version");
-    ASSERT(h.absorbed_tids_crc32 == 0, "init absorbed crc zero");
+    ASSERT(h.reserved == 0, "init reserved zero");
     ASSERT(h.base_tids_crc32 == base_crc, "init generation token");
 
     FILE *f = tmpfile();
@@ -1355,7 +1355,7 @@ test_tombstone_format(void)
     h.n_entries = n;
     ASSERT(h.magic == CUVS_TOMBSTONE_MAGIC, "init magic");
     ASSERT(h.version == CUVS_TOMBSTONE_VERSION, "init version");
-    ASSERT(h.absorbed_tids_crc32 == 0, "init absorbed crc zero");
+    ASSERT(h.reserved == 0, "init reserved zero");
     ASSERT(h.base_tids_crc32 == base_crc, "init generation token");
 
     FILE *f = tmpfile();
@@ -1391,11 +1391,8 @@ test_tombstone_format(void)
     b.version = 99u;
     ASSERT(cuvs_tombstone_validate(&b, (int64_t)(n * (int64_t) rec)) == -1, "reject bad version");
     cuvs_tombstone_header_init(&b, base_crc); b.n_entries = n;
-    b.absorbed_tids_crc32 = 1u;
-    ASSERT(cuvs_tombstone_validate(&b, (int64_t)(n * (int64_t) rec)) == 0,
-           "accept a compaction's absorbed crc (older versions refuse it)");
-    ASSERT(offsetof(CuvsTombstoneHeader, absorbed_tids_crc32) == 20,
-           "absorbed crc is where older versions read reserved");
+    b.reserved = 1u;
+    ASSERT(cuvs_tombstone_validate(&b, (int64_t)(n * (int64_t) rec)) == -1, "reject reserved != 0");
     cuvs_tombstone_header_init(&b, base_crc); b.n_entries = -1;
     ASSERT(cuvs_tombstone_validate(&b, 0) == -1, "reject negative n_entries");
 
@@ -1427,20 +1424,31 @@ test_tombstone_bounds(void)
     ASSERT(cuvs_tombstone_positions_hold(&h, base, 2) == 0, "bound: shorter than its base");
 }
 
-/* A tombstone a compaction left behind: absorbed only when its crc is the .tids on disk and no journal
- * row continues that .tids (a compaction that removed only unsaved rows saves the same .tids). */
+/* A tombstone a compaction left behind: absorbed only when the .absorbed names the .tids on disk and no
+ * journal row continues that .tids (a compaction that removed only unsaved rows saves the same .tids). */
 static void
 test_tombstone_absorbed(void)
 {
-    CuvsTombstoneHeader h;
+    CuvsAbsorbed  a;
+    unsigned char buf[sizeof(a) + 1];
 
-    cuvs_tombstone_header_init(&h, 0x1111u);
-    ASSERT(cuvs_tombstone_absorbed(&h, 0x1111u, 0) == 0, "absorbed: no mark");
-    ASSERT(cuvs_tombstone_absorbed(&h, 0u, 0) == 0, "absorbed: no mark, crc 0");
-    h.absorbed_tids_crc32 = 0x2222u;
-    ASSERT(cuvs_tombstone_absorbed(&h, 0x2222u, 0) == 1, "absorbed: saved, file left behind");
-    ASSERT(cuvs_tombstone_absorbed(&h, 0x1111u, 0) == 0, "absorbed: the save did not happen");
-    ASSERT(cuvs_tombstone_absorbed(&h, 0x2222u, 1) == 0, "absorbed: same .tids, journal rows stand");
+    ASSERT(sizeof(CuvsAbsorbed) == 16, "absorbed: 16 bytes");
+    ASSERT(cuvs_tombstone_absorbed(0u, 0x1111u, 0) == 0, "absorbed: no mark");
+    ASSERT(cuvs_tombstone_absorbed(0u, 0u, 0) == 0, "absorbed: no mark, crc 0");
+    ASSERT(cuvs_tombstone_absorbed(0x2222u, 0x2222u, 0) == 1, "absorbed: saved, file left behind");
+    ASSERT(cuvs_tombstone_absorbed(0x2222u, 0x1111u, 0) == 0, "absorbed: the save did not happen");
+    ASSERT(cuvs_tombstone_absorbed(0x2222u, 0x2222u, 1) == 0, "absorbed: same .tids, journal rows stand");
+
+    cuvs_absorbed_init(&a, 0x2222u);
+    memcpy(buf, &a, sizeof(a));
+    ASSERT(cuvs_absorbed_tids_crc(buf, sizeof(a)) == 0x2222u, "absorbed: intact file read back");
+    ASSERT(cuvs_absorbed_tids_crc(buf, sizeof(a) - 1) == 0, "absorbed: short file is no mark");
+    ASSERT(cuvs_absorbed_tids_crc(buf, sizeof(a) + 1) == 0, "absorbed: long file is no mark");
+    buf[8] ^= 1;
+    ASSERT(cuvs_absorbed_tids_crc(buf, sizeof(a)) == 0, "absorbed: damaged crc is no mark");
+    buf[8] ^= 1;
+    buf[0] ^= 1;
+    ASSERT(cuvs_absorbed_tids_crc(buf, sizeof(a)) == 0, "absorbed: bad magic is no mark");
 }
 
 /* The pair file: an intact one matches only the files it names. */

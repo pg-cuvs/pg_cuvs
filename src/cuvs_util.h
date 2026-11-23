@@ -464,13 +464,11 @@ int cuvs_delta_read_header(FILE *f, CuvsDeltaHeader *out);
  * written by older versions have zeros there; their records are applied by TID.
  *
  * A compaction absorbs the records into the files it saves, then removes the
- * file. Before its save it writes the body_crc32 of the .tids it is about to
- * save into absorbed_tids_crc32 (fsynced), so a file left behind by an end of
- * the daemon between the save and the unlink can be told from one whose save
- * never happened: the records were absorbed when that crc is the .tids on disk
- * and no journal row continues it (cuvs_tombstone_absorbed). The field was
- * "reserved, must be 0" before; older versions refuse a file that has it set,
- * take the index as unusable and plan on the CPU, never apply stale bounds.
+ * file. The backend writes this file and the daemon may run as another user, so
+ * the compaction does not write into it: before its save it writes
+ * "<db>_<idx>.absorbed" (see below), and a file left behind by an end of the
+ * daemon between the save and the unlink can be told from one whose save never
+ * happened.
  * ---------------------------------------------------------------- */
 #define CUVS_TOMBSTONE_MAGIC   0x424D4F54u  /* 'TOMB' little-endian */
 #define CUVS_TOMBSTONE_VERSION 1u
@@ -480,8 +478,7 @@ typedef struct CuvsTombstoneHeader {
     uint32_t version;
     int64_t  n_entries;
     uint32_t base_tids_crc32;
-    uint32_t absorbed_tids_crc32; /* body_crc32 of the .tids a compaction is saving; 0 = none
-                                   * (older versions: reserved, must be 0) */
+    uint32_t reserved;          /* must be 0 */
     uint64_t base_n_vecs;       /* rows of the .tids under base_tids_crc32; 0 = not recorded */
 } CuvsTombstoneHeader;          /* 32 bytes */
 
@@ -516,12 +513,39 @@ cuvs_tombstone_bound(const CuvsTombstoneRecord *r)
  * base_tids_crc32; 0 when the numbering was renumbered since (a compaction or a build). Pure. */
 int  cuvs_tombstone_positions_hold(const CuvsTombstoneHeader *h, const uint64_t *tids, int64_t n_vecs);
 
-/* Did a compaction save its files and leave this file behind? 1 when absorbed_tids_crc32 is set, equals
- * tids_crc32 (the .tids on disk) and journal_rows (records of the journal that continue that .tids) is 0:
- * the records are in no file any more and the file is dropped. While the journal still holds rows for that
- * .tids the save did not happen (a compaction that removed only rows no save had written leaves the .tids
- * as it was) and the records stand. A crc32 of 0 cannot be told from "none" and is never absorbed. Pure. */
-int  cuvs_tombstone_absorbed(const CuvsTombstoneHeader *h, uint32_t tids_crc32, int64_t journal_rows);
+/* ----------------------------------------------------------------
+ * Absorbed mark "<db>_<idx>.absorbed" (daemon-written, read by the backend too).
+ *
+ * Before a compaction's save the daemon writes this file (tmp + fsync + rename +
+ * directory fsync) with the body_crc32 of the .tids it is about to save; after
+ * the save it removes the tombstone and then this file. A tombstone is absorbed
+ * (its records are in no file any more and it is dropped) when this file names
+ * the .tids on disk and no journal row continues that .tids. While the journal
+ * still holds rows for that .tids the save did not happen (a compaction that
+ * removed only rows no save had written leaves the .tids as it was) and the
+ * records stand. Whoever drops a tombstone as absorbed removes this file after
+ * it; VACUUM removes one it finds with no tombstone before it starts a new
+ * tombstone. A file that cannot be read is no mark. Older versions ignore it.
+ * Only indexes in the daemon's index_dir are marked. LITTLE-ENDIAN ONLY.
+ * ---------------------------------------------------------------- */
+#define CUVS_ABSORBED_MAGIC   0x42534241u   /* 'ABSB' little-endian */
+#define CUVS_ABSORBED_VERSION 1u
+
+typedef struct CuvsAbsorbed {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t tids_body_crc32;   /* body_crc32 of the .tids the compaction saves */
+    uint32_t crc;               /* crc32 of the bytes above */
+} CuvsAbsorbed;                 /* 16 bytes */
+
+void     cuvs_absorbed_init(CuvsAbsorbed *a, uint32_t tids_body_crc32);
+/* The tids_body_crc32 of an intact .absorbed in buf[0..len) (magic, version, crc), or 0 (no mark). Pure. */
+uint32_t cuvs_absorbed_tids_crc(const void *buf, size_t len);
+
+/* Did a compaction save its files and leave the tombstone behind? 1 when absorbed_crc32 (from the
+ * .absorbed; 0 = none) equals tids_crc32 (the .tids on disk) and journal_rows (records of the journal
+ * that continue that .tids) is 0. A crc32 of 0 cannot be told from "none" and is never absorbed. Pure. */
+int      cuvs_tombstone_absorbed(uint32_t absorbed_crc32, uint32_t tids_crc32, int64_t journal_rows);
 
 /* ----------------------------------------------------------------
  * Pair file "<db>_<idx>.pair" (daemon-written).

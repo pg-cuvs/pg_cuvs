@@ -2629,52 +2629,99 @@ pair_write(const char *dir, uint32_t db_oid, uint32_t index_oid, int64_t n_vecs,
     if (fd >= 0) { fsync(fd); close(fd); }
 }
 
-/* Before a compaction's save: write the body_crc32 of the .tids it is about to save into the tombstone
- * header (cuvs_util.h) and fsync it, under the flock VACUUM's appends take. -1 on any failure. */
-static int
-tombstone_mark_absorbing(const char *path, uint32_t new_tids_crc)
+/* "<g_index_dir>/<db>_<idx>.absorbed": the mark a compaction writes before its save (cuvs_util.h). */
+static void
+absorbed_file_path(char *out, size_t outlen, uint32_t db_oid, uint32_t index_oid)
 {
-    CuvsTombstoneHeader h;
-    int                 fd = open(path, O_RDWR);
-    int                 ok = 0;
+    snprintf(out, outlen, "%s/%u_%u.absorbed", g_index_dir, db_oid, index_oid);
+}
 
+/* Before a compaction's save: write the .absorbed naming the .tids it is about to save (body_crc32
+ * new_tids_crc): tmp, fsync, rename, directory fsync. The tombstone is the backend's file and is not
+ * written. -1 on any failure. */
+static int
+absorbed_write(uint32_t db_oid, uint32_t index_oid, uint32_t new_tids_crc)
+{
+    char         path[512], tmp[576];
+    CuvsAbsorbed a;
+    int          fd, ok;
+
+    absorbed_file_path(path, sizeof(path), db_oid, index_oid);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    cuvs_absorbed_init(&a, new_tids_crc);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return -1;
-    if (flock(fd, LOCK_EX) == 0)
+    ok = write(fd, &a, sizeof(a)) == (ssize_t) sizeof(a) && fsync(fd) == 0;
+    ok &= close(fd) == 0;
+    ok = ok && rename(tmp, path) == 0;
+    if (!ok)
     {
-        if (pread(fd, &h, sizeof(h), 0) == (ssize_t) sizeof(h)
-            && h.magic == CUVS_TOMBSTONE_MAGIC && h.version == CUVS_TOMBSTONE_VERSION)
-        {
-            h.absorbed_tids_crc32 = new_tids_crc;
-            ok = pwrite(fd, &h, sizeof(h), 0) == (ssize_t) sizeof(h) && fsync(fd) == 0;
-        }
-        flock(fd, LOCK_UN);
+        unlink(tmp);
+        return -1;
     }
+    fd = open(g_index_dir, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ok = fsync(fd) == 0;
     close(fd);
     return ok ? 0 : -1;
 }
 
-/* Drop the tombstone in g_index_dir when a compaction saved its records away and the file stayed
- * behind (cuvs_tombstone_absorbed): tids_crc is the .tids on disk, journal_rows the journal records
- * that continue it. Checked again under the flock, so a file VACUUM has just started stays. */
+/* The tids_body_crc32 the .absorbed names, or 0 when there is none or it cannot be read (no mark). */
+static uint32_t
+absorbed_read(uint32_t db_oid, uint32_t index_oid)
+{
+    char          path[512];
+    unsigned char buf[sizeof(CuvsAbsorbed) + 1];
+    ssize_t       got;
+    int           fd;
+
+    absorbed_file_path(path, sizeof(path), db_oid, index_oid);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    got = read(fd, buf, sizeof(buf));
+    close(fd);
+    return got < 0 ? 0 : cuvs_absorbed_tids_crc(buf, (size_t) got);
+}
+
+static void
+absorbed_unlink(uint32_t db_oid, uint32_t index_oid)
+{
+    char path[512];
+
+    absorbed_file_path(path, sizeof(path), db_oid, index_oid);
+    if (unlink(path) != 0 && errno != ENOENT)
+        LOG_WARN("pg_cuvs_server: unlink %s failed errno=%d (%s)\n", path, errno, strerror(errno));
+}
+
+/* Drop the tombstone in g_index_dir, and then the .absorbed, when a compaction saved its records away
+ * and the tombstone stayed behind (cuvs_tombstone_absorbed): tids_crc is the .tids on disk,
+ * journal_rows the journal records that continue it. The mark is read under the flock VACUUM takes,
+ * and only while the path still names the locked file, so a tombstone VACUUM has just started stays. */
 static void
 tombstone_drop_absorbed(uint32_t db_oid, uint32_t index_oid, uint32_t tids_crc, int64_t journal_rows)
 {
-    char                path[512];
-    CuvsTombstoneHeader h;
-    int                 fd;
+    char        path[512];
+    struct stat st_fd, st_path;
+    int         fd;
 
     snprintf(path, sizeof(path), "%s/%u_%u.tombstone", g_index_dir, db_oid, index_oid);
-    fd = open(path, O_RDWR);
+    fd = open(path, O_RDONLY);
     if (fd < 0)
         return;
     if (flock(fd, LOCK_EX) == 0)
     {
-        if (pread(fd, &h, sizeof(h), 0) == (ssize_t) sizeof(h)
-            && h.magic == CUVS_TOMBSTONE_MAGIC && h.version == CUVS_TOMBSTONE_VERSION
-            && cuvs_tombstone_absorbed(&h, tids_crc, journal_rows) && unlink(path) == 0)
+        if (fstat(fd, &st_fd) == 0 && stat(path, &st_path) == 0
+            && st_fd.st_dev == st_path.st_dev && st_fd.st_ino == st_path.st_ino
+            && cuvs_tombstone_absorbed(absorbed_read(db_oid, index_oid), tids_crc, journal_rows)
+            && unlink(path) == 0)
+        {
+            absorbed_unlink(db_oid, index_oid);
             LOG_INFO("pg_cuvs_server: %u/%u: dropped a tombstone a saved compaction left behind\n",
                      db_oid, index_oid);
+        }
         flock(fd, LOCK_UN);
     }
     close(fd);
@@ -10200,6 +10247,8 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
         xlog_file_path(xlog_path, sizeof(xlog_path), g_index_dir, cmd->db_oid, cmd->index_oid);
         unlink(xlog_path);
     }
+    /* and so does a compaction's absorbed mark, which named a .tids of the previous one */
+    absorbed_unlink(cmd->db_oid, cmd->index_oid);
     /* Name the new pair (see save_index). Sharded, IVF-PQ and flat builds write no .pair. */
     pair_write(io_dir, cmd->db_oid, cmd->index_oid, cmd->n_vecs,
                cuvs_crc32(new_tids, (size_t) cmd->n_vecs * sizeof(uint64_t)));
@@ -11391,6 +11440,7 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
 
     xlog_file_path(p, sizeof(p), g_index_dir, db, idx);      unlink(p); /* .xlog */
     pair_file_path(p, sizeof(p), directory, db, idx);        unlink(p); /* .pair */
+    absorbed_file_path(p, sizeof(p), db, idx);                 unlink(p); /* .absorbed */
     /* Shard artifacts have contiguous ids; stop at the first missing one. */
     for (uint32_t s = 0; s < CUVS_SHARDS_MAX; s++)
     {
@@ -13794,7 +13844,8 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     /* The bounds are positions of the numbering of g_index_dir, where save_index and load_index keep
      * the files and the journal. An index with its own directory is compacted by TID, as before. */
     int by_tid = !same_dir(save_dir, g_index_dir);
-    if (!by_tid && cuvs_tombstone_absorbed(&thdr, e->xlog_base_crc, e->xlog_rows))
+    if (!by_tid && cuvs_tombstone_absorbed(absorbed_read(cmd->db_oid, cmd->index_oid),
+                                           e->xlog_base_crc, e->xlog_rows))
     {
         /* an earlier compaction saved these records away and the file stayed behind */
         tombstone_drop_absorbed(cmd->db_oid, cmd->index_oid, e->xlog_base_crc, e->xlog_rows);
@@ -13861,6 +13912,8 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
         pthread_mutex_unlock(&g_index_mutex);
         free(keep_bits);
         unlink(tombstone_path);
+        if (!by_tid)
+            absorbed_unlink(cmd->db_oid, cmd->index_oid);
         CuvsReplyHeader ok = {0};
         ok.status = CUVS_STATUS_OK;
         send_foreground_reply(client_fd, &ok);
@@ -13935,18 +13988,20 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
         return;
     }
 
-    /* Mark the tombstone with the .tids the save will write, so a file left behind by an end of the
-     * daemon after the save and before the unlink below is known as absorbed. An index with its own
-     * directory is compacted by TID and is not marked. */
+    /* Write the .absorbed naming the .tids the save will write, so a tombstone left behind by an end
+     * of the daemon after the save and before the unlinks below is known as absorbed. An index with
+     * its own directory is compacted by TID and is not marked. */
     if (!by_tid
-        && tombstone_mark_absorbing(tombstone_path,
-                                    cuvs_crc32(new_tids, (size_t) new_n * sizeof(uint64_t))) != 0)
+        && absorbed_write(cmd->db_oid, cmd->index_oid,
+                          cuvs_crc32(new_tids, (size_t) new_n * sizeof(uint64_t))) != 0)
     {
+        LOG_WARN("[handle_compact] %u/%u: writing the .absorbed failed errno=%d (%s)\n",
+                 cmd->db_oid, cmd->index_oid, errno, strerror(errno));
         cuvs_cagra_free(new_handle, (int)e->gpu_device_id);
         free(new_tids);
         pthread_mutex_unlock(&g_index_mutex);
         send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
-                        "cannot mark the tombstone before the save; not compacted");
+                        "cannot write the absorbed mark before the save; not compacted");
         return;
     }
 
@@ -13993,7 +14048,9 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     free(e->rev_item_ids); e->rev_item_ids = NULL;
     build_rev_tid_map(e);
 
-    unlink(tombstone_path);
+    unlink(tombstone_path);     /* then the mark: a tombstone without it is never taken as absorbed */
+    if (!by_tid)
+        absorbed_unlink(cmd->db_oid, cmd->index_oid);
 
     pthread_mutex_unlock(&g_index_mutex);
 

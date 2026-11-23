@@ -2283,15 +2283,37 @@ cuvs_xlog_has_rows(Oid index_oid, uint32_t tids_crc)
     return rows;
 }
 
-/* A tombstone a compaction left behind after saving its records away (cuvs_tombstone_absorbed): it
- * filters nothing and is dropped by the next VACUUM. tids_crc = body_crc32 of the .tids on disk. Reads
- * the journal only when the file carries that compaction's mark for this .tids. */
-static bool
-cuvs_tombstone_left_behind(Oid index_oid, const CuvsTombstoneHeader *hdr, uint32_t tids_crc)
+/* The tids_body_crc32 the daemon's "<db>_<idx>.absorbed" names (cuvs_util.h), or 0 when there is none
+ * or it cannot be read (no mark). */
+static uint32_t
+cuvs_absorbed_read(Oid index_oid)
 {
-    if (hdr->absorbed_tids_crc32 == 0 || hdr->absorbed_tids_crc32 != tids_crc)
+    char          path[MAXPGPATH];
+    unsigned char buf[sizeof(CuvsAbsorbed) + 1];
+    int           fd;
+    ssize_t       got;
+
+    snprintf(path, sizeof(path), "%s/%u_%u.absorbed",
+             cuvs_resolve_index_dir(index_oid), (uint32_t) MyDatabaseId, (uint32_t) index_oid);
+    fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
+    if (fd < 0)
+        return 0;
+    got = read(fd, buf, sizeof(buf));
+    CloseTransientFile(fd);
+    return got < 0 ? 0 : cuvs_absorbed_tids_crc(buf, (size_t) got);
+}
+
+/* A tombstone a compaction left behind after saving its records away (cuvs_tombstone_absorbed): it
+ * filters nothing and is dropped by the next VACUUM. tids_crc = body_crc32 of the .tids on disk. Called
+ * only with a tombstone in hand; reads the journal only when the .absorbed names this .tids. */
+static bool
+cuvs_tombstone_left_behind(Oid index_oid, uint32_t tids_crc)
+{
+    uint32_t absorbed = cuvs_absorbed_read(index_oid);
+
+    if (absorbed == 0 || absorbed != tids_crc)
         return false;
-    return cuvs_tombstone_absorbed(hdr, tids_crc, cuvs_xlog_has_rows(index_oid, tids_crc) ? 1 : 0);
+    return cuvs_tombstone_absorbed(absorbed, tids_crc, cuvs_xlog_has_rows(index_oid, tids_crc) ? 1 : 0);
 }
 
 static void
@@ -2329,7 +2351,7 @@ cuvs_index_tombstone_unusable(Oid index_oid)
         return true;
     if (!cuvs_read_tids_crc(index_oid, &base_crc))
         return true;
-    if (cuvs_tombstone_left_behind(index_oid, &hdr, base_crc))
+    if (cuvs_tombstone_left_behind(index_oid, base_crc))
         return false;
     if (hdr.n_entries > (int64_t) cuvs_max_delta_rows)
         return true;
@@ -2371,7 +2393,7 @@ cuvs_tombstone_count(Oid index_oid)
     if (!cuvs_read_tids_crc(index_oid, &base_crc)
         || base_crc != hdr.base_tids_crc32)
         return 0;       /* belongs to a previous base build */
-    if (cuvs_tombstone_left_behind(index_oid, &hdr, base_crc))
+    if (cuvs_tombstone_left_behind(index_oid, base_crc))
         return 0;       /* a compaction saved its records away */
     return hdr.n_entries;
 }
@@ -4764,7 +4786,7 @@ cuvs_apply_tombstones(CuvsScanState *ss, Oid index_oid)
         || !cuvs_read_tids_crc(index_oid, &base_crc)
         || base_crc != hdr.base_tids_crc32
         || hdr.n_entries == 0
-        || cuvs_tombstone_left_behind(index_oid, &hdr, base_crc))
+        || cuvs_tombstone_left_behind(index_oid, base_crc))
     {
         CloseTransientFile(fd);
         return;
@@ -5065,7 +5087,7 @@ cuvs_apply_tombstones_filtered(Oid index_oid,
         || !cuvs_read_tids_crc(index_oid, &base_crc)
         || base_crc != hdr.base_tids_crc32
         || hdr.n_entries == 0
-        || cuvs_tombstone_left_behind(index_oid, &hdr, base_crc))
+        || cuvs_tombstone_left_behind(index_oid, base_crc))
     {
         CloseTransientFile(fd);
         return;
@@ -7342,34 +7364,50 @@ cuvs_xlog_tids(const char *dir, Oid index_oid, const CuvsTidsHeader *thdr, uint6
     return xs.n_rows;
 }
 
+/* Remove the daemon's .absorbed beside the tombstone. false when it is there and cannot be removed. */
+static bool
+cuvs_absorbed_unlink(Oid index_oid)
+{
+    char path[MAXPGPATH];
+
+    snprintf(path, sizeof(path), "%s/%u_%u.absorbed",
+             cuvs_resolve_index_dir(index_oid), (uint32_t) MyDatabaseId, (uint32_t) index_oid);
+    return unlink(path) == 0 || errno == ENOENT;
+}
+
 /* Before VACUUM adds to a .tombstone: drop one a compaction left behind after saving its records away
- * (cuvs_tombstone_absorbed), and one whose bounds are positions of an earlier numbering (a compaction
- * or a build absorbed its records and the file stayed behind). base_tids is the body of the .tids
- * VACUUM read, n_xlog the journal rows that continue it. Returns false when it cannot tell (caller
- * marks stale). */
+ * (cuvs_tombstone_absorbed, then its .absorbed too), and one whose bounds are positions of an earlier
+ * numbering (a compaction or a build absorbed its records and the file stayed behind). With no
+ * tombstone, an .absorbed left by an end of the daemon between its two unlinks is removed, so it never
+ * names the tombstone VACUUM starts now. base_tids is the body of the .tids VACUUM read, n_xlog the
+ * journal rows that continue it. Returns false when it cannot tell (caller marks stale). */
 static bool
 cuvs_tombstone_begin(Relation indexRel, const CuvsTidsHeader *thdr, const uint64_t *base_tids,
                      int64_t n_xlog)
 {
+    Oid                  index_oid = RelationGetRelid(indexRel);
     char                 path[MAXPGPATH];
     int                  fd;
     CuvsTombstoneHeader  hdr;
     bool                 ok = true;
 
-    cuvs_tombstone_path(RelationGetRelid(indexRel), path, sizeof(path));
+    cuvs_tombstone_path(index_oid, path, sizeof(path));
     fd = OpenTransientFile(path, O_RDWR | PG_BINARY);
     if (fd < 0)
-        return errno == ENOENT;
+        return errno == ENOENT && cuvs_absorbed_unlink(index_oid);
     if (flock(fd, LOCK_EX) != 0)
     {
         CloseTransientFile(fd);
         return false;
     }
     if (cuvs_pread_all(fd, 0, &hdr, sizeof(hdr)) == 0
-        && hdr.magic == CUVS_TOMBSTONE_MAGIC && hdr.version == CUVS_TOMBSTONE_VERSION
-        && (cuvs_tombstone_absorbed(&hdr, thdr->body_crc32, n_xlog)
-            || !cuvs_tombstone_positions_hold(&hdr, base_tids, thdr->n_vecs)))
-        ok = unlink(path) == 0;
+        && hdr.magic == CUVS_TOMBSTONE_MAGIC && hdr.version == CUVS_TOMBSTONE_VERSION)
+    {
+        if (cuvs_tombstone_absorbed(cuvs_absorbed_read(index_oid), thdr->body_crc32, n_xlog))
+            ok = unlink(path) == 0 && cuvs_absorbed_unlink(index_oid);
+        else if (!cuvs_tombstone_positions_hold(&hdr, base_tids, thdr->n_vecs))
+            ok = unlink(path) == 0;
+    }
     flock(fd, LOCK_UN);
     CloseTransientFile(fd);
     return ok;
