@@ -2433,7 +2433,8 @@ xlog_append(const IndexEntry *e, uint64_t first_item, int64_t n,
         if (w <= 0)
         {
             err = errno ? errno : EIO;
-            (void) ftruncate(fd, end);      /* best effort; the next append drops the tail anyway */
+            if (ftruncate(fd, end) != 0)    /* best effort; the next append drops the tail anyway */
+                LOG_WARN("xlog: truncating %s after a failed write failed errno=%d\n", path, errno);
             free(buf);
             close(fd);
             errno = err;
@@ -2443,6 +2444,24 @@ xlog_append(const IndexEntry *e, uint64_t first_item, int64_t n,
     }
     free(buf);
     return fd;
+}
+
+/* Take back the records an xlog_append just wrote (the graph refused the rows) and close its fd
+ * (-1: nothing was appended). A journal that cannot be cut back stops taking rows. Caller holds
+ * g_index_mutex. */
+static void
+xlog_unappend(IndexEntry *e, int fd)
+{
+    if (fd < 0)
+        return;
+    if (ftruncate(fd, (off_t) sizeof(CuvsXlogHeader)
+                      + (off_t) e->xlog_rows * (off_t) cuvs_xlog_record_bytes(e->dim)) != 0)
+    {
+        LOG_ERROR("xlog: %u/%u: cannot take back refused rows errno=%d; EXTEND is refused until the "
+                  "next save\n", e->db_oid, e->index_oid, errno);
+        e->xlog_broken = 1;
+    }
+    close(fd);
 }
 
 /* fdatasync + close; 0 or -1 with errno. Called without g_index_mutex. */
@@ -13331,10 +13350,30 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
         return;
     }
 
+    /* Journal the rows before the graph takes them (journal order = graph order, under the mutex):
+     * a row the journal refused is never in the graph, and VACUUM sees every row the graph has
+     * (the file, flushed or not). A graph that then refuses the rows takes them out again. */
+    int xfd = -1;
+    if (e->xlog_base_n > 0)
+    {
+        xfd = xlog_append(e, (uint64_t) old_n, n_new, new_tids_src, new_vecs);
+        if (xfd < 0)
+        {
+            e->xlog_broken = 1;
+            LOG_ERROR("[handle_extend] %u/%u: extend journal append failed errno=%d (%s); EXTEND is "
+                      "refused until the next save\n", cmd->db_oid, cmd->index_oid, errno, strerror(errno));
+            pthread_mutex_unlock(&g_index_mutex);
+            munmap(mem, total);
+            send_error_code(client_fd, CUVS_STATUS_BUILD_FAILED, "extend journal write failed");
+            return;
+        }
+    }
+
     /* Grow TIDs array before the GPU call; failure here is cheap to handle. */
     uint64_t *grown = realloc(e->tids, (size_t)(old_n + n_new) * sizeof(uint64_t));
     if (!grown)
     {
+        xlog_unappend(e, xfd);
         pthread_mutex_unlock(&g_index_mutex);
         munmap(mem, total);
         send_error_code(client_fd, CUVS_STATUS_ERROR, "realloc tids failed");
@@ -13358,6 +13397,7 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
             if (shrunk)
                 e->tids = shrunk;
         }
+        xlog_unappend(e, xfd);
         pthread_mutex_unlock(&g_index_mutex);
         munmap(mem, total);
         send_error_code(client_fd, CUVS_STATUS_BUILD_FAILED, "cuvs_cagra_extend failed");
@@ -13374,39 +13414,22 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
     free(e->rev_item_ids); e->rev_item_ids = NULL;
     build_rev_tid_map(e);
 
-    /* The rows are in the graph; they are acknowledged only once the journal holds them on disk.
-     * Append under the mutex (journal order = graph order), fdatasync after releasing it (the mutex
-     * is global). A row that is not acknowledged goes to .delta too; the merges drop the copy. */
-    int       xfd = -1, xfail = 0;
+    /* The rows are in the graph and the journal; they are acknowledged only once the journal is on
+     * disk: fdatasync after releasing the mutex (it is global). A row that is not acknowledged goes
+     * to .delta too; the merges drop the copy. */
     int64_t   end_rows = 0;
     uint32_t  epoch = 0;
     long long tot_now = (long long) e->n_vecs, ext_now = (long long) e->n_extended;
-    if (e->xlog_base_n > 0)
+    if (xfd >= 0)
     {
-        xfd = xlog_append(e, (uint64_t) old_n, n_new, new_tids_src, new_vecs);
-        if (xfd < 0)
-        {
-            xfail = 1;
-            e->xlog_broken = 1;
-            LOG_ERROR("[handle_extend] %u/%u: extend journal append failed errno=%d (%s); EXTEND is "
-                      "refused until the next save\n", cmd->db_oid, cmd->index_oid, errno, strerror(errno));
-        }
-        else
-        {
-            e->xlog_rows += n_new;
-            end_rows = e->xlog_rows;
-            epoch    = e->xlog_epoch;
-        }
+        e->xlog_rows += n_new;
+        end_rows = e->xlog_rows;
+        epoch    = e->xlog_epoch;
     }
 
     pthread_mutex_unlock(&g_index_mutex);
     munmap(mem, total);
 
-    if (xfail)
-    {
-        send_error_code(client_fd, CUVS_STATUS_BUILD_FAILED, "extend journal write failed");
-        return;
-    }
     if (xfd >= 0)
     {
         int srx = xlog_sync(xfd);
