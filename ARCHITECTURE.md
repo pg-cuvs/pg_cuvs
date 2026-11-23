@@ -278,6 +278,7 @@ states (stale / delta / tombstone). All artifacts live under `index_dir` named
 | `.vectors` | full corpus `float32[n][dim]` (+ `VECS` header) | build (optional for `cagra`; **required** for `flat`) | required by `flat` AM, brute-force mode, and stream-BF; `flat` indexes reload from this file on daemon restart |
 | `.delta` | pending inserts: `DELT` header + `(tid, vec[dim])` rows | `aminsert` (append) | lazily loaded into a GPU BF delta cache; generation tied to `.tids` CRC; cleared by REINDEX |
 | `.tombstone` | deleted TIDs: `TOMB` header + records | `ambulkdelete` (append) | snapshot-aware filter at search; cleared by REINDEX |
+| `.xlog` | extend journal: `XJRN` header naming the `.tids` it continues + `(item_id, tid, vec[dim])` records | daemon `EXTEND` (append + `fdatasync` before OK) | replayed onto the graph at load; read by `ambulkdelete`; removed by a save, a build and DROP |
 | `.stale` | empty marker | `aminsert`/`ambulkdelete` fallback | read by the planner cost hook; cleared by REINDEX |
 | `.shards` | shard manifest (`SHRS` header + per-shard records) | sharded build | written **last** = commit marker; absent ⇒ fail-closed |
 | `.sNNN.cagra` | one CAGRA artifact per shard | sharded build | loaded together with the manifest |

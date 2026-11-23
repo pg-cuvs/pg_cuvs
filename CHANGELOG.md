@@ -198,6 +198,34 @@ exists for 0.9.0.
   still reads the sidecar on every search; and the first failing search after a daemon
   start or a reload after eviction still reads the whole file under the lock (moving the
   read out of the lock is not part of this change).
+
+- Rows that `INSERT` added to a `cagra` index through EXTEND lived only in the daemon's
+  memory until the next save (an eviction, a compaction or a `SIGTERM`). When the daemon
+  ended any other way (`SIGKILL`, a crash), index scans no longer returned them until a
+  REINDEX. The daemon now keeps an extend journal, `<db>_<idx>.xlog` in its index
+  directory: EXTEND answers OK only after the rows are in the journal and the journal is
+  flushed with `fdatasync`, and the next load replays the journal onto the saved graph.
+  A save removes the journal. Each EXTEND now costs one `fdatasync`. The replay runs
+  under the daemon's global lock, so other indexes wait while a large journal is
+  replayed. When the journal cannot be written or flushed, EXTEND fails and the row goes
+  to `.delta` as when the daemon is down; such a row can be both in the graph and in
+  `.delta`, and the merge of the two now returns it once. A damaged journal, or one that
+  fails to replay three times in a row, marks the index stale (CPU path until a
+  REINDEX). An older version ignores the journal: the rows it holds are lost there as
+  before.
+- The compaction that VACUUM runs on a `cagra` index removed live rows from the graph: it
+  deleted by heap TID, so a row that EXTEND had added in the reused slot of a dead row went
+  with it, and index scans no longer returned that row until a REINDEX. VACUUM also did not
+  see rows that EXTEND had added since the last save, so their dead entries stayed in the
+  graph and could be returned for the next row in their slot. VACUUM now reads the TIDs of
+  the journal after those of the `.tids` file, and a tombstone records how many rows the
+  index had on disk when VACUUM read them; a compaction removes a TID's entry only below
+  that position. A compaction whose save fails now puts the old graph back. A tombstone
+  written by an older version is applied by TID as before. An index with its own
+  `index_dir` is still compacted by TID and can still lose a new row this way. Rows that an
+  earlier compaction already removed come back with a REINDEX. Until the compaction, a new
+  row in a reused slot is still hidden (#242).
+
 - Documentation: the README batch example, `docs/reference.md` and ADR-040 said that
   joining the results of `pg_cuvs_batch_search` and `cuvs_filtered_knn` on `ctid` gives
   the visible rows. That join silently drops HOT-updated rows, because the functions

@@ -4854,11 +4854,18 @@ cuvs_merge_delta(CuvsScanState *ss, Oid index_oid, const float *query,
 
     qsort_arg(cands, (size_t) n_total, sizeof(CuvsCand), cuvs_cand_cmp, &metric);
 
-    out = (n_total < k) ? n_total : k;
-    for (int i = 0; i < out; i++)
+    /* A row can be both in the graph and in .delta (its EXTEND was applied but not acknowledged):
+     * keep the best-ranked copy so the scan does not return the heap tuple twice. */
     {
-        ss->tids[i]      = cands[i].tid;
-        ss->distances[i] = cands[i].dist;
+        int *keep = (int *) palloc((Size) (k > 0 ? k : 1) * sizeof(int));
+
+        out = cuvs_first_unique_tids(cands, sizeof(CuvsCand), offsetof(CuvsCand, tid), n_total, k, keep);
+        for (int i = 0; i < out; i++)
+        {
+            ss->tids[i]      = cands[keep[i]].tid;
+            ss->distances[i] = cands[keep[i]].dist;
+        }
+        pfree(keep);
     }
     ss->n_results = out;
     pfree(cands);
@@ -4969,11 +4976,16 @@ cuvs_merge_delta_filtered(Oid index_oid, const float *query,
 
     qsort_arg(cands, (size_t) n_cands, sizeof(CuvsCand), cuvs_cand_cmp, &metric);
 
-    out = (n_cands < k) ? n_cands : k;
-    for (int i = 0; i < out; i++)
     {
-        tids_out[i]  = cands[i].tid;
-        dists_out[i] = cands[i].dist;
+        int *keep = (int *) palloc((Size) (k > 0 ? k : 1) * sizeof(int));   /* one copy per TID, as above */
+
+        out = cuvs_first_unique_tids(cands, sizeof(CuvsCand), offsetof(CuvsCand, tid), n_cands, k, keep);
+        for (int i = 0; i < out; i++)
+        {
+            tids_out[i]  = cands[keep[i]].tid;
+            dists_out[i] = cands[keep[i]].dist;
+        }
+        pfree(keep);
     }
     *n_results = out;
     pfree(cands);
@@ -7232,10 +7244,92 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
     return false;   /* no in-index entry stored */
 }
 
-/* Phase 3A-4: append a single dead TID to the .tombstone sidecar.
+/* The TIDs of the extend journal "<dir>/<db>_<idx>.xlog" that continues the .tids VACUUM read (thdr),
+ * in position order: rows EXTEND added since the last save are only there. Returns how many (0: no
+ * journal, or one that a save absorbed or another build wrote), or -1 when it cannot be read or is
+ * damaged (its rows cannot be seen). *out is palloc'd when the count is positive. */
+static int64_t
+cuvs_xlog_tids(const char *dir, Oid index_oid, const CuvsTidsHeader *thdr, uint64_t **out)
+{
+    char            path[MAXPGPATH];
+    int             fd;
+    off_t           fsize;
+    unsigned char  *buf;
+    CuvsXlogScan    xs;
+    size_t          rb = cuvs_xlog_record_bytes(thdr->dim);
+
+    *out = NULL;
+    snprintf(path, sizeof(path), "%s/%u_%u.xlog", dir, (uint32_t) MyDatabaseId, (uint32_t) index_oid);
+    fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : -1;
+    fsize = lseek(fd, 0, SEEK_END);
+    if (fsize <= 0)
+    {
+        CloseTransientFile(fd);
+        return fsize == 0 ? 0 : -1;
+    }
+    buf = (unsigned char *) MemoryContextAllocHuge(CurrentMemoryContext, (Size) fsize);
+    if (cuvs_pread_all(fd, 0, buf, (size_t) fsize) != 0)
+    {
+        CloseTransientFile(fd);
+        pfree(buf);
+        return -1;
+    }
+    CloseTransientFile(fd);
+    cuvs_xlog_scan(buf, (size_t) fsize, thdr->dim, thdr->metric, thdr->n_vecs, thdr->body_crc32, &xs);
+    if (xs.cls == CUVS_XLOG_CORRUPT)
+    {
+        pfree(buf);
+        return -1;
+    }
+    if (xs.cls != CUVS_XLOG_REPLAY || xs.n_rows == 0)
+    {
+        pfree(buf);
+        return 0;
+    }
+    *out = (uint64_t *) MemoryContextAllocHuge(CurrentMemoryContext, (Size) xs.n_rows * sizeof(uint64_t));
+    for (int64_t i = 0; i < xs.n_rows; i++)
+        memcpy(&(*out)[i], buf + sizeof(CuvsXlogHeader) + (size_t) i * rb + 8, sizeof(uint64_t));
+    pfree(buf);
+    return xs.n_rows;
+}
+
+/* Before VACUUM adds to a .tombstone: drop one whose bounds are positions of an earlier numbering (a
+ * compaction or a build absorbed its records and the file stayed behind). base_tids is the body of
+ * the .tids VACUUM read. Returns false when it cannot tell (caller marks stale). */
+static bool
+cuvs_tombstone_begin(Relation indexRel, const CuvsTidsHeader *thdr, const uint64_t *base_tids)
+{
+    char                 path[MAXPGPATH];
+    int                  fd;
+    CuvsTombstoneHeader  hdr;
+    bool                 ok = true;
+
+    cuvs_tombstone_path(RelationGetRelid(indexRel), path, sizeof(path));
+    fd = OpenTransientFile(path, O_RDWR | PG_BINARY);
+    if (fd < 0)
+        return errno == ENOENT;
+    if (flock(fd, LOCK_EX) != 0)
+    {
+        CloseTransientFile(fd);
+        return false;
+    }
+    if (cuvs_pread_all(fd, 0, &hdr, sizeof(hdr)) == 0
+        && hdr.magic == CUVS_TOMBSTONE_MAGIC && hdr.version == CUVS_TOMBSTONE_VERSION
+        && !cuvs_tombstone_positions_hold(&hdr, base_tids, thdr->n_vecs))
+        ok = unlink(path) == 0;
+    flock(fd, LOCK_UN);
+    CloseTransientFile(fd);
+    return ok;
+}
+
+/* Phase 3A-4: append a single dead TID to the .tombstone sidecar, with bound as the position below
+ * which its items are dead (0: none). thdr is the .tids VACUUM read; a new file is started on it.
  * Returns true on success, false on any failure (caller marks stale). */
 static bool
-cuvs_tombstone_append(Relation indexRel, uint64_t tid, uint64_t delete_xid)
+cuvs_tombstone_append(Relation indexRel, uint64_t tid, TransactionId delete_xid,
+                      const CuvsTidsHeader *thdr, int64_t bound)
 {
     char                 path[MAXPGPATH];
     int                  fd;
@@ -7255,10 +7349,8 @@ cuvs_tombstone_append(Relation indexRel, uint64_t tid, uint64_t delete_xid)
 
     if (fsize == 0)
     {
-        uint32_t base_crc;
-        if (!cuvs_read_tids_crc(RelationGetRelid(indexRel), &base_crc))
-            goto done;
-        cuvs_tombstone_header_init(&hdr, base_crc);
+        cuvs_tombstone_header_init(&hdr, thdr->body_crc32);
+        hdr.base_n_vecs = (uint64_t) thdr->n_vecs;
     }
     else if (fsize < (off_t) sizeof(hdr)
              || cuvs_pread_all(fd, 0, &hdr, sizeof(hdr)) != 0
@@ -7272,7 +7364,7 @@ cuvs_tombstone_append(Relation indexRel, uint64_t tid, uint64_t delete_xid)
         goto done;
 
     rec.tid        = tid;
-    rec.delete_xid = delete_xid;
+    rec.delete_xid = cuvs_tombstone_xid_word((uint32_t) delete_xid, bound);
     rec_off = (off_t) sizeof(hdr) + (off_t) hdr.n_entries * (off_t) sizeof(rec);
 
     if (cuvs_pwrite_all(fd, rec_off, &rec, sizeof(rec)) != 0)
@@ -7326,34 +7418,62 @@ cuvs_ambulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
 
     {
         char            tids_path[MAXPGPATH];
-        FILE           *f;
+        const char     *dir = cuvs_resolve_index_dir_rel(indexRel);
+        FILE           *f = NULL;
         CuvsTidsHeader  thdr;
         uint64_t       *base_tids = NULL;
+        uint64_t       *xlog_tids = NULL;
+        int64_t         n_xlog = -1;
         int64_t         n_total_vecs = 0;
+        bool            have = false;
 
         snprintf(tids_path, sizeof(tids_path), "%s/%u_%u.tids",
-                 cuvs_resolve_index_dir_rel(indexRel),
-                 (uint32_t) MyDatabaseId,
-                 (uint32_t) index_oid);
-        f = AllocateFile(tids_path, PG_BINARY_R);
-        if (f && cuvs_tids_read(f, &thdr, &base_tids) == 0)
+                 dir, (uint32_t) MyDatabaseId, (uint32_t) index_oid);
+        /* The rows on disk: the .tids and the extend journal that continues it. A save between the
+         * two reads writes a new .tids and removes the journal, so read again when the .tids changed. */
+        for (int attempt = 0; attempt < 3 && !have; attempt++)
+        {
+            uint32_t crc_now;
+
+            if (f)
+                FreeFile(f);
+            free(base_tids);
+            base_tids = NULL;
+            if (xlog_tids)
+                pfree(xlog_tids);
+            xlog_tids = NULL;
+            f = AllocateFile(tids_path, PG_BINARY_R);
+            if (!f || cuvs_tids_read(f, &thdr, &base_tids) != 0)
+                break;
+            n_xlog = cuvs_xlog_tids(dir, index_oid, &thdr, &xlog_tids);
+            have = n_xlog >= 0 && cuvs_read_tids_crc(index_oid, &crc_now)
+                   && crc_now == thdr.body_crc32;
+        }
+        if (have)
         {
             TransactionId delete_xid = GetCurrentTransactionId();
-            n_total_vecs = thdr.n_vecs;
-            for (int64_t i = 0; i < thdr.n_vecs; i++)
+            /* every item of a TID VACUUM passes is below this: its slot is not reused before the
+             * index pass ends, and an acknowledged row is on disk */
+            int64_t       bound = thdr.n_vecs + n_xlog;
+
+            n_total_vecs = bound;
+            if (bound > (int64_t) UINT32_MAX)
+                bound = 0;                      /* cannot be recorded: remove by TID */
+            all_ok = cuvs_tombstone_begin(indexRel, &thdr, base_tids);
+            for (int64_t i = 0; all_ok && i < thdr.n_vecs + n_xlog; i++)
             {
+                uint64_t tid = i < thdr.n_vecs ? base_tids[i] : xlog_tids[i - thdr.n_vecs];
                 uint32_t blk;
                 uint16_t off;
                 ItemPointerData iptr;
 
-                cuvs_tid_decode(base_tids[i], &blk, &off);
+                cuvs_tid_decode(tid, &blk, &off);
                 ItemPointerSet(&iptr, blk, off);
 
                 if (callback(&iptr, callback_state))
                 {
                     stats->tuples_removed += 1;
-                    if (!cuvs_tombstone_append(indexRel, base_tids[i],
-                                              (uint64_t) delete_xid))
+                    if (!cuvs_tombstone_append(indexRel, tid, delete_xid, &thdr, bound))
                     {
                         all_ok = false;
                         break;
@@ -7361,6 +7481,8 @@ cuvs_ambulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
                 }
             }
             free(base_tids);
+            if (xlog_tids)
+                pfree(xlog_tids);
 
             /* 3Q: advisory auto-compact when dead ratio >= threshold. */
             if (all_ok && cuvs_compact_delete_ratio > 0 &&
@@ -7377,6 +7499,7 @@ cuvs_ambulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
         }
         else
         {
+            free(base_tids);
             all_ok = false;
         }
         if (f) FreeFile(f);
