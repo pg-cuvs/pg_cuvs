@@ -10,6 +10,15 @@
 #   failed_save             the compaction cannot save, the daemon stops, the slot is reused
 #   slash                   the daemon's directory is spelled with a trailing slash
 #   own_dir                 an index with its own index_dir compacts more than once
+#   reindex_old_cagra       a REINDEX that reordered the heap, then the old .cagra is put
+#                           back: the index is marked stale and no answer is wrong (#235)
+#   failed_save_twice       two compactions that cannot save, then rows and a SIGKILL:
+#                           the answers are the heap's
+#   compact_left_tombstone  the compaction saved and the daemon ended before it removed
+#                           the tombstone: a row in the dead row's slot is still found
+#   between_renames         a SIGTERM save, then the old .cagra and the old journal are
+#                           put back (a stop between the two renames): marked stale, no
+#                           answer is wrong
 #
 # Not in the default run (name them in CASES):
 #   torn                    a torn record at the end of the extend journal is dropped
@@ -32,6 +41,7 @@ SERVER=${1:-./pg_cuvs_server}
 PG_CONFIG=${PG_CONFIG:-pg_config}
 REPS=${REPS:-3}
 ALL="sigkill sigterm race retry after again again_no_daemon died_unsaved failed_save slash own_dir"
+ALL="$ALL reindex_old_cagra failed_save_twice compact_left_tombstone between_renames"
 EXTRA="torn damaged replay_batch fault_fsync fault_replay"
 CASES=${CASES:-$ALL}
 DAEMON_ENV=          # VAR=value words for the next start_daemon (test-hook faults)
@@ -111,9 +121,9 @@ DB=$(q -c "SELECT oid FROM pg_database WHERE datname = current_database()")
 
 # --- helpers: T is the table of the running case, WHY says why its result is not usable
 
-make_table() {      # make_table [index options]
+make_table() {      # make_table [index options]; ROWS rows (400)
     q -c "CREATE TABLE $T (id int, v vector(4)) WITH (autovacuum_enabled = false)" \
-      -c "INSERT INTO $T SELECT g, ('['||g||',1,0,0]')::vector FROM generate_series(1,400) g" \
+      -c "INSERT INTO $T SELECT g, ('['||g||',1,0,0]')::vector FROM generate_series(1,${ROWS:-400}) g" \
       -c "CREATE INDEX ${T}_i ON $T USING cagra (v vector_l2_ops) ${1:-}"
 }
 slot_of()  { q -c "SELECT ctid FROM $T WHERE id = $1"; }
@@ -411,6 +421,116 @@ case_fault_replay() {
     if [ -e "$st" ]; then SEEN="$SEEN stale=yes"; else SEEN="$SEEN stale=no"; WRONG=1; fi
     stop_daemon TERM
     start_daemon
+}
+
+# The crash windows below are emulated by putting files back as they were at that moment.
+file_of()  { echo "$R/idx/${DB}_$(q -c "SELECT '${T}_i'::regclass::oid").$1"; }
+expect9() {         # expect9 <x> [any]: the nine nearest rows by the index scan are the heap's;
+                    # with "any" the plan may be on the CPU (a stale index)
+    local got want plan
+
+    if [ "${2:-}" != any ]; then
+        plan=$(q -c "SET enable_seqscan = off" -c "SET enable_bitmapscan = off" \
+                 -c "EXPLAIN SELECT id FROM $T ORDER BY v <-> '[$1,1,0,0]'::vector LIMIT 9")
+        case "$plan" in
+            *"Index Scan using ${T}_i"*) ;;
+            *) SEEN="$SEEN x=$1:no_index_plan"; WRONG=1; return ;;
+        esac
+    fi
+    got=$(q -c "SET enable_seqscan = off" -c "SET enable_bitmapscan = off" \
+            -c "SELECT string_agg(id::text, ',' ORDER BY d, id) FROM (SELECT id, v <-> '[$1,1,0,0]'::vector d FROM $T ORDER BY v <-> '[$1,1,0,0]'::vector LIMIT 9) s")
+    want=$(q -c "SET enable_indexscan = off" \
+             -c "SELECT string_agg(id::text, ',' ORDER BY d, id) FROM (SELECT id, v <-> '[$1,1,0,0]'::vector d FROM $T ORDER BY v <-> '[$1,1,0,0]'::vector LIMIT 9) s")
+    [ "$got" = "$want" ] || { SEEN="$SEEN x=$1:got=$got,want=$want"; WRONG=1; return; }
+    SEEN="$SEEN x=$1:same"
+}
+refused_stale() {   # the daemon refused the files: the index is marked stale
+    index_top 300 > /dev/null
+    # a search that came before the marker finds the index not loaded and errors; that is expected
+    grep -v -E "cagra index not loaded on GPU daemon|REINDEX the index to reload it on the daemon" "$R/case.err" > "$R/case.err.kept"
+    mv "$R/case.err.kept" "$R/case.err"
+    if [ -e "$(stale_of)" ]; then SEEN="$SEEN stale=yes"; else SEEN="$SEEN stale=no"; WRONG=1; fi
+}
+
+case_reindex_old_cagra() {
+    local cagra x
+
+    ROWS=2000 make_table
+    q -c "UPDATE $T SET id = id WHERE id % 2 = 0"      # the REINDEX reads the heap in another order
+    cagra=$(file_of cagra)
+    cp "$cagra" "$R/old.cagra"
+    q -c "REINDEX INDEX ${T}_i"
+    need "the build wrote no .pair" [ -f "$(file_of pair)" ]
+    stop_daemon KILL
+    cp "$R/old.cagra" "$cagra"
+    rm -f "$R/old.cagra"
+    start_daemon
+    refused_stale
+    for x in 100 700 1300 1900; do expect9 "$x" any; done
+}
+
+case_failed_save_twice() {
+    local block x
+
+    ROWS=2000 make_table
+    q -c "DELETE FROM $T WHERE id % 20 = 0"
+    block="$(file_of cagra).tmp"
+    mkdir "$block"          # no save of a compaction can write its file
+    vacuum
+    for _ in 1 2; do        # each fails, as wanted here
+        "$BIN/psql" -qAtX -c "SELECT pg_cuvs_compact('${T}_i'::regclass)" > /dev/null 2>&1
+    done
+    rmdir "$block"
+    q -c "INSERT INTO $T SELECT 100000 + g, ('['||(5000 + g)||',1,0,0]')::vector FROM generate_series(1,100) g"
+    stop_daemon KILL
+    start_daemon
+    for x in 20 400 1000 1600; do expect9 "$x"; done
+}
+
+case_compact_left_tombstone() {
+    local s tomb
+
+    make_table
+    s=$(q -c "BEGIN" -c "INSERT INTO $T VALUES (901, '[2400,1,0,0]') RETURNING ctid" -c "ROLLBACK" | head -1)
+    need "the row was not extended" [ "$(stat_of 'extend_count > 0')" = t ]
+    vacuum_without_daemon
+    tomb=$(file_of tombstone)
+    need "VACUUM wrote no tombstone" cp "$tomb" "$R/tomb.copy"
+    compact
+    need "the compaction left its tombstone" [ ! -e "$tomb" ]
+    stop_daemon KILL
+    # the file as it was between the save and the unlink: marked (offset 20) with the body_crc32 of
+    # the .tids the save wrote (offset 24 of its header)
+    python3 -I -c "import sys; t=open(sys.argv[1],'rb').read(28); f=open(sys.argv[2],'r+b'); f.seek(20); f.write(t[24:28])" \
+        "$(file_of tids)" "$R/tomb.copy"
+    cp "$R/tomb.copy" "$tomb"
+    rm -f "$R/tomb.copy"
+    start_daemon
+    if reuse "$s" 951 7000; then
+        compact
+        expect "$NEW_X"
+    fi
+}
+
+case_between_renames() {
+    local cagra j x
+
+    make_table
+    q -c "INSERT INTO $T VALUES (901,'[2400,1,0,0]'),(902,'[2500,1,0,0]'),(903,'[2600,1,0,0]')"
+    need "the rows were not extended" [ "$(stat_of 'extend_count > 0')" = t ]
+    cagra=$(file_of cagra)
+    j=$(journal_of)
+    need "no extend journal" [ -s "$j" ]
+    cp "$cagra" "$R/old.cagra"
+    cp "$j" "$R/old.xlog" 2>/dev/null
+    stop_daemon TERM        # saves: the new .tids and .cagra, the journal goes
+    need "the stop did not save" [ ! -e "$j" ]
+    cp "$R/old.cagra" "$cagra"
+    cp "$R/old.xlog" "$j" 2>/dev/null
+    rm -f "$R/old.cagra" "$R/old.xlog"
+    start_daemon
+    refused_stale
+    for x in 2400 2500 2600; do expect9 "$x" any; done
 }
 
 # --- run
