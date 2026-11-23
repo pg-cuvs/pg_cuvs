@@ -1568,3 +1568,9 @@ test-connectivity-pg-workspace:
 .PHONY: test-extend-restart
 test-extend-restart: server
 	PG_CONFIG=$(PG_CONFIG) bash infra/scripts/tests/extend-restart-e2e.sh ./pg_cuvs_server
+
+# The extend journal's damage and fault orders, on the test-hooks daemon.
+.PHONY: test-extend-restart-journal
+test-extend-restart-journal: server-test
+	PG_CONFIG=$(PG_CONFIG) CASES="torn damaged replay_batch fault_fsync fault_replay" \
+	    bash infra/scripts/tests/extend-restart-e2e.sh ./$(SERVER_TEST_BIN)

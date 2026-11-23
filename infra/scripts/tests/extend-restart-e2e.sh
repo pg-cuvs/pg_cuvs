@@ -11,6 +11,15 @@
 #   slash                   the daemon's directory is spelled with a trailing slash
 #   own_dir                 an index with its own index_dir compacts more than once
 #
+# Not in the default run (name them in CASES):
+#   torn                    a torn record at the end of the extend journal is dropped
+#   damaged                 a damaged record in its middle marks the index stale
+#   replay_batch            batches of 200, 256 and 400 rows after a replay are found
+#   fault_fsync             the journal's fdatasync fails: the row goes to .delta and is
+#                           returned once, before and after a SIGKILL (a CUVS_TEST_HOOKS server)
+#   fault_replay            the replay fails three times: the index is marked stale
+#                           (a CUVS_TEST_HOOKS server)
+#
 # A case is PASS, FAIL (a wrong answer) or INVALID (its precondition did not hold, or a
 # statement failed); only PASS counts. Exit 0: all PASS. 1: a FAIL. 2: no FAIL, an INVALID.
 #
@@ -23,7 +32,9 @@ SERVER=${1:-./pg_cuvs_server}
 PG_CONFIG=${PG_CONFIG:-pg_config}
 REPS=${REPS:-3}
 ALL="sigkill sigterm race retry after again again_no_daemon died_unsaved failed_save slash own_dir"
+EXTRA="torn damaged replay_batch fault_fsync fault_replay"
 CASES=${CASES:-$ALL}
+DAEMON_ENV=          # VAR=value words for the next start_daemon (test-hook faults)
 
 [ -x "$SERVER" ] || { echo "no server binary: $SERVER"; exit 2; }
 BIN=$("$PG_CONFIG" --bindir) || exit 2
@@ -49,7 +60,7 @@ stop_daemon() {     # stop_daemon <TERM|KILL>
 
 start_daemon() {    # start_daemon [the index directory as the daemon is given it]
     rm -f "$R/s"
-    "$SERVER" --socket "$R/s" --index-dir "${1:-$R/idx}" >> "$R/daemon.log" 2>&1 &
+    env $DAEMON_ENV "$SERVER" --socket "$R/s" --index-dir "${1:-$R/idx}" >> "$R/daemon.log" 2>&1 &
     DP=$!
     for _ in $(seq 300); do
         [ -S "$R/s" ] && return 0
@@ -305,13 +316,107 @@ case_own_dir() {
     reuse "$s" 901 2400 && expect "$NEW_X"
 }
 
+journal_of() { echo "$R/idx/${DB}_$(q -c "SELECT '${T}_i'::regclass::oid").xlog"; }
+stale_of()   { echo "$R/idx/${DB}_$(q -c "SELECT '${T}_i'::regclass::oid").stale"; }
+expect2() {         # expect2 <x>: the two nearest rows by the index scan are the heap's (no copy twice)
+    local got want
+
+    got=$(q -c "SET enable_seqscan = off" -c "SET enable_bitmapscan = off" \
+            -c "SELECT string_agg(id::text, ',') FROM (SELECT id FROM $T ORDER BY v <-> '[$1,1,0,0]'::vector LIMIT 2) s")
+    want=$(q -c "SET enable_indexscan = off" \
+             -c "SELECT string_agg(id::text, ',') FROM (SELECT id FROM $T ORDER BY v <-> '[$1,1,0,0]'::vector LIMIT 2) s")
+    SEEN="$SEEN x=$1:got=$got,want=$want"
+    [ "$got" = "$want" ] || WRONG=1
+}
+three_rows_then_kill() {
+    make_table
+    q -c "INSERT INTO $T VALUES (901,'[2400,1,0,0]'),(902,'[2500,1,0,0]'),(903,'[2600,1,0,0]')"
+    need "the rows were not extended" [ "$(stat_of 'extend_count > 0')" = t ]
+    J=$(journal_of)
+    need "no extend journal" [ -s "$J" ]
+    stop_daemon KILL
+}
+
+case_torn() {
+    three_rows_then_kill
+    printf 'torn-record' >> "$J"        # shorter than a record: a write the crash cut
+    start_daemon
+    expect 2400
+    expect 2500
+    expect 2600
+}
+
+case_damaged() {
+    local st
+
+    three_rows_then_kill
+    st=$(stale_of)
+    # flip a byte in the vector of the first record (header 32 bytes, then item, tid, durable)
+    python3 -c "import sys; f=open(sys.argv[1],'r+b'); f.seek(32+24); b=f.read(1); f.seek(32+24); f.write(bytes([b[0]^1]))" "$J"
+    start_daemon
+    index_top 300 > /dev/null
+    if [ -e "$st" ]; then SEEN="$SEEN stale=yes"; else SEEN="$SEEN stale=no"; WRONG=1; fi
+}
+
+case_replay_batch() {
+    local base n x
+
+    three_rows_then_kill
+    start_daemon
+    expect 2600
+    base=10000
+    for n in 200 256 400; do
+        q -c "INSERT INTO $T SELECT $base + g, ('['||($base + g)||',1,0,0]')::vector FROM generate_series(1,$n) g"
+        for x in 1 $((n / 4)) $((n / 2)) $((n - 1)) $n; do
+            expect $((base + x))
+        done
+        base=$((base + 1000))
+    done
+}
+
+case_fault_fsync() {
+    make_table
+    stop_daemon TERM
+    DAEMON_ENV=CUVS_FAULT_XLOG_FSYNC=1
+    start_daemon
+    DAEMON_ENV=
+    index_top 300 > /dev/null
+    q -c "INSERT INTO $T VALUES (901,'[2400,1,0,0]')"
+    need "the server has no test hooks" grep -q "extend journal fdatasync failed" "$R/daemon.log"
+    expect2 2400
+    q -c "INSERT INTO $T VALUES (902,'[2500,1,0,0]')"     # refused until a save: .delta only
+    expect2 2500
+    stop_daemon KILL
+    start_daemon
+    expect2 2400
+    expect2 2500
+}
+
+case_fault_replay() {
+    local st
+
+    three_rows_then_kill
+    st=$(stale_of)
+    DAEMON_ENV=CUVS_FAULT_XLOG_REPLAY=1
+    start_daemon
+    DAEMON_ENV=
+    for _ in 1 2 3 4; do
+        [ -e "$st" ] && break
+        index_top 300 > /dev/null
+    done
+    need "the server has no test hooks" grep -q "replaying 3 extend journal rows failed" "$R/daemon.log"
+    if [ -e "$st" ]; then SEEN="$SEEN stale=yes"; else SEEN="$SEEN stale=no"; WRONG=1; fi
+    stop_daemon TERM
+    start_daemon
+}
+
 # --- run
 
 n_pass=0
 n_fail=0
 n_invalid=0
 for c in $CASES; do
-    case " $ALL " in *" $c "*) ;; *) echo "unknown case: $c"; exit 2 ;; esac
+    case " $ALL $EXTRA " in *" $c "*) ;; *) echo "unknown case: $c"; exit 2 ;; esac
     for rep in $(seq "$REPS"); do
         T=er_${c}_$rep
         WHY=
