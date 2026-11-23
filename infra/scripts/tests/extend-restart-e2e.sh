@@ -404,6 +404,9 @@ case_fault_replay() {
         [ -e "$st" ] && break
         index_top 300 > /dev/null
     done
+    # until the third failed replay a search finds the index not loaded and errors; that is expected here
+    grep -v -E "cagra index not loaded on GPU daemon|REINDEX the index to reload it on the daemon" "$R/case.err" > "$R/case.err.kept"
+    mv "$R/case.err.kept" "$R/case.err"
     need "the server has no test hooks" grep -q "replaying 3 extend journal rows failed" "$R/daemon.log"
     if [ -e "$st" ]; then SEEN="$SEEN stale=yes"; else SEEN="$SEEN stale=no"; WRONG=1; fi
     stop_daemon TERM
