@@ -221,6 +221,14 @@ exists for 0.9.0.
   retrying. A failed rebuild preserves the binding when it restores the same
   graph and TID files with unchanged contents.
 
+- A `cagra`, `flat` or `ivfpq` build left out every row whose vector dimension differed
+  from the first indexed row, without an error, so searches missed those rows. The build
+  now fails with SQLSTATE 22000 and names the heap TID and both dimensions. Only an
+  extension built with the experimental page format (`CUVS_PAGE_FORMAT`) already failed,
+  for page-format `cagra` indexes and expression indexes. An untyped `vector` column still
+  takes its dimension from the first indexed row, and an insert into such an index must
+  match the dimension of its current build.
+
 - `CREATE INDEX CONCURRENTLY ... USING pg_cuvs_hnsw` and `REINDEX INDEX CONCURRENTLY` of a `pg_cuvs_hnsw` index
   built from the heap (without `source`) no longer make the table's queries wait for a lock. The build opened the
   index it writes with `AccessExclusiveLock`, while a concurrent build holds `RowExclusiveLock` on it. Every write
