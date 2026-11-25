@@ -226,7 +226,7 @@ reused_tid_after_reload(void)
     pthread_mutex_lock(&g_index_mutex);
     (void) evict_entry(e, 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, &persist_failed, true);
     assert(!persist_failed && find_index(db, idx) == NULL);
-    assert(load_index(db, idx, CUVS_RQ_LOAD) == 0);
+    assert(load_index(db, idx, CUVS_RQ_LOAD, -1) == 0);
     pthread_mutex_unlock(&g_index_mutex);
     e = find_index(db, idx);
     assert(e && e->handle && e->n_vecs == 4);
@@ -291,7 +291,7 @@ reload_from_disk(void)
     (void) evict_entry(find_index(db, idx), 0, CUVS_EVICT_MANUAL_UNLOAD, 0,
                        CUVS_RQ_MANUAL, NULL, false);
     assert(find_index(db, idx) == NULL);
-    assert(load_index(db, idx, CUVS_RQ_LOAD) == 0);
+    assert(load_index(db, idx, CUVS_RQ_LOAD, -1) == 0);
     pthread_mutex_unlock(&g_index_mutex);
     return find_index(db, idx);
 }
