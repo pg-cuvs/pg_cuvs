@@ -1352,10 +1352,12 @@ when its daemon cannot export it. Retry once the daemon holds the head,
 source.
 
 Source-based `CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY`
-require a source without pending changes. Rebuild that source before retrying,
-or use an ordinary rebuild of the existing HNSW index. A heap tablespace move
-changes the heap generation and requires a new source build for explicit
-conversion.
+require a source without pending changes at the start of the build. The build
+snapshot checks the imported heap TID and vector pairs, and PostgreSQL
+validates the target and fills missing rows before it becomes valid. Rebuild a
+source with pending changes before retrying, or use an ordinary rebuild of the
+existing HNSW index. A heap tablespace move changes the heap generation and
+requires a new source build for explicit conversion.
 
 For a legacy source, the `hnswlib_file` mode opens files in the source index
 directory and requires a build-time binding between the HNSW graph and the source CAGRA's
@@ -1502,13 +1504,11 @@ rows; `CREATE INDEX` raises a NOTICE. Reusing a source CAGRA graph does not
 rebuild it according to these options. See [HNSW build options](hnsw-build-options.md)
 for limits, compatibility and estimate-vs-upper-bound caveats.
 
-**Concurrent builds.** `CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY` of a `pg_cuvs_hnsw` index built
-from the heap (no `source`) write the index under the `RowExclusiveLock` PostgreSQL's concurrent build holds, so the
-table's reads and writes go on while it runs. With `source = ...` the conversion still asks for `AccessExclusiveLock`
-on the index it writes: during a concurrent build or reindex it waits for every running statement on the table and
-for every open transaction that updated or deleted rows of it, and every query on the table that starts after it,
-`SELECT` included, waits until the conversion has written the index. `REINDEX TABLE CONCURRENTLY` of a table with such
-an index does the same. Build such an index without `CONCURRENTLY` at a quiet time, or build it from the heap.
+**Concurrent builds.** Use `CREATE INDEX CONCURRENTLY` or `REINDEX INDEX CONCURRENTLY`
+to allow table writes during a heap build or conversion from a legacy CAGRA
+source. These commands write the target under PostgreSQL's `RowExclusiveLock`.
+Regular `CREATE INDEX` and the deprecated `pg_cuvs_build_hnsw()` use a table
+`ShareLock` that blocks writes until the transaction ends.
 
 ---
 

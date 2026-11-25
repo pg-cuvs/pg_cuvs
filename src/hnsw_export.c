@@ -67,6 +67,8 @@
 #include "nodes/makefuncs.h"
 #include "access/genam.h"        /* GetSysCacheOid3 */
 #include "access/table.h"        /* table_open/table_close (pgvector version guard) */
+#include "access/tableam.h"
+#include "executor/executor.h"
 #include "access/stratnum.h"     /* BTEqualStrategyNumber */
 #include "catalog/pg_extension.h"/* ExtensionRelationId, Anum_pg_extension_* */
 #include "utils/fmgroids.h"      /* F_OIDEQ */
@@ -75,6 +77,7 @@
 #include "utils/jsonb.h"
 #include "funcapi.h"               /* get_call_result_type (layer counts) */
 #include "utils/guc.h"
+#include "utils/snapmgr.h"
 #include "catalog/pg_type.h"     /* Form_pg_type (#162: vector/halfvec type detection) */
 #include "commands/progress.h"
 #include "utils/backend_progress.h"
@@ -2567,15 +2570,36 @@ hnsw_source_binding_matches(const char *graph_path, FILE *graph, FILE *tids)
     return found;
 }
 
+/*
+ * A concurrent build can only write a new, not-ready target. Replacing the
+ * pages of an existing index still requires the caller's exclusive lock.
+ */
+static void
+hnsw_prepare_source_target(Relation target)
+{
+    BlockNumber current = RelationGetNumberOfBlocks(target);
+
+    if (current > 0)
+    {
+        if (!CheckRelationLockedByMe(target, AccessExclusiveLock, false))
+            ereport(ERROR,
+                    (errmsg("pg_cuvs: HNSW build target \"%s\" already has %u pages",
+                            RelationGetRelationName(target), current)));
+        RelationTruncate(target, 0);
+    }
+    RelationSetTargetBlock(target, InvalidBlockNumber);
+}
+
 /* Internal helper: fill an existing HNSW index from hnswlib sidecar.
  * Called by pg_cuvs_build_hnsw() for modes 'hnswlib' and 'hnswlib_file'.
  * use_shm=true  → daemon runs from_cagra() → /dev/shm (no disk I/O)
  * use_shm=false → reads pre-built .hnsw sidecar from index_dir */
 static void
-fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
+fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Relation hnsw_rel, bool use_shm,
                            int source_m, uint16_t metapage_ef, HnswFillRes *res,
                            const HnswPageSource *page)
 {
+    Oid hnsw_oid = RelationGetRelid(hnsw_rel);
     const CuvsPageExportSource *page_export = NULL;
 #ifdef CUVS_PAGE_FORMAT
     CuvsPageExportSource page_buffer;
@@ -3136,38 +3160,7 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
                 (errmsg("pg_cuvs: fseek failed on re-opened \"%s\"", hnsw_path)));
     }
 
-    /* ---- 10. Open target HNSW relation and validate before truncate ---- */
-    /*
-     * AccessExclusiveLock is required — not just ExclusiveLock.
-     * ExclusiveLock does NOT conflict with AccessShareLock, which is held by
-     * concurrent index scans.  A truncate + full page rewrite while a reader
-     * holds AccessShareLock would expose partially-written pages and corrupt
-     * search results.  AccessExclusiveLock blocks all concurrent access until
-     * the import transaction commits (or rolls back), matching the semantics
-     * of REINDEX and other index-rebuild DDL.
-     *
-     * Implication: pg_cuvs_import_hnsw is an OFFLINE operation.  No SELECT
-     * queries against the target HNSW index can proceed until this function
-     * returns and the caller's transaction commits.
-     */
-    Relation hnsw_rel = index_open(hnsw_oid, AccessExclusiveLock);
-
-    /*
-     * Truncate the relation to 0 blocks so we can write fresh pages.
-     * RelationTruncate (catalog/storage.h) rather than a bare smgrtruncate:
-     * it emits XLOG_SMGR_TRUNCATE, without which a standby keeps the old
-     * file length and retains ghost element pages past the new end.
-     * It skips the WAL record itself when !RelationNeedsWAL, so the UNLOGGED
-     * target needs no separate branch here.
-     */
-    {
-        SMgrRelation smgr = RelationGetSmgr(hnsw_rel);
-        BlockNumber  cur  = smgrnblocks(smgr, MAIN_FORKNUM);
-        if (cur > 0)
-            RelationTruncate(hnsw_rel, 0);
-        /* Invalidate the buffer manager's knowledge of this relation's size. */
-        RelationSetTargetBlock(hnsw_rel, InvalidBlockNumber);
-    }
+    hnsw_prepare_source_target(hnsw_rel);
 
     CuvsConnectivity connectivity=hnsw_check_elements(elems,N,hdr.enterpointNode);
     hnsw_notice_connectivity(&connectivity);
@@ -3263,8 +3256,6 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
     pfree(vec_buf);
     /* hf / elems are released by the PG_FINALLY in fill_hnsw_from_hnswlib(). */
 
-    index_close(hnsw_rel, AccessExclusiveLock);
-
     ereport(NOTICE,
             (errmsg("pg_cuvs: imported %zu elements (dim=%d, M=%d) from "
                     "\"%s\" (use_shm=%d) into hnsw index %u",
@@ -3284,7 +3275,7 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
  * scalar) and is unreachable on the error path, where PG_TRY's longjmp
  * skips the return entirely — no stale-value case to guard against. */
 static size_t
-fill_hnsw_from_hnswlib(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
+fill_hnsw_from_hnswlib(Oid cagra_oid, Relation hnsw_rel, bool use_shm,
                       int source_m, uint16_t metapage_ef, HnswSourceTidResult *tid_result,
                       const HnswPageSource *page)
 {
@@ -3311,7 +3302,7 @@ fill_hnsw_from_hnswlib(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
 #endif
     PG_TRY();
     {
-        fill_hnsw_from_hnswlib_impl(cagra_oid, hnsw_oid, use_shm, source_m, metapage_ef,
+        fill_hnsw_from_hnswlib_impl(cagra_oid, hnsw_rel, use_shm, source_m, metapage_ef,
                                     (HnswFillRes *) &res, page);
     }
     PG_FINALLY();
@@ -4477,15 +4468,15 @@ cagra_assign_level(int M, unsigned int *seed)
  * mode='nsw' and mode='hnsw' → upper layers from the daemon (CUVS_OP_EXPORT_HNSW_UPPER); levels drawn here and
  * heuristic neighbor selection among each row's CAGRA neighbors only when it builds none ('nsw' was level 0 only) */
 static void
-fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
+fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Relation hnsw_rel, const char *mode,
                              int source_m, uint16_t metapage_ef, HnswFillRes *res,
                              const HnswPageSource *page)
 {
+    Oid hnsw_oid = RelationGetRelid(hnsw_rel);
     const CuvsPageExportSource *page_export = NULL;
 #ifdef CUVS_PAGE_FORMAT
     CuvsPageExportSource page_buffer;
 #endif
-
     /* 'nsw' assigns levels and links the upper layers too. A graph with layer 0 only lets pgvector's insert make a new element
      * the entry point (hnswinsert.c, HNSW_UPDATE_ENTRY_GREATER) and link the upper layers among inserted rows only, so a search
      * descends to them and misses the converted rows when the inserted rows lie elsewhere. */
@@ -4628,7 +4619,6 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
         {
             CuvsTidsHeader th;
             CuvsHnswBuildResult build;
-            Relation target;
 
             if (pread(res->tids_fd, &th, sizeof(th), 0) != (ssize_t) sizeof(th))
                 ereport(ERROR,
@@ -4655,9 +4645,7 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
             hnsw_check_exported_tids(res, bytes_per_dim, page);
             if (res->tid_result != HNSW_SOURCE_TIDS_UNIQUE)
                 return;
-            target = index_open(hnsw_oid, AccessExclusiveLock);
-            hnsw_import_build_result(target, &build, false, 0, source_m, metapage_ef);
-            index_close(target, AccessExclusiveLock);
+            hnsw_import_build_result(hnsw_rel, &build, false, 0, source_m, metapage_ef);
             ereport(NOTICE,
                     (errmsg("pg_cuvs: direct import %zu elements (dim=%d, M=%d, "
                             "graph_degree=%d, upper layers built by the daemon, mode=%s) "
@@ -4909,17 +4897,7 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
         }
     }
 
-    /* ---- 5. Open target HNSW with AccessExclusiveLock and truncate ---- */
-    Relation hnsw_rel = index_open(hnsw_oid, AccessExclusiveLock);
-    {
-        /* RelationTruncate, not a bare smgrtruncate — see the matching comment
-         * in fill_hnsw_from_hnswlib_impl for why the WAL record matters. */
-        SMgrRelation smgr = RelationGetSmgr(hnsw_rel);
-        BlockNumber  cur  = smgrnblocks(smgr, MAIN_FORKNUM);
-        if (cur > 0)
-            RelationTruncate(hnsw_rel, 0);
-        RelationSetTargetBlock(hnsw_rel, InvalidBlockNumber);
-    }
+    hnsw_prepare_source_target(hnsw_rel);
 
     CuvsConnectivity connectivity=hnsw_check_elements(elems,N,(int)entry_elem);
     hnsw_notice_connectivity(&connectivity);
@@ -4981,8 +4959,6 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
 
     /* vecs / elems are released by the PG_FINALLY in fill_hnsw_from_cagra_ipc(). */
 
-    index_close(hnsw_rel, AccessExclusiveLock);
-
     ereport(NOTICE,
             (errmsg("pg_cuvs: direct import %zu elements (dim=%d, M=%d, "
                     "graph_degree=%d, max_level=%d, mode=%s) "
@@ -4994,7 +4970,7 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
 /* #161: returns the actual element count — see the matching comment on
  * fill_hnsw_from_hnswlib(). */
 static size_t
-fill_hnsw_from_cagra_ipc(Oid cagra_oid, Oid hnsw_oid, const char *mode,
+fill_hnsw_from_cagra_ipc(Oid cagra_oid, Relation hnsw_rel, const char *mode,
                         int source_m, uint16_t metapage_ef, HnswSourceTidResult *tid_result,
                         const HnswPageSource *page)
 {
@@ -5016,7 +4992,7 @@ fill_hnsw_from_cagra_ipc(Oid cagra_oid, Oid hnsw_oid, const char *mode,
 #endif
     PG_TRY();
     {
-        fill_hnsw_from_cagra_ipc_impl(cagra_oid, hnsw_oid, mode, source_m, metapage_ef,
+        fill_hnsw_from_cagra_ipc_impl(cagra_oid, hnsw_rel, mode, source_m, metapage_ef,
                                       (HnswFillRes *) &res, page);
     }
     PG_FINALLY();
@@ -5030,7 +5006,7 @@ fill_hnsw_from_cagra_ipc(Oid cagra_oid, Oid hnsw_oid, const char *mode,
 
 /* page is NULL for a legacy source. */
 static size_t
-hnsw_fill_source(Oid source, Oid target, const char *mode, int source_m,
+hnsw_fill_source(Oid source, Relation target, const char *mode, int source_m,
                  uint16_t metapage_ef, HnswSourceTidResult *tid_result,
                  const HnswPageSource *page)
 {
@@ -5573,6 +5549,182 @@ hnsw_source_key_matches(Relation source, Relation target)
     return equal(source_key, linitial(cast->args));
 }
 
+/* Check the same source expression the graph was built from. A halfvec
+ * target can differ from that expression only by the checked vector cast. */
+static bool
+hnsw_source_element_matches(const PgvHnswElemHdr *elem, Datum value,
+                            int dim, int bytes_per_dim, uint32_t metric)
+{
+    const char *stored = (const char *)(elem + 1) + PGV_VEC_HEADER_SIZE;
+    struct varlena *vec = PG_DETOAST_DATUM(value);
+    const char *data = (const char *)vec;
+    const float *row = (const float *)(data + PGV_VEC_HEADER_SIZE);
+    int16 vdim;
+    bool division_matches = true;
+    bool reciprocal_matches = true;
+    double squared = 0.0;
+    double norm;
+    float inv;
+
+    if (VARSIZE(vec) != PGV_VEC_HEADER_SIZE + dim * sizeof(float))
+        return false;
+    memcpy(&vdim, data + VARHDRSZ, sizeof(vdim));
+    if (vdim != dim)
+        return false;
+    if (metric != CUVS_METRIC_COSINE)
+    {
+        if (bytes_per_dim == sizeof(float))
+            return hnsw_source_vectors_equal((const float *)stored, row, dim);
+        for (int i = 0; i < dim; i++)
+        {
+            uint16 actual;
+
+            memcpy(&actual, stored + i * sizeof(uint16), sizeof(actual));
+            if (actual != float_to_half(row[i]))
+                return false;
+        }
+        return true;
+    }
+
+    for (int i = 0; i < dim; i++)
+        squared += (double)row[i] * row[i];
+    if (squared <= 0.0)
+        return false;
+    norm = sqrt(squared);
+    inv = (float)(1.0 / norm);
+    for (int i = 0; i < dim && (division_matches || reciprocal_matches); i++)
+    {
+        /* The upper-layer daemon export multiplies by a float reciprocal.
+         * A normalized value from the heap can also use double division. */
+        float a = (float)(row[i] / norm);
+        float b = row[i] * inv;
+
+        if (bytes_per_dim == sizeof(float))
+        {
+            float actual;
+            memcpy(&actual, stored + i * sizeof(float), sizeof(actual));
+            division_matches &= actual == a;
+            reciprocal_matches &= actual == b;
+        }
+        else
+        {
+            uint16 actual;
+            memcpy(&actual, stored + i * sizeof(uint16), sizeof(actual));
+            division_matches &= actual == float_to_half(a);
+            reciprocal_matches &= actual == float_to_half(b);
+        }
+    }
+    return division_matches || reciprocal_matches;
+}
+
+/*
+ * Check the imported roots against the active CIC build snapshot before
+ * PostgreSQL marks the target ready for inserts. An imported TID by itself
+ * might identify a different tuple than the one used to build the graph.
+ */
+static size_t
+hnsw_reconcile_concurrent_source(Relation heap, Relation source, Relation target)
+{
+    Snapshot snapshot = GetActiveSnapshot();
+    IndexFetchTableData *fetch = table_index_fetch_begin(heap);
+    EState *estate = CreateExecutorState();
+    ExprContext *context = GetPerTupleExprContext(estate);
+    TupleTableSlot *slot = table_slot_create(heap, NULL);
+    IndexInfo *source_info = BuildIndexInfo(source);
+    ExprState *predicate = ExecPrepareQual(source_info->ii_Predicate, estate);
+    BufferAccessStrategy strategy = GetAccessStrategy(BAS_BULKREAD);
+    Page staged = (Page)palloc(BLCKSZ);
+    BlockNumber target_blocks = RelationGetNumberOfBlocks(target);
+    BlockNumber heap_blocks = RelationGetNumberOfBlocks(heap);
+    Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(target), 0);
+    int dim = attr->atttypmod;
+    int bytes_per_dim = bytes_per_dim_for_typid(attr->atttypid);
+    uint32_t metric = cagra_index_metric(RelationGetRelid(source));
+    size_t kept = 0;
+
+    Assert(snapshot != NULL && IsMVCCSnapshot(snapshot));
+    Assert(!target->rd_index->indisready);
+    Assert(source_info->ii_NumIndexAttrs == 1);
+    context->ecxt_scantuple = slot;
+
+    for (BlockNumber block = 1; block < target_blocks; block++)
+    {
+        Buffer buffer;
+        OffsetNumber maxoff;
+        bool dirty = false;
+
+        CHECK_FOR_INTERRUPTS();
+        buffer = ReadBufferExtended(target, MAIN_FORKNUM, block, RBM_NORMAL, strategy);
+        LockBuffer(buffer, BUFFER_LOCK_SHARE);
+        memcpy(staged, BufferGetPage(buffer), BLCKSZ);
+        LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+        maxoff = PageGetMaxOffsetNumber(staged);
+        for (OffsetNumber off = FirstOffsetNumber; off <= maxoff; off = OffsetNumberNext(off))
+        {
+            ItemId item = PageGetItemId(staged, off);
+            PgvHnswElemHdr *elem;
+            BlockNumber heap_block;
+            ItemPointerData tid;
+            Datum value;
+            bool isnull;
+            bool call_again = false;
+            bool matches = false;
+
+            if (!ItemIdIsNormal(item) || ItemIdGetLength(item) < sizeof(*elem))
+                continue;
+            elem = (PgvHnswElemHdr *)PageGetItem(staged, item);
+            if (elem->type != 1 || elem->deleted)
+                continue;
+            heap_block = ((BlockNumber)elem->heaptids[0].ip_blkid.bi_hi << 16) |
+                         elem->heaptids[0].ip_blkid.bi_lo;
+            ItemPointerSet(&tid, heap_block, elem->heaptids[0].ip_posid);
+
+            if (ItemPointerIsValid(&tid) && heap_block < heap_blocks &&
+                table_index_fetch_tuple(fetch, &tid, snapshot, slot, &call_again, NULL) &&
+                ExecQual(predicate, context))
+            {
+                MemoryContext old;
+
+                FormIndexDatum(source_info, slot, estate, &value, &isnull);
+                old = MemoryContextSwitchTo(context->ecxt_per_tuple_memory);
+                if (!isnull)
+                    matches = hnsw_source_element_matches(elem, value, dim, bytes_per_dim, metric);
+                MemoryContextSwitchTo(old);
+            }
+            ExecClearTuple(slot);
+            ResetExprContext(context);
+            if (matches)
+                kept++;
+            else
+            {
+                /* pgvector's bulk-delete pass repairs the entry point and
+                 * links of nodes with no heap TIDs before validate inserts. */
+                set_invalid_item_ptr(&elem->heaptids[0]);
+                dirty = true;
+            }
+        }
+        if (dirty)
+        {
+            GenericXLogState *wal;
+            Page page;
+
+            LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+            wal = GenericXLogStart(target);
+            page = GenericXLogRegisterBuffer(wal, buffer, 0);
+            memcpy(page, staged, BLCKSZ);
+            GenericXLogFinish(wal);
+            LockBuffer(buffer, BUFFER_LOCK_UNLOCK);
+        }
+        ReleaseBuffer(buffer);
+    }
+    table_index_fetch_end(fetch);
+    ExecDropSingleTupleTableSlot(slot);
+    FreeExecutorState(estate);
+    FreeAccessStrategy(strategy);
+    pfree(staged);
+    return kept;
+}
+
 PG_FUNCTION_INFO_V1(pg_cuvs_build_hnsw);
 Datum
 pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
@@ -5663,16 +5815,14 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
      */
     HnswSourceTidResult tid_result;
 
-    size_t exported = hnsw_fill_source(cagra_oid, hnsw_oid, mode, 0, 0, &tid_result,
+    Relation target = index_open(hnsw_oid, AccessExclusiveLock);
+    size_t exported = hnsw_fill_source(cagra_oid, target, mode, 0, 0, &tid_result,
                                        page.active ? &page : NULL);
 
     if (tid_result == HNSW_SOURCE_TIDS_UNIQUE && page.active && exported < page.head.n_slots)
     {
-        Relation target = index_open(hnsw_oid, AccessExclusiveLock);
-
         (void) hnsw_page_insert_rows(heap_rel, target, BuildIndexInfo(target), &page, exported,
                                      cagra_rel);
-        index_close(target, AccessExclusiveLock);
     }
     hnsw_page_source_recheck(cagra_rel, &page);
     hnsw_page_source_free(&page);
@@ -5682,7 +5832,6 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
         hnsw_reject_conflicting_source_tids();
     if (tid_result == HNSW_SOURCE_TIDS_REDUNDANT)
     {
-        Relation target = index_open(hnsw_oid, AccessExclusiveLock);
         IndexInfo *index_info = BuildIndexInfo(target);
 
         /* Let PostgreSQL run expressions and predicates as the heap owner,
@@ -5690,8 +5839,9 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
         index_build(heap_rel, target, index_info, false, false);
         ereport(NOTICE,
                 (errmsg("pg_cuvs_hnsw: rebuilt from the heap because the source has redundant entries")));
-        index_close(target, AccessExclusiveLock);
     }
+
+    index_close(target, AccessExclusiveLock);
 
     /* the same tail as a build by CREATE INDEX: certify the new index (it started LOST, uncertified) */
     {
@@ -5706,7 +5856,6 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
         }
         index_close(hnsw_idx, NoLock);
     }
-
     index_close(cagra_rel, AccessShareLock);
     /* As in a regular CREATE INDEX, block table writes through commit of the
      * populated, ready index. The source probe and the import use one lock. */
@@ -6275,15 +6424,10 @@ cuvs_hnsw_ambuild_impl(Relation heapRel, Relation indexRel, IndexInfo *indexInfo
                  errmsg("pg_cuvs_hnsw: source CAGRA index key does not match the target"),
                  errhint("Use the same column or expression as the source index, or build from the heap without a source.")));
 
-    /* Fill THIS index's relation (pgvector page format) from the CAGRA graph.
-     * fill_* open the target by OID with AccessExclusiveLock. For CREATE INDEX
-     * and REINDEX this backend already holds that lock on the index under
-     * construction (a no-op re-grant); a concurrent build holds RowExclusiveLock
-     * only, so there the request waits for the table's writers and queues new
-     * ones behind it. The freshly created relation has 0 blocks so no truncate
-     * happens. */
+    /* Keep the target lock supplied by PostgreSQL. In a concurrent build
+     * writers also open the not-ready index with RowExclusiveLock. */
     HnswSourceTidResult tid_result;
-    size_t n_elems_written = hnsw_fill_source(cagra_oid, self_oid, mode, source_m,
+    size_t n_elems_written = hnsw_fill_source(cagra_oid, indexRel, mode, source_m,
                                              (uint16_t)requested_ef, &tid_result,
                                              page.active ? &page : NULL);
 
@@ -6312,6 +6456,8 @@ cuvs_hnsw_ambuild_impl(Relation heapRel, Relation indexRel, IndexInfo *indexInfo
         pfree(result);
         return hnsw_cpu_build(heapRel, indexRel, indexInfo, "the source contains duplicate TIDs");
     }
+    if (indexInfo->ii_Concurrent)
+        n_elems_written = hnsw_reconcile_concurrent_source(heapRel, cagra_rel, indexRel);
     index_close(cagra_rel, AccessShareLock);
 
     /* #161: element count from fill_*'s own return, not inferred from block
