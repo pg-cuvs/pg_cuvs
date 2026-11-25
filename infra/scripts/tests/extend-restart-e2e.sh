@@ -29,6 +29,9 @@
 #                           returned once, before and after a SIGKILL (a CUVS_TEST_HOOKS server)
 #   fault_replay            the replay fails three times: the index is marked stale
 #                           (a CUVS_TEST_HOOKS server)
+#   vacuum_tentative_tail   VACUUM rejects a bound covering an unconfirmed append
+#   reindex_same_tids       a leftover journal cannot replay onto a rebuilt graph
+#   saved_tombstone_plan    a cached plan cannot skip a tombstone after a save
 #
 # A case is PASS, FAIL (a wrong answer) or INVALID (its precondition did not hold, or a
 # statement failed); only PASS counts. Exit 0: all PASS. 1: a FAIL. 2: no FAIL, an INVALID.
@@ -44,12 +47,13 @@ REPS=${REPS:-3}
 ALL="sigkill sigterm race retry after again again_no_daemon died_unsaved failed_save slash own_dir"
 ALL="$ALL reindex_old_cagra failed_save_twice compact_left_tombstone between_renames"
 EXTRA="torn damaged replay_batch fault_fsync fault_replay"
+EXTRA="$EXTRA vacuum_tentative_tail reindex_same_tids saved_tombstone_plan"
 CASES=${CASES:-$ALL}
 DAEMON_ENV=          # VAR=value words for the next start_daemon (test-hook faults)
 
 [ -x "$SERVER" ] || { echo "no server binary: $SERVER"; exit 2; }
 BIN=$("$PG_CONFIG" --bindir) || exit 2
-R=$(mktemp -d /tmp/cuvs-er.XXXXXX) || exit 2
+R=$(mktemp -d "${TMPDIR:-/tmp}/cuvs-er.XXXXXX") || exit 2
 mkdir "$R/idx" "$R/own"
 export PGHOST=$R PGPORT=5432 PGDATABASE=postgres PGUSER=runner
 DP=
@@ -366,8 +370,8 @@ case_damaged() {
 
     three_rows_then_kill
     st=$(stale_of)
-    # flip a byte in the vector of the first record (header 32 bytes, then item, tid, durable)
-    python3 -c "import sys; f=open(sys.argv[1],'r+b'); f.seek(32+24); b=f.read(1); f.seek(32+24); f.write(bytes([b[0]^1]))" "$J"
+    # flip a byte in the vector of the first record (header 48 bytes, then item, tid, durable)
+    python3 -c "import sys; f=open(sys.argv[1],'r+b'); f.seek(48+24); b=f.read(1); f.seek(48+24); f.write(bytes([b[0]^1]))" "$J"
     start_daemon
     index_top 300 > /dev/null
     if [ -e "$st" ]; then SEEN="$SEEN stale=yes"; else SEEN="$SEEN stale=no"; WRONG=1; fi
@@ -536,6 +540,100 @@ case_between_renames() {
     start_daemon
     refused_stale
     for x in 2400 2500 2600; do expect9 "$x" any; done
+}
+
+case_vacuum_tentative_tail() {
+    local j error_log
+
+    make_table
+    q -c "BEGIN" -c "INSERT INTO $T VALUES (901,'[2400,1,0,0]')" -c "ROLLBACK"
+    need "the row was not extended" [ "$(stat_of 'extend_count > 0')" = t ]
+    j=$(journal_of)
+    need "no extend journal" [ -s "$j" ]
+    [ -z "$WHY" ] || return
+    stop_daemon KILL
+    # The record's bytes are intact, but this snapshot excludes the completed
+    # sync count, as when VACUUM sees a write before it becomes durable.
+    need "could not clear the journal's sync count" python3 -c '
+import struct, sys, zlib
+def mark(count):
+    prefix = struct.pack("<I", count)
+    return prefix + struct.pack("<I", zlib.crc32(prefix))
+with open(sys.argv[1], "r+b") as journal:
+    journal.seek(40)
+    if journal.read(8) != mark(1):
+        sys.exit("no proof that the first EXTEND became durable")
+    journal.seek(40)
+    journal.write(mark(0))
+' "$j"
+    error_log="$R/$T.vacuum.err"
+    if "$BIN/psql" -qAtX -v ON_ERROR_STOP=1 -c "SET cuvs.socket_path = ''" \
+         -c "VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) $T" 2> "$error_log"; then
+        SEEN="$SEEN vacuum_released_unconfirmed_slot"
+        WRONG=1
+    else
+        need "VACUUM failed for another reason" grep -q "^ERROR:  pg_cuvs: cannot vacuum an unconfirmed extend journal position$" "$error_log"
+        SEEN="$SEEN vacuum_refused_unconfirmed_slot"
+    fi
+    start_daemon
+}
+
+case_reindex_same_tids() {
+    local j graph tids old_inode
+
+    make_table
+    q -c "BEGIN" -c "INSERT INTO $T VALUES (901,'[2400,1,0,0]')" -c "ROLLBACK"
+    need "the row was not extended" [ "$(stat_of 'extend_count > 0')" = t ]
+    j=$(journal_of)
+    graph=$(file_of cagra)
+    tids=$(file_of tids)
+    old_inode=$(stat -c %i "$graph")
+    need "no journal to preserve" cp "$j" "$R/journal-before-reindex"
+    need "no TIDs to compare" cp "$tids" "$R/tids-before-reindex"
+    [ -z "$WHY" ] || return
+    q -c "REINDEX INDEX ${T}_i"
+    need "the rebuild changed the TIDs" cmp -s "$tids" "$R/tids-before-reindex"
+    need "the rebuild did not replace the graph" [ "$(stat -c %i "$graph")" != "$old_inode" ]
+    need "the rebuild did not retire the journal" [ ! -e "$j" ]
+    stop_daemon KILL
+    need "could not restore the previous journal" mv "$R/journal-before-reindex" "$j"
+    start_daemon
+    refused_stale
+    expect9 300 any
+}
+
+case_saved_tombstone_plan() {
+    local runner cached_error
+
+    make_table
+    q -c "INSERT INTO $T VALUES (901,'[2400,1,0,0]')"
+    need "the row was not extended" [ "$(stat_of 'extend_count > 0')" = t ]
+    delete 30
+    vacuum_without_daemon
+    need "VACUUM wrote no tombstone" [ -f "$(file_of tombstone)" ]
+    [ -z "$WHY" ] || return
+    rm -f "$R/cached-ready" "$R/cached-go"
+    cached_error="$R/$T.cached.err"
+    "$BIN/psql" -qAtX -v ON_ERROR_STOP=1 \
+        -c "SET enable_seqscan = off; SET enable_bitmapscan = off; SET plan_cache_mode = force_generic_plan" \
+        -c "PREPARE lookup AS SELECT id FROM $T ORDER BY v <-> '[30,1,0,0]'::vector LIMIT 1" \
+        -c "EXPLAIN EXECUTE lookup" \
+        -c "\! touch '$R/cached-ready'; for i in \$(seq 600); do [ ! -f '$R/cached-go' ] || exit 0; sleep 0.1; done; exit 1" \
+        -c "EXECUTE lookup" > "$R/$T.cached.out" 2> "$cached_error" &
+    runner=$!
+    for _ in $(seq 200); do [ ! -f "$R/cached-ready" ] || break; sleep 0.1; done
+    need "cached plan was not prepared" grep -q "Index Scan using ${T}_i" "$R/$T.cached.out"
+    stop_daemon TERM
+    need "TERM did not save the extended row" [ ! -e "$(journal_of)" ]
+    start_daemon
+    touch "$R/cached-go"
+    if wait "$runner"; then
+        SEEN="$SEEN returned=$(tail -1 "$R/$T.cached.out")"
+        WRONG=1
+    else
+        need "cached search failed for another reason" grep -q "tombstone generation changed during search" "$cached_error"
+        SEEN="$SEEN rejected_stale_tombstone"
+    fi
 }
 
 # --- run

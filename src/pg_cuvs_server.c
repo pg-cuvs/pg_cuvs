@@ -2257,6 +2257,8 @@ same_dir(const char *a, const char *b)
  * writes it, always in g_index_dir, where save_index and load_index keep the
  * files. VACUUM reads it to see the TIDs of rows no save has written yet.
  * ---------------------------------------------------------------- */
+static int pwrite_all(int fd, const void *buf, size_t len, uint64_t off);
+
 static void
 xlog_file_path(char *out, size_t outlen,
                const char *dir, uint32_t db_oid, uint32_t index_oid)
@@ -2326,14 +2328,14 @@ xlog_slurp(const char *path, size_t *len)
 /* A journal with only its header for the .tids of e, in place of whatever has the name: tmp + fsync +
  * rename + directory fsync, so the name is durable before the first row is acknowledged. */
 static int
-xlog_create(const IndexEntry *e, const char *path)
+xlog_create(const IndexEntry *e, const char *path, uint64_t graph_inode)
 {
     char           tmp[600];
     CuvsXlogHeader h;
     int            fd, ok, err;
 
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    cuvs_xlog_header_init(&h, e->dim, e->metric, e->xlog_base_n, e->xlog_base_crc);
+    cuvs_xlog_header_init(&h, e->dim, e->metric, e->xlog_base_n, e->xlog_base_crc, graph_inode);
     fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0)
         return -1;
@@ -2372,6 +2374,7 @@ xlog_append(const IndexEntry *e, uint64_t first_item, int64_t n,
     struct stat     st;
     off_t           end = (off_t) sizeof(h) + (off_t) e->xlog_rows * (off_t) rb;
     unsigned char  *buf;
+    uint64_t        graph_inode = 0;
     int             fd, err;
 
     xlog_file_path(path, sizeof(path), g_index_dir, e->db_oid, e->index_oid);
@@ -2382,9 +2385,19 @@ xlog_append(const IndexEntry *e, uint64_t first_item, int64_t n,
         return -1;
     }
 #endif
+    if (e->xlog_rows == 0)
+    {
+        char graph[512];
+
+        index_file_path(graph, sizeof(graph), g_index_dir, e->db_oid, e->index_oid);
+        if (stat(graph, &st) != 0)
+            return -1;
+        graph_inode = (uint64_t) st.st_ino;
+    }
     fd = open(path, O_RDWR);
     if (fd >= 0 && e->xlog_rows == 0
         && (pread(fd, &h, sizeof(h), 0) != (ssize_t) sizeof(h) || !cuvs_xlog_header_ok(&h)
+            || h.base_graph_inode != graph_inode
             || h.base_n_vecs != e->xlog_base_n || h.base_tids_crc32 != e->xlog_base_crc))
     {
         close(fd);                  /* a journal a save absorbed, or another build's: start a new one */
@@ -2393,7 +2406,7 @@ xlog_append(const IndexEntry *e, uint64_t first_item, int64_t n,
     }
     if (fd < 0 && errno == ENOENT && e->xlog_rows == 0)
     {
-        if (xlog_create(e, path) != 0)
+        if (xlog_create(e, path, graph_inode) != 0)
             return -1;
         fd = open(path, O_RDWR);
     }
@@ -2481,36 +2494,27 @@ xlog_unappend(IndexEntry *e, int fd)
     close(fd);
 }
 
-/* fdatasync + close; 0 or -1 with errno. Called without g_index_mutex. */
+/* Sync the data without holding g_index_mutex. The caller keeps the fd
+ * until it has published the count for VACUUM on this same journal inode. */
 static int
 xlog_sync(int fd)
 {
-    int rc, err;
-
 #ifdef CUVS_TEST_HOOKS
     if (cuvs_fault("CUVS_FAULT_XLOG_FSYNC"))
     {
-        close(fd);
         errno = EIO;
         return -1;
     }
 #endif
 #ifdef __APPLE__
-    rc = fsync(fd);
+    return fsync(fd);
 #else
-    rc = fdatasync(fd);
+    return fdatasync(fd);
 #endif
-    err = errno;
-    close(fd);
-    errno = err;
-    return rc;
 }
 
 /* The journal no longer continues e: every row is in the files (a save) or a build replaced them.
- * A journal left behind by a crash before this unlink does not match the new .tids and is not
- * replayed, except after a compaction that removed only rows no save had written: the .tids it saves
- * is the one the journal continues, and the journal's rows are replayed at the positions they had.
- * The tombstone, which a journal row keeps from being taken as absorbed, still names the dead ones.
+ * A journal left behind by a crash before this unlink names the old graph inode.
  * tids_crc = body_crc32 of the .tids now on disk for e (0 with base_n 0: no journal). */
 static void
 xlog_reset(IndexEntry *e, int64_t base_n, uint32_t tids_crc)
@@ -2727,18 +2731,19 @@ tombstone_drop_absorbed(uint32_t db_oid, uint32_t index_oid, uint32_t tids_crc, 
     close(fd);
 }
 
-/* Does the .pair in g_index_dir name the .tids (n_vecs, tids_crc) and the .cagra on disk? 1 yes or no
+/* Does the .pair in dir name the .tids (n_vecs, tids_crc) and the .cagra on disk? 1 yes or no
  * .pair (an index written by an older version), 0 no, -1 cannot tell (the .pair cannot be read). */
 static int
-pair_check(uint32_t db_oid, uint32_t index_oid, int64_t n_vecs, uint32_t tids_crc)
+pair_check(const char *dir, uint32_t db_oid, uint32_t index_oid, int64_t n_vecs,
+           uint32_t tids_crc, const struct stat *graph)
 {
-    char          cagra[512], path[512];
+    char          path[512];
     unsigned char buf[sizeof(CuvsPair) + 1];
     CuvsPair      now;
     ssize_t       got;
     int           fd;
 
-    pair_file_path(path, sizeof(path), g_index_dir, db_oid, index_oid);
+    pair_file_path(path, sizeof(path), dir, db_oid, index_oid);
     fd = open(path, O_RDONLY);
     if (fd < 0)
         return errno == ENOENT ? 1 : -1;
@@ -2746,9 +2751,9 @@ pair_check(uint32_t db_oid, uint32_t index_oid, int64_t n_vecs, uint32_t tids_cr
     close(fd);
     if (got < 0)
         return -1;
-    index_file_path(cagra, sizeof(cagra), g_index_dir, db_oid, index_oid);
-    if (pair_describe(cagra, n_vecs, tids_crc, &now) != 0)
-        return 0;
+    cuvs_pair_init(&now, n_vecs, tids_crc, (uint64_t) graph->st_size,
+                   (int64_t) graph->st_mtim.tv_sec, (int64_t) graph->st_mtim.tv_nsec,
+                   (uint64_t) graph->st_ino);
     return cuvs_pair_matches(buf, (size_t) got, &now);
 }
 
@@ -3826,16 +3831,18 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
 
     /* A single CAGRA index whose .pair does not name these files: a save or a build ended between its
      * renames, or a file was put back from another copy. Its graph's item ids would name other TIDs. */
-    if (access(idx_path, F_OK) == 0)
+    struct stat graph_stat;
+    bool have_graph = stat(idx_path, &graph_stat) == 0;
+    if (have_graph)
     {
-        int pc = pair_check(db_oid, index_oid, n_vecs, thdr.body_crc32);
+        int pc = pair_check(io_dir, db_oid, index_oid, n_vecs, thdr.body_crc32, &graph_stat);
 
         if (pc < 0)
         {
             LOG_WARN("pg_cuvs_server: %u/%u: cannot read the .pair errno=%d (%s); not loaded\n",
                      db_oid, index_oid, errno, strerror(errno));
             free(tids);
-            return -1;
+            goto done;
         }
         if (pc == 0)
         {
@@ -3844,14 +3851,14 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
                       db_oid, index_oid);
             touch_stale_file(db_oid, index_oid);
             free(tids);
-            return -1;
+            goto done;
         }
     }
 
-    xlog_file_path(xlog_path, sizeof(xlog_path), g_index_dir, db_oid, index_oid);
+    xlog_file_path(xlog_path, sizeof(xlog_path), io_dir, db_oid, index_oid);
     xbuf = xlog_slurp(xlog_path, &xlog_len);
     int xlog_err = xbuf ? 0 : errno;
-    if (!xbuf && xlog_err != ENOENT && access(idx_path, F_OK) != 0)
+    if (!xbuf && xlog_err != ENOENT && !have_graph)
         xlog_err = ENOENT;  /* no .cagra: an IVF-PQ index, which has no EXTEND and no journal */
     if (!xbuf && xlog_err != ENOENT)
     {
@@ -3859,10 +3866,20 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
         LOG_WARN("pg_cuvs_server: %u/%u: cannot read the extend journal errno=%d (%s); not loaded\n",
                  db_oid, index_oid, xlog_err, strerror(xlog_err));
         free(tids);
-        return -1;
+        goto done;
     }
     if (xbuf)
         cuvs_xlog_scan(xbuf, xlog_len, dim, metric, n_vecs, thdr.body_crc32, &xs);
+    if (xs.cls == CUVS_XLOG_REPLAY && xs.n_rows > 0 && have_graph
+        && xs.base_graph_inode != (uint64_t) graph_stat.st_ino)
+    {
+        LOG_ERROR("pg_cuvs_server: %u/%u: the extend journal names a different saved graph; "
+                  "the index is marked stale (REINDEX it)\n", db_oid, index_oid);
+        touch_stale_file(db_oid, index_oid);
+        free(xbuf);
+        free(tids);
+        goto done;
+    }
     if (xs.cls == CUVS_XLOG_REPLAY)
     {
         xl_replay = xs.n_rows;
@@ -3983,7 +4000,7 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
             cuvs_cagra_free(handle, target_gpu);
             free(xbuf);
             free(tids);
-            return -1;
+            goto done;
         }
         xlog_replay_done(db_oid, index_oid);
         LOG_INFO("pg_cuvs_server: %u/%u: replayed %lld extended rows from the journal\n",
@@ -4056,7 +4073,7 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
         e->xlog_base_n   = thdr.n_vecs;
         e->xlog_base_crc = thdr.body_crc32;
         e->xlog_rows     = xl_replay;
-        e->xlog_synced   = xl_replay;
+        e->xlog_synced   = xs.n_durable;
         e->xlog_broken   = xs.cls == CUVS_XLOG_CORRUPT;
         e->xlog_epoch    = xlog_next_epoch();
 
@@ -13681,23 +13698,40 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
     {
         int srx = xlog_sync(xfd);
         int sync_errno = errno;
+        const char *sync_op = "fdatasync";
 
         pthread_mutex_lock(&g_index_mutex);
         IndexEntry *e2 = find_index(cmd->db_oid, cmd->index_oid);
         if (e2 && e2->xlog_epoch == epoch)
         {
+            if (srx == 0 && e2->xlog_synced < end_rows)
+            {
+                uint32_t rows = (uint32_t) end_rows;
+                uint32_t count[] = {rows, cuvs_crc32(&rows, sizeof(rows))};
+
+                /* The count is evidence only of a completed data sync. If
+                 * power loss drops this write, VACUUM treats that tail as
+                 * unconfirmed even when the records can be replayed. */
+                if (pwrite_all(xfd, count, sizeof(count), offsetof(CuvsXlogHeader, synced_rows)) == 0)
+                    e2->xlog_synced = end_rows;
+                else
+                {
+                    sync_errno = errno;
+                    sync_op = "durable count write";
+                    srx = -1;
+                }
+            }
             if (srx != 0)
                 e2->xlog_broken = 1;
-            else if (e2->xlog_synced < end_rows)
-                e2->xlog_synced = end_rows;     /* the next record says how many came before it */
         }
         pthread_mutex_unlock(&g_index_mutex);
+        close(xfd);
         if (srx != 0)
         {
-            LOG_ERROR("[handle_extend] %u/%u: extend journal fdatasync failed errno=%d (%s); EXTEND is "
+            LOG_ERROR("[handle_extend] %u/%u: extend journal %s failed errno=%d (%s); EXTEND is "
                       "refused until the next save\n",
-                      cmd->db_oid, cmd->index_oid, sync_errno, strerror(sync_errno));
-            send_error_code(client_fd, CUVS_STATUS_BUILD_FAILED, "extend journal fdatasync failed");
+                      cmd->db_oid, cmd->index_oid, sync_op, sync_errno, strerror(sync_errno));
+            send_error_code(client_fd, CUVS_STATUS_BUILD_FAILED, "cannot confirm extend journal durability");
             return;
         }
     }
@@ -13911,8 +13945,7 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     {
         pthread_mutex_unlock(&g_index_mutex);
         free(keep_bits);
-        unlink(tombstone_path);
-        if (!by_tid)
+        if ((unlink(tombstone_path) == 0 || errno == ENOENT) && !by_tid)
             absorbed_unlink(cmd->db_oid, cmd->index_oid);
         CuvsReplyHeader ok = {0};
         ok.status = CUVS_STATUS_OK;
@@ -14048,8 +14081,8 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     free(e->rev_item_ids); e->rev_item_ids = NULL;
     build_rev_tid_map(e);
 
-    unlink(tombstone_path);     /* then the mark: a tombstone without it is never taken as absorbed */
-    if (!by_tid)
+    /* Retain the mark if removing its tombstone failed. */
+    if ((unlink(tombstone_path) == 0 || errno == ENOENT) && !by_tid)
         absorbed_unlink(cmd->db_oid, cmd->index_oid);
 
     pthread_mutex_unlock(&g_index_mutex);

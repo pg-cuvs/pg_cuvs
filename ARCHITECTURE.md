@@ -279,7 +279,7 @@ states (stale / delta / tombstone). All artifacts live under `index_dir` named
 | `.delta` | pending inserts: `DELT` header + `(tid, vec[dim])` rows | `aminsert` (append) | lazily loaded into a GPU BF delta cache; generation tied to `.tids` CRC; cleared by REINDEX |
 | `.tombstone` | deleted TIDs: `TOMB` header + `(tid, xid and bound)` records | `ambulkdelete` (append) | snapshot-aware filter at search; removed by the compaction after its save (one left behind that the `.absorbed` names as absorbed is dropped at the next load, VACUUM or compaction); cleared by REINDEX |
 | `.absorbed` | `ABSB` record with the checksum of the `.tids` a compaction is saving | daemon compaction, before its save (tmp, fsync, rename) | a tombstone is absorbed when this names the `.tids` on disk and no journal row continues it; removed after the tombstone by the compaction, by whoever drops such a tombstone, by VACUUM when no tombstone is there, and by a build and DROP; unreadable ⇒ no mark |
-| `.xlog` | extend journal: `XJRN` header naming the `.tids` it continues + `(item_id, tid, durable, vec[dim], crc32)` records | daemon `EXTEND` (append + `fdatasync` before OK) | replayed onto the graph at load; read by `ambulkdelete`; removed by a save, a build and DROP |
+| `.xlog` | extend journal: `XJRN` header naming the base `.tids`, saved graph inode and synced row count, followed by `(item_id, tid, durable, vec[dim], crc32)` records | daemon `EXTEND` (append, `fdatasync` outside the global lock, publish the count, then reply OK) | replayed for the matching base at load; `ambulkdelete` bounds compaction by the confirmed durable prefix; removed by a save, a build and DROP |
 | `.pair` | `PAIR` record naming the `.tids` (row count, checksum) and the `.cagra` (size, mtime, inode) that belong together | daemon save and unsharded `cagra` build, after both renames | a `cagra` index whose files do not match it is not loaded and is marked stale; absent ⇒ loaded unchecked (older versions); removed by DROP |
 | `.stale` | empty marker | `aminsert`/`ambulkdelete` fallback | read by the planner cost hook; cleared by REINDEX |
 | `.shards` | shard manifest (`SHRS` header + per-shard records) | sharded build | written **last** = commit marker; absent ⇒ fail-closed |
@@ -388,8 +388,10 @@ forwarded to this standalone process: configure `--snapshot-uri`, `--cluster-id`
 
 Write behavior depends on the access method:
 
-- **CAGRA INSERT/UPDATE** first attempts daemon `EXTEND`. If that fails, the
-  backend appends `(tid, vector)` to `.delta`. A scan merges base candidates with
+- **CAGRA INSERT/UPDATE** first attempts daemon `EXTEND`. For a journaled
+  unsharded CAGRA index, the daemon records the row before updating the graph,
+  syncs it before acknowledging it, and replays the journal on restart. If
+  EXTEND fails, the backend appends `(tid, vector)` to `.delta`. A scan merges base candidates with
   exact delta search on the GPU when a generation-matching cache is available,
   otherwise on the CPU, according to `cuvs.delta_search`.
 - **Flat INSERT/UPDATE** uses the delta append/merge path; it does not extend a

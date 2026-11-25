@@ -1197,7 +1197,7 @@ cuvs_xlog_record_bytes(uint32_t dim)
 
 void
 cuvs_xlog_header_init(CuvsXlogHeader *h, uint32_t dim, uint32_t metric,
-                      int64_t base_n_vecs, uint32_t base_tids_crc32)
+                      int64_t base_n_vecs, uint32_t base_tids_crc32, uint64_t base_graph_inode)
 {
     memset(h, 0, sizeof(*h));
     h->magic           = CUVS_XLOG_MAGIC;
@@ -1205,8 +1205,10 @@ cuvs_xlog_header_init(CuvsXlogHeader *h, uint32_t dim, uint32_t metric,
     h->dim             = dim;
     h->metric          = metric;
     h->base_n_vecs     = base_n_vecs;
+    h->base_graph_inode = base_graph_inode;
     h->base_tids_crc32 = base_tids_crc32;
     h->hdr_crc         = cuvs_crc32(h, offsetof(CuvsXlogHeader, hdr_crc));
+    h->synced_rows_crc = cuvs_crc32(&h->synced_rows, sizeof(h->synced_rows));
 }
 
 int
@@ -1256,7 +1258,7 @@ cuvs_xlog_scan(const unsigned char *buf, size_t len, uint32_t dim, uint32_t metr
     CuvsXlogHeader h;
     size_t         rb, off;
     int64_t        n = 0;
-    uint64_t       first = 0, prev = 0;
+    uint64_t       first = 0, prev = 0, synced = 0;
 
     memset(out, 0, sizeof(*out));
     if (len == 0)
@@ -1285,6 +1287,8 @@ cuvs_xlog_scan(const unsigned char *buf, size_t len, uint32_t dim, uint32_t metr
         out->cls = CUVS_XLOG_CORRUPT;
         return;
     }
+    if (h.synced_rows_crc == cuvs_crc32(&h.synced_rows, sizeof(h.synced_rows)))
+        synced = h.synced_rows;
     rb  = cuvs_xlog_record_bytes(dim);
     off = sizeof(h);
     while (off + rb <= len)
@@ -1297,6 +1301,8 @@ cuvs_xlog_scan(const unsigned char *buf, size_t len, uint32_t dim, uint32_t metr
             first = item;
         else if (item != prev + 1)
             break;                              /* not contiguous */
+        if (durable <= (uint64_t) n && durable > synced)
+            synced = durable;
         prev = item;
         n++;
         off += rb;
@@ -1304,12 +1310,14 @@ cuvs_xlog_scan(const unsigned char *buf, size_t len, uint32_t dim, uint32_t metr
     out->n_rows    = n;
     out->n_dropped = (int64_t) (len - off);
     out->cls       = CUVS_XLOG_REPLAY;
-    if (n > 0 && first != (uint64_t) tids_n_vecs)
+    if ((n > 0 && first != (uint64_t) tids_n_vecs) || synced > (uint64_t) n)
     {
-        out->cls    = CUVS_XLOG_CORRUPT;        /* the rows would land at other positions */
+        out->cls    = CUVS_XLOG_CORRUPT;
         out->n_rows = 0;
         return;
     }
+    out->n_durable = (int64_t) synced;
+    out->base_graph_inode = h.base_graph_inode;
     /* What follows the valid prefix is a torn tail unless a later intact record says record n was
      * already fsynced when it was written: then record n was acknowledged and is lost. */
     for (size_t o2 = off + rb; o2 + rb <= len; o2 += rb)

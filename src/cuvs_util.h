@@ -594,19 +594,22 @@ int  cuvs_pair_matches(const void *buf, size_t len, const CuvsPair *now);
  * records onto the graph read from disk. A save writes every row to the
  * .cagra/.tids and then removes the journal.
  *
- * Layout: [CuvsXlogHeader, 32 bytes] [record]*, record = { u64 item_id; u64 tid;
+ * Layout: [CuvsXlogHeader, 48 bytes] [record]*, record = { u64 item_id; u64 tid;
  * u64 durable; float vec[dim]; u32 crc32 } (crc over the preceding bytes of the
  * record). The header names the .tids the journal continues (its n_vecs and
- * body_crc32): a journal whose header does not match the .tids on disk was
- * absorbed by a save or belongs to another build, and is not replayed. The
+ * body_crc32) and its saved .cagra inode. Builds replace the inode even
+ * when the new .tids is byte-for-byte identical. Replay requires both. The
  * first record's item_id is base_n_vecs and the ids are contiguous. `durable` =
  * records of the journal already fsynced when this one was written: it tells a
  * torn tail (rows never acknowledged) from damage in the middle (a later intact
- * record declares the damaged one durable). A missing file is an empty journal.
+ * record declares the damaged one durable). The header's checksummed count is
+ * updated after syncing the records; VACUUM uses the proven durable prefix
+ * so it cannot tombstone a position that may still disappear. A missing file
+ * is an empty journal.
  * LITTLE-ENDIAN ONLY, like .tids.
  * ---------------------------------------------------------------- */
 #define CUVS_XLOG_MAGIC   0x4E524A58u   /* 'XJRN' little-endian */
-#define CUVS_XLOG_VERSION 1u
+#define CUVS_XLOG_VERSION 2u
 
 typedef struct CuvsXlogHeader {
     uint32_t magic;
@@ -614,9 +617,12 @@ typedef struct CuvsXlogHeader {
     uint32_t dim;
     uint32_t metric;
     int64_t  base_n_vecs;       /* n_vecs of the .tids this journal continues */
+    uint64_t base_graph_inode; /* saved .cagra generation */
     uint32_t base_tids_crc32;   /* body_crc32 of that .tids */
-    uint32_t hdr_crc;           /* crc32 of the bytes above */
-} CuvsXlogHeader;               /* 32 bytes */
+    uint32_t hdr_crc;           /* crc32 of the immutable fields above */
+    uint32_t synced_rows;
+    uint32_t synced_rows_crc;
+} CuvsXlogHeader;               /* 48 bytes */
 
 #define CUVS_XLOG_NONE     0    /* empty file: nothing to replay */
 #define CUVS_XLOG_REPLAY   1    /* n_rows valid records (a torn tail is dropped) */
@@ -628,11 +634,14 @@ typedef struct CuvsXlogScan {
     int      cls;               /* CUVS_XLOG_* */
     int64_t  n_rows;            /* REPLAY: records at sizeof(CuvsXlogHeader) + i * record bytes, i < n_rows */
     int64_t  n_dropped;         /* bytes after the last valid record */
+    int64_t  n_durable;         /* valid prefix independently confirmed synced */
+    uint64_t base_graph_inode; /* REPLAY: match against the saved .cagra */
 } CuvsXlogScan;
 
 size_t cuvs_xlog_record_bytes(uint32_t dim);
 void   cuvs_xlog_header_init(CuvsXlogHeader *h, uint32_t dim, uint32_t metric,
-                             int64_t base_n_vecs, uint32_t base_tids_crc32);
+                             int64_t base_n_vecs, uint32_t base_tids_crc32,
+                             uint64_t base_graph_inode);
 int    cuvs_xlog_header_ok(const CuvsXlogHeader *h);   /* magic, version and hdr_crc */
 void   cuvs_xlog_record_encode(unsigned char *buf, uint32_t dim, uint64_t item, uint64_t tid,
                                uint64_t durable, const float *vec);

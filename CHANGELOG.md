@@ -205,11 +205,12 @@ exists for 0.9.0.
   REINDEX. The daemon now keeps an extend journal, `<db>_<idx>.xlog` in its index
   directory: EXTEND answers OK only after the rows are in the journal and the journal is
   flushed with `fdatasync`, and the next load replays the journal onto the saved graph.
-  A save removes the journal. Each EXTEND now costs one `fdatasync`, and does its file
-  I/O on the journal (open, reads of its header and end, write) under the daemon's global lock;
-  the first EXTEND after a save or a load also creates the journal there with two
-  `fsync`s, so a slow disk under `index_dir` stalls the searches of every index for that
-  time. The journal has no size limit: it grows by about `28 + 4 * dim` bytes per row
+  A save removes the journal. Steady-state EXTEND issues one `fdatasync` outside the
+  daemon's global lock. It holds that lock while opening, reading and appending to the journal
+  and while publishing the synced row count. Creating the journal also syncs the new header
+  and its directory under the lock. A slow device can delay searches of other indexes during
+  that work. Issue #295 tracks reducing the insert latency.
+  The journal has no size limit: it grows by about `28 + 4 * dim` bytes per row
   until the next save, and an index that is neither evicted nor compacted is not saved.
   The replay reads the whole journal into memory and runs under the daemon's global
   lock, so other indexes wait while a large journal is replayed; VACUUM also reads the
@@ -218,21 +219,24 @@ exists for 0.9.0.
   in the graph and in `.delta`, and the merge of the two now returns it once. After such
   a failure every EXTEND of that index goes to `.delta` until the next save, and that
   save changes the `.tids` the `.delta` was written for, so the index then plans on the
-  CPU until a REINDEX. Damage in the middle of the journal, or a replay that fails three
-  times in a row (a transient GPU memory shortage counts), marks the index stale (CPU
-  path until a REINDEX); a damaged last record cannot be told from a write the end of
-  the daemon cut, and its row is dropped. An older version ignores the journal: the rows
-  it holds are lost there as before. Going back to an older version and then up again,
-  or a rebuild whose `.tids` comes out identical while a journal of the previous build is
-  left behind, can replay rows that died in between without their tombstone.
+  CPU until a REINDEX. Damage to a journal record with evidence of a completed sync,
+  a journal with matching TIDs that names an earlier saved graph, or three consecutive
+  replay failures mark the index stale. Searches can error while replay is failing and
+  before the stale marker is written. Replay can discard a damaged tail without any
+  surviving evidence that it was synced. An older version ignores the journal and
+  cannot find its rows through the graph. If it saves or rebuilds the graph, a later
+  upgrade sees the changed pair and routes queries to the CPU until REINDEX. If the old
+  version changes heap visibility without updating the saved files, the new version
+  cannot identify that downgrade from those files alone.
 - The compaction that VACUUM runs on a `cagra` index removed live rows from the graph: it
   deleted by heap TID, so a row that EXTEND had added in the reused slot of a dead row went
   with it, and index scans no longer returned that row until a REINDEX. VACUUM also did not
   see rows that EXTEND had added since the last save, so their dead entries stayed in the
   graph and could be returned for the next row in their slot. For an index in the
   daemon's index directory, VACUUM now reads the TIDs of the journal after those of the
-  `.tids` file, and a tombstone records how many rows the index had on disk when VACUUM
-  read them; a compaction removes a TID's entry only below that position. A compaction
+  `.tids` file. A tombstone bounds compaction by the confirmed durable prefix.
+  If VACUUM finds a dead row in the still-unconfirmed tail, it errors before letting
+  PostgreSQL reuse that slot. A compaction
   whose save fails now puts the old graph back; before, the graph in memory kept the
   compacted numbering while the files kept the old one, a second compaction removed the
   tombstone, and after a daemon restart index scans returned other rows without an error
@@ -241,14 +245,9 @@ exists for 0.9.0.
   compacted by TID and can still lose a new row this way, and VACUUM does not see its
   rows that EXTEND added after the daemon first saved it into its own directory. Rows that
   an earlier compaction already removed come back with a REINDEX. Until the compaction, a
-  new row in a reused slot is still hidden (#242). The position a tombstone records can
-  be larger than the rows that stay on disk: when an EXTEND that VACUUM already read
-  fails on the GPU and its journal record is taken back, or when the end of the journal
-  that VACUUM read was not yet flushed and a power loss drops it. A live row that later
-  takes that slot below the recorded position is then removed by the compaction. When a
-  compaction fails or does not run and a save then changes the `.tids`, the search filter
-  stops applying the tombstone until the next compaction, and a dead row's vector can be
-  returned for the new row in its slot.
+  new row in a reused slot is still hidden (#242). If a save changes the `.tids` while
+  unabsorbed tombstones remain, new plans use the CPU. A running scan that detects that
+  mismatch raises an error so it cannot return candidates without the filter.
 - A compaction that saved its graph and then ended before it removed its tombstone (a
   crash, `SIGKILL`) left the tombstone behind, and the next compaction applied its
   records again: a new row in the dead row's slot was removed from the graph. Before the
@@ -272,11 +271,12 @@ exists for 0.9.0.
   both renames a save and a build now write `<db>_<idx>.pair` (the row count and
   checksum of the `.tids`, and the size, mtime and inode of the `.cagra`), and the load
   refuses a `cagra` index whose files do not match it: the index is marked stale and
-  plans on the CPU until a REINDEX. An index without a `.pair` (written by an older
-  version) loads as before, unchecked. The `.pair` is written last, so an end of the
-  daemon after the renames and before it marks a good pair stale too; copying the index
-  files elsewhere and back, or restoring them from a backup, also changes the mtime and
-  inode and marks the index stale. Sharded, IVF-PQ and flat indexes have no `.pair`.
+  plans on the CPU until a REINDEX. The first save or REINDEX of an upgraded index
+  without a `.pair` can still leave a mixed pair if the daemon dies between the two
+  renames, as in earlier versions. The marker is written last, so a crash after the
+  renames and before its update can mark a correct pair stale. Copying or restoring
+  the files to new inodes can also require a REINDEX. Sharded, IVF-PQ and flat indexes
+  have no `.pair`.
 
 - Documentation: the README batch example, `docs/reference.md` and ADR-040 said that
   joining the results of `pg_cuvs_batch_search` and `cuvs_filtered_knn` on `ctid` gives

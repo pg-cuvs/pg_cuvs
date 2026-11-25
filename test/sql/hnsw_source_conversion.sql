@@ -172,15 +172,24 @@ SELECT pg_temp.check_conversion(
     'pending deletes') AS tombstone_rejected;
 DROP TABLE hsc_tomb;
 
--- VACUUM cannot see an EXTEND-only row in the build-time TID file. Reusing
--- the slot leaves two exported vectors for one heap TID.
+-- Prepare a legacy graph with two vectors for one heap TID. Let VACUUM
+-- recycle the heap slot without daemon compaction, then discard just the
+-- fixture's tombstone so conversion tests the duplicate export itself.
 CREATE TABLE hsc_reuse (id int PRIMARY KEY, v vector(3)) WITH (autovacuum_enabled = off);
 INSERT INTO hsc_reuse SELECT g, ARRAY[g,0,0]::real[]::vector FROM generate_series(1,100) g;
 CREATE INDEX hsc_reuse_src ON hsc_reuse USING cagra (v vector_l2_ops);
 INSERT INTO hsc_reuse VALUES (200, '[200,0,0]');
 CREATE TEMP TABLE hsc_reuse_old AS SELECT ctid AS old_tid FROM hsc_reuse WHERE id=200;
 DELETE FROM hsc_reuse WHERE id=200;
+SET cuvs.socket_path = '';
 VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) hsc_reuse;
+RESET cuvs.socket_path;
+SELECT format('%s/%s_%s.tombstone', current_setting('cuvs.index_dir'),
+              (SELECT oid FROM pg_database WHERE datname = current_database()),
+              'hsc_reuse_src'::regclass::oid) AS fixture_tombstone \gset
+\setenv CUVS_TEST_FIXTURE_TOMBSTONE :fixture_tombstone
+\! rm -f -- "$CUVS_TEST_FIXTURE_TOMBSTONE"
+\setenv CUVS_TEST_FIXTURE_TOMBSTONE
 INSERT INTO hsc_reuse VALUES (1000, '[1000,0,0]');
 SELECT r.ctid=o.old_tid
 FROM hsc_reuse r, hsc_reuse_old o WHERE r.id=1000;
@@ -238,7 +247,15 @@ CREATE INDEX hsc_same_src ON hsc_same USING cagra (v vector_l2_ops);
 INSERT INTO hsc_same VALUES (200, '[200,0,0]');
 CREATE TEMP TABLE hsc_same_old AS SELECT ctid AS old_tid FROM hsc_same WHERE id=200;
 DELETE FROM hsc_same WHERE id=200;
+SET cuvs.socket_path = '';
 VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) hsc_same;
+RESET cuvs.socket_path;
+SELECT format('%s/%s_%s.tombstone', current_setting('cuvs.index_dir'),
+              (SELECT oid FROM pg_database WHERE datname = current_database()),
+              'hsc_same_src'::regclass::oid) AS fixture_tombstone \gset
+\setenv CUVS_TEST_FIXTURE_TOMBSTONE :fixture_tombstone
+\! rm -f -- "$CUVS_TEST_FIXTURE_TOMBSTONE"
+\setenv CUVS_TEST_FIXTURE_TOMBSTONE
 INSERT INTO hsc_same VALUES (1000, '[200,0,0]');
 SELECT r.ctid=o.old_tid FROM hsc_same r, hsc_same_old o WHERE r.id=1000;
 SELECT n_vecs=102 AND extend_count=2 FROM pg_stat_gpu_search WHERE index_oid='hsc_same_src'::regclass;

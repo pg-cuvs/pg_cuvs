@@ -1491,7 +1491,7 @@ xlog_make(unsigned char *buf, uint32_t dim, int64_t base_n, uint32_t crc, uint64
     size_t         rb = cuvs_xlog_record_bytes(dim);
     float          v[4] = {1, 2, 3, 4};
 
-    cuvs_xlog_header_init(&h, dim, CUVS_METRIC_L2, base_n, crc);
+    cuvs_xlog_header_init(&h, dim, CUVS_METRIC_L2, base_n, crc, 1234);
     memcpy(buf, &h, sizeof(h));
     for (int i = 0; i < n; i++)
         cuvs_xlog_record_encode(buf + sizeof(h) + (size_t) i * rb, dim, first + (uint64_t) i,
@@ -1511,15 +1511,20 @@ test_xlog_scan(void)
     uint64_t       item, tid, dur;
     float          v[4];
     uint64_t       durable[4] = {0, 1, 2, 3};
+    uint32_t       synced[2] = {3, 0};
 
-    ASSERT(sizeof(CuvsXlogHeader) == 32, "xlog header is 32 bytes");
+    synced[1] = cuvs_crc32(&synced[0], sizeof(synced[0]));
+
+    ASSERT(sizeof(CuvsXlogHeader) == 48, "xlog header is 48 bytes");
     ASSERT(CUVS_XLOG_MAGIC != CUVS_TIDS_MAGIC && CUVS_XLOG_MAGIC != CUVS_TOMBSTONE_MAGIC, "xlog magic");
     cuvs_xlog_scan(buf, 0, dim, CUVS_METRIC_L2, 400, crc, &xs);
     ASSERT(xs.cls == CUVS_XLOG_NONE, "xlog: empty file is no journal");
 
     len = xlog_make(buf, dim, 400, crc, 400, 3, NULL);
     cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
-    ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_rows == 3 && xs.n_dropped == 0, "xlog: three rows");
+    ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_rows == 3 && xs.n_dropped == 0
+           && xs.n_durable == 0 && xs.base_graph_inode == 1234,
+           "xlog: three intact records can be replayed but none are confirmed durable");
     ASSERT(cuvs_xlog_record_decode(buf + sizeof(CuvsXlogHeader) + 2 * rb, dim, &item, &tid, &dur, v) == 0
            && item == 402 && tid == 102 && v[3] == 4, "xlog: record round-trip");
 
@@ -1537,7 +1542,23 @@ test_xlog_scan(void)
     cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
     ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_rows == 2, "xlog: a damaged last record is a torn tail");
 
+    memcpy(buf + offsetof(CuvsXlogHeader, synced_rows), synced, sizeof(synced));
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_CORRUPT && xs.n_rows == 0,
+           "xlog: losing a confirmed last record must not look like a torn tail");
+    buf[sizeof(CuvsXlogHeader) + 2 * rb + 30] ^= 1;
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_durable == 3,
+           "xlog: the count confirms the entire intact prefix");
+    buf[offsetof(CuvsXlogHeader, synced_rows_crc)] ^= 1;
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_durable == 0,
+           "xlog: a torn count does not confirm tentative positions");
+
     len = xlog_make(buf, dim, 400, crc, 400, 4, durable);
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_durable == 3,
+           "xlog: an intact record confirms a previously synced prefix");
     buf[sizeof(CuvsXlogHeader) + 1 * rb + 30] ^= 1;
     cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
     ASSERT(xs.cls == CUVS_XLOG_CORRUPT && xs.n_rows == 0, "xlog: damage in the middle");

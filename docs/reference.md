@@ -1001,6 +1001,13 @@ The sidecar file suffixes (`.cagra`, `.tids`, `.vectors`, `.delta`, `.tombstone`
 `.shards`, `.sNNN.cagra`, `.relfilenode`, `.hnsw`) and their formats/lifecycle are documented in
 [ARCHITECTURE.md §5](../ARCHITECTURE.md#5-index-lifecycle-and-on-disk-artifacts). The `.hnsw` file is an optional hnswlib conversion/fallback artifact; `pg_cuvs_hnsw` stores its searchable pgvector pages in the PostgreSQL index relation.
 
+A journaled, unsharded CAGRA index replays acknowledged EXTEND rows on restart.
+If a downgrade saves the graph and leaves a mismatched `.pair`, upgrading again
+routes queries to the CPU until `REINDEX`. Backups restored with new file inodes
+can require the same rebuild. The first save without a `.pair` still has a crash
+window between publishing the TIDs and the graph. [Issue #295](https://github.com/pg-cuvs/pg_cuvs/issues/295)
+tracks journal-related insert latency.
+
 ---
 
 ## 8. GPU memory operations
