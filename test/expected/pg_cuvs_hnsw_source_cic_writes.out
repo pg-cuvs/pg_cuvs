@@ -1,0 +1,77 @@
+Parsed test spec with 4 sessions
+
+starting permutation: gate_hold build_cic gate_wait write_hot write_update write_delete write_insert gate_release drop_source check_rows
+step gate_hold: SELECT pg_advisory_lock(54543);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step build_cic: 
+    CREATE INDEX CONCURRENTLY cics_dst ON cics USING pg_cuvs_hnsw
+        ((cics_gate(v)::vector(4)) vector_l2_ops) WITH (source='cics_src');
+ <waiting ...>
+step gate_wait: 
+    DO $$ BEGIN
+        FOR i IN 1 .. 1200 LOOP
+            IF EXISTS (SELECT FROM pg_locks k JOIN pg_stat_activity a USING (pid)
+                       WHERE k.locktype = 'advisory' AND NOT k.granted
+                         AND a.query ~ '^[[:space:]]*CREATE INDEX CONCURRENTLY cics_dst')
+            THEN
+                RETURN;
+            END IF;
+            PERFORM pg_sleep(0.05);
+        END LOOP;
+        RAISE EXCEPTION 'source build did not enter the reconciliation gate';
+    END $$;
+
+step write_hot: UPDATE cics SET payload = 1 WHERE id = 8;
+step write_update: UPDATE cics SET v = '[5000,1,2,1]' WHERE id = 9;
+step write_delete: DELETE FROM cics WHERE id = 10;
+step write_insert: INSERT INTO cics VALUES (2049, '[5001,1,3,1]', 0);
+step gate_release: SELECT pg_advisory_unlock(54543) AS released;
+released
+--------
+t       
+(1 row)
+
+step build_cic: <... completed>
+step drop_source: DROP INDEX cics_src;
+step check_rows: 
+    CREATE TEMP TABLE cics_queries AS
+    SELECT v FROM cics WHERE id IN (8, 9, 2049)
+    UNION ALL SELECT '[7,0,7,1]'::vector
+    UNION ALL SELECT '[10,3,10,1]'::vector;
+    SET enable_indexscan = off;
+    SET enable_bitmapscan = off;
+    CREATE TEMP TABLE cics_exact AS
+    SELECT q.v, (SELECT id FROM cics ORDER BY cics_gate(cics.v)::vector(4) <-> q.v LIMIT 1) AS id
+    FROM cics_queries q;
+    RESET enable_indexscan;
+    RESET enable_bitmapscan;
+    SET enable_seqscan = off;
+    SET hnsw.ef_search = 200;
+    SELECT count(*) = 5 AND bool_and(
+        COALESCE((SELECT id FROM cics ORDER BY cics_gate(cics.v)::vector(4) <-> exact.v LIMIT 1) = exact.id, false)
+    ) AS answers_match FROM cics_exact exact;
+    -- The row deleted before the build snapshot loses its heap TID.
+    -- A concurrent update and insert add two distinct elements.
+    SELECT elements = 2049 AS skipped_pre_deleted_root
+    FROM pg_cuvs_hnsw_layer_counts('cics_dst');
+    SELECT indisready, indisvalid FROM pg_index WHERE indexrelid = 'cics_dst'::regclass;
+
+answers_match
+-------------
+t            
+(1 row)
+
+skipped_pre_deleted_root
+------------------------
+t                       
+(1 row)
+
+indisready|indisvalid
+----------+----------
+t         |t         
+(1 row)
+

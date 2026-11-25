@@ -85,7 +85,7 @@ ISOLATION      = drop_concurrently_notice drop_concurrently_dead_index build_hns
 ISOLATION_OPTS = --inputdir=test --outputdir=test
 # Specs that need a real GPU daemon (the CPU shim cannot build an HNSW graph from the heap), kept out of ISOLATION so that
 # the tier1-shim CI job's installcheck-isolation does not run them; run them with installcheck-isolation-gpu.
-ISOLATION_GPU  = pg_cuvs_hnsw_cic_writes
+ISOLATION_GPU  = pg_cuvs_hnsw_cic_writes pg_cuvs_hnsw_source_cic_writes
 
 # C source files + the CUDA-compiled wrapper (built below by nvcc).
 # PGXS only knows how to build .c → .o; the .cu → .o rule is custom,
