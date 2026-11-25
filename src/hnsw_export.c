@@ -65,6 +65,7 @@
 #include "nodes/pg_list.h"       /* list_make1 */
 #include "nodes/parsenodes.h"    /* DefElem */
 #include "nodes/makefuncs.h"
+#include "parser/parse_func.h"
 #include "access/genam.h"        /* GetSysCacheOid3 */
 #include "access/table.h"        /* table_open/table_close (pgvector version guard) */
 #include "access/tableam.h"
@@ -5549,8 +5550,7 @@ hnsw_source_key_matches(Relation source, Relation target)
     return equal(source_key, linitial(cast->args));
 }
 
-/* Check the same source expression the graph was built from. A halfvec
- * target can differ from that expression only by the checked vector cast. */
+/* Compare against the value produced by the target index expression. */
 static bool
 hnsw_source_element_matches(const PgvHnswElemHdr *elem, Datum value,
                             int dim, int bytes_per_dim, uint32_t metric)
@@ -5566,25 +5566,15 @@ hnsw_source_element_matches(const PgvHnswElemHdr *elem, Datum value,
     double norm;
     float inv;
 
-    if (VARSIZE(vec) != PGV_VEC_HEADER_SIZE + dim * sizeof(float))
+    if (VARSIZE(vec) != PGV_VEC_HEADER_SIZE + dim * bytes_per_dim)
         return false;
     memcpy(&vdim, data + VARHDRSZ, sizeof(vdim));
     if (vdim != dim)
         return false;
+    if (bytes_per_dim == sizeof(uint16))
+        return memcmp(stored, row, dim * sizeof(uint16)) == 0;
     if (metric != CUVS_METRIC_COSINE)
-    {
-        if (bytes_per_dim == sizeof(float))
-            return hnsw_source_vectors_equal((const float *)stored, row, dim);
-        for (int i = 0; i < dim; i++)
-        {
-            uint16 actual;
-
-            memcpy(&actual, stored + i * sizeof(uint16), sizeof(actual));
-            if (actual != float_to_half(row[i]))
-                return false;
-        }
-        return true;
-    }
+        return hnsw_source_vectors_equal((const float *)stored, row, dim);
 
     for (int i = 0; i < dim; i++)
         squared += (double)row[i] * row[i];
@@ -5599,20 +5589,11 @@ hnsw_source_element_matches(const PgvHnswElemHdr *elem, Datum value,
         float a = (float)(row[i] / norm);
         float b = row[i] * inv;
 
-        if (bytes_per_dim == sizeof(float))
-        {
-            float actual;
-            memcpy(&actual, stored + i * sizeof(float), sizeof(actual));
-            division_matches &= actual == a;
-            reciprocal_matches &= actual == b;
-        }
-        else
-        {
-            uint16 actual;
-            memcpy(&actual, stored + i * sizeof(uint16), sizeof(actual));
-            division_matches &= actual == float_to_half(a);
-            reciprocal_matches &= actual == float_to_half(b);
-        }
+        float actual;
+
+        memcpy(&actual, stored + i * sizeof(float), sizeof(actual));
+        division_matches &= actual == a;
+        reciprocal_matches &= actual == b;
     }
     return division_matches || reciprocal_matches;
 }
@@ -5623,15 +5604,15 @@ hnsw_source_element_matches(const PgvHnswElemHdr *elem, Datum value,
  * might identify a different tuple than the one used to build the graph.
  */
 static size_t
-hnsw_reconcile_concurrent_source(Relation heap, Relation source, Relation target)
+hnsw_reconcile_concurrent_source(Relation heap, Relation target)
 {
     Snapshot snapshot = GetActiveSnapshot();
     IndexFetchTableData *fetch = table_index_fetch_begin(heap);
     EState *estate = CreateExecutorState();
     ExprContext *context = GetPerTupleExprContext(estate);
     TupleTableSlot *slot = table_slot_create(heap, NULL);
-    IndexInfo *source_info = BuildIndexInfo(source);
-    ExprState *predicate = ExecPrepareQual(source_info->ii_Predicate, estate);
+    IndexInfo *target_info = BuildIndexInfo(target);
+    ExprState *predicate = ExecPrepareQual(target_info->ii_Predicate, estate);
     BufferAccessStrategy strategy = GetAccessStrategy(BAS_BULKREAD);
     Page staged = (Page)palloc(BLCKSZ);
     BlockNumber target_blocks = RelationGetNumberOfBlocks(target);
@@ -5639,13 +5620,27 @@ hnsw_reconcile_concurrent_source(Relation heap, Relation source, Relation target
     Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(target), 0);
     int dim = attr->atttypmod;
     int bytes_per_dim = bytes_per_dim_for_typid(attr->atttypid);
-    uint32_t metric = cagra_index_metric(RelationGetRelid(source));
+    uint32_t metric = cagra_index_metric(RelationGetRelid(target));
+    Oid collation = target->rd_indcollation[0];
+    FmgrInfo *half_norm = NULL;
+    FmgrInfo half_normalize;
     size_t kept = 0;
 
     Assert(snapshot != NULL && IsMVCCSnapshot(snapshot));
     Assert(!target->rd_index->indisready);
-    Assert(source_info->ii_NumIndexAttrs == 1);
+    Assert(target_info->ii_NumIndexAttrs == 1);
     context->ecxt_scantuple = slot;
+    if (bytes_per_dim == sizeof(uint16) && metric == CUVS_METRIC_COSINE)
+    {
+        const int norm_proc = 2; /* pgvector HNSW cosine support function */
+        Oid type = attr->atttypid;
+        Oid norm_oid = index_getprocid(target, 1, norm_proc);
+        char *schema = get_namespace_name(get_func_namespace(norm_oid));
+        List *name = list_make2(makeString(schema), makeString("l2_normalize"));
+
+        half_norm = index_getprocinfo(target, 1, norm_proc);
+        fmgr_info(LookupFuncName(name, 1, &type, false), &half_normalize);
+    }
 
     for (BlockNumber block = 1; block < target_blocks; block++)
     {
@@ -5685,8 +5680,15 @@ hnsw_reconcile_concurrent_source(Relation heap, Relation source, Relation target
             {
                 MemoryContext old;
 
-                FormIndexDatum(source_info, slot, estate, &value, &isnull);
+                FormIndexDatum(target_info, slot, estate, &value, &isnull);
                 old = MemoryContextSwitchTo(context->ecxt_per_tuple_memory);
+                if (!isnull && half_norm)
+                {
+                    if (DatumGetFloat8(FunctionCall1Coll(half_norm, collation, value)) > 0)
+                        value = FunctionCall1Coll(&half_normalize, collation, value);
+                    else
+                        isnull = true;
+                }
                 if (!isnull)
                     matches = hnsw_source_element_matches(elem, value, dim, bytes_per_dim, metric);
                 MemoryContextSwitchTo(old);
@@ -6457,7 +6459,7 @@ cuvs_hnsw_ambuild_impl(Relation heapRel, Relation indexRel, IndexInfo *indexInfo
         return hnsw_cpu_build(heapRel, indexRel, indexInfo, "the source contains duplicate TIDs");
     }
     if (indexInfo->ii_Concurrent)
-        n_elems_written = hnsw_reconcile_concurrent_source(heapRel, cagra_rel, indexRel);
+        n_elems_written = hnsw_reconcile_concurrent_source(heapRel, indexRel);
     index_close(cagra_rel, AccessShareLock);
 
     /* #161: element count from fill_*'s own return, not inferred from block
@@ -6468,7 +6470,8 @@ cuvs_hnsw_ambuild_impl(Relation heapRel, Relation indexRel, IndexInfo *indexInfo
      * it can be violated. */
     {
         double ntuples = (double) n_elems_written;
-        result->heap_tuples  = ntuples;
+        /* A source check visits imported roots only. Preserve existing heap statistics. */
+        result->heap_tuples  = indexInfo->ii_Concurrent ? -1.0 : ntuples;
         result->index_tuples = ntuples;
     }
     return result;
