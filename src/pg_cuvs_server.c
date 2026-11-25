@@ -17814,9 +17814,9 @@ export_hnsw_upper_send(int client_fd, uint32_t db, uint32_t idx, uint32_t *adj, 
                 s += (double)v[k] * v[k];
             if (s > 0.0)
             {
-                float inv = (float)(1.0 / sqrt(s));
+                double norm = sqrt(s);
                 for (uint32_t k = 0; k < dim; k++)
-                    v[k] *= inv;
+                    v[k] = (float)(v[k] / norm);
             }
         }
     int rc = CUVS_HNSW_UPPER_ERROR;

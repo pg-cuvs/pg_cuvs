@@ -5584,14 +5584,15 @@ hnsw_source_element_matches(const PgvHnswElemHdr *elem, Datum value,
     inv = (float)(1.0 / norm);
     for (int i = 0; i < dim && (division_matches || reciprocal_matches); i++)
     {
-        /* The upper-layer daemon export multiplies by a float reciprocal.
-         * A normalized value from the heap can also use double division. */
+        /* Older upper-layer exports used a float reciprocal. */
         float a = (float)(row[i] / norm);
         float b = row[i] * inv;
 
         float actual;
 
         memcpy(&actual, stored + i * sizeof(float), sizeof(actual));
+        if (!isfinite(actual))
+            return false;
         division_matches &= actual == a;
         reciprocal_matches &= actual == b;
     }
