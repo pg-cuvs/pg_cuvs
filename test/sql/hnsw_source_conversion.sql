@@ -11,13 +11,10 @@ SET enable_cuvs = off;
 SET hnsw.ef_search = 400;
 
 -- Probe an accepted conversion with its actual target scan and a sequential
--- oracle. A conversion refusal only passes if it describes the source state and
--- has a hint; allow_cover_refusal is the transitional scan refusal of a covered
--- partial index.
+-- oracle. A refusal only passes if it describes the source state and has a hint.
 CREATE FUNCTION pg_temp.check_conversion(command text, target_name text,
                                          probe text, refusal text DEFAULT NULL,
-                                         expect_build_stats boolean DEFAULT false,
-                                         allow_cover_refusal boolean DEFAULT false)
+                                         expect_build_stats boolean DEFAULT false)
 RETURNS boolean LANGUAGE plpgsql AS $$
 DECLARE
     target regclass;
@@ -63,15 +60,7 @@ BEGIN
         RAISE WARNING 'query did not scan the converted index %', target;
         RETURN false;
     END IF;
-    BEGIN
-        EXECUTE probe INTO STRICT found_id;
-    EXCEPTION WHEN feature_not_supported THEN
-        IF allow_cover_refusal AND position('cannot run exactly' in SQLERRM) > 0 THEN
-            EXECUTE format('DROP INDEX %s', target);
-            RETURN true;
-        END IF;
-        RAISE;
-    END;
+    EXECUTE probe INTO STRICT found_id;
     EXECUTE format('DROP INDEX %s', target);
     IF found_id <> exact_id THEN
         RAISE WARNING 'source conversion returned id %, exact id %', found_id, exact_id;
@@ -155,8 +144,7 @@ SELECT pg_temp.check_conversion(
     'predicate') AS mismatch_rejected;
 SELECT pg_temp.check_conversion(
     'CREATE INDEX hsc_partial_dst ON hsc_partial USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = hsc_partial_src) WHERE flag',
-    'hsc_partial_dst', 'SELECT id FROM hsc_partial WHERE flag ORDER BY v <-> ''[52,3,8]'' LIMIT 1',
-    NULL, false, true)
+    'hsc_partial_dst', 'SELECT id FROM hsc_partial WHERE flag ORDER BY v <-> ''[52,3,8]'' LIMIT 1')
     AS matching_predicate_accepted;
 DROP TABLE hsc_partial;
 
