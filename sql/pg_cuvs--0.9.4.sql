@@ -48,7 +48,7 @@ FOR TYPE vector USING cagra AS
 -- ----------------------------------------------------------------
 CREATE FUNCTION pg_cuvs_hnsw_handler(internal)
 RETURNS index_am_handler
-AS '$libdir/pg_cuvs', 'pg_cuvs_hnsw_handler'
+AS '$libdir/pg_cuvs', 'pg_cuvs_hnsw_handler_c1p'
 LANGUAGE C;
 
 CREATE ACCESS METHOD pg_cuvs_hnsw
@@ -1077,3 +1077,58 @@ AS 'MODULE_PATHNAME', 'pg_cuvs_build_identity_status'
 LANGUAGE C STRICT VOLATILE;
 COMMENT ON FUNCTION pg_cuvs_build_identity_status() IS
   'Every cagra, flat and ivfpq index of this database: whether its GPU build is the one for the index as the catalog has it now (current), and the reason when it is not. Such an index answers from the table until REINDEX INDEX.';
+
+-- ----------------------------------------------------------------
+-- pg_cuvs_cover_invalidate_all(): take every guarantee mark off the pg_cuvs_hnsw indexes of
+-- this database. Run by the 0.9.4 -> 0.9.3 downgrade script; also safe to run by hand before
+-- replacing the library with an older one. Returns the number of indexes examined; raises an
+-- error if an index cannot be taken off its guarantee. Superuser only.
+-- ----------------------------------------------------------------
+CREATE FUNCTION pg_cuvs_cover_invalidate_all()
+RETURNS bigint
+AS '$libdir/pg_cuvs', 'pg_cuvs_cover_invalidate_all'
+LANGUAGE C;
+
+REVOKE ALL ON FUNCTION pg_cuvs_cover_invalidate_all() FROM PUBLIC;
+
+-- pg_cuvs_hnsw_cover_status(index): how the cover descriptor of a pg_cuvs_hnsw index reads (class, writable, ...).
+CREATE FUNCTION pg_cuvs_hnsw_cover_status(index regclass)
+RETURNS jsonb
+AS '$libdir/pg_cuvs', 'pg_cuvs_hnsw_cover_status'
+LANGUAGE C STABLE STRICT;
+
+-- pg_cuvs_cover_recertify(index): recertify a pg_cuvs_hnsw index now (owner of the table). Returns what happened.
+CREATE FUNCTION pg_cuvs_cover_recertify(index regclass)
+RETURNS jsonb
+AS '$libdir/pg_cuvs', 'pg_cuvs_cover_recertify'
+LANGUAGE C STRICT;
+
+-- pg_cuvs_cover_breakglass(): the one emergency action when the package has to go back to the older library before the
+-- database could be brought back to 0.9.3 by ALTER EXTENSION UPDATE (the older library cannot run that script). It is plain SQL,
+-- so it runs with either library installed. It points the access method handler back at the older C symbol, so that the
+-- older library can open the indexes again, and leaves a marker: while pg_cuvs_cover_breakglass_marker() exists the new
+-- library reads every CERTIFIED index as lost, because the older library inserts and vacuums without recording anything. The
+-- marker is dropped only by the update script to 0.9.4 (pg_cuvs--0.9.3--0.9.4.sql), after the new library has taken every
+-- guarantee off: ALTER EXTENSION UPDATE TO '0.9.3' and then TO '0.9.4', with the new library installed. Pointing the handler
+-- back by hand (CREATE OR REPLACE FUNCTION) leaves no marker and is not supported.
+CREATE FUNCTION pg_cuvs_cover_breakglass()
+RETURNS void
+LANGUAGE plpgsql
+AS $breakglass$
+DECLARE
+	ns text;
+BEGIN
+	SELECT quote_ident(n.nspname) INTO ns
+	FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+	WHERE e.extname = 'pg_cuvs';
+	IF to_regprocedure(ns || '.pg_cuvs_cover_breakglass_marker()') IS NULL THEN
+		EXECUTE 'CREATE FUNCTION ' || ns || '.pg_cuvs_cover_breakglass_marker() RETURNS void LANGUAGE sql AS ''SELECT 1''';
+		EXECUTE 'ALTER EXTENSION pg_cuvs ADD FUNCTION ' || ns || '.pg_cuvs_cover_breakglass_marker()';
+	END IF;
+	EXECUTE 'CREATE OR REPLACE FUNCTION ' || ns || '.pg_cuvs_hnsw_handler(internal) RETURNS index_am_handler '
+		|| 'AS ''$libdir/pg_cuvs'', ''pg_cuvs_hnsw_handler'' LANGUAGE C';
+	RAISE NOTICE 'pg_cuvs: the access method handler names the older C symbol and the break-glass marker exists; install the new package again, restart, then ALTER EXTENSION pg_cuvs UPDATE TO ''0.9.3'' and TO ''0.9.4''';
+END
+$breakglass$;
+
+REVOKE ALL ON FUNCTION pg_cuvs_cover_breakglass() FROM PUBLIC;
