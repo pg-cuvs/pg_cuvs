@@ -113,8 +113,26 @@ Key differences from cagra:
   they reload from `.vectors` on next use.
 - On daemon restart: `startup_load_indexes` detects `.vectors` present without `.cagra`/`.ivfpq`
   and registers the entry as `is_flat=1` (restart-durable).
-- DROP: `cuvs_object_access` matches the flat index OID and calls `free_main_bf_cache` to release
-  the resident BF VRAM before removing artifacts.
+- DROP: `cuvs_object_access` notifies the daemon of the drop of an index whose access method keeps
+  daemon state (`cuvs_daemon_entry_ams`: `cagra`, `ivfpq`, `flat`) when the transaction that drops
+  it commits; `DROP INDEX CONCURRENTLY` commits several times and the notice goes at the commit
+  that deletes the index's `pg_class` row (a drop whose row is still visible at `PRE_COMMIT` is
+  kept past that commit). If DIC fails after its first internal commit, the abort discards the
+  kept drop and the entry and files stay until a later `DROP INDEX`; `cuvs_filtered_knn`,
+  `pg_cuvs_build_hnsw` and a `pg_cuvs_hnsw` `source` refuse an index that is no longer maintained
+  (`cuvs_require_maintained_index`). A DROP inside a transaction that is prepared
+  (`PREPARE TRANSACTION`) is not notified. For legacy indexes `handle_drop` releases the
+  entry and removes files in the daemon's `index_dir` (`--index-dir`) whose names start with
+  `<db>_<index>.`. Page-format CAGRA sends its index directory for targeted cleanup.
+- Release in one place: `entry_release` frees everything an entry owns (the CAGRA graph or the
+  shards with their BF caches, the delta and main BF caches, the IVF-PQ handle, the CPU HNSW
+  structure, the TID array, the reverse TID map). Eviction and DROP call it and then
+  `registry_remove`, which compacts the registry and zeroes the slot that falls off the end. A
+  rebuild that replaces an entry in place (`finish_build_commit`, `build_sharded`,
+  `handle_build_flat`, `handle_build_ivfpq`) first takes the old build off with `entry_detach`,
+  installs the new one, and releases the old unit with `entry_release`, at the same point under the
+  registry lock as before. A rebuild removes the artifacts the other index kinds left for the OID
+  from one table (`remove_other_kind_artifacts`); only DROP removes by prefix.
 
 ### 3.1b GPU-built CPU HNSW (`USING pg_cuvs_hnsw`)
 
@@ -297,6 +315,14 @@ states (stale / delta / tombstone). All artifacts live under `index_dir` named
 **Startup load** scans `index_dir`, validates `.tids` headers and `.shards` geometry, and loads
 only complete, valid pairs — everything else is skipped (fail-closed). Phase 3D registers
 cold indexes (those with a `.relfilenode` marker but no local `.cagra`) for background GCS warmup.
+
+With native page-format folding enabled, PostgreSQL's WAL-published head
+remains authoritative. The daemon checkpoints folded GPU graphs and can
+restore a matching graph or rebuild from the PostgreSQL heap. During
+shutdown it rejects new recovery GPU claims and drains existing ones,
+including GPU frees delegated to the final holder of a retired graph.
+If recovery still owns GPU resources after a 10-second drain, the daemon
+exits with failure without running normal CUDA resource teardown.
 
 ---
 

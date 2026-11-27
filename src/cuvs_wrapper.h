@@ -146,6 +146,12 @@ CuvsBfIndex cuvs_bf_build(
     int          device_id
 );
 
+typedef enum CuvsBfBuildStatus {
+    CUVS_BF_BUILD_OK,
+    CUVS_BF_BUILD_FAILED,
+    CUVS_BF_BUILD_CUDA_UNCONFIRMED
+} CuvsBfBuildStatus;
+
 int cuvs_bf_search(
     CuvsBfIndex      index,
     const float     *query_vec,
@@ -187,6 +193,12 @@ int cuvs_bf_search_filtered(
  * All operations are pinned to a specific CUDA device.
  */
 typedef void *CuvsCagraIndex;
+
+/* Build a resident BF copy of the CAGRA dataset in slot order. Set result
+ * only on success. An unconfirmed stream still borrows the source graph. */
+CuvsBfBuildStatus cuvs_bf_build_from_cagra(
+    CuvsCagraIndex source, int64_t n, int dim, uint32_t metric,
+    uint32_t precision, int device_id, CuvsBfIndex *result);
 
 /* I4 / ADR-088: lw_overflow is a CuvsLwOverflow value (cuvs_lw_policy.h).
  * CUVS_LW_OVERFLOW_MANAGED installs a build-only, counted managed resource as
@@ -309,6 +321,9 @@ int cuvs_cagra_search_filtered(
 
 void cuvs_cagra_free(CuvsCagraIndex index, int device_id);
 
+/* Width (graph_degree) of the index's graph; 0 if unknown. Host metadata only. */
+int cuvs_cagra_graph_degree(CuvsCagraIndex index);
+
 /* 3Q: Extend a CAGRA index in-place with n_new additional vectors.
  * new_vecs: row-major float32 [n_new × dim] on host.
  * max_chunk_size: 0 = auto (cagra::extend_params.max_chunk_size).
@@ -324,12 +339,18 @@ int cuvs_cagra_extend(CuvsCagraIndex index,
  * keep_bits_words: host uint32_t bitset (bit[i]=1 → keep vector i).
  * n_total: total vector count (= bitset width = current index size).
  * metric: CUVS_METRIC_* — preserved in the rebuilt graph.
+ * graph_degree / intermediate_graph_degree: the index's reloptions, with
+ * which the kept rows are rebuilt (#261). graph_degree <= 0 keeps the
+ * resident graph's width; intermediate <= 0 means 128; the intermediate
+ * degree is raised to graph_degree if below it. The builder is cuVS auto.
  * Returns a NEW CuvsCagraIndex; caller must cuvs_cagra_free the old one.
  * Returns NULL on failure. */
 CuvsCagraIndex cuvs_cagra_compact(CuvsCagraIndex  index,
                                    const uint32_t *keep_bits_words,
                                    int64_t         n_total,
                                    uint32_t        metric,
+                                   int             graph_degree,
+                                   int             intermediate_graph_degree,
                                    int             device_id,
                                    int            *ivfpq_retry);
 /* Optional ivfpq_retry output: 0 = no retry selected, 1 = fp16 IVF-PQ retry,

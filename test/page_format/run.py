@@ -1,6 +1,7 @@
 """Run the CAGRA page-format CPU matrix in disposable PG16 clusters."""
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -29,7 +30,7 @@ MUTATIONS = {
     "unknown": ("    meta.major = CUVS_CAGRA_PAGE_MAJOR;",
                 "    meta.major = CUVS_CAGRA_PAGE_MAJOR + 1;"),
     "flags": ("    meta.flags = pending_vectors ? CUVS_CAGRA_PENDING_VECTOR : 0;",
-              "    meta.flags = 1;"),
+              "    meta.flags = 128;"),
 }
 
 
@@ -115,8 +116,11 @@ checkpoint_timeout = '30min'
 
     @contextmanager
     def daemon(self, binary, label, *, seed_bf=False, fault=None, vram_mib=None, max_indexes=None,
-               overlay_host_bytes=None, overlay_gate_dir=None):
+               overlay_host_bytes=None, overlay_gate_dir=None, syscall_trace=None, bf_unpin_fifo=None):
         env = self.env.copy()
+        env.pop("CUVS_TEST_PAGE_BF_UNPIN_FIFO", None)
+        if bf_unpin_fifo is not None:
+            env["CUVS_TEST_PAGE_BF_UNPIN_FIFO"] = str(bf_unpin_fifo)
         for gate in ("score", "receive"):
             key = f"CUVS_TEST_PAGE_OVERLAY_{gate.upper()}_FIFO"
             env.pop(key, None)
@@ -137,6 +141,15 @@ checkpoint_timeout = '30min'
             args.extend(["--max-indexes", str(max_indexes)])
         if overlay_host_bytes is not None:
             args.extend(["--page-overlay-host-bytes", str(overlay_host_bytes)])
+        if syscall_trace is not None:
+            tracer = shutil.which("strace", path=env["PATH"])
+            if tracer is None:
+                raise RuntimeError("the checkpoint syscall oracle requires Linux strace")
+            # -D keeps the daemon as the Popen child for the existing kill
+            # and wait operations. -ff gives each checkpoint writer its own log.
+            args = [tracer, "-D", "-ff", "-yy", "-s", "4096", "-e",
+                    "trace=mkdir,mkdirat,fsync,rename,renameat,renameat2,link,linkat",
+                    "-o", syscall_trace, *args]
         with (self.logs / f"daemon-{label}.log").open("w") as log, subprocess.Popen(
             args, stdout=log, stderr=subprocess.STDOUT, env=env, cwd=self.data.parent,
         ) as daemon:
@@ -559,6 +572,11 @@ FOLD_LAUNCH_SQL = """
     AS '$libdir/pg_cuvs','cuvs_test_launch_fold_worker' LANGUAGE C VOLATILE PARALLEL UNSAFE;
 """
 
+SLOT_EXTENT_SQL = """
+    CREATE FUNCTION pg_temp.slot_extent(regclass,integer,integer) RETURNS text
+    AS '$libdir/pg_cuvs','cuvs_test_slot_extent' LANGUAGE C STRICT VOLATILE PARALLEL UNSAFE;
+"""
+
 
 def fold_query(cluster, db, label, sql):
     cluster.sql(db, label, "-qAt", "-c", sql)
@@ -724,6 +742,15 @@ def check_fold_extent_reuse(cluster, db):
     last_page = fold_raw_page(cluster, db, second_extent + 63, "fold_extent_idx")
     if struct.unpack_from("=II", last_page) <= struct.unpack_from("=II", staged_last):
         raise RuntimeError("reclaiming the extent did not WAL-log its final block")
+    for extent, offset, count, row_id in ((0, 86847, 86848, 100001), (1, 0, 1358, 100002)):
+        copied = fold_query(cluster, db, f"fold-extent-snapshot-{extent}", SLOT_EXTENT_SQL + f"""
+            SELECT split_part(copied,'|',1) || '|' ||
+                   (split_part(copied,'|',3) = ctid::text)::text
+            FROM (SELECT pg_temp.slot_extent('fold_extent_idx',{extent},{offset}) AS copied) AS s,
+                 fold_extent WHERE id={row_id};
+        """)
+        if copied != f"{count}|true":
+            raise RuntimeError(f"slot extent snapshot crossed its extent boundary: {copied}")
     cluster.sql(db, "fold-extent-vacuum", "-c", "VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) fold_extent;")
     remaining = fold_query(cluster, db, "fold-extent-pending-suffix", FOLD_PREPARE_SQL + """
         SELECT pg_temp.prepare_fold('fold_extent_idx',1500,0) =
@@ -1063,6 +1090,85 @@ def check_fold_worker_ddl(cluster):
           "other-role session preserved on FORCE denial: PASS", flush=True)
 
 
+def check_slot_extent_snapshot(cluster):
+    db = "slot_extent"
+    cluster.run("createdb", [db], "createdb-slot-extent")
+    cluster.sql(db, "slot-extent-setup", "-c", """
+        CREATE EXTENSION vector;
+        CREATE EXTENSION pg_cuvs;
+        CREATE TABLE slot_extent(id integer PRIMARY KEY, v vector(3));
+        INSERT INTO slot_extent SELECT i, ARRAY[i::real,0,0]::vector FROM generate_series(1,1358) i;
+        CREATE INDEX slot_extent_idx ON slot_extent USING cagra(v vector_l2_ops);
+        INSERT INTO slot_extent VALUES (2000,'[0,0,1]');
+    """)
+    def copy_sql(extent, offset):
+        return SLOT_EXTENT_SQL + f"""
+            SELECT coalesce(pg_temp.slot_extent('slot_extent_idx',{extent},{offset}),'rejected');
+        """
+
+    first = fold_query(cluster, db, "slot-extent-first", copy_sql(0, 0)).split("|")
+    last = fold_query(cluster, db, "slot-extent-last", copy_sql(0, 1357)).split("|")
+    tids = fold_query(cluster, db, "slot-extent-heap-tids", """
+        SELECT string_agg(ctid::text, '|' ORDER BY id) FROM slot_extent WHERE id IN (1,1358);
+    """).split("|")
+    if (len(first) != 3 or len(last) != 3 or len(tids) != 2 or
+            first != ["1358", last[1], tids[0]] or last != ["1358", first[1], tids[1]]):
+        raise RuntimeError(f"extent snapshot did not copy the published cross-page prefix: {first}, {last}")
+    for extent, offset in ((-1, 0), (1, 0), (0, 1358)):
+        if fold_query(cluster, db, f"slot-extent-bounds-{extent}-{offset}", copy_sql(extent, offset)) != "rejected":
+            raise RuntimeError(f"extent snapshot accepted an unpublished slot: {extent}, {offset}")
+
+    # The reader starts after DELETE so its snapshot permits VACUUM to clear
+    # the dead TID. Hold the copy between V1 and V2 while VACUUM advances G.
+    cluster.sql(db, "slot-extent-delete", "-c", "DELETE FROM slot_extent WHERE id=1;")
+    with subprocess.Popen(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", db],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env=cluster.env, text=True) as gate:
+        try:
+            gate.stdin.write("SELECT 'locked' FROM pg_advisory_lock(523091::bigint);\n")
+            gate.stdin.flush()
+            if not select.select([gate.stdout], [], [], 10)[0] or gate.stdout.readline().strip() != "locked":
+                raise RuntimeError("could not hold the slot extent test gate")
+            output = cluster.logs / "slot-extent-paused-copy.log"
+            with output.open("w") as log, subprocess.Popen(
+                ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", db,
+                 "-c", "SET cuvs.test_pause_slot_extent=on;", "-c", copy_sql(0, 0)],
+                stdout=log, stderr=subprocess.STDOUT,
+                env={**cluster.env, "PGAPPNAME": "slot-extent-copy"},
+            ) as reader:
+                try:
+                    for _ in range(120):
+                        waiting = fold_query(cluster, db, "slot-extent-waiting", """
+                            SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+                            WHERE a.application_name='slot-extent-copy' AND l.locktype='advisory'
+                              AND l.classid=0 AND l.objid=523091 AND l.objsubid=1 AND NOT l.granted;
+                        """)
+                        if waiting == "1":
+                            break
+                        if reader.poll() is not None:
+                            raise RuntimeError(output.read_text())
+                        time.sleep(0.05)
+                    else:
+                        raise RuntimeError("slot extent copy did not reach its second metapage read")
+                    cluster.sql(db, "slot-extent-vacuum", "-c",
+                                "VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) slot_extent;")
+                finally:
+                    gate.stdin.close()
+                    gate.wait(timeout=10)
+                if reader.wait(timeout=10) != 0 or output.read_text().strip() != "rejected":
+                    raise RuntimeError(f"slot extent snapshot accepted a different generation: {output.read_text()}")
+        finally:
+            if gate.poll() is None:
+                gate.kill()
+                gate.wait(timeout=5)
+
+    after = fold_query(cluster, db, "slot-extent-after-vacuum", copy_sql(0, 0))
+    if after != f"1358|{int(first[1])+1}|dead":
+        raise RuntimeError(f"slot extent snapshot did not copy the new VACUUM generation: {after}")
+    print("Slot extent snapshot: published prefix, cross-page TIDs and concurrent VACUUM fence: PASS",
+          flush=True)
+
+
 def check_slots(cluster, source):
     cluster.sql("beta1a", "pageinspect", "-c", "CREATE EXTENSION pageinspect;")
     binary = source / "slots-test"
@@ -1332,7 +1438,373 @@ def check_page_eviction(cluster, daemon, library, enabled, disabled):
     print("Legacy slot pressure leaves separately registered page graphs resident: PASS", flush=True)
 
 
-def run(work, logs):
+def check_page_bf_shutdown(cluster, binary, *, expect_timeout=False):
+    fifo = cluster.data.parent / "bf-unpin.fifo"
+    os.mkfifo(fifo)
+    label = "bf-shutdown-timeout" if expect_timeout else "bf-shutdown"
+    log = cluster.logs / f"daemon-{label}.log"
+    with cluster.daemon(binary, label, bf_unpin_fifo=fifo) as daemon:
+        cluster.start()
+        try:
+            cluster.sql("postgres", "bf-shutdown-setup", "-c", """
+                CREATE EXTENSION vector;
+                CREATE EXTENSION pg_cuvs;
+                CREATE TABLE bf_shutdown_rows(v vector(4));
+                INSERT INTO bf_shutdown_rows
+                    SELECT ARRAY[i::real,0,0,0]::vector FROM generate_series(1,256) i;
+                CREATE INDEX bf_shutdown_idx ON bf_shutdown_rows USING cagra (v vector_l2_ops);
+            """)
+            cluster.sql("postgres", "bf-shutdown-prime", "-c", """
+                SET cuvs.search_mode = 'brute_force';
+                DO $$
+                BEGIN
+                    IF (SELECT count(*) FROM cuvs_filtered_knn(
+                        'bf_shutdown_idx', '[0,0,0,0]', NULL::tid[], 1)) <> 1 THEN
+                        RAISE EXCEPTION 'page BF miss failed to return its heap answer';
+                    END IF;
+                END $$;
+            """)
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.ENXIO:
+                        raise
+                    if daemon.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("page BF copy did not reach its final unpin") from exc
+                    time.sleep(0.05)
+            try:
+                started = time.monotonic()
+                daemon.terminate()
+                deadline = started + 5
+                while "[page-bf] shutdown waiting for 1 active owners" not in log.read_text():
+                    if daemon.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("shutdown lost the BF owner before the last graph unpin")
+                    time.sleep(0.05)
+                if expect_timeout:
+                    status = daemon.wait(timeout=13)
+                    elapsed = time.monotonic() - started
+                    output = log.read_text()
+                    print(f"held page BF shutdown: exit={status} elapsed={elapsed:.3f}s", flush=True)
+                    if (status != 1 or not 9.5 <= elapsed <= 13 or
+                            "[page-bf] shutdown timed out with 1 active owners" not in output or
+                            "shutdown complete" in output):
+                        raise RuntimeError("daemon did not fail-stop on a held page BF owner")
+                    return
+                try:
+                    daemon.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    raise RuntimeError("daemon shut down before the last page BF unpin")
+                if "shutdown complete" in log.read_text():
+                    raise RuntimeError("daemon completed shutdown before the last page BF unpin")
+            finally:
+                os.close(writer)
+            if daemon.wait(timeout=15) != 0 or "shutdown complete" not in log.read_text():
+                raise RuntimeError("daemon did not shut down cleanly after the page BF unpin")
+        finally:
+            cluster.stop()
+    print("SIGTERM waits for the last page BF unpin: PASS", flush=True)
+
+
+def check_unsupported_vacuum(cluster, binary, mutation):
+    with cluster.daemon(binary, mutation):
+        cluster.start()
+        try:
+            cluster.file("postgres", "alpha2_unknown")
+            if "unrecognized CAGRA metapage" not in (
+                    cluster.logs / f"{mutation}-alpha2_unknown.log").read_text():
+                raise RuntimeError("unknown metapage fallback was not observed")
+            cluster.sql("postgres", "delete", "-c", "DELETE FROM unknown_layout WHERE id=2;")
+            for case in ("vacuum", "vacuum-again"):
+                cluster.sql("postgres", case, "-c",
+                            "VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) unknown_layout;")
+                log = (cluster.logs / f"{mutation}-{case}.log").read_text()
+                for index in ("unknown_layout_idx", "unknown_layout_idx2"):
+                    if (log.count(f'WARNING:  VACUUM skipped unrecognized or damaged CAGRA index "{index}"') != 1
+                            or log.count(f"HINT:  REINDEX INDEX public.{index} ") != 1):
+                        raise RuntimeError(f"{case}: expected one VACUUM warning and REINDEX hint for {index}: {log}")
+            flags = 129 if mutation == "flags" else 1
+            cluster.sql("postgres", "reindex-mark", "-c", f"""
+                DO $$
+                BEGIN
+                    IF (SELECT array_agg(get_byte(get_raw_page(index, 0), 32) ORDER BY index)
+                        FROM unnest(ARRAY['unknown_layout_idx', 'unknown_layout_idx2']) AS index)
+                        IS DISTINCT FROM ARRAY[{flags}, {flags}] THEN
+                        RAISE EXCEPTION 'VACUUM did not set only the REINDEX flag';
+                    END IF;
+                    IF coalesce((SELECT lp_flags FROM heap_page_items(get_raw_page('unknown_layout', 0))
+                        WHERE lp = 2), 0) <> 0 THEN
+                        RAISE EXCEPTION 'VACUUM did not reclaim the dead heap TID';
+                    END IF;
+                END $$;
+            """)
+            print(f"{mutation}: heap fallback, write refusal, VACUUM and REINDEX mark: PASS", flush=True)
+        finally:
+            cluster.stop()
+
+
+def check_corrupt_vacuum(cluster, binary):
+    with cluster.daemon(binary, "corrupt"):
+        cluster.start()
+        try:
+            cluster.sql("postgres", "prepare", "-c", """
+                CREATE EXTENSION vector;
+                CREATE EXTENSION pg_cuvs;
+                CREATE EXTENSION pageinspect;
+                CREATE TABLE corrupt_layout(id int PRIMARY KEY, v vector(3));
+                INSERT INTO corrupt_layout
+                SELECT i, CASE WHEN i = 6900 THEN '[2,0,0]' ELSE '[1,2,3]' END::vector
+                FROM generate_series(1,6900) i;
+                CREATE INDEX corrupt_layout_idx ON corrupt_layout USING cagra(v vector_l2_ops);
+                DELETE FROM corrupt_layout WHERE id IN (1, 1400, 2800, 4200);
+            """)
+            cluster.sql("postgres", "path", "-At", "-c", """
+                SELECT pg_relation_filepath('corrupt_layout_idx'), current_setting('block_size');
+            """)
+            filename, block_size = (cluster.logs / "corrupt-path.log").read_text().splitlines()[-1].split("|")
+            block_size = int(block_size)
+            cluster.stop()
+            relation = cluster.data / filename
+            with relation.open("r+b") as file:
+                before = file.read()
+                bad_page = 5 * block_size
+                special = struct.unpack_from("=H", before, bad_page + 16)[0]
+                file.seek(bad_page + special)
+                file.write(b"\xff\xff")
+
+            cluster.start("damaged")
+            cluster.sql("postgres", "cached-write", "-c",
+                        "INSERT INTO corrupt_layout VALUES (8000, '[0,0,0]');",
+                        "-c", "DELETE FROM corrupt_layout WHERE id=8000;",
+                        "-c", "CHECKPOINT;",
+                        "-c", "VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) corrupt_layout;",
+                        "-c", """
+                DO $$
+                BEGIN
+                    IF get_byte(get_raw_page('corrupt_layout_idx', 0), 32) <> 1 THEN
+                        RAISE EXCEPTION 'corrupt TID page did not cause a REINDEX mark';
+                    END IF;
+                    BEGIN
+                        INSERT INTO corrupt_layout VALUES (8001, '[0,0,0]');
+                        RAISE EXCEPTION 'cached pending tail bypassed the REINDEX mark';
+                    EXCEPTION WHEN data_corrupted THEN
+                        NULL;
+                    END;
+                END $$;
+            """)
+            log = (cluster.logs / "corrupt-cached-write.log").read_text()
+            if log.count('WARNING:  VACUUM skipped unrecognized or damaged CAGRA index "corrupt_layout_idx"') != 1:
+                raise RuntimeError(f"corrupt VACUUM did not warn once: {log}")
+            cluster.sql("postgres", "flush-wal", "-c", "SELECT pg_switch_wal();")
+            cluster.stop("immediate")
+            if relation.read_bytes()[32] != 0:
+                raise RuntimeError("REINDEX flag reached the index file before WAL replay")
+            cluster.start("redo")
+            cluster.sql("postgres", "redo-flag", "-c", """
+                DO $$ BEGIN
+                    IF get_byte(get_raw_page('corrupt_layout_idx', 0), 32) <> 1 THEN
+                        RAISE EXCEPTION 'REINDEX mark lost after WAL replay';
+                    END IF;
+                END $$;
+            """)
+            cluster.stop()
+            after = relation.read_bytes()
+            # The checkpoint before VACUUM captured the appended pending TID.
+            # Compare all earlier base pages, where a one-pass VACUUM could
+            # have committed earlier batches before it saw the bad tag.
+            if after[block_size:bad_page] != before[block_size:bad_page]:
+                raise RuntimeError("VACUUM modified TID pages before detecting corruption")
+            with relation.open("r+b") as file:
+                file.seek(bad_page + special)
+                file.write(before[bad_page + special:bad_page + special + 2])
+            cluster.start("restored-tag")
+            cluster.sql("postgres", "fallback-rebuild", "-c", """
+                SET enable_seqscan = off;
+                DO $$
+                BEGIN
+                    IF (SELECT id FROM corrupt_layout ORDER BY v <-> '[2,0,0]' LIMIT 1)
+                        IS DISTINCT FROM 6900 THEN
+                        RAISE EXCEPTION 'marked index did not return an exact result';
+                    END IF;
+                END $$;
+                REINDEX INDEX corrupt_layout_idx;
+                INSERT INTO corrupt_layout VALUES (8001, '[0,0,0]');
+                DO $$ BEGIN
+                    IF get_byte(get_raw_page('corrupt_layout_idx', 0), 32) <> 0 THEN
+                        RAISE EXCEPTION 'REINDEX retained the marker';
+                    END IF;
+                END $$;
+            """)
+            if "unrecognized CAGRA metapage" not in (
+                    cluster.logs / "corrupt-fallback-rebuild.log").read_text():
+                raise RuntimeError("marked known format did not use the exact heap fallback")
+            print("corrupt TID page: no TID changes, cached write refusal, WAL replay and REINDEX: PASS",
+                  flush=True)
+        finally:
+            cluster.stop()
+
+
+def check_corrupt_prefix(cluster, binary):
+    indexes = ("future_idx", "short_idx", "bad_magic_idx", "bad_header_idx", "bad_slot_idx")
+    names = ", ".join(f"'{name}'" for name in indexes)
+    with cluster.daemon(binary, "prefix"):
+        cluster.start()
+        try:
+            cluster.sql("postgres", "prepare", "-c", """
+                CREATE EXTENSION vector;
+                CREATE EXTENSION pg_cuvs;
+                CREATE EXTENSION pageinspect;
+                CREATE TABLE broken_prefix(id int PRIMARY KEY, v vector(3));
+                INSERT INTO broken_prefix VALUES (1, '[1,2,3]'), (2, '[2,0,0]');
+                CREATE TABLE prefix_reclaimed AS SELECT ctid AS old_tid FROM broken_prefix WHERE id=2;
+            """ + "".join(f"CREATE INDEX {name} ON broken_prefix USING cagra(v vector_l2_ops) WHERE id <= 2;"
+                          for name in indexes))
+            cluster.sql("postgres", "paths", "-At", "-c", f"""
+                SELECT name, pg_relation_filepath(name::regclass), current_setting('block_size')
+                FROM unnest(ARRAY[{names}]) AS name;
+            """)
+            rows = [line for line in (cluster.logs / "prefix-paths.log").read_text().splitlines()
+                    if line.count("|") == 2]
+            if len(rows) != len(indexes):
+                raise RuntimeError("did not resolve every damaged index fixture")
+            cluster.stop()
+            relations = {}
+            pristine_meta = {}
+            for row in rows:
+                name, filename, block_size = row.split("|")
+                relation = cluster.data / filename
+                images = bytearray(relation.read_bytes())
+                pristine_meta[name] = bytes(images[:int(block_size)])
+                if name in ("future_idx", "short_idx"):
+                    struct.pack_into("=H", images, 12, 36 if name == "future_idx" else 35)
+                    struct.pack_into("=HHI", images, 28, 777, 12, 128)
+                elif name == "bad_magic_idx":
+                    struct.pack_into("=I", images, 24, 0)
+                else:
+                    block = int(block_size) if name == "bad_slot_idx" else 0
+                    struct.pack_into("=H", images, block + 16, 0)
+                relation.write_bytes(images)
+                relations[name] = (relation, bytes(images), int(block_size))
+
+            cluster.start("damaged")
+            cluster.sql("postgres", "vacuum", "-c",
+                        "VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) broken_prefix;",
+                        "-c", "DELETE FROM broken_prefix WHERE id=2;",
+                        "-c", "VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) broken_prefix;")
+            log = (cluster.logs / "prefix-vacuum.log").read_text()
+            for name in indexes:
+                warning = f'WARNING:  VACUUM skipped unrecognized or damaged CAGRA index "{name}"'
+                if log.count(warning) != 2 or log.count(f"HINT:  REINDEX INDEX public.{name} ") != 2:
+                    raise RuntimeError(f"expected a warning and hint for {name} in each VACUUM: {log}")
+
+            cluster.sql("postgres", "worker-reader", "-c", """
+                CREATE FUNCTION test_cagra_reindex_required(regclass) RETURNS bool
+                AS '$libdir/pg_cuvs', 'cuvs_test_cagra_reindex_required' LANGUAGE C STRICT;
+                DO $$ BEGIN
+                    IF NOT test_cagra_reindex_required('future_idx')
+                        OR NOT test_cagra_reindex_required('bad_slot_idx')
+                        OR NOT test_cagra_reindex_required('short_idx')
+                        OR NOT test_cagra_reindex_required('bad_magic_idx')
+                        OR NOT test_cagra_reindex_required('bad_header_idx')
+                        OR test_cagra_reindex_required('broken_prefix_pkey') THEN
+                        RAISE EXCEPTION 'the rebuild worker reader misclassified a metapage';
+                    END IF;
+                END $$;
+            """)
+            # A durable commit after VACUUM flushes its WAL. Restore the earlier
+            # undamaged copies of block zero while the cluster is stopped, then
+            # check what PostgreSQL redo applies to those copies.
+            cluster.sql("postgres", "flush-marker-wal", "-c", "CREATE TABLE prefix_wal_barrier(id int);")
+            cluster.stop("immediate")
+            repaired_by_image = ("short_idx", "bad_magic_idx", "bad_header_idx")
+            for name in repaired_by_image:
+                relation, _, _ = relations[name]
+                with relation.open("r+b") as file:
+                    file.write(pristine_meta[name])
+            cluster.start("replay-old-prefix")
+            cluster.sql("postgres", "replayed-prefix", "-c", """
+                DO $$ BEGIN
+                    IF NOT test_cagra_reindex_required('short_idx')
+                        OR NOT test_cagra_reindex_required('bad_magic_idx')
+                        OR NOT test_cagra_reindex_required('bad_header_idx') THEN
+                        RAISE EXCEPTION 'WAL redo did not mark the undamaged copies of block zero';
+                    END IF;
+                END $$;
+
+                INSERT INTO broken_prefix VALUES (3, '[2,0,0]');
+                SET enable_seqscan=off;
+                -- Without a sort, only a CAGRA index orders the rows; the primary key plus a sort costs less.
+                SET enable_sort=off;
+                DO $$
+                DECLARE
+                    line text;
+                    plan text := '';
+                BEGIN
+                    IF (SELECT ctid FROM broken_prefix WHERE id=3)
+                       IS DISTINCT FROM (SELECT old_tid FROM prefix_reclaimed) THEN
+                        RAISE EXCEPTION 'fixture did not reuse the vacuumed heap TID';
+                    END IF;
+                    FOR line IN EXECUTE $q$EXPLAIN (COSTS OFF) SELECT id FROM broken_prefix WHERE id <= 2
+                        ORDER BY v <-> '[2,0,0]' LIMIT 1$q$ LOOP
+                        plan := plan || line || E'\\n';
+                    END LOOP;
+                    IF plan !~ 'Index Scan using (future|short|bad_magic|bad_header|bad_slot)_idx ' THEN
+                        RAISE EXCEPTION 'the reuse check did not plan a CAGRA index scan: %', plan;
+                    END IF;
+                    IF (SELECT id FROM broken_prefix WHERE id <= 2
+                        ORDER BY v <-> '[2,0,0]' LIMIT 1) IS DISTINCT FROM 1
+                        OR pg_cuvs_last_search_k() IS NOT NULL THEN
+                        RAISE EXCEPTION 'a repaired prefix did not force the visible heap result';
+                    END IF;
+                END $$;
+            """)
+            if "unrecognized CAGRA metapage" not in (
+                    cluster.logs / "prefix-replayed-prefix.log").read_text():
+                raise RuntimeError("the marked index scan did not use the exact heap fallback")
+            cluster.stop()
+            for name, (relation, before, block_size) in relations.items():
+                after = relation.read_bytes()
+                if name in ("future_idx", "bad_slot_idx"):
+                    flag = struct.unpack_from("=I", after, 32)[0]
+                    expected = 129 if name == "future_idx" else 1
+                    if flag != expected or after[block_size:] != before[block_size:]:
+                        raise RuntimeError(f"incorrect marker or data changes for {name}")
+                else:
+                    lower = struct.unpack_from("=H", after, 12)[0]
+                    magic, _, _, flags = struct.unpack_from("=IHHI", after, 24)
+                    if (lower != 36 or magic != 0x43565047 or flags != 1
+                            or after[block_size:] != before[block_size:]):
+                        raise RuntimeError(f"incorrect marker-only metapage or data changes for {name}")
+            print("Damaged prefix: marker-only full-image replay onto valid metadata and TID reuse: PASS",
+                  flush=True)
+        finally:
+            cluster.stop()
+
+
+def check_page_mutations(work, logs, source, bindir, lib, *, u12_only):
+    changed = source / "src/cuvs_cagra_pages.c"
+    original = changed.read_text()
+    for mutation, (old, new) in MUTATIONS.items():
+        unsupported = mutation in ("unknown", "flags")
+        if u12_only and not unsupported:
+            continue
+        if original.count(old) != 1:
+            raise RuntimeError(f"non-unique mutation anchor: {mutation}")
+        changed.write_text(original.replace(old, new, 1))
+        build(source, 1, logs / f"build-{mutation}.log")
+        shutil.copy2(source / "pg_cuvs.so", lib)
+        fixture = Cluster(work / mutation, bindir, logs)
+        if unsupported:
+            check_unsupported_vacuum(fixture, source / "pg_cuvs_server", mutation)
+        else:
+            wal(fixture, mutant=mutation)
+
+
+def run(work, logs, *, u12_only=False):
     paths = {key: Path(subprocess.check_output([PG_CONFIG, "--" + key], text=True).strip())
              for key in ("bindir", "pkglibdir", "sharedir")}
     stage = work / "pg"
@@ -1344,10 +1816,15 @@ def run(work, logs):
 
     source_on = work / "on"
     source_off = work / "off"
-    for source in (source_on, source_off):
-        copy_source(ROOT, source)
+    copy_source(ROOT, source_on)
     build(source_on, 1, logs / "build-on.log")
     build(source_on, 1, logs / "install.log", install=stage)
+    check_corrupt_vacuum(Cluster(work / "corrupt", bindir, logs), source_on / "pg_cuvs_server")
+    check_corrupt_prefix(Cluster(work / "prefix", bindir, logs), source_on / "pg_cuvs_server")
+    if u12_only:
+        check_page_mutations(work, logs, source_on, bindir, lib, u12_only=True)
+        return
+    copy_source(ROOT, source_off)
     build(source_off, 0, logs / "build-off.log")
     enabled = work / "enabled.so"
     disabled = source_off / "pg_cuvs.so"
@@ -1365,7 +1842,7 @@ def run(work, logs):
     with cluster.daemon(source_on / "pg_cuvs_server", "on", overlay_host_bytes=4 * 1024**3) as daemon:
         cluster.start()
         try:
-            for case in ("alpha1", "alpha2_basic", "truncate", "relcache", "beta1a",
+            for case in ("alpha1", "alpha2_basic", "truncate", "relcache", "beta1a", "page_bf",
                          "beta1b_expression", "beta3a_fold_prepare"):
                 cluster.run("createdb", [case], f"createdb-{case}")
                 cluster.file(case, case)
@@ -1374,6 +1851,7 @@ def run(work, logs):
             cluster.run("createdb", ["beta3a_fold_publish"], "createdb-beta3a-fold-publish")
             check_fold_publish(cluster, "beta3a_fold_publish")
             check_fold_extent_reuse(cluster, "beta3a_fold_publish")
+            check_slot_extent_snapshot(cluster)
             check_slots(cluster, source_on)
             cluster.file("postgres", "pending_overlay_scan")
             cluster.file("beta1a", "beta1a_rollback")
@@ -1403,6 +1881,9 @@ def run(work, logs):
         finally:
             cluster.stop()
 
+    check_page_bf_shutdown(Cluster(work / "bf-shutdown", bindir, logs), source_on / "pg_cuvs_server")
+    check_page_bf_shutdown(Cluster(work / "bf-shutdown-timeout", bindir, logs),
+                           source_on / "pg_cuvs_server", expect_timeout=True)
     check_overlay_budget(Cluster(work / "budget", bindir, logs), source_on)
     check_sql_overlay_budget(Cluster(work / "sql-budget", bindir, logs), source_on)
     check_fold_worker_wire(Cluster(work / "fold-worker", bindir, logs), source_on)
@@ -1439,32 +1920,7 @@ def run(work, logs):
                         lib, enabled, disabled)
 
     wal(Cluster(work / "wal", bindir, logs))
-    changed = source_on / "src/cuvs_cagra_pages.c"
-    original = changed.read_text()
-    for mutation, (old, new) in MUTATIONS.items():
-        if original.count(old) != 1:
-            raise RuntimeError(f"non-unique mutation anchor: {mutation}")
-        changed.write_text(original.replace(old, new, 1))
-        build(source_on, 1, logs / f"build-{mutation}.log")
-        shutil.copy2(source_on / "pg_cuvs.so", lib)
-        fixture = Cluster(work / mutation, bindir, logs)
-        if mutation in ("unknown", "flags"):
-            with fixture.daemon(source_on / "pg_cuvs_server", mutation):
-                fixture.start()
-                try:
-                    fixture.file("postgres", "alpha2_unknown")
-                    if "unrecognized CAGRA metapage" not in (
-                            logs / f"{mutation}-alpha2_unknown.log").read_text():
-                        raise RuntimeError("unknown metapage fallback was not observed")
-                    fixture.sql("postgres", "vacuum", "-v", "VERBOSITY=verbose",
-                                "-c", "VACUUM (INDEX_CLEANUP ON) unknown_layout;",
-                                expect=["XX001", "invalid CAGRA index page at block 0", "HINT:",
-                                        "REINDEX INDEX unknown_layout_idx"])
-                    print(f"{mutation}: heap fallback and write/VACUUM refusal: PASS", flush=True)
-                finally:
-                    fixture.stop()
-        else:
-            wal(fixture, mutant=mutation)
+    check_page_mutations(work, logs, source_on, bindir, lib, u12_only=False)
 
     shutil.copy2(disabled, lib)
     with cluster.daemon(source_off / "pg_cuvs_server", "off"):
@@ -1533,6 +1989,7 @@ def run_slots_only(work, logs):
             check_fold_prepare_fcl_release(cluster, "beta3a_fold_prepare")
             cluster.run("createdb", ["beta3a_fold_publish"], "createdb-beta3a-fold-publish")
             check_fold_publish(cluster, "beta3a_fold_publish")
+            check_slot_extent_snapshot(cluster)
         finally:
             cluster.stop()
     check_overlay_budget(Cluster(work / "budget", bindir, logs), source)
@@ -1554,4 +2011,4 @@ if __name__ == "__main__":
         if os.environ.get("PAGE_TEST_SLOTS_ONLY") == "1":
             run_slots_only(scratch, output)
         else:
-            run(scratch, output)
+            run(scratch, output, u12_only="--u12-only" in sys.argv[2:])

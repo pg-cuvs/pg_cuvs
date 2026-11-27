@@ -249,7 +249,8 @@ void _PG_init(void);
  * PostgreSQL has no per-AM drop callback, so we chain object_access_hook to
  * observe DROP of a cagra index. We must NOT notify at drop-time (a rolled-back
  * DROP would destroy a still-live index's artifacts) — instead we record the
- * dropped index OIDs and fire cuvs_ipc_drop only when the transaction COMMITS.
+ * dropped index OIDs and fire cuvs_ipc_drop only at a COMMIT after which the index's pg_class row is gone (an ordinary DROP:
+ * its own commit; DROP INDEX CONCURRENTLY: the commit that ends the command, see cuvs_xact_callback).
  * Daemon-down at commit is non-fatal: WARNING, and cleanup falls to a restart.
  *
  * ADR-060: each pending DROP remembers the subtransaction that observed it, and
@@ -549,9 +550,26 @@ typedef struct CuvsPendingDrop
     /* Keep an overlong path overlong so the IPC layer can reject it. */
     char             index_dir[CUVS_PAGE_INDEX_DIR_SIZE + 1];
 #endif
+    bool             row_left;   /* the index's pg_class row was still there at PRE_COMMIT (an internal commit of DROP INDEX CONCURRENTLY) */
 } CuvsPendingDrop;
 
 static List *cuvs_pending_drops = NIL;   /* of CuvsPendingDrop*, in TopMemoryContext */
+
+/* the access methods whose indexes have a daemon entry (a GPU handle or cache) and files in index_dir, as one table. The DROP
+ * notice and the planner's "has a pg_cuvs vector index" test read it; an access method added to pg_cuvs that keeps daemon state is
+ * added here once. pg_cuvs_hnsw is not in it: its index lives in PostgreSQL pages and the daemon keeps nothing for it. */
+static const char *const cuvs_daemon_entry_ams[] = {"cagra", "ivfpq", "flat"};
+
+static bool
+cuvs_am_has_daemon_entry(Oid relam)
+{
+    if (!OidIsValid(relam))
+        return false;
+    for (size_t i = 0; i < lengthof(cuvs_daemon_entry_ams); i++)
+        if (relam == get_am_oid(cuvs_daemon_entry_ams[i], true))
+            return true;
+    return false;
+}
 
 static void
 cuvs_object_access(ObjectAccessType access, Oid classId, Oid objectId,
@@ -566,14 +584,9 @@ cuvs_object_access(ObjectAccessType access, Oid classId, Oid objectId,
         if (HeapTupleIsValid(tup))
         {
             Form_pg_class cf = (Form_pg_class) GETSTRUCT(tup);
-            /* ADR-073: a flat index also persists daemon artifacts (.tids/.vectors)
-             * and a resident BF cache, so its DROP must notify the daemon too —
-             * otherwise the artifacts orphan and a restart reloads them as zombies. */
-            Oid cagra_am = get_am_oid("cagra", true);
-            Oid flat_am  = get_am_oid("flat", true);
-            if (cf->relkind == RELKIND_INDEX &&
-                OidIsValid(cf->relam) &&
-                (cf->relam == cagra_am || cf->relam == flat_am))
+            /* Every index whose access method keeps a daemon entry and daemon files must notify the daemon of its
+             * drop, or the entry and the files orphan and a restart reloads them as zombies. */
+            if (cf->relkind == RELKIND_INDEX && cuvs_am_has_daemon_entry(cf->relam))
             {
                 CuvsPendingDrop pending = {
                     .oid = objectId, .subid = GetCurrentSubTransactionId()
@@ -582,7 +595,7 @@ cuvs_object_access(ObjectAccessType access, Oid classId, Oid objectId,
                 CuvsPendingDrop *pd;
 
 #ifdef CUVS_PAGE_FORMAT
-                if (cf->relam == cagra_am)
+                if (cf->relam == get_am_oid("cagra", true))
                 {
                     /* The deletion path already holds a lock on the index.
                      * Read reloptions before the catalog entry is removed. */
@@ -615,14 +628,40 @@ cuvs_xact_callback(XactEvent event, void *arg)
     if (cuvs_pending_drops == NIL)
         return;
 
-    if (event == XACT_EVENT_COMMIT)
+    /* DROP INDEX CONCURRENTLY runs the drop hook in its first transaction and commits twice before the index's pg_class row is
+     * deleted (index_drop with concurrent = true); between those commits it waits for older transactions, which may still scan the
+     * index. A drop whose row is still visible at PRE_COMMIT (the catalog can be read here, not at COMMIT) is therefore kept past this
+     * commit; it is sent at the commit that deletes the row. An ordinary DROP deletes the row in its own transaction, so it is sent at
+     * its commit as before. If DIC fails after its first commit, the abort discards the kept drop: the index stays in the catalog
+     * (invalid) and a later DROP INDEX notifies the daemon. */
+    if (event == XACT_EVENT_PRE_COMMIT)
     {
         ListCell *lc;
         foreach(lc, cuvs_pending_drops)
         {
             CuvsPendingDrop *pd = (CuvsPendingDrop *) lfirst(lc);
-            int rc;
+            pd->row_left = SearchSysCacheExists1(RELOID, ObjectIdGetDatum(pd->oid));
+        }
+        return;
+    }
 
+    if (event == XACT_EVENT_COMMIT)
+    {
+        ListCell *lc;
+
+        /* The commit is already recorded, and an ERROR here (an allocation failure, say) would abort a committed transaction, so
+         * this loop allocates nothing: the drops kept for the next transaction stay in the list and the sent ones are removed. */
+        foreach(lc, cuvs_pending_drops)
+        {
+            CuvsPendingDrop *pd = (CuvsPendingDrop *) lfirst(lc);
+            int rc;
+            if (pd->row_left)
+            {
+                /* the index is still in the catalog; it belongs to the next top transaction now. */
+                pd->row_left = false;
+                pd->subid = TopSubTransactionId;
+                continue;
+            }
 #ifdef CUVS_PAGE_FORMAT
             if (pd->page_format)
             {
@@ -632,6 +671,8 @@ cuvs_xact_callback(XactEvent event, void *arg)
                             (errmsg("pg_cuvs: daemon page-format DROP-notify failed for index %u (status %d)",
                                     pd->oid, rc),
                              errhint("Check the daemon and the index directory; cached artifacts may remain.")));
+                cuvs_pending_drops = foreach_delete_current(cuvs_pending_drops, lc);
+                pfree(pd);
                 continue;
             }
 #endif
@@ -644,12 +685,14 @@ cuvs_xact_callback(XactEvent event, void *arg)
                                  "a daemon restart will NOT clean them (it reloads them as "
                                  "zombies). Run SELECT pg_cuvs_gc_orphans(true); to reclaim "
                                  "them, or follow the manual cleanup in ops-gpu-playbook.")));
+            cuvs_pending_drops = foreach_delete_current(cuvs_pending_drops, lc);
+            pfree(pd);
         }
+        return;
     }
 
-    /* Clear on COMMIT, ABORT, or PREPARE — whatever ends the top transaction. */
-    if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
-        event == XACT_EVENT_PREPARE)
+    /* Clear on ABORT or PREPARE (COMMIT returned above with only the drops it keeps). */
+    if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
     {
         list_free_deep(cuvs_pending_drops);   /* frees the CuvsPendingDrop structs too */
         cuvs_pending_drops = NIL;
@@ -1900,6 +1943,11 @@ _PG_init(void)
         RegisterBackgroundWorker(&worker);
     }
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (cuvs_page_preloaded)
+        cuvs_cagra_register_recovery_launcher();
+#endif
+
     /* Fallback observability: claim shared memory for the per-index fallback
      * counters (pg_stat_gpu_fallback). Only valid from shared_preload_libraries. */
     if (process_shared_preload_libraries_in_progress)
@@ -1959,14 +2007,14 @@ cuvs_resolve_index_dir_rel(Relation indexRel)
     return reldir != NULL ? reldir : get_index_dir();
 }
 
-/* 3R: resolve CAGRA build params from a cagra index's reloptions. ints carry
+/* 3R: read CAGRA build params from a cagra index's reloptions. ints carry
  * their reloption default (64/128) when rd_options is set; defaults are applied
  * when the index has no reloptions at all. build_algo string -> CUVS_CAGRA_BUILD_*.
- * Validates intermediate_graph_degree >= graph_degree (a cuVS requirement).
- * Only called from the CAGRA ambuild path (indexRel is a cagra index). */
+ * No validation: also read by compaction (cuvs_compact_rel), inside VACUUM.
+ * indexRel must be a cagra index. */
 static void
-cuvs_resolve_build_params_rel(Relation indexRel, int *graph_degree,
-                              int *intermediate_graph_degree, uint32_t *build_algo)
+cuvs_cagra_reloption_build_params(Relation indexRel, int *graph_degree,
+                                  int *intermediate_graph_degree, uint32_t *build_algo)
 {
     CuvsCagraOptions *opts = (CuvsCagraOptions *) indexRel->rd_options;
 
@@ -1988,13 +2036,63 @@ cuvs_resolve_build_params_rel(Relation indexRel, int *graph_degree,
             /* else "auto"/"" -> AUTO */
         }
     }
+}
 
+/* The CAGRA ambuild resolver: the reloptions above, validated
+ * intermediate_graph_degree >= graph_degree (a cuVS requirement). */
+static void
+cuvs_resolve_build_params_rel(Relation indexRel, int *graph_degree,
+                              int *intermediate_graph_degree, uint32_t *build_algo)
+{
+    cuvs_cagra_reloption_build_params(indexRel, graph_degree,
+                                      intermediate_graph_degree, build_algo);
     if (*intermediate_graph_degree < *graph_degree)
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("pg_cuvs: intermediate_graph_degree (%d) must be >= "
                         "graph_degree (%d)",
                         *intermediate_graph_degree, *graph_degree)));
+}
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+const char *
+cuvs_cagra_recovery_options(Relation index, int *degree, int *intermediate, uint32 *algo)
+{
+    cuvs_resolve_build_params_rel(index, degree, intermediate, algo);
+    return cuvs_resolve_index_dir_rel(index);
+}
+#endif
+
+/* An index that DROP INDEX CONCURRENTLY has passed its second commit on (indislive and indisready are false), or that such a DROP
+ * left behind when it failed after that commit, is no longer maintained: INSERT, UPDATE and VACUUM skip it, so the daemon's entry
+ * for it misses every later write and may name reused TIDs. Its entry and files stay until the index leaves the catalog. Functions
+ * that take an index OID and read that entry refuse such an index instead of answering from it. require_valid also refuses an
+ * invalid index (a conversion source must be complete). An index that CREATE INDEX CONCURRENTLY has not made ready yet is
+ * refused too, with its own message. Call with the index open and its table locked to the end of the transaction: each wait of
+ * DROP INDEX CONCURRENTLY waits for the transactions that hold a lock on the table when it starts, and opening the index after
+ * the lock accepts the invalidation that index_set_state_flags sends, so rd_index is current. */
+void
+cuvs_require_maintained_index(Relation index_rel, bool require_valid, const char *caller)
+{
+    Form_pg_index ix = index_rel->rd_index;
+
+    if (!ix->indislive)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("%s: index \"%s\" is being dropped and is no longer maintained",
+                        caller, RelationGetRelationName(index_rel)),
+                 errhint("If a DROP INDEX CONCURRENTLY of it failed, finish with DROP INDEX.")));
+    if (!ix->indisready)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("%s: index \"%s\" is not ready: CREATE INDEX CONCURRENTLY has not finished building it",
+                        caller, RelationGetRelationName(index_rel)),
+                 errhint("Wait for CREATE INDEX CONCURRENTLY to finish; if it failed, rebuild the index with REINDEX INDEX or drop it.")));
+    if (require_valid && !ix->indisvalid)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("%s: index \"%s\" is not valid", caller, RelationGetRelationName(index_rel)),
+                 errhint("Rebuild it with REINDEX INDEX, or drop it.")));
 }
 
 /* #162: minimal read-only accessor so hnsw_export.c's pre-GPU dim-ceiling
@@ -3021,7 +3119,8 @@ cuvs_hnsw_spool_callback(Relation index, ItemPointer tid, Datum *values,
             ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
                            errmsg("pg_cuvs: HNSW input contains nonfinite values")));
         spool->row[j] = f;
-        norm2 += (double)f * f;
+        if (spool->metric == CUVS_METRIC_COSINE)
+            norm2 += (double)f * f;
     }
     if ((void *)v != DatumGetPointer(values[0])) pfree(v);
     /* Match pgvector cosine builds: zero vectors are not index entries. */
@@ -3101,7 +3200,7 @@ cuvs_hnsw_budget_error(uint32_t build_algo, const CuvsHnswBudgetSnapshot *budget
  * here, so it always precedes the scan or the build op. */
 static CuvsHnswPrespoolAction
 cuvs_hnsw_preflight(double rows, uint32_t dim, uint32_t hierarchy, uint32_t build_algo,
-                    uint32_t ef_construction, uint64_t host_cap, bool may_reject,
+                    uint32_t ef_construction, uint32_t graph_degree, uint64_t host_cap, bool may_reject,
                     const char *when)
 {
     CuvsHnswPreflightRequest request = {0};
@@ -3113,8 +3212,8 @@ cuvs_hnsw_preflight(double rows, uint32_t dim, uint32_t hierarchy, uint32_t buil
     request.build_algo = build_algo;
     request.ef_construction = ef_construction;
     request.dim = dim;
-    request.graph_degree = 64;
-    request.intermediate_degree = 128;
+    request.graph_degree = graph_degree;
+    request.intermediate_degree = 2 * graph_degree;
     request.after_scan = may_reject ? 0 : 1;
     request.n_estimate = cuvs_prespool_rows(rows);
     request.host_budget = host_cap;
@@ -3159,7 +3258,7 @@ cuvs_hnsw_preflight(double rows, uint32_t dim, uint32_t hierarchy, uint32_t buil
 void
 cuvs_build_hnsw_from_heap(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
                           const char *mode, uint32_t build_algo,
-                          uint32_t ef_construction, CuvsHnswBuildResult *out)
+                          uint32_t ef_construction, uint32_t m, CuvsHnswBuildResult *out)
 {
     CuvsHnswSpool *spool = palloc0(sizeof(*spool));
     Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(indexRel), 0);
@@ -3207,7 +3306,7 @@ cuvs_build_hnsw_from_heap(Relation heapRel, Relation indexRel, IndexInfo *indexI
         bool transition_sent;
         snprintf(when, sizeof(when), "before the heap scan from reltuples=%.6g", stats_rows);
         prespool = cuvs_hnsw_preflight(stats_rows, spool->dim, hierarchy, build_algo,
-                                       ef_construction, cap, true, when);
+                                       ef_construction, 2 * m, cap, true, when);
         transition_sent = prespool == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW;
         spool->input_hash = pg_cryptohash_create(PG_SHA256);
         if (!spool->input_hash || pg_cryptohash_init(spool->input_hash) < 0)
@@ -3244,13 +3343,13 @@ cuvs_build_hnsw_from_heap(Relation heapRel, Relation indexRel, IndexInfo *indexI
                          cuvs_hnsw_after_scan_reason(stats_rows),
                          (unsigned long long)spool->n);
                 transition_sent = cuvs_hnsw_preflight((double)spool->n, spool->dim, hierarchy,
-                    build_algo, ef_construction, cap, false, when)
+                    build_algo, ef_construction, 2 * m, cap, false, when)
                     == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW;
             }
             /* K3: hash the spool while the daemon builds; join after the reply. */
             rc = cuvs_ipc_build_hnsw_file_idle(cuvs_socket_path,
                 FileGetRawDesc(spool->vectors), spool->n, spool->dim, spool->metric,
-                64, 128, hierarchy, cap,
+                2 * m, 4 * m, hierarchy, cap,	/* HNSW M = m: level 0 holds 2 * m neighbours, as pgvector's */
                 build_algo, ef_construction, &out->policy, &budget, &out->ace, &out->nn,
                 &out->hnsw_fd, error, sizeof(error), cuvs_hnsw_digest_step, &digest);
             /* The digest LOG also covers failed builds (daemon error reply,
@@ -4117,32 +4216,9 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     int64_t n_vecs    = 0;
     double  reltuples = 0.0;
 
-#ifdef CUVS_PAGE_FORMAT
-    {
-        int dim = TupleDescAttr(RelationGetDescr(indexRel), 0)->atttypmod;
-        bool expression = indexInfo->ii_IndexAttrNumbers[0] == 0;
-
-        if (!expression || (dim > 0 && cuvs_cagra_can_store_pending_vector(dim)))
-        {
-            int gd, igd;
-            uint32_t algo;
-            bool page_format;
-
-            cuvs_resolve_build_params_rel(indexRel, &gd, &igd, &algo);
-            page_format = cuvs_build_cagra_from_heap_impl(heapRel, indexRel, indexInfo,
-                RelationGetRelid(indexRel), cuvs_shard_count, cuvs_cpu_hnsw_fallback,
-                gd, igd, algo, &n_vecs, &reltuples, true);
-            result->heap_tuples = reltuples;
-            result->index_tuples = n_vecs;
-            if (!page_format && n_vecs != 0)
-                cuvs_finish_legacy_cagra_build(heapRel, indexRel);
-            return result;
-        }
-    }
-#endif
-
     /* Wave 1 release-hardening: build-time advisories (ADR-043 / OBJSTORE-03).
-     * Emitted once per CREATE INDEX / REINDEX; never force a change. */
+     * Emitted once per CREATE INDEX / REINDEX, for page and legacy storage;
+     * never force a change. */
     {
         /* (1) TOAST: a toastable vector column pays detoast overhead when rows
          * are large enough to be stored out-of-line. Measured (ADR-044, 1M×1024):
@@ -4189,6 +4265,30 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
                                  "See docs/best-practices.md and ops-gpu-playbook section 6.")));
         }
     }
+
+#ifdef CUVS_PAGE_FORMAT
+    {
+        int dim = TupleDescAttr(RelationGetDescr(indexRel), 0)->atttypmod;
+        bool expression = indexInfo->ii_IndexAttrNumbers[0] == 0;
+
+        if (!expression || (dim > 0 && cuvs_cagra_can_store_pending_vector(dim)))
+        {
+            int gd, igd;
+            uint32_t algo;
+            bool page_format;
+
+            cuvs_resolve_build_params_rel(indexRel, &gd, &igd, &algo);
+            page_format = cuvs_build_cagra_from_heap_impl(heapRel, indexRel, indexInfo,
+                RelationGetRelid(indexRel), cuvs_shard_count, cuvs_cpu_hnsw_fallback,
+                gd, igd, algo, &n_vecs, &reltuples, true);
+            result->heap_tuples = reltuples;
+            result->index_tuples = n_vecs;
+            if (!page_format && n_vecs != 0)
+                cuvs_finish_legacy_cagra_build(heapRel, indexRel);
+            return result;
+        }
+    }
+#endif
 
     /* Scan the heap and build the CAGRA index on the daemon under this index's
      * own OID (shard_count / cpu_hnsw from GUCs; 3R build params from reloptions). */
@@ -5132,6 +5232,19 @@ cuvs_report_stale(Oid index_oid)
                      name ? quote_identifier(name) : "<index>")));
 }
 
+/* #150: a parameterized NULL query vector reaches the scan. Fail instead of
+ * returning a silent zero-row or arbitrary-order answer. */
+static void
+cuvs_reject_null_query(IndexScanDesc scan)
+{
+    if (scan->numberOfOrderBys > 0 && scan->orderByData &&
+        (scan->orderByData[0].sk_flags & SK_ISNULL))
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("cagra index scan does not support a NULL query vector"),
+                 errhint("Bind a non-NULL vector, or guard the query with "
+                         "IS NOT NULL. See issue #150.")));
+}
 
 #ifdef CUVS_PAGE_FORMAT
 #ifdef CUVS_TEST_HOOKS
@@ -5225,7 +5338,7 @@ page_search_request(Relation index, Relation heap, Snapshot snapshot, int dim, b
         XidInMVCCSnapshot((TransactionId) meta->last_fold_xid, snapshot))
         return false;
 #endif
-    cuvs_cagra_check_dim(meta->dim, dim);
+    cuvs_cagra_check_query_vector_dim(meta->dim, dim);
     if (!meta->graph_nonce || !cuvs_cagra_read_tail(index, meta, *blocks, &request->tail) ||
         request->tail < meta->folded)
         return false;
@@ -5625,6 +5738,8 @@ page_resolve_overlay(IndexScanDesc scan, CuvsScanState *ss, const CuvsCagraMeta 
 #endif
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     uint64 physical_dead = 0;
+    bool recovery_placeholders = !remap_folded && cuvs_ipc_page_overlay_used_recovery_placeholders();
+    bool invisible_base = false;
 #endif
 
     ss->n_results = 0;
@@ -5674,7 +5789,9 @@ page_resolve_overlay(IndexScanDesc scan, CuvsScanState *ss, const CuvsCagraMeta 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
             /* VACUUM can WAL-log TID pages before publishing their count.
              * Use exact search if the physical losses exhaust the allowance. */
-            if (!remap_folded && request->folded && ++physical_dead > request->dead_slots)
+            if (!remap_folded &&
+                (request->folded || (recovery_placeholders && candidate->slot < request->n_slots)) &&
+                ++physical_dead > request->dead_slots)
             {
                 valid = false;
                 break;
@@ -5687,7 +5804,13 @@ page_resolve_overlay(IndexScanDesc scan, CuvsScanState *ss, const CuvsCagraMeta 
         visible = root;
         table_index_fetch_reset(fetch);
         if (!table_index_fetch_tuple(fetch, &visible, scan->xs_snapshot, tuple, &again, &dead))
+        {
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+            if (recovery_placeholders && candidate->slot < request->n_slots)
+                invisible_base = true;
+#endif
             continue;
+        }
 #ifdef CUVS_TEST_HOOKS
         if (resident)
             ++page_resident_proof.first_resident_visible;
@@ -5700,6 +5823,13 @@ page_resolve_overlay(IndexScanDesc scan, CuvsScanState *ss, const CuvsCagraMeta 
     }
     table_index_fetch_end(fetch);
     ExecDropSingleTupleTableSlot(tuple);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    /* Recovery may keep a globally dead chain's slot number even before
+     * VACUUM counts it. If it consumed a ranked position in an underfilled
+     * shortlist, let the exact executor path resolve the query. */
+    if (invisible_base && ss->n_results < cuvs_k)
+        return false;
+#endif
     return valid;
 }
 
@@ -6326,12 +6456,14 @@ page_start_search(IndexScanDesc scan, CuvsScanState *ss)
     }
 #endif
 
+    bool base_only = request.tail == request.folded && request.folded == 0;
+
     if (cuvs_page_resident_search)
     {
         rc = page_start_resident(scan, ss, &meta, &request, query, &k, &latency)
             ? CUVS_STATUS_OK : CUVS_STATUS_NOT_FOUND;
     }
-    else if (request.tail == request.folded && request.folded == 0)
+    else if (base_only)
     {
         ss->page_results = palloc(k * sizeof(*ss->page_results));
         rc = cuvs_ipc_search_pages(cuvs_socket_path, MyDatabaseId, RelationGetRelid(index),
@@ -6339,8 +6471,21 @@ page_start_search(IndexScanDesc scan, CuvsScanState *ss)
                                    cuvs_itopk_size, cuvs_search_width, cuvs_cpu_hnsw_fallback,
                                    cuvs_search_mode, cuvs_bf_precision, NULL, 0,
                                    ss->page_results, &ss->n_results, &latency);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (rc == CUVS_STATUS_PAGE_NEED)
+        {
+            /* A rehydrated base with placeholders needs a boot-bearing
+             * request. Existing pending-position handling is unchanged. */
+            pfree(ss->page_results);
+            ss->page_results = NULL;
+            base_only = false;
+            if (meta.dead_slots > (uint64) (CUVS_PAGE_SEARCH_MAX_K - cuvs_k))
+                return false;
+            k = cuvs_k + (int) meta.dead_slots;
+        }
+#endif
     }
-    else
+    if (!cuvs_page_resident_search && !base_only)
     {
         CuvsPageOverlayRequest overlay = {.base = request, .boot_id = cuvs_cagra_pg_boot_id(),
                                           .from = request.folded};
@@ -6424,6 +6569,7 @@ page_gettuple(IndexScanDesc scan, CuvsScanState *ss)
     if (!ss->searched)
     {
         ss->searched = true;
+        cuvs_reject_null_query(scan);
 #ifdef CUVS_TEST_HOOKS
         if (page_resident_proof.index_oid == RelationGetRelid(scan->indexRelation))
         {
@@ -6554,12 +6700,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
          * in arbitrary order for an all-NULL sort key. An ERROR is never a
          * wrong answer, and a NULL query vector is in practice an unbound
          * parameter. Same call as DIM_MISMATCH below. */
-        if (scan->orderByData[0].sk_flags & SK_ISNULL)
-            ereport(ERROR,
-                    (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                     errmsg("cagra index scan does not support a NULL query vector"),
-                     errhint("Bind a non-NULL vector, or guard the query with "
-                             "IS NOT NULL. See issue #150.")));
+        cuvs_reject_null_query(scan);
 
         Datum query_datum = scan->orderByData[0].sk_argument;
         PgVector *qvec    = DatumGetPgVector(query_datum);
@@ -7223,6 +7364,11 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
                                  cuvs_resolve_index_dir_rel(indexRel));
         if (rc == CUVS_STATUS_OK)
             return false;
+        if (rc == CUVS_STATUS_STALE)
+            ereport(ERROR,
+                    (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                     errmsg("pg_cuvs: cannot insert while CAGRA compaction is pending"),
+                     errhint("Complete compaction, or REINDEX if the index is stale, then retry the transaction.")));
         /* BUILD_FAILED / daemon down → fall through to delta. */
     }
 
@@ -7290,6 +7436,67 @@ done:
     flock(fd, LOCK_UN);
     CloseTransientFile(fd);
     return ok;
+}
+
+/* #261: COMPACT for a legacy index. cagra::merge rebuilds the kept rows, so a
+ * CAGRA index sends its graph_degree and intermediate_graph_degree reloptions
+ * for the rebuild; without them the merge used the cuVS defaults (64, 128).
+ * Unlike the build resolver this does not raise an error, since VACUUM calls
+ * it: reloptions that CREATE INDEX would reject (intermediate below
+ * graph_degree, possible after ALTER INDEX ... SET) send 0, the daemon keeps
+ * the resident graph's width, and a WARNING says so. A width change (e.g.
+ * after ALTER INDEX ... SET (graph_degree)) gets a NOTICE. Other AMs (ivfpq, flat) have different
+ * rd_options layouts and send 0 (they have no CAGRA graph to rebuild). */
+static int
+cuvs_compact_rel(Relation indexRel, Oid index_oid)
+{
+    int      graph_degree = 0;
+    int      intermediate_graph_degree = 0;
+    uint32_t build_algo = CUVS_CAGRA_BUILD_AUTO;
+    bool     keep_width = false;
+    uint32_t width_before = 0;
+    uint32_t width_after = 0;
+    int      rc;
+
+    if (indexRel->rd_indam->amoptions == cuvs_cagra_amoptions)
+        cuvs_cagra_reloption_build_params(indexRel, &graph_degree,
+                                          &intermediate_graph_degree, &build_algo);
+    if (intermediate_graph_degree < graph_degree)
+        keep_width = true;
+    /* build_algo is not sent: compaction keeps cuVS's auto builder. */
+    rc = cuvs_ipc_compact(cuvs_socket_path,
+                          (uint32_t) MyDatabaseId,
+                          (uint32_t) index_oid,
+                          cuvs_resolve_index_dir_rel(indexRel),
+                          keep_width ? 0 : (uint32_t) graph_degree,
+                          keep_width ? 0 : (uint32_t) intermediate_graph_degree,
+                          &width_before, &width_after);
+    /* A compaction ran when the daemon reports the width it built. One
+     * message per compaction and index; nothing when there was nothing to
+     * compact. A WARNING also reaches the server log from autovacuum. */
+    if (rc == CUVS_STATUS_OK && width_after > 0)
+    {
+        if (keep_width)
+            ereport(WARNING,
+                    (errmsg("pg_cuvs: compaction of index \"%s\" kept graph width %u: "
+                            "intermediate_graph_degree (%d) is below graph_degree (%d)",
+                            RelationGetRelationName(indexRel), width_after,
+                            intermediate_graph_degree, graph_degree),
+                     errhint("Set intermediate_graph_degree to at least graph_degree with "
+                             "ALTER INDEX ... SET; the next compaction or REINDEX then "
+                             "builds the graph at graph_degree.")));
+        /* Only a move to the configured width (an ALTERed graph_degree, or
+         * a graph an earlier version compacted to 64): cuVS also narrows the
+         * graph below the row count, which is no setting change. */
+        else if (width_before > 0 && width_before != width_after &&
+                 width_after == (uint32_t) graph_degree)
+            ereport(NOTICE,
+                    (errmsg("pg_cuvs: compaction rebuilt index \"%s\" at graph width %u (was %u)",
+                            RelationGetRelationName(indexRel), width_after, width_before),
+                     errdetail("The index's graph_degree is %d. The graph's GPU memory "
+                               "changes with its width.", graph_degree)));
+    }
+    return rc;
 }
 
 /* ambulkdelete: Phase 3A-4 records dead TIDs as tombstones instead of
@@ -7368,10 +7575,7 @@ cuvs_ambulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
                 (double) stats->tuples_removed / (double) n_total_vecs
                     >= cuvs_compact_delete_ratio)
             {
-                (void) cuvs_ipc_compact(cuvs_socket_path,
-                                        (uint32_t) MyDatabaseId,
-                                        (uint32_t) index_oid,
-                                        cuvs_resolve_index_dir_rel(indexRel));
+                (void) cuvs_compact_rel(indexRel, index_oid);
                 cuvs_report_build_notice(index_oid);
             }
         }
@@ -7427,10 +7631,7 @@ cuvs_amvacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
         cuvs_tombstone_path(index_oid, tpath, sizeof(tpath));
         if (stat(tpath, &st) == 0)
         {
-            (void) cuvs_ipc_compact(cuvs_socket_path,
-                                    (uint32_t) MyDatabaseId,
-                                    (uint32_t) index_oid,
-                                    cuvs_resolve_index_dir_rel(indexRel));
+            (void) cuvs_compact_rel(indexRel, index_oid);
             cuvs_report_build_notice(index_oid);
         }
     }
@@ -8864,10 +9065,7 @@ pg_cuvs_compact(PG_FUNCTION_ARGS)
     cuvs_require_legacy_operation(indexRel);
 #endif
 
-    rc = cuvs_ipc_compact(cuvs_socket_path,
-                          (uint32_t) MyDatabaseId,
-                          (uint32_t) index_oid,
-                          cuvs_resolve_index_dir_rel(indexRel));
+    rc = cuvs_compact_rel(indexRel, index_oid);
     cuvs_report_build_notice(index_oid);
 
     index_close(indexRel, AccessShareLock);
@@ -9679,6 +9877,16 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
                  errmsg("cuvs_filtered_knn: k must be between 1 and 2000")));
 
     /* --- Open index to validate and get metric. --- */
+    /* Lock the table first, to the end of the transaction, as a scan does: each wait of a DROP INDEX CONCURRENTLY waits for the
+     * transactions holding a lock on the table when it starts, so an index this search found maintained stays so for the search's
+     * snapshot. A relation that is not an index gets index_open's error. */
+    {
+        Oid knn_heap = IndexGetRelation(index_oid, true);
+        if (OidIsValid(knn_heap))
+            LockRelationOid(knn_heap, AccessShareLock);
+        /* A lock this transaction already held does not process invalidations; read the current pg_index flags. */
+        AcceptInvalidationMessages();
+    }
     Relation  indexRel = index_open(index_oid, AccessShareLock);
     Oid       cagra_am = get_am_oid("cagra", true);
     if (!OidIsValid(cagra_am) || indexRel->rd_rel->relam != cagra_am)
@@ -9688,6 +9896,7 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
                 (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                  errmsg("cuvs_filtered_knn: relation is not a \"USING cagra\" index")));
     }
+    cuvs_require_maintained_index(indexRel, false, "cuvs_filtered_knn");
     uint32_t metric = cuvs_index_metric(indexRel);
     Oid heap_oid = IndexGetRelation(index_oid, false);
     bool page_format = cuvs_cagra_has_pages(indexRel);
@@ -10620,14 +10829,11 @@ cuvs_metric_from_order_op(Oid opno)
 static bool
 cuvs_rel_has_vector_index(RelOptInfo *rel, int attno)
 {
-    Oid       cagra_am = get_am_oid("cagra", true);
-    Oid       ivfpq_am = get_am_oid("ivfpq", true);
-    Oid       flat_am  = get_am_oid("flat",  true);
     ListCell *lc;
     foreach(lc, rel->indexlist)
     {
         IndexOptInfo *ioi = lfirst_node(IndexOptInfo, lc);
-        if (ioi->relam != cagra_am && ioi->relam != ivfpq_am && ioi->relam != flat_am)
+        if (!cuvs_am_has_daemon_entry(ioi->relam))
             continue;
         if (ioi->nkeycolumns >= 1 && ioi->indexkeys[0] == attno)
             return true;

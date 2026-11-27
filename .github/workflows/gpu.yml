@@ -73,6 +73,8 @@ jobs:
       - name: Build + install (real cuVS)
         run: |
           source ~/miniforge3/bin/activate cuvs_dev
+          # Unpatched cuVS headers for the native page-format fold.
+          export CUVS_BETA3A_SDK_SOURCE="$(scripts/fetch-cuvs-fold-source.sh "$HOME/.cache/pg_cuvs/cuvs-fold-src")"
           make
           sudo -E make install
           make server
@@ -87,6 +89,7 @@ jobs:
       - name: Full regression (installcheck + isolation)
         run: |
           source ~/miniforge3/bin/activate cuvs_dev
+          make test-gpu-search-staging
           make installcheck
           make installcheck-isolation
           make installcheck-isolation-gpu

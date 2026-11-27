@@ -31,10 +31,12 @@ void cuvs_cagra_require_legacy(Relation index);
 #include "storage/bufpage.h"
 
 #define CUVS_CAGRA_PAGE_MAGIC 0x43565047U
+#define CUVS_CAGRA_REINDEX_REQUIRED 1U  /* reserved across all format versions */
 #define CUVS_CAGRA_PAGE_MAJOR 0   /* development format, never accepted by a release */
 #define CUVS_CAGRA_PAGE_EXTENT 64
 #define CUVS_CAGRA_PAGE_DIR 1950
 #define CUVS_CAGRA_TIDS_PER_PAGE 1357
+#define CUVS_CAGRA_SLOTS_PER_EXTENT (CUVS_CAGRA_PAGE_EXTENT * CUVS_CAGRA_TIDS_PER_PAGE)
 #define CUVS_CAGRA_PENDING_PER_PAGE 1356
 #define CUVS_CAGRA_PENDING_VECTOR 2U
 
@@ -92,6 +94,8 @@ uint64 cuvs_cagra_nonce(void);
 uint64 cuvs_cagra_pg_boot_id(void);
 uint64 cuvs_cagra_pg_boot_started_us(void);
 bool cuvs_cagra_read_meta(Relation index, CuvsCagraMeta *meta);
+/* Given a locked CAGRA index, inspect only the common metapage prefix. */
+bool cuvs_cagra_reindex_required(Relation index);
 
 typedef enum CuvsCagraSlotResult
 {
@@ -149,13 +153,32 @@ CuvsCagraFoldStatus cuvs_cagra_prepare_fold(Relation index,
 CuvsCagraFoldStatus cuvs_cagra_publish_fold(Relation index,
                         const CuvsCagraFoldCandidate *candidate, XLogRecPtr *commit_lsn);
 #ifdef CUVS_CAGRA_FOLD_ENABLED
+struct CuvsPageRecoveryHead;
+struct CuvsPageRecoveryHead *cuvs_cagra_read_lineage(Relation index,
+    const CuvsCagraMeta *expected, uint32 *count, XLogRecPtr *lsn);
 void cuvs_cagra_run_fold_worker(Relation index);
+void cuvs_cagra_register_recovery_launcher(void);
+const char *cuvs_cagra_recovery_options(Relation index, int *degree,
+                                      int *intermediate, uint32 *algo);
 #endif
 CuvsCagraSlotResult cuvs_cagra_pending_tid(Relation index, const CuvsCagraMeta *meta,
                                          BlockNumber nblocks, BlockNumber block,
                                          uint64 position, ItemPointer tid);
 CuvsCagraSlotResult cuvs_cagra_slot_tid(Relation index, const CuvsCagraMeta *meta,
                                       BlockNumber nblocks, uint64 slot, ItemPointer tid);
+
+typedef struct CuvsCagraSlotExtent
+{
+    uint64 index_nonce;
+    uint64 base_nonce;
+    uint64 delete_generation;
+    uint32 count;
+} CuvsCagraSlotExtent;
+
+/* Caller holds the index lock and supplies one extent of private storage.
+ * A valid stamp describes only the populated prefix. Discard the copy on false. */
+bool cuvs_cagra_copy_slot_extent(Relation index, uint32 extent, ItemPointer tids,
+                               CuvsCagraSlotExtent *stamp);
 bool cuvs_cagra_slot_filter(Relation index, const CuvsCagraMeta *meta,
                             BlockNumber nblocks, const uint64 *roots, int nroots,
                             uint32 *excluded);
@@ -170,6 +193,7 @@ bool cuvs_cagra_can_store_pending_vector(int dim);
 void cuvs_cagra_append_pending(Relation index, ItemPointer tid, int dim,
                                const float *vector);
 void cuvs_cagra_check_dim(int expected, int actual);
+void cuvs_cagra_check_query_vector_dim(int expected, int actual);
 void cuvs_cagra_check_query_dim(Relation index, int dim);
 IndexBulkDeleteResult *cuvs_cagra_page_bulkdelete(IndexVacuumInfo *info,
     IndexBulkDeleteResult *stats, IndexBulkDeleteCallback callback, void *callback_state);
