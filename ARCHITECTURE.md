@@ -272,14 +272,13 @@ in `pg_stat_gpu_fallback`; daemon replies are recorded in `pg_stat_gpu_search`.
   callback, so `statement_timeout` / query-cancel break a long GPU search (~sub-second) instead
   of blocking indefinitely. The daemon ignores `SIGPIPE` to survive mid-reply client disconnect.
 - **BUILD replies:** CAGRA (including page format and parallel builds), flat and IVF-PQ
-  keep their 600-second connect and send budgets. After sending the request, the backend
-  waits for the full reply without a fixed receive deadline, but polls the PostgreSQL
-  interrupt flags. A user cancel, statement timeout or backend termination closes the
-  socket and raises the interrupt, so transaction rollback releases the DDL locks. A
-  connected but silent daemon is therefore a deliberate wait until cancellation, not a
-  new timeout policy. Before publishing a build, the daemon checks that the requesting
-  client is still connected; a disconnected owner's result is discarded rather than
-  published late. EOF or a socket read error still fails the BUILD.
+  keep their 600-second connect and send budgets. Approval-aware BUILD requests wait
+  interruptibly without a fixed build receive deadline. Once the build is ready to publish,
+  the daemon sends an intermediate reply and publishes only after the owner approves on the
+  same socket. A cancel before approval closes the socket and releases the PostgreSQL DDL
+  locks through the normal error path. After approval the backend reads the complete
+  terminal result, including any page graph nonce, before servicing further work. An
+  explicit PostgreSQL rollback after approval can leave the published artifacts on disk.
 - **Connect (#224):** each request opens its own connection. A `connect()` that waits for
   room in the daemon's listen backlog waits in 250 ms slices and is retried after a signal
   or an expired slice, within the call's timeout (30 s for SEARCH). The wait callback is

@@ -61,6 +61,7 @@ static uint32_t g_cagra_search_width = 0;
  * (cuvs_ipc_set_wait_callback) that reports whether an interrupt is pending;
  * the search reply-wait and every connect() wait (#224) poll it. */
 static int (*g_wait_cb)(void) = NULL;
+static void (*g_build_terminal_cb)(void) = NULL;
 
 void
 cuvs_ipc_set_cagra_search_params(uint32_t itopk_size, uint32_t search_width)
@@ -436,6 +437,41 @@ recv_reply_interruptible(int fd, CuvsReplyHeader *hdr, int timeout_sec)
     return rc;
 }
 
+/* Cancellation can close the socket until the approval byte has been sent.
+ * From that point, receive the complete result (including a page nonce)
+ * without running the interruptible wait callback. */
+static int
+recv_build_result(int fd, uint64_t *graph_nonce_out)
+{
+    const unsigned char approval = CUVS_BUILD_APPROVE_BYTE;
+    CuvsReplyHeader hdr;
+    int waiting;
+
+    if (g_wait_cb && g_wait_cb())
+        return CUVS_STATUS_CANCELED;
+    waiting = recv_all_interruptible(fd, &hdr, sizeof(hdr), 0);
+    if (waiting != 0)
+        return waiting == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
+    if (hdr.status != CUVS_STATUS_BUILD_READY)
+    {
+        remember_reply(&hdr);
+        return hdr.status == CUVS_STATUS_OK ? CUVS_STATUS_PROTO_MISMATCH : (int) hdr.status;
+    }
+
+    if (g_wait_cb && g_wait_cb())
+        return CUVS_STATUS_CANCELED;
+    if (send_all(fd, &approval, sizeof(approval)) != 0 || recv_reply(fd, &hdr) != 0)
+        return CUVS_STATUS_ERROR;
+    if (hdr.status == CUVS_STATUS_BUILD_READY)
+        return CUVS_STATUS_PROTO_MISMATCH;
+    if (hdr.status == CUVS_STATUS_OK && graph_nonce_out &&
+        recv_all(fd, graph_nonce_out, sizeof(*graph_nonce_out)) != 0)
+        return CUVS_STATUS_ERROR;
+    if (g_build_terminal_cb)
+        g_build_terminal_cb();
+    return (int) hdr.status;
+}
+
 /*
  * #77: stamp the protocol identity, then send the command frame. Every
  * CuvsCmdFrame leaves the backend through here, so a newly added op cannot
@@ -703,6 +739,12 @@ void
 cuvs_ipc_set_wait_callback(int (*cb)(void))
 {
     g_wait_cb = cb;
+}
+
+void
+cuvs_ipc_set_build_terminal_callback(void (*cb)(void))
+{
+    g_build_terminal_cb = cb;
 }
 
 /* Interruptible recv: like recv_all, but poll()s in short slices so a pending
@@ -2428,7 +2470,6 @@ cuvs_ipc_build(
     int  rc   = CUVS_STATUS_ERROR;
     CuvsCmdFrame cmd;
     char dir_buf[CUVS_PAGE_INDEX_DIR_SIZE] = {0};
-    CuvsReplyHeader hdr;
 
     if (page_build && index_dir && strlen(index_dir) >= sizeof(dir_buf))
         return CUVS_STATUS_INVALID_PAGE_ROOT;
@@ -2465,7 +2506,7 @@ cuvs_ipc_build(
     }
 
     memset(&cmd, 0, sizeof(cmd));
-    cmd.op           = page_build ? CUVS_OP_BUILD_PAGES : CUVS_OP_BUILD;
+    cmd.op           = page_build ? CUVS_OP_BUILD_PAGES_APPROVAL : CUVS_OP_BUILD_APPROVAL;
     cmd.db_oid       = db_oid;
     cmd.index_oid    = index_oid;
     cmd.metric       = metric;
@@ -2493,20 +2534,7 @@ cuvs_ipc_build(
     if (cuvs_fd_send(sock, pass_fd, dir_buf, sizeof(dir_buf)) < 0)
         goto cleanup;
 
-    {
-        int wr = recv_reply_interruptible(sock, &hdr, 0);
-        if (wr == 1) { rc = CUVS_STATUS_CANCELED; goto cleanup; }
-        if (wr < 0)  goto cleanup;
-    }
-
-    rc = (int)hdr.status;
-    /* A zero nonce means BUILD accepted page storage without a searchable graph. */
-    if (page_build && rc == CUVS_STATUS_OK)
-    {
-        int nr = recv_all_interruptible(sock, graph_nonce_out, sizeof(*graph_nonce_out), 0);
-        if (nr != 0)
-            rc = nr == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
-    }
+    rc = recv_build_result(sock, page_build ? graph_nonce_out : NULL);
 
 cleanup:
     if (sock >= 0)
@@ -2552,7 +2580,6 @@ cuvs_ipc_build_flat(
     int  rc   = CUVS_STATUS_ERROR;
     CuvsCmdFrame cmd;
     char dir_buf[256] = {0};
-    CuvsReplyHeader hdr;
 
     /* Stage the payload by tier (identical to cuvs_ipc_build). */
     if (corpus->kind == CORPUS_MEMFD)
@@ -2586,7 +2613,7 @@ cuvs_ipc_build_flat(
     }
 
     memset(&cmd, 0, sizeof(cmd));
-    cmd.op           = CUVS_OP_BUILD_FLAT;
+    cmd.op           = CUVS_OP_BUILD_FLAT_APPROVAL;
     cmd.db_oid       = db_oid;
     cmd.index_oid    = index_oid;
     cmd.metric       = metric;
@@ -2607,13 +2634,7 @@ cuvs_ipc_build_flat(
     if (cuvs_fd_send(sock, pass_fd, dir_buf, sizeof(dir_buf)) < 0)
         goto cleanup;
 
-    {
-        int wr = recv_reply_interruptible(sock, &hdr, 0);
-        if (wr == 1) { rc = CUVS_STATUS_CANCELED; goto cleanup; }
-        if (wr < 0)  goto cleanup;
-    }
-
-    rc = (int)hdr.status;
+    rc = recv_build_result(sock, NULL);
 
 cleanup:
     if (sock >= 0)
@@ -2658,7 +2679,6 @@ cuvs_ipc_build_multi(
     int  rc   = CUVS_STATUS_ERROR;
     CuvsCmdFrame cmd;
     char dir_buf[256] = {0};
-    CuvsReplyHeader hdr;
 
     if (n_partials == 0 || partials == NULL)
     {
@@ -2674,7 +2694,7 @@ cuvs_ipc_build_multi(
     }
 
     memset(&cmd, 0, sizeof(cmd));
-    cmd.op           = CUVS_OP_BUILD;
+    cmd.op           = CUVS_OP_BUILD_APPROVAL;
     cmd.db_oid       = db_oid;
     cmd.index_oid    = index_oid;
     cmd.metric       = metric;
@@ -2706,13 +2726,7 @@ cuvs_ipc_build_multi(
     if (send_all(sock, partials, (size_t)n_partials * sizeof(CuvsPartialDesc)) < 0)
         goto cleanup;
 
-    {
-        int wr = recv_reply_interruptible(sock, &hdr, 0);
-        if (wr == 1) { rc = CUVS_STATUS_CANCELED; goto cleanup; }
-        if (wr < 0)  goto cleanup;
-    }
-
-    rc = (int)hdr.status;
+    rc = recv_build_result(sock, NULL);
 
 cleanup:
     if (sock >= 0)
@@ -3512,7 +3526,6 @@ cuvs_ipc_build_ivfpq(
     int  rc      = CUVS_STATUS_ERROR;
     CuvsCmdFrame    cmd;
     char            dir_buf[256] = {0};
-    CuvsReplyHeader hdr;
 
     if (make_shm_key(shm_key, sizeof(shm_key)) != 0)   /* #87 finding 2 */
         goto cleanup;
@@ -3532,7 +3545,7 @@ cuvs_ipc_build_ivfpq(
     }
 
     memset(&cmd, 0, sizeof(cmd));
-    cmd.op          = CUVS_OP_BUILD_IVFPQ;
+    cmd.op          = CUVS_OP_BUILD_IVFPQ_APPROVAL;
     cmd.db_oid      = db_oid;
     cmd.index_oid   = index_oid;
     cmd.metric      = metric;
@@ -3553,13 +3566,7 @@ cuvs_ipc_build_ivfpq(
     if (cuvs_fd_send(sock, -1, dir_buf, sizeof(dir_buf)) < 0)
         goto cleanup;
 
-    {
-        int wr = recv_reply_interruptible(sock, &hdr, 0);
-        if (wr == 1) { rc = CUVS_STATUS_CANCELED; goto cleanup; }
-        if (wr < 0)  goto cleanup;
-    }
-
-    rc = (int)hdr.status;
+    rc = recv_build_result(sock, NULL);
 
 cleanup:
     if (sock >= 0) close(sock);

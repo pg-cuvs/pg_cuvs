@@ -113,6 +113,7 @@ shm_key_random(unsigned char *buf, size_t len)
  * is daemon-only and Linux-only in production, so other platforms just skip
  * the check rather than fail closed. */
 static __thread uid_t g_peer_uid = (uid_t) -1;
+static _Thread_local bool t_build_publish_approval;
 
 static int
 shm_check_peer_owner(int fd, uid_t expected_uid)
@@ -8347,6 +8348,8 @@ objstore_upload_sharded_thread(void *arg)
     return NULL;
 }
 
+static bool build_publish_allowed(int fd);
+
 /* ----------------------------------------------------------------
  * Phase 3F: sharded BUILD path (cuvs.shard_count >= 2).
  *
@@ -8589,7 +8592,6 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
             vectors_committed = 1;
         } else {
             if (vf) unlink(vecs_tmp);
-            unlink(vecs_final);   /* drop any stale prior sidecar */
             LOG_WARN("[build_sharded] .vectors sidecar not written for %u/%u; "
                      "brute_force unavailable until REINDEX\n",
                      cmd->db_oid, cmd->index_oid);
@@ -8646,17 +8648,22 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
             unlink(tids_tmp);
     }
 
-    if (!persisted)
+    if (!persisted || !build_publish_allowed(client_fd))
     {
         for (int j = 0; j < sc; j++)
         {
             cuvs_cagra_free(shards[j].handle, shards[j].gpu_device_id);
             unlink(shard_tmp[j]);
         }
+        unlink(tids_tmp);
+        unlink(shards_tmp);
         unlink(vecs_tmp);   /* Phase 3L: drop our un-committed sidecar tmp */
         pthread_mutex_unlock(&g_index_mutex);
         free(new_tids); free(shards); free(recs); free(shard_tmp); free(shard_final);
-        send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "sharded persist failed");
+        if (persisted)
+            send_error_code(client_fd, CUVS_STATUS_ERROR, "BUILD publication was not approved");
+        else
+            send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "sharded persist failed");
         return;
     }
 
@@ -8701,6 +8708,8 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
             if (vdir_fd >= 0) { fsync(vdir_fd); close(vdir_fd); }
         }
     }
+    else
+        unlink(vecs_final);   /* the new sharded generation has no vectors */
 
     /* Clear staleness marker and any legacy unsharded .cagra for this OID so a
      * reload sees only the sharded artifacts. Also remove orphan shard files
@@ -9814,15 +9823,17 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
         (force_no_dataset || cuvs_last_build_attach_failed());
     uint64_t page_graph_nonce = 0;
     CuvsHnswIndex page_cpu_hnsw = NULL;
-    int page_status = page_build && new_handle ?
+    bool page_denied = page_build && (new_handle || build_att) &&
+        !build_publish_allowed(client_fd);
+    int page_status = page_build && new_handle && !page_denied ?
         persist_page_build(cmd, page_build, page_root, new_handle, target_gpu,
                            &page_graph_nonce, &page_cpu_hnsw) : 0;
-    if (page_build && build_att)
+    if (page_build && build_att && !page_denied)
         page_status = persist_empty_page_build(cmd, page_build, page_root);
 #ifdef CUVS_TEST_HOOKS
     /* Some fixtures need a BF copy from the first query. */
     CuvsBfIndex fixture_bf = NULL;
-    if (page_build && new_handle && page_status == 0 && cuvs_fault("CUVS_FAULT_PAGE_BF_FIXTURE"))
+    if (page_build && new_handle && !page_denied && page_status == 0 && cuvs_fault("CUVS_FAULT_PAGE_BF_FIXTURE"))
         fixture_bf = cuvs_bf_build(vecs, cmd->n_vecs, cmd->dim, cmd->metric, 0, target_gpu);
 #endif
 
@@ -9841,6 +9852,16 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
                           lw_ub, &lw_stats, lw_notice, sizeof(lw_notice));
     log_release("BUILD", target_gpu, cmd->db_oid, cmd->index_oid, needed,
                 new_handle ? "built" : build_oom ? "oom" : build_att ? "att" : "failed");
+
+    if (page_denied)
+    {
+        if (new_handle)
+            cuvs_cagra_free(new_handle, target_gpu);
+        pthread_mutex_unlock(&g_index_mutex);
+        munmap(mem, total);
+        send_error_code(client_fd, CUVS_STATUS_ERROR, "BUILD publication was not approved");
+        return;
+    }
 
     if (page_build && build_att && page_status == 0)
     {
@@ -10205,6 +10226,50 @@ build_owner_connected(int fd)
     }
 }
 
+static bool
+build_publish_allowed(int fd)
+{
+    const CuvsReplyHeader ready = {.status = CUVS_STATUS_BUILD_READY};
+    uint64_t expires;
+
+    if (!t_build_publish_approval)
+        return build_owner_connected(fd);
+#ifdef CUVS_TEST_HOOKS
+    page_overlay_test_gate("CUVS_TEST_BUILD_BEFORE_APPROVAL_FIFO");
+#endif
+    if (send_all(fd, &ready, sizeof(ready)) != 0)
+        return false;
+
+    /* Bound the local approval exchange, which may hold the registry lock.
+     * This is not a deadline for the build or for its terminal result. */
+    expires = admission_mono_us() + UINT64_C(30000000);
+    for (;;)
+    {
+        uint64_t now = admission_mono_us();
+        struct pollfd peer = {.fd = fd, .events = POLLIN};
+        unsigned char answer;
+        int rc;
+        ssize_t len;
+
+        if (now >= expires)
+            return false;
+        rc = poll(&peer, 1, (int)((expires - now + 999) / 1000));
+        if (rc < 0 && errno == EINTR)
+            continue;
+        if (rc <= 0 || !(peer.revents & POLLIN))
+            return false;
+        len = recv(fd, &answer, sizeof(answer), MSG_DONTWAIT);
+        if (len < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
+        if (len != (ssize_t) sizeof(answer) || answer != CUVS_BUILD_APPROVE_BYTE)
+            return false;
+#ifdef CUVS_TEST_HOOKS
+        page_overlay_test_gate("CUVS_TEST_BUILD_AFTER_APPROVAL_FIFO");
+#endif
+        return true;
+    }
+}
+
 static void
 finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir,
                     const ExtraSearchRoot *root,
@@ -10227,8 +10292,6 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
     CagraBuildBackup backup = {0};
     IndexEntry *previous = find_index(cmd->db_oid, cmd->index_oid);
     int previous_file_current = previous ? previous->file_current : 0;
-    if (previous)
-        previous->extra_search_generation = 0;
     index_file_path(idx_final,  sizeof(idx_final),  io_dir, cmd->db_oid, cmd->index_oid);
     tids_file_path(tids_final,  sizeof(tids_final), io_dir, cmd->db_oid, cmd->index_oid);
     snprintf(idx_tmp,  sizeof(idx_tmp),  "%s.tmp", idx_final);
@@ -10298,9 +10361,9 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
     }
 #endif
 
-    if (!build_owner_connected(client_fd))
+    if (!build_publish_allowed(client_fd))
     {
-        persist_error = "BUILD owner disconnected before publication";
+        persist_error = "BUILD publication was not approved";
         LOG_WARN("[handle_build] %u/%u: %s\n", cmd->db_oid, cmd->index_oid, persist_error);
         goto persist_fail;
     }
@@ -10327,6 +10390,8 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
     /* A rebuild can keep the same TID array while replacing its vectors.
      * Make the old .vectors name durably absent before publishing either
      * base file, so a restart can never pair it with the new graph. */
+    if (previous)
+        previous->extra_search_generation = 0;
     if (unlink(vecs_final) == 0)
         vectors_retired = true;
     else if (errno != ENOENT)
@@ -13024,12 +13089,23 @@ handle_build_flat(int client_fd, const CuvsCmdFrame *cmd)
      * loader rejects a torn (stale) sidecar after a crash. */
     uint32_t tids_gen = cuvs_crc32(new_tids, (size_t)cmd->n_vecs * sizeof(uint64_t));
 
-    char tids_final[512], tids_tmp[576];
-    char vecs_final[512], vecs_tmp[576];
+    char tids_final[512], vecs_final[512], stage_dir[576];
+    char tids_tmp[sizeof(stage_dir) + sizeof("/tids")];
+    char vecs_tmp[sizeof(stage_dir) + sizeof("/vectors")];
     tids_file_path(tids_final, sizeof(tids_final), save_dir, cmd->db_oid, cmd->index_oid);
     vectors_file_path(vecs_final, sizeof(vecs_final), save_dir, cmd->db_oid, cmd->index_oid);
-    snprintf(tids_tmp, sizeof(tids_tmp), "%s.tmp", tids_final);
-    snprintf(vecs_tmp, sizeof(vecs_tmp), "%s.tmp", vecs_final);
+    /* A canceled owner can release its PG lock while this daemon thread
+     * still holds the old corpus. A retry must use its own staged pair. */
+    int stage_len = snprintf(stage_dir, sizeof(stage_dir), "%s/.flat-build-XXXXXX", save_dir);
+    if (stage_len < 0 || (size_t) stage_len >= sizeof(stage_dir) || !mkdtemp(stage_dir))
+    {
+        free(new_tids);
+        munmap(mem, total);
+        send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "flat staging directory failed");
+        return;
+    }
+    snprintf(tids_tmp, sizeof(tids_tmp), "%s/tids", stage_dir);
+    snprintf(vecs_tmp, sizeof(vecs_tmp), "%s/vectors", stage_dir);
 
     /* .vectors (float32 body + generation token) while the corpus is still mapped. */
     {
@@ -13044,6 +13120,7 @@ handle_build_flat(int client_fd, const CuvsCmdFrame *cmd)
         if (!vok)
         {
             unlink(vecs_tmp);
+            rmdir(stage_dir);
             free(new_tids);
             munmap(mem, total);
             send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "flat .vectors persist failed");
@@ -13055,37 +13132,45 @@ handle_build_flat(int client_fd, const CuvsCmdFrame *cmd)
     if (write_tids_atomic(tids_tmp, cmd->n_vecs, cmd->dim, cmd->metric, new_tids) != 0)
     {
         unlink(vecs_tmp);
+        rmdir(stage_dir);
         free(new_tids);
         send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "flat .tids persist failed");
         return;
     }
 
-    if (!build_owner_connected(client_fd))
+    if (!build_publish_allowed(client_fd))
     {
-        LOG_WARN("[handle_build_flat] %u/%u: BUILD owner disconnected before publication\n",
+        LOG_WARN("[handle_build_flat] %u/%u: BUILD publication was not approved\n",
                  cmd->db_oid, cmd->index_oid);
         unlink(vecs_tmp); unlink(tids_tmp);
+        rmdir(stage_dir);
         free(new_tids);
-        send_error_code(client_fd, CUVS_STATUS_ERROR, "BUILD owner disconnected before publication");
+        send_error_code(client_fd, CUVS_STATUS_ERROR, "BUILD publication was not approved");
         return;
     }
 
+    pthread_mutex_lock(&g_index_mutex);
     /* Commit: rename .vectors then .tids. On a failure, unlink both so a partial
      * (e.g. .vectors but no .tids) never registers — load_index needs .tids. */
     if (rename(vecs_tmp, vecs_final) != 0)
     {
         unlink(vecs_tmp); unlink(tids_tmp);
+        rmdir(stage_dir);
         free(new_tids);
+        pthread_mutex_unlock(&g_index_mutex);
         send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "flat .vectors rename failed");
         return;
     }
     if (rename(tids_tmp, tids_final) != 0)
     {
         unlink(tids_tmp); unlink(vecs_final);
+        rmdir(stage_dir);
         free(new_tids);
+        pthread_mutex_unlock(&g_index_mutex);
         send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "flat .tids rename failed");
         return;
     }
+    rmdir(stage_dir);
     {
         int dir_fd = open(save_dir, O_RDONLY);
         if (dir_fd >= 0) { fsync(dir_fd); close(dir_fd); }
@@ -13095,7 +13180,6 @@ handle_build_flat(int client_fd, const CuvsCmdFrame *cmd)
     remove_other_kind_artifacts(save_dir, cmd->db_oid, cmd->index_oid, ART_REMOVED_BY_BUILD_FLAT, 0);
 
     /* Register (or replace) in the hot registry — handle == NULL, is_flat = 1. */
-    pthread_mutex_lock(&g_index_mutex);
     {
         int fgpu = pick_gpu_for_index(0);
         if (fgpu < 0) fgpu = usable_gpu(0);
@@ -13355,9 +13439,9 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
         goto persist_fail;
     }
 
-    if (!build_owner_connected(client_fd))
+    if (!build_publish_allowed(client_fd))
     {
-        LOG_WARN("[handle_build_ivfpq] %u/%u: BUILD owner disconnected before publication\n",
+        LOG_WARN("[handle_build_ivfpq] %u/%u: BUILD publication was not approved\n",
                  cmd->db_oid, cmd->index_oid);
         goto persist_fail;
     }
@@ -19206,6 +19290,16 @@ connection_thread(void *arg)
         fflush(stderr);
         close(client_fd);
         return NULL;
+    }
+
+    t_build_publish_approval = true;
+    switch (cmd.op)
+    {
+        case CUVS_OP_BUILD_APPROVAL:       cmd.op = CUVS_OP_BUILD; break;
+        case CUVS_OP_BUILD_PAGES_APPROVAL: cmd.op = CUVS_OP_BUILD_PAGES; break;
+        case CUVS_OP_BUILD_FLAT_APPROVAL:  cmd.op = CUVS_OP_BUILD_FLAT; break;
+        case CUVS_OP_BUILD_IVFPQ_APPROVAL: cmd.op = CUVS_OP_BUILD_IVFPQ; break;
+        default: t_build_publish_approval = false; break;
     }
 
 #ifdef CUVS_PAGE_FORMAT

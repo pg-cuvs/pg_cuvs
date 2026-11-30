@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,9 +18,23 @@
 #include <unistd.h>
 
 int __real_setsockopt(int fd, int level, int name, const void *value, socklen_t size);
+ssize_t __real_read(int fd, void *buf, size_t size);
 
 static _Thread_local int shortened_receive;
 static _Thread_local long send_timeout_sec;
+static _Thread_local bool cancel_when_ready;
+static atomic_bool pending_late_cancel;
+
+ssize_t
+__wrap_read(int fd, void *buf, size_t size)
+{
+    ssize_t n = __real_read(fd, buf, size);
+
+    if (cancel_when_ready && n == (ssize_t) sizeof(CuvsReplyHeader) &&
+        ((const CuvsReplyHeader *) buf)->status == CUVS_STATUS_BUILD_READY)
+        atomic_store(&pending_late_cancel, true);
+    return n;
+}
 
 int
 __wrap_setsockopt(int fd, int level, int name, const void *value, socklen_t size)
@@ -53,13 +68,14 @@ __wrap_setsockopt(int fd, int level, int name, const void *value, socklen_t size
 }
 
 enum BuildOp { BUILD, BUILD_FLAT, BUILD_MULTI, BUILD_IVFPQ, BUILD_PAGES, BUILD_COUNT };
-enum ReplyMode { LATE_OK, PEER_LOST, SILENT };
+enum ReplyMode { LATE_OK, PEER_LOST, SILENT, CANCEL_AT_READY, LATE_CANCEL, APPROVED_ERROR, UNFENCED_OK };
 
 static const char *const op_names[BUILD_COUNT] = {
     "BUILD", "BUILD_FLAT", "BUILD_MULTI", "BUILD_IVFPQ", "BUILD_PAGES"
 };
 static const uint32_t wire_ops[BUILD_COUNT] = {
-    CUVS_OP_BUILD, CUVS_OP_BUILD_FLAT, CUVS_OP_BUILD, CUVS_OP_BUILD_IVFPQ, CUVS_OP_BUILD_PAGES
+    CUVS_OP_BUILD_APPROVAL, CUVS_OP_BUILD_FLAT_APPROVAL, CUVS_OP_BUILD_APPROVAL,
+    CUVS_OP_BUILD_IVFPQ_APPROVAL, CUVS_OP_BUILD_PAGES_APPROVAL
 };
 static const uint64_t page_nonce = 12345;
 static const char build_notice[] = "mock build notice";
@@ -73,11 +89,14 @@ typedef struct Mock {
     enum BuildOp op;
     enum ReplyMode mode;
     int ok;
+    int approved;
 } Mock;
 
 static int failures;
 static int cb_calls;
 static int cancel_after;
+static int terminal_cb_calls;
+static int terminal_cb_saw_cancel;
 
 static void
 check(const char *op, const char *label, long actual, long expected)
@@ -93,7 +112,14 @@ static int
 wait_cb(void)
 {
     cb_calls++;
-    return cancel_after > 0 && cb_calls >= cancel_after;
+    return atomic_load(&pending_late_cancel) || (cancel_after > 0 && cb_calls >= cancel_after);
+}
+
+static void
+terminal_cb(void)
+{
+    terminal_cb_calls++;
+    terminal_cb_saw_cancel = atomic_exchange(&pending_late_cancel, false);
 }
 
 static long
@@ -143,22 +169,62 @@ mock_daemon(void *arg)
         goto done;
 
     if (mock->mode == LATE_OK)
-    {
         usleep(REPLY_DELAY_MS * 1000);
-        memcpy(reply.notice_out, build_notice, sizeof(build_notice));
-        if (write(fd, &reply, sizeof(reply)) != (ssize_t) sizeof(reply))
-            goto done;
-        if (mock->op == BUILD_PAGES &&
-            write(fd, &page_nonce, sizeof(page_nonce)) != (ssize_t) sizeof(page_nonce))
-            goto done;
-    }
-    else if (mock->mode == SILENT)
+
+    if (mock->mode == SILENT)
     {
         struct pollfd client = {.fd = fd, .events = POLLIN};
+        unsigned char unexpected;
         /* Stay connected without a reply until the cancelled client closes. */
-        if (poll(&client, 1, MOCK_TIMEOUT_MS) <= 0)
+        if (poll(&client, 1, MOCK_TIMEOUT_MS) <= 0 || read(fd, &unexpected, 1) != 0)
             goto done;
+        mock->ok = 1;
+        goto done;
     }
+    if (mock->mode == PEER_LOST)
+    {
+        mock->ok = 1;
+        goto done;
+    }
+
+    if (mock->mode != UNFENCED_OK)
+    {
+        CuvsReplyHeader ready = {.status = CUVS_STATUS_BUILD_READY};
+        unsigned char approval;
+
+        if (write(fd, &ready, sizeof(ready)) != (ssize_t) sizeof(ready))
+            goto done;
+        ssize_t received = read(fd, &approval, sizeof(approval));
+        if (mock->mode == CANCEL_AT_READY)
+        {
+            mock->ok = received == 0;
+            goto done;
+        }
+        if (received != (ssize_t) sizeof(approval) || approval != CUVS_BUILD_APPROVE_BYTE)
+            goto done;
+        mock->approved = 1;
+    }
+
+    bool delayed_nonce = mock->mode == LATE_CANCEL && mock->op == BUILD_PAGES;
+    if ((mock->mode == LATE_CANCEL && !delayed_nonce) || mock->mode == APPROVED_ERROR)
+    {
+        atomic_store(&pending_late_cancel, true);
+        usleep(REPLY_DELAY_MS * 1000);
+    }
+    if (mock->mode == APPROVED_ERROR)
+        reply.status = CUVS_STATUS_PERSIST_FAILED;
+    memcpy(reply.notice_out, build_notice, sizeof(build_notice));
+    if (write(fd, &reply, sizeof(reply)) != (ssize_t) sizeof(reply))
+        goto done;
+    if (delayed_nonce)
+    {
+        atomic_store(&pending_late_cancel, true);
+        usleep(REPLY_DELAY_MS * 1000);
+    }
+    if (mock->approved && reply.status == CUVS_STATUS_OK && mock->op == BUILD_PAGES &&
+        write(fd, &page_nonce, sizeof(page_nonce)) != (ssize_t) sizeof(page_nonce))
+        goto done;
+
     mock->ok = 1;
 done:
     close(fd);
@@ -213,6 +279,9 @@ run_case(enum BuildOp op, const char *path, enum ReplyMode mode)
 
     cb_calls = 0;
     cancel_after = mode == SILENT ? 2 : 0;
+    cancel_when_ready = mode == CANCEL_AT_READY;
+    atomic_store(&pending_late_cancel, false);
+    terminal_cb_calls = terminal_cb_saw_cancel = 0;
     shortened_receive = 0;
     send_timeout_sec = -1;
     start = mono_ms();
@@ -225,6 +294,9 @@ run_case(enum BuildOp op, const char *path, enum ReplyMode mode)
     check(op_names[op], "mock daemon read request and completed its script", mock.ok, 1);
     check(op_names[op], "600-second receive timeout was shortened by the fixture", shortened_receive, 1);
     check(op_names[op], "send timeout after connect", send_timeout_sec, 600);
+    bool expect_approval = mode == LATE_OK || mode == LATE_CANCEL || mode == APPROVED_ERROR;
+    check(op_names[op], "approval byte", mock.approved, expect_approval);
+    check(op_names[op], "terminal callback count", terminal_cb_calls, expect_approval);
     switch (mode)
     {
         case LATE_OK:
@@ -242,6 +314,22 @@ run_case(enum BuildOp op, const char *path, enum ReplyMode mode)
             check(op_names[op], "silent daemon status", rc, CUVS_STATUS_CANCELED);
             check(op_names[op], "silent daemon cancel was prompt", elapsed < PROMPT_LIMIT_MS, 1);
             check(op_names[op], "silent daemon cancel callback", cb_calls >= cancel_after, 1);
+            break;
+        case CANCEL_AT_READY:
+            check(op_names[op], "cancel after READY and before approval", rc, CUVS_STATUS_CANCELED);
+            break;
+        case LATE_CANCEL:
+            check(op_names[op], "approved BUILD status despite late cancel", rc, CUVS_STATUS_OK);
+            check(op_names[op], "terminal callback consumed late cancel", terminal_cb_saw_cancel, 1);
+            if (op == BUILD_PAGES)
+                check(op_names[op], "page nonce arrived despite late cancel", (long) nonce, (long) page_nonce);
+            break;
+        case APPROVED_ERROR:
+            check(op_names[op], "approved BUILD error despite late cancel", rc, CUVS_STATUS_PERSIST_FAILED);
+            check(op_names[op], "terminal callback consumed late cancel", terminal_cb_saw_cancel, 1);
+            break;
+        case UNFENCED_OK:
+            check(op_names[op], "success without approval is rejected", rc, CUVS_STATUS_PROTO_MISMATCH);
             break;
     }
 }
@@ -261,12 +349,17 @@ main(void)
     signal(SIGPIPE, SIG_IGN);
     alarm(90);
     cuvs_ipc_set_wait_callback(wait_cb);
+    cuvs_ipc_set_build_terminal_callback(terminal_cb);
 
     for (enum BuildOp op = BUILD; op < BUILD_COUNT; op++)
     {
         run_case(op, path, LATE_OK);
         run_case(op, path, PEER_LOST);
         run_case(op, path, SILENT);
+        run_case(op, path, CANCEL_AT_READY);
+        run_case(op, path, LATE_CANCEL);
+        run_case(op, path, APPROVED_ERROR);
+        run_case(op, path, UNFENCED_OK);
     }
     alarm(0);
     rmdir(dir);

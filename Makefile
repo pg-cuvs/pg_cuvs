@@ -762,7 +762,7 @@ test-unit: test-build-terminal-wait
 endif
 test-build-terminal-wait: test/unit/test_build_terminal_wait.c src/cuvs_ipc.c \
                           src/cuvs_util.c src/cuvs_build_corpus.c $(wildcard src/*.h)
-	$(CC) -std=gnu11 -Wall -Wextra -Werror $(ADMISSION_TEST_SAN) -Wl,--wrap=setsockopt \
+	$(CC) -std=gnu11 -Wall -Wextra -Werror $(ADMISSION_TEST_SAN) -Wl,--wrap=setsockopt,--wrap=read \
 		-I src -o $@ test/unit/test_build_terminal_wait.c src/cuvs_ipc.c \
 		src/cuvs_util.c src/cuvs_build_corpus.c -lpthread -lm $(TEST_RT_LIB)
 	./$@
