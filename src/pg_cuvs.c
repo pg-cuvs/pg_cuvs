@@ -4151,32 +4151,9 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     int64_t n_vecs    = 0;
     double  reltuples = 0.0;
 
-#ifdef CUVS_PAGE_FORMAT
-    {
-        int dim = TupleDescAttr(RelationGetDescr(indexRel), 0)->atttypmod;
-        bool expression = indexInfo->ii_IndexAttrNumbers[0] == 0;
-
-        if (!expression || (dim > 0 && cuvs_cagra_can_store_pending_vector(dim)))
-        {
-            int gd, igd;
-            uint32_t algo;
-            bool page_format;
-
-            cuvs_resolve_build_params_rel(indexRel, &gd, &igd, &algo);
-            page_format = cuvs_build_cagra_from_heap_impl(heapRel, indexRel, indexInfo,
-                RelationGetRelid(indexRel), cuvs_shard_count, cuvs_cpu_hnsw_fallback,
-                gd, igd, algo, &n_vecs, &reltuples, true);
-            result->heap_tuples = reltuples;
-            result->index_tuples = n_vecs;
-            if (!page_format && n_vecs != 0)
-                cuvs_finish_legacy_cagra_build(heapRel, indexRel);
-            return result;
-        }
-    }
-#endif
-
     /* Wave 1 release-hardening: build-time advisories (ADR-043 / OBJSTORE-03).
-     * Emitted once per CREATE INDEX / REINDEX; never force a change. */
+     * Emitted once per CREATE INDEX / REINDEX, for page and legacy storage;
+     * never force a change. */
     {
         /* (1) TOAST: a toastable vector column pays detoast overhead when rows
          * are large enough to be stored out-of-line. Measured (ADR-044, 1M×1024):
@@ -4223,6 +4200,30 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
                                  "See docs/best-practices.md and ops-gpu-playbook section 6.")));
         }
     }
+
+#ifdef CUVS_PAGE_FORMAT
+    {
+        int dim = TupleDescAttr(RelationGetDescr(indexRel), 0)->atttypmod;
+        bool expression = indexInfo->ii_IndexAttrNumbers[0] == 0;
+
+        if (!expression || (dim > 0 && cuvs_cagra_can_store_pending_vector(dim)))
+        {
+            int gd, igd;
+            uint32_t algo;
+            bool page_format;
+
+            cuvs_resolve_build_params_rel(indexRel, &gd, &igd, &algo);
+            page_format = cuvs_build_cagra_from_heap_impl(heapRel, indexRel, indexInfo,
+                RelationGetRelid(indexRel), cuvs_shard_count, cuvs_cpu_hnsw_fallback,
+                gd, igd, algo, &n_vecs, &reltuples, true);
+            result->heap_tuples = reltuples;
+            result->index_tuples = n_vecs;
+            if (!page_format && n_vecs != 0)
+                cuvs_finish_legacy_cagra_build(heapRel, indexRel);
+            return result;
+        }
+    }
+#endif
 
     /* Scan the heap and build the CAGRA index on the daemon under this index's
      * own OID (shard_count / cpu_hnsw from GUCs; 3R build params from reloptions). */
@@ -5166,6 +5167,19 @@ cuvs_report_stale(Oid index_oid)
                      name ? quote_identifier(name) : "<index>")));
 }
 
+/* #150: a parameterized NULL query vector reaches the scan. Fail instead of
+ * returning a silent zero-row or arbitrary-order answer. */
+static void
+cuvs_reject_null_query(IndexScanDesc scan)
+{
+    if (scan->numberOfOrderBys > 0 && scan->orderByData &&
+        (scan->orderByData[0].sk_flags & SK_ISNULL))
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("cagra index scan does not support a NULL query vector"),
+                 errhint("Bind a non-NULL vector, or guard the query with "
+                         "IS NOT NULL. See issue #150.")));
+}
 
 #ifdef CUVS_PAGE_FORMAT
 #ifdef CUVS_TEST_HOOKS
@@ -5259,7 +5273,7 @@ page_search_request(Relation index, Relation heap, Snapshot snapshot, int dim, b
         XidInMVCCSnapshot((TransactionId) meta->last_fold_xid, snapshot))
         return false;
 #endif
-    cuvs_cagra_check_dim(meta->dim, dim);
+    cuvs_cagra_check_query_vector_dim(meta->dim, dim);
     if (!meta->graph_nonce || !cuvs_cagra_read_tail(index, meta, *blocks, &request->tail) ||
         request->tail < meta->folded)
         return false;
@@ -6490,6 +6504,7 @@ page_gettuple(IndexScanDesc scan, CuvsScanState *ss)
     if (!ss->searched)
     {
         ss->searched = true;
+        cuvs_reject_null_query(scan);
 #ifdef CUVS_TEST_HOOKS
         if (page_resident_proof.index_oid == RelationGetRelid(scan->indexRelation))
         {
@@ -6620,12 +6635,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
          * in arbitrary order for an all-NULL sort key. An ERROR is never a
          * wrong answer, and a NULL query vector is in practice an unbound
          * parameter. Same call as DIM_MISMATCH below. */
-        if (scan->orderByData[0].sk_flags & SK_ISNULL)
-            ereport(ERROR,
-                    (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                     errmsg("cagra index scan does not support a NULL query vector"),
-                     errhint("Bind a non-NULL vector, or guard the query with "
-                             "IS NOT NULL. See issue #150.")));
+        cuvs_reject_null_query(scan);
 
         Datum query_datum = scan->orderByData[0].sk_argument;
         PgVector *qvec    = DatumGetPgVector(query_datum);

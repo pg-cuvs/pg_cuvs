@@ -176,6 +176,7 @@ bool cuvs_cagra_can_store_pending_vector(int dim);
 void cuvs_cagra_append_pending(Relation index, ItemPointer tid, int dim,
                                const float *vector);
 void cuvs_cagra_check_dim(int expected, int actual);
+void cuvs_cagra_check_query_vector_dim(int expected, int actual);
 void cuvs_cagra_check_query_dim(Relation index, int dim);
 IndexBulkDeleteResult *cuvs_cagra_page_bulkdelete(IndexVacuumInfo *info,
     IndexBulkDeleteResult *stats, IndexBulkDeleteCallback callback, void *callback_state);

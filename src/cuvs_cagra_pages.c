@@ -350,6 +350,17 @@ cuvs_cagra_check_dim(int expected, int actual)
                         errhint("Use a vector column with a fixed dimension.")));
 }
 
+/* A query of the wrong width gets the legacy scan's message. Rows keep
+ * the pgvector-style message from cuvs_cagra_check_dim. */
+void
+cuvs_cagra_check_query_vector_dim(int expected, int actual)
+{
+    if (expected != 0 && expected != actual)
+        ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+                        errmsg("pg_cuvs: query vector dimension %d does not match the cagra index dimension",
+                               actual)));
+}
+
 void
 cuvs_cagra_check_query_dim(Relation index, int dim)
 {
@@ -360,7 +371,7 @@ cuvs_cagra_check_query_dim(Relation index, int dim)
                                  RelationGetRelationName(index)),
                           errdetail("Using an exact heap scan.")));
     else if (dim != 0)
-        cuvs_cagra_check_dim(meta.dim, dim);
+        cuvs_cagra_check_query_vector_dim(meta.dim, dim);
 }
 
 static CuvsCagraPending *
