@@ -33,6 +33,9 @@ M = [
      "        (void)evict_lru(target_gpu, CUVS_RQ_BUILD_CAGRA);\n"
      "        build_oom = !new_handle && cuvs_last_build_was_oom();"),
     ("SIGTERM tests file_current", "graceful_shutdown(void)\n{", "graceful_shutdown(void)\n{\n    if (!g_indexes[0].file_current) {}"),
+    ("SIGTERM guards both save passes on file_current", "dirty_only && e->file_current",
+     "e->file_current"),
+    ("SIGTERM skips the unconditional save pass", "save_shutdown_indexes_locked(false);", ""),
     ("legacy discard saves the graph", "if (save_legacy && !e->file_current)", "if (!e->file_current)"),
     ("eviction ignores file_current", "if (save_legacy && !e->file_current)", "if (save_legacy)"),
     ("compaction skips a save", "    int save_status = save_index(&compacted);",
