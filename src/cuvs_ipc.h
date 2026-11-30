@@ -695,7 +695,7 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
 
 /* Page-format HNSW export: the registered graph of that head does not hold
  * every slot as a graph row (recovery proxy or placeholder rows). */
-#define CUVS_STATUS_PAGE_GRAPH_PARTIAL 26
+#define CUVS_STATUS_PAGE_GRAPH_PARTIAL 32
 /* EXPORT_PAGE_HNSW_FILE: the head has no build-time hnswlib file, or the
  * file no longer matches the identity, size and CRC-32 its build recorded. */
 #define CUVS_STATUS_PAGE_HNSW_FILE_ABSENT 29
