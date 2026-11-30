@@ -11,7 +11,9 @@ This repeats delta_recall's steps (delete the 10 rows nearest the probe,
 VACUUM, search with cuvs.k = 10) in a database with many other CAGRA indexes,
 so sweeps are long enough to overlap VACUUM. No other session holds a
 snapshot. Every VACUUM must remove all 10 rows and every search must return
-5 rows. Run it with a native page-format build and the production daemon; a
+5 rows. Once the first sweeps have found nothing to recover, no sweep may
+start while the iterations run: none of them leaves an index without its GPU
+graph. Run it with a native page-format build and the production daemon; a
 build without the native fold has no sweep and also passes.
 """
 
@@ -20,6 +22,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 from run import Cluster, fold_query
 
@@ -36,6 +39,24 @@ SELECT 'live_topk=' || count(*)
 DROP TABLE dr;
 """
 
+# The postmaster logs each worker start at DEBUG1; the launcher's own name
+# continues past this quote.
+SWEEP_STARTED = 'starting background worker process "pg_cuvs CAGRA recovery"'
+
+
+def wait_until_quiet(cluster, seconds=5, timeout=60):
+    """Return once no sweep has started for `seconds`, or False at `timeout`."""
+    deadline = time.monotonic() + timeout
+    seen, since = cluster.log.read_text().count(SWEEP_STARTED), time.monotonic()
+    while time.monotonic() < deadline:
+        time.sleep(0.25)
+        now = cluster.log.read_text().count(SWEEP_STARTED)
+        if now != seen:
+            seen, since = now, time.monotonic()
+        elif time.monotonic() - since >= seconds:
+            return True
+    return False
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -50,6 +71,8 @@ def main():
     bindir = subprocess.check_output([args.pg_config, "--bindir"], text=True).strip()
     with tempfile.TemporaryDirectory(prefix="sweep-vacuum-", dir="/tmp") as work:
         cluster = Cluster(Path(work) / "sweep", bindir, logs)
+        with (cluster.data / "postgresql.conf").open("a") as config:
+            config.write("log_min_messages = debug1\n")
         with cluster.daemon(args.daemon.resolve(), "sweep-vacuum"):
             cluster.start()
             try:
@@ -71,9 +94,12 @@ def main():
                     SELECT count(*) FROM pg_stat_activity
                      WHERE backend_type = 'pg_cuvs CAGRA recovery launcher'
                 """)
+                quiet = wait_until_quiet(cluster)
+                before = cluster.log.read_text().count(SWEEP_STARTED)
                 script = Path(work) / "iterations.sql"
                 script.write_text("SET cuvs.k = 10;\nSET enable_seqscan = off;\n" + ITERATION * args.iterations)
                 cluster.sql("sweep", "iterations", "-qAt", "-f", script)
+                sweeps = cluster.log.read_text().count(SWEEP_STARTED) - before
             finally:
                 cluster.stop()
     output = (logs / "sweep-iterations.log").read_text()
@@ -87,11 +113,14 @@ def main():
     held = sum(1 for n in remaining if n)
     short = sum(1 for n in live if n != 5)
     print(f"recovery launcher running: {launcher}; indexes: {args.indexes}; iterations: {args.iterations}; "
+          f"quiet before the iterations: {quiet}; sweeps started during them: {sweeps}; "
           f"VACUUMs that left deleted rows: {held}; searches short of 5 rows: {short}", flush=True)
-    if held or short:
+    if held or short or sweeps:
         raise SystemExit(f"FAIL: {held} VACUUMs could not remove the deleted rows, "
-                         f"{short} searches returned fewer than 5 rows")
-    print("PASS: every VACUUM removed the deleted rows and every search returned 5 rows", flush=True)
+                         f"{short} searches returned fewer than 5 rows, "
+                         f"{sweeps} recovery sweeps started with nothing to recover")
+    print("PASS: no sweep started, every VACUUM removed the deleted rows and every search returned 5 rows",
+          flush=True)
 
 
 if __name__ == "__main__":
