@@ -960,6 +960,8 @@ begin_build_request(const char *socket_path, CuvsCmdFrame *cmd, uint32_t legacy_
     if (*fd < 0)
         return g_wait_cb && g_wait_cb() ? CUVS_STATUS_CANCELED : CUVS_STATUS_UNAVAILABLE;
     cmd->op = legacy_op;
+    /* the first send_cmd consumed the identity; the resent frame names the same build. */
+    cuvs_ipc_set_index_identity(cmd->index_oid, cmd->index_relfilenode, cmd->heap_relfilenode);
     return send_cmd(*fd, cmd) == 0 ? CUVS_STATUS_OK : CUVS_STATUS_ERROR;
 }
 
