@@ -1229,10 +1229,24 @@ def check_admission_fallback(cluster, source):
                     RAISE EXCEPTION 'a missing daemon socket did not record the daemon_down fallback';
                 END IF;
             END $$;
+            -- As for a legacy index, the closed gate costs the index above
+            -- the disabled Seq Scan.
+            DO $$
+            DECLARE
+                line record;
+            BEGIN
+                FOR line IN EXECUTE $plan$EXPLAIN (COSTS OFF)
+                    SELECT id FROM admission_pages ORDER BY v <-> '[1,1,1,1,1,1,1,1]' LIMIT 1$plan$
+                LOOP
+                    IF line."QUERY PLAN" LIKE '%Index Scan using admission_pages_idx %' THEN
+                        RAISE EXCEPTION 'a missing daemon socket left the page-format index in the plan';
+                    END IF;
+                END LOOP;
+            END $$;
         """)
     finally:
         cluster.stop()
-    print("Page BUILD admission report and plan-time fallback reasons: PASS", flush=True)
+    print("Page BUILD admission report, plan-time fallback reasons and daemon-down plan gate: PASS", flush=True)
 
 
 def old_daemon_search(cluster):
@@ -1916,7 +1930,7 @@ def run(work, logs, *, u12_only=False):
         cluster.start()
         try:
             for case in ("alpha1", "alpha2_basic", "truncate", "relcache", "beta1a", "page_bf",
-                         "beta1b_expression", "beta3a_fold_prepare"):
+                         "beta1b_expression", "beta3a_fold_prepare", "plan_gates"):
                 cluster.run("createdb", [case], f"createdb-{case}")
                 cluster.file(case, case)
                 print(f"{case}: PASS", flush=True)

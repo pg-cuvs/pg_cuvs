@@ -173,7 +173,19 @@ exists for 0.9.0.
 - Experimental page-format CAGRA indexes record plan-time fallbacks in
   `pg_stat_gpu_fallback`: `disabled` with `enable_cuvs = off` and `daemon_down` when
   the daemon socket is missing, the two plan-time checks that send their scans to the
-  exact heap search. Page-format plan costs are unchanged.
+  exact heap search.
+
+- The planner now costs experimental page-format CAGRA indexes as it costs legacy
+  ones. With `enable_cuvs = off` or a missing daemon socket a page-format index costs
+  1e15, so the planner uses another index on the same column (pgvector `hnsw`,
+  `pg_cuvs_hnsw`) or Seq Scan + Sort. Before, it kept the page-format index, whose
+  scan then read every heap row for an exact answer, even when an HNSW index on the
+  column could serve the query. Otherwise a page-format index gets the legacy cost
+  model (the measured hardware profile, or the legacy constants with startup cost
+  1000) instead of a fixed startup cost of 100 and a total of 100 plus the table's
+  row count. Without a measured hardware profile a page-format index can therefore
+  lose to Seq Scan + Sort on tables where it used to be chosen, as a legacy index
+  does. The circuit breaker and the sidecar gates still do not apply to page storage.
 
 - Documentation: `docs/reference.md` now says that CAGRA compaction rebuilds the graph
   with cuVS's automatic builder choice whatever the index's `build_algo` is, why (it runs
