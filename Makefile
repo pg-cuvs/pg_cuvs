@@ -74,7 +74,7 @@ REGRESS_FAULT  = build_oom build_multi_oom build_oom_evict_to_fit extend_cuda_oo
 # pg_regress cannot express: snapshot-aware tombstone filtering and write/query
 # interleaving. Specs live in test/specs/*.spec, expected in test/expected/*.out.
 # The daemon + GPU must be up, same as REGRESS.
-ISOLATION      = delta_tombstone_snapshot delta_interleaving reindex_concurrent_delete flat_tombstone_snapshot flat_delta_interleaving flat_reindex_concurrent_delete
+ISOLATION      = drop_concurrently_notice drop_concurrently_dead_index build_hnsw_lock_order delta_tombstone_snapshot delta_interleaving reindex_concurrent_delete flat_tombstone_snapshot flat_delta_interleaving flat_reindex_concurrent_delete
 ISOLATION_OPTS = --inputdir=test --outputdir=test
 # Specs that need a real GPU daemon (the CPU shim cannot build an HNSW graph from the heap), kept out of ISOLATION so that
 # the tier1-shim CI job's installcheck-isolation does not run them; run them with installcheck-isolation-gpu.

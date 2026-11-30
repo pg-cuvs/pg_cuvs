@@ -249,7 +249,8 @@ void _PG_init(void);
  * PostgreSQL has no per-AM drop callback, so we chain object_access_hook to
  * observe DROP of a cagra index. We must NOT notify at drop-time (a rolled-back
  * DROP would destroy a still-live index's artifacts) — instead we record the
- * dropped index OIDs and fire cuvs_ipc_drop only when the transaction COMMITS.
+ * dropped index OIDs and fire cuvs_ipc_drop only at a COMMIT after which the index's pg_class row is gone (an ordinary DROP:
+ * its own commit; DROP INDEX CONCURRENTLY: the commit that ends the command, see cuvs_xact_callback).
  * Daemon-down at commit is non-fatal: WARNING, and cleanup falls to a restart.
  *
  * ADR-060: each pending DROP remembers the subtransaction that observed it, and
@@ -549,6 +550,7 @@ typedef struct CuvsPendingDrop
     /* Keep an overlong path overlong so the IPC layer can reject it. */
     char             index_dir[CUVS_PAGE_INDEX_DIR_SIZE + 1];
 #endif
+    bool             row_left;   /* the index's pg_class row was still there at PRE_COMMIT (an internal commit of DROP INDEX CONCURRENTLY) */
 } CuvsPendingDrop;
 
 static List *cuvs_pending_drops = NIL;   /* of CuvsPendingDrop*, in TopMemoryContext */
@@ -626,14 +628,40 @@ cuvs_xact_callback(XactEvent event, void *arg)
     if (cuvs_pending_drops == NIL)
         return;
 
-    if (event == XACT_EVENT_COMMIT)
+    /* DROP INDEX CONCURRENTLY runs the drop hook in its first transaction and commits twice before the index's pg_class row is
+     * deleted (index_drop with concurrent = true); between those commits it waits for older transactions, which may still scan the
+     * index. A drop whose row is still visible at PRE_COMMIT (the catalog can be read here, not at COMMIT) is therefore kept past this
+     * commit; it is sent at the commit that deletes the row. An ordinary DROP deletes the row in its own transaction, so it is sent at
+     * its commit as before. If DIC fails after its first commit, the abort discards the kept drop: the index stays in the catalog
+     * (invalid) and a later DROP INDEX notifies the daemon. */
+    if (event == XACT_EVENT_PRE_COMMIT)
     {
         ListCell *lc;
         foreach(lc, cuvs_pending_drops)
         {
             CuvsPendingDrop *pd = (CuvsPendingDrop *) lfirst(lc);
-            int rc;
+            pd->row_left = SearchSysCacheExists1(RELOID, ObjectIdGetDatum(pd->oid));
+        }
+        return;
+    }
 
+    if (event == XACT_EVENT_COMMIT)
+    {
+        ListCell *lc;
+
+        /* The commit is already recorded, and an ERROR here (an allocation failure, say) would abort a committed transaction, so
+         * this loop allocates nothing: the drops kept for the next transaction stay in the list and the sent ones are removed. */
+        foreach(lc, cuvs_pending_drops)
+        {
+            CuvsPendingDrop *pd = (CuvsPendingDrop *) lfirst(lc);
+            int rc;
+            if (pd->row_left)
+            {
+                /* the index is still in the catalog; it belongs to the next top transaction now. */
+                pd->row_left = false;
+                pd->subid = TopSubTransactionId;
+                continue;
+            }
 #ifdef CUVS_PAGE_FORMAT
             if (pd->page_format)
             {
@@ -643,6 +671,8 @@ cuvs_xact_callback(XactEvent event, void *arg)
                             (errmsg("pg_cuvs: daemon page-format DROP-notify failed for index %u (status %d)",
                                     pd->oid, rc),
                              errhint("Check the daemon and the index directory; cached artifacts may remain.")));
+                cuvs_pending_drops = foreach_delete_current(cuvs_pending_drops, lc);
+                pfree(pd);
                 continue;
             }
 #endif
@@ -655,12 +685,14 @@ cuvs_xact_callback(XactEvent event, void *arg)
                                  "a daemon restart will NOT clean them (it reloads them as "
                                  "zombies). Run SELECT pg_cuvs_gc_orphans(true); to reclaim "
                                  "them, or follow the manual cleanup in ops-gpu-playbook.")));
+            cuvs_pending_drops = foreach_delete_current(cuvs_pending_drops, lc);
+            pfree(pd);
         }
+        return;
     }
 
-    /* Clear on COMMIT, ABORT, or PREPARE — whatever ends the top transaction. */
-    if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
-        event == XACT_EVENT_PREPARE)
+    /* Clear on ABORT or PREPARE (COMMIT returned above with only the drops it keeps). */
+    if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
     {
         list_free_deep(cuvs_pending_drops);   /* frees the CuvsPendingDrop structs too */
         cuvs_pending_drops = NIL;
@@ -2030,6 +2062,38 @@ cuvs_cagra_recovery_options(Relation index, int *degree, int *intermediate, uint
     return cuvs_resolve_index_dir_rel(index);
 }
 #endif
+
+/* An index that DROP INDEX CONCURRENTLY has passed its second commit on (indislive and indisready are false), or that such a DROP
+ * left behind when it failed after that commit, is no longer maintained: INSERT, UPDATE and VACUUM skip it, so the daemon's entry
+ * for it misses every later write and may name reused TIDs. Its entry and files stay until the index leaves the catalog. Functions
+ * that take an index OID and read that entry refuse such an index instead of answering from it. require_valid also refuses an
+ * invalid index (a conversion source must be complete). An index that CREATE INDEX CONCURRENTLY has not made ready yet is
+ * refused too, with its own message. Call with the index open and its table locked to the end of the transaction: each wait of
+ * DROP INDEX CONCURRENTLY waits for the transactions that hold a lock on the table when it starts, and opening the index after
+ * the lock accepts the invalidation that index_set_state_flags sends, so rd_index is current. */
+void
+cuvs_require_maintained_index(Relation index_rel, bool require_valid, const char *caller)
+{
+    Form_pg_index ix = index_rel->rd_index;
+
+    if (!ix->indislive)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("%s: index \"%s\" is being dropped and is no longer maintained",
+                        caller, RelationGetRelationName(index_rel)),
+                 errhint("If a DROP INDEX CONCURRENTLY of it failed, finish with DROP INDEX.")));
+    if (!ix->indisready)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("%s: index \"%s\" is not ready: CREATE INDEX CONCURRENTLY has not finished building it",
+                        caller, RelationGetRelationName(index_rel)),
+                 errhint("Wait for CREATE INDEX CONCURRENTLY to finish; if it failed, rebuild the index with REINDEX INDEX or drop it.")));
+    if (require_valid && !ix->indisvalid)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("%s: index \"%s\" is not valid", caller, RelationGetRelationName(index_rel)),
+                 errhint("Rebuild it with REINDEX INDEX, or drop it.")));
+}
 
 /* #162: minimal read-only accessor so hnsw_export.c's pre-GPU dim-ceiling
  * check can read an existing cagra index's graph_degree without depending
@@ -9813,6 +9877,16 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
                  errmsg("cuvs_filtered_knn: k must be between 1 and 2000")));
 
     /* --- Open index to validate and get metric. --- */
+    /* Lock the table first, to the end of the transaction, as a scan does: each wait of a DROP INDEX CONCURRENTLY waits for the
+     * transactions holding a lock on the table when it starts, so an index this search found maintained stays so for the search's
+     * snapshot. A relation that is not an index gets index_open's error. */
+    {
+        Oid knn_heap = IndexGetRelation(index_oid, true);
+        if (OidIsValid(knn_heap))
+            LockRelationOid(knn_heap, AccessShareLock);
+        /* A lock this transaction already held does not process invalidations; read the current pg_index flags. */
+        AcceptInvalidationMessages();
+    }
     Relation  indexRel = index_open(index_oid, AccessShareLock);
     Oid       cagra_am = get_am_oid("cagra", true);
     if (!OidIsValid(cagra_am) || indexRel->rd_rel->relam != cagra_am)
@@ -9822,6 +9896,7 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
                 (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                  errmsg("cuvs_filtered_knn: relation is not a \"USING cagra\" index")));
     }
+    cuvs_require_maintained_index(indexRel, false, "cuvs_filtered_knn");
     uint32_t metric = cuvs_index_metric(indexRel);
     Oid heap_oid = IndexGetRelation(index_oid, false);
     bool page_format = cuvs_cagra_has_pages(indexRel);

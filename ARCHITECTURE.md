@@ -115,9 +115,13 @@ Key differences from cagra:
   and registers the entry as `is_flat=1` (restart-durable).
 - DROP: `cuvs_object_access` notifies the daemon of the drop of an index whose access method keeps
   daemon state (`cuvs_daemon_entry_ams`: `cagra`, `ivfpq`, `flat`) when the transaction that drops
-  it commits; `DROP INDEX CONCURRENTLY` commits several times and the notice goes at its first
-  internal commit, while the index is still in the catalog. A DROP inside a transaction that is
-  prepared (`PREPARE TRANSACTION`) is not notified. For legacy indexes `handle_drop` releases the
+  it commits; `DROP INDEX CONCURRENTLY` commits several times and the notice goes at the commit
+  that deletes the index's `pg_class` row (a drop whose row is still visible at `PRE_COMMIT` is
+  kept past that commit). If DIC fails after its first internal commit, the abort discards the
+  kept drop and the entry and files stay until a later `DROP INDEX`; `cuvs_filtered_knn`,
+  `pg_cuvs_build_hnsw` and a `pg_cuvs_hnsw` `source` refuse an index that is no longer maintained
+  (`cuvs_require_maintained_index`). A DROP inside a transaction that is prepared
+  (`PREPARE TRANSACTION`) is not notified. For legacy indexes `handle_drop` releases the
   entry and removes files in the daemon's `index_dir` (`--index-dir`) whose names start with
   `<db>_<index>.`. Page-format CAGRA sends its index directory for targeted cleanup.
 - Release in one place: `entry_release` frees everything an entry owns (the CAGRA graph or the

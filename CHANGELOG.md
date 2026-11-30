@@ -106,6 +106,15 @@ exists for 0.9.0.
 
 ### Fixed
 
+- `DROP INDEX CONCURRENTLY` on a `cagra`, `flat` or `ivfpq` index notified the daemon at
+  its first internal commit, while it still waited for older transactions that could be
+  scanning the index: the daemon had already dropped the entry and the files. The notice
+  now goes at the commit that removes the index from the catalog. If the command fails
+  after its first internal commit, the entry, its VRAM and its files stay until a later
+  `DROP INDEX` of the index. `cuvs_filtered_knn`, `pg_cuvs_build_hnsw` and a `pg_cuvs_hnsw`
+  `source` refuse an index that `DROP INDEX CONCURRENTLY` has stopped maintaining, rather
+  than answer from an entry that no longer receives writes.
+
 - With the experimental CAGRA page format enabled, VACUUM skips indexes with an
   unrecognized format or damaged pages, warns once per affected index with a
   REINDEX hint, and continues cleaning the table. The REINDEX flag is logged
