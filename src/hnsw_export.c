@@ -53,6 +53,7 @@
 #include "utils/relcache.h"
 #include "utils/builtins.h"
 #include "catalog/index.h"       /* index_create, INDEX_CREATE_SKIP_BUILD, BuildIndexInfo */
+#include "storage/lmgr.h"         /* LockRelationOid */
 #include "catalog/pg_am.h"        /* AMOID, Form_pg_am */
 #include "commands/defrem.h"     /* get_am_oid */
 #include "commands/extension.h"  /* get_extension_oid */
@@ -100,6 +101,7 @@ extern char *cuvs_socket_path;
 /* #162: read-only accessor into pg_cuvs.c's local CuvsCagraOptions —
  * used by the pre-GPU dim-ceiling check below. */
 extern int cuvs_cagra_reloption_graph_degree(Relation cagra_rel);
+extern void cuvs_require_maintained_index(Relation index_rel, bool require_valid, const char *caller);
 
 static uint32_t cagra_index_metric(Oid index_oid);
 
@@ -4912,6 +4914,7 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
         ereport(ERROR,
                 (errmsg("pg_cuvs_build_hnsw: \"%s\" is not a cagra index",
                         get_rel_name(cagra_oid))));
+    cuvs_require_maintained_index(cagra_rel, true, "pg_cuvs_build_hnsw");
     const char *problem = hnsw_cagra_source_problem(cagra_rel, heap_rel);
     if (problem != NULL)
         hnsw_report_source_problem(cagra_rel, problem);
@@ -5438,6 +5441,7 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
         /* #162: dim-ceiling pre-check using the source CAGRA's own
          * graph_degree reloption, before paying the IPC round-trip. */
         cagra_rel = index_open(cagra_oid, AccessShareLock);
+        cuvs_require_maintained_index(cagra_rel, true, "pg_cuvs_hnsw");
         int graph_degree = cuvs_cagra_reloption_graph_degree(cagra_rel);
         check_hnsw_page_fit(precheck_dim, precheck_bytes_per_dim,
                             Min(graph_degree, 64) / 2, safe_maxlevel);
