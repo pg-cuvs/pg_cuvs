@@ -3263,7 +3263,7 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
                              InvalidOid, true) != RLS_NONE;
 #endif
 
-    /* Eight gates turn the GPU path off — all local file/state reads, no IPC.
+    /* Nine gates turn the GPU path off — all local file/state reads, no IPC.
      * Cost is set to 1e15 (> PG disable_cost 1e10) so the gated index loses
      * even when enable_seqscan = off, preventing empty-result or ERROR paths.
      *  1. enable_cuvs GUC
@@ -3272,14 +3272,15 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
      *  4. delete-drift (.tids build count vs planner live-row estimate)
      *  5. socket existence (missing → daemon cleanly stopped or not yet started)
      *  6. artifact existence (no .tids → index was built on empty table)
-     *  7. delta unusable (.delta corrupt / generation mismatch / over cap)
-     *  8. tombstone unusable (.tombstone corrupt / over cap / gen mismatch)
+     *  7. build record not for the index's current relfilenode (not_current)
+     *  8. delta unusable (.delta corrupt / generation mismatch / over cap)
+     *  9. tombstone unusable (.tombstone corrupt / over cap / gen mismatch)
      * A page-format index takes gates 1 and 5 only. With either one closed its
      * scan runs the exact heap search over every row (page_search_request,
      * daemon IPC), so it loses to another index on the column or to Seq Scan
-     * as a legacy index does. Gates 3, 4, 6, 7 and 8 read sidecar files that
-     * page storage does not have; its pending rows and dead slots are in the
-     * index pages and the scan accounts for them. Gate 2 is not taken because
+     * as a legacy index does. Gates 3, 4, 6, 7, 8 and 9 read sidecar files or
+     * the build record that page storage does not have; its pending rows and
+     * dead slots are in the index pages and the scan accounts for them. Gate 2 is not taken because
      * page scans neither record failures in the breaker nor check it: a failed
      * page search falls back to the exact heap search instead of raising. */
     /* Evaluate the gates in priority order so we can record WHY the GPU path was

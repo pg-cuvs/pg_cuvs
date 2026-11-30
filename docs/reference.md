@@ -170,13 +170,15 @@ The planner decides between a GPU index (`cagra`/`flat`) and a CPU seqscan by **
 
 Before either regime, plan-time gates cost an index at 1e15, above PostgreSQL's `disable_cost`, so
 the planner uses another index on the column or Seq Scan even under `enable_seqscan = off`. A
-legacy `cagra` or `flat` index has eight: `enable_cuvs = off`, an open circuit breaker, the
-`.stale` sidecar, delete drift, a missing daemon socket, a missing `.tids` artifact, and an
-unusable `.delta` or `.tombstone`. `pg_stat_gpu_fallback` (§6) records which one closed. An
+legacy `cagra` or `flat` index has nine: `enable_cuvs = off`, an open circuit breaker, the
+`.stale` sidecar, delete drift, a missing daemon socket, a missing `.tids` artifact, a build
+record that is not for the index's current relfilenode, and an unusable `.delta` or
+`.tombstone`. `pg_stat_gpu_fallback` (§6) records which one closed. An
 experimental page-format `cagra` index (`CUVS_PAGE_FORMAT=1`) has two, `enable_cuvs = off` and a
 missing daemon socket, because with either one its scan reads every heap row for an exact
-answer. The other six read sidecar files or circuit breaker state that page-format scans do not
-use. With the gates open, a page-format index is costed by the same regimes as a legacy one.
+answer. The other seven read sidecar files, the build record or circuit breaker state that
+page-format scans do not use. With the gates open, a page-format index is costed by the same
+regimes as a legacy one.
 
 Inspect the active profile with `pg_cuvs_hw_profile()` (§5): `source = measured` confirms the
 physical regime; `probe_status` shows which coefficients were measured; `matches_running_daemon`
