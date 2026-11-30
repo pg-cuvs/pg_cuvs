@@ -2823,25 +2823,32 @@ cuvs_delta_path(Oid index_oid, char *buf, size_t buflen)
              cuvs_resolve_index_dir(index_oid), (uint32_t) MyDatabaseId, (uint32_t) index_oid);
 }
 
-/* Read the base .tids body_crc32 (generation token). Returns true + *crc_out on
- * success; false if the .tids artifact is missing or its header unreadable. */
+/* Read only the base .tids header. A missing or unreadable artifact
+ * supplies neither a generation token nor a known base dimension. */
 static bool
-cuvs_read_tids_crc(Oid index_oid, uint32_t *crc_out)
+cuvs_read_tids_header(Oid index_oid, const char *dir, CuvsTidsHeader *hdr)
 {
-    char            path[MAXPGPATH];
-    FILE           *f;
-    CuvsTidsHeader  hdr;
-    size_t          got;
+    char path[MAXPGPATH];
+    FILE *f;
+    size_t got;
 
     snprintf(path, sizeof(path), "%s/%u_%u.tids",
-             cuvs_resolve_index_dir(index_oid), (uint32_t) MyDatabaseId, (uint32_t) index_oid);
+             dir, (uint32_t) MyDatabaseId, (uint32_t) index_oid);
     f = AllocateFile(path, PG_BINARY_R);
     if (f == NULL)
         return false;
-    got = fread(&hdr, 1, sizeof(hdr), f);
+    got = fread(hdr, 1, sizeof(*hdr), f);
     FreeFile(f);
-    if (got != sizeof(hdr) || hdr.magic != CUVS_TIDS_MAGIC
-        || hdr.version != CUVS_TIDS_VERSION)
+    return got == sizeof(*hdr) && hdr->magic == CUVS_TIDS_MAGIC
+           && hdr->version == CUVS_TIDS_VERSION;
+}
+
+static bool
+cuvs_read_tids_crc(Oid index_oid, uint32_t *crc_out)
+{
+    CuvsTidsHeader hdr;
+
+    if (!cuvs_read_tids_header(index_oid, cuvs_resolve_index_dir(index_oid), &hdr))
         return false;
     *crc_out = hdr.body_crc32;
     return true;
@@ -4076,6 +4083,50 @@ grow_build_buffers(CuvsBuildState *bs)
     bs->n_allocated = new_size;
 }
 
+static void
+cuvs_require_vector_dimension(Relation index, Relation heap, ItemPointer tid,
+                              int expected, int actual)
+{
+    const char *table_name;
+
+    if (expected == actual)
+        return;
+    table_name = heap ? RelationGetRelationName(heap) : get_rel_name(index->rd_index->indrelid);
+    if (tid != NULL)
+        ereport(ERROR,
+                (errcode(ERRCODE_DATA_EXCEPTION),
+                 errmsg("pg_cuvs: expected %d dimensions, not %d", expected, actual),
+                 errdetail("Index \"%s\" on table \"%s\", index TID (%u,%u).",
+                           RelationGetRelationName(index), table_name,
+                           ItemPointerGetBlockNumber(tid),
+                           ItemPointerGetOffsetNumber(tid)),
+                 errhint("Use a vector column with a fixed dimension.")));
+    ereport(ERROR,
+            (errcode(ERRCODE_DATA_EXCEPTION),
+             errmsg("pg_cuvs: expected %d dimensions, not %d", expected, actual),
+             errdetail("Index \"%s\" on table \"%s\" recorded %d dimensions.",
+                       RelationGetRelationName(index), table_name, expected),
+             errhint("Use a vector column with a fixed dimension.")));
+}
+
+/* The SQL type enforces declared dimensions. Untyped legacy indexes infer
+ * a dimension at build time and persist it in the base header. */
+static void
+cuvs_check_untyped_index_dimension(Relation index, Relation heap, Datum value)
+{
+    CuvsTidsHeader hdr;
+
+    if (TupleDescAttr(RelationGetDescr(index), 0)->atttypmod > 0)
+        return;
+    /* only the build of the catalog's index has the dimension the index is built with: after TRUNCATE, or a rebuild that
+     * found no rows, the files may still hold the previous build. A build the daemon refused is still the catalog's. */
+    if (!cuvs_build_current_ex(index, false) &&
+        cuvs_index_amcache(index)->identity_reason != CUVS_ID_DAEMON_REFUSED)
+        return;
+    if (cuvs_read_tids_header(RelationGetRelid(index), cuvs_resolve_index_dir_rel(index), &hdr) && hdr.dim != 0)
+        cuvs_require_vector_dimension(index, heap, NULL, (int) hdr.dim, DatumGetPgVector(value)->dim);
+}
+
 /* Callback invoked for each heap tuple during CREATE INDEX scan */
 static void
 cuvs_build_callback(Relation index,
@@ -4106,7 +4157,7 @@ cuvs_build_callback(Relation index,
             cuvs_cagra_check_dim(bs->dim, vec->dim);
         }
 #endif
-        return;             /* legacy: dimension mismatch */
+        cuvs_require_vector_dimension(index, NULL, tid, bs->dim, vec->dim);
     }
 
     if (bs->n_vecs >= bs->n_allocated)
@@ -7985,6 +8036,8 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
             return false;
     }
 
+    cuvs_check_untyped_index_dimension(indexRel, heapRel, values[0]);
+
     /* Delta disabled (GUC 0): fall back to Phase 2 behavior — mark stale once
      * per relcache life and route to CPU. */
     if (cuvs_max_delta_rows <= 0)
@@ -8426,9 +8479,11 @@ ivfpq_aminsert(Relation indexRel, Datum *values, bool *isnull,
                IndexUniqueCheck checkUnique,
                bool indexUnchanged, IndexInfo *indexInfo)
 {
-    /* IVF-PQ does not support incremental inserts. REINDEX after bulk loads. */
-    (void)indexRel; (void)values; (void)isnull; (void)ht_ctid;
+    /* IVF-PQ indexes new rows on REINDEX, but enforce the built dimension
+     * at INSERT just as the other AMs do. */
     (void)heapRel; (void)checkUnique; (void)indexUnchanged; (void)indexInfo;
+    if (!isnull[0])
+        cuvs_check_untyped_index_dimension(indexRel, heapRel, values[0]);
     return false;
 }
 

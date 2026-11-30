@@ -220,6 +220,7 @@ def check_off(cluster):
     try:
         cluster.run("createdb", ["legacy"], "createdb-legacy")
         cluster.file("legacy", "legacy")
+        cluster.file("legacy", "legacy_dimension")
         check_monitor_during_reindex(cluster)
         cluster.sql("alpha1", "m8-analyze", "-c", "ANALYZE page_vectors;")
         for name, statement in {
