@@ -1644,10 +1644,23 @@ def check_corrupt_prefix(cluster, binary):
 
                 INSERT INTO broken_prefix VALUES (3, '[2,0,0]');
                 SET enable_seqscan=off;
-                DO $$ BEGIN
+                -- Without a sort, only a CAGRA index orders the rows; the primary key plus a sort costs less.
+                SET enable_sort=off;
+                DO $$
+                DECLARE
+                    line text;
+                    plan text := '';
+                BEGIN
                     IF (SELECT ctid FROM broken_prefix WHERE id=3)
                        IS DISTINCT FROM (SELECT old_tid FROM prefix_reclaimed) THEN
                         RAISE EXCEPTION 'fixture did not reuse the vacuumed heap TID';
+                    END IF;
+                    FOR line IN EXECUTE $q$EXPLAIN (COSTS OFF) SELECT id FROM broken_prefix WHERE id <= 2
+                        ORDER BY v <-> '[2,0,0]' LIMIT 1$q$ LOOP
+                        plan := plan || line || E'\\n';
+                    END LOOP;
+                    IF plan !~ 'Index Scan using (future|short|bad_magic|bad_header|bad_slot)_idx ' THEN
+                        RAISE EXCEPTION 'the reuse check did not plan a CAGRA index scan: %', plan;
                     END IF;
                     IF (SELECT id FROM broken_prefix WHERE id <= 2
                         ORDER BY v <-> '[2,0,0]' LIMIT 1) IS DISTINCT FROM 1
@@ -1656,6 +1669,9 @@ def check_corrupt_prefix(cluster, binary):
                     END IF;
                 END $$;
             """)
+            if "unrecognized CAGRA metapage" not in (
+                    cluster.logs / "prefix-replayed-prefix.log").read_text():
+                raise RuntimeError("the marked index scan did not use the exact heap fallback")
             cluster.stop()
             for name, (relation, before, block_size) in relations.items():
                 after = relation.read_bytes()
