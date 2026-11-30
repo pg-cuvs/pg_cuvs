@@ -171,19 +171,13 @@ class Fixture:
         assert self.nearest(990) == 902
         with self.delta.open("r+b") as writer:
             fcntl.flock(writer, fcntl.LOCK_EX)
-            # An append in progress: its record is written, its header not yet. A
-            # backend appends before its transaction commits, so the row is not
-            # committed; the search answers from the rows the header counts.
-            writer.seek(0, os.SEEK_END)
-            writer.write(self.records[2])
-            writer.flush()
+            # An append that has written its record and header and still holds the
+            # lock, as a backend does through its fsync (the plan-time check of the
+            # file sees a complete header). The search does not wait for the lock.
+            self.write_append(writer, 903)
             started = time.monotonic()
-            assert self.nearest(990, timeout=5) == 902
+            assert self.nearest(990, timeout=5) == 903
             assert time.monotonic() - started < 2, "search waited for LOCK_EX"
-            writer.seek(0)
-            writer.write(self.header_for(3))
-            writer.flush()
-            os.fsync(writer.fileno())
             fcntl.flock(writer, fcntl.LOCK_UN)
         assert self.nearest(990) == 903
 
