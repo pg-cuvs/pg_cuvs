@@ -5441,7 +5441,9 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
         /* #162: dim-ceiling pre-check using the source CAGRA's own
          * graph_degree reloption, before paying the IPC round-trip. */
         cagra_rel = index_open(cagra_oid, AccessShareLock);
-        cuvs_require_maintained_index(cagra_rel, true, "pg_cuvs_hnsw");
+        /* A rebuild of an existing index falls back to a CPU build below when the source is not valid. */
+        if (!rebuilding)
+            cuvs_require_maintained_index(cagra_rel, true, "pg_cuvs_hnsw");
         int graph_degree = cuvs_cagra_reloption_graph_degree(cagra_rel);
         check_hnsw_page_fit(precheck_dim, precheck_bytes_per_dim,
                             Min(graph_degree, 64) / 2, safe_maxlevel);

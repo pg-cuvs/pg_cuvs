@@ -9884,6 +9884,8 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
         Oid knn_heap = IndexGetRelation(index_oid, true);
         if (OidIsValid(knn_heap))
             LockRelationOid(knn_heap, AccessShareLock);
+        /* A lock this transaction already held does not process invalidations; read the current pg_index flags. */
+        AcceptInvalidationMessages();
     }
     Relation  indexRel = index_open(index_oid, AccessShareLock);
     Oid       cagra_am = get_am_oid("cagra", true);
