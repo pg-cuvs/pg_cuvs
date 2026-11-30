@@ -245,6 +245,7 @@ typedef struct IndexEntry {
     uint64_t        delta_revision;  /* changes when the cache coverage changes */
     uint64_t        delta_residency; /* identity of the resident base across registry compaction */
     uint64_t        delta_tail_since; /* monotonic us: when the cache last changed, or a rebuild was last tried */
+    uint64_t        delta_build_failed; /* monotonic us of the last failed delta index build; 0 after a success */
 
     /* Phase 3L: resident GPU brute-force index over the full base vector matrix
      * (the `.vectors` sidecar), used when a search request sets search_mode=BF.
@@ -344,6 +345,7 @@ reset_entry_stats(IndexEntry *e)
     e->last_returned_k    = 0;
     e->delta_merged_count = 0;
     e->delta_residency    = 0;
+    e->delta_build_failed = 0;
     e->delta_cpu_last     = 0;
     e->bf_batch_count     = 0;
     e->cagra_batch_count  = 0;
@@ -2669,6 +2671,14 @@ delta_vram_fits(const IndexEntry *e, uint32_t dg, int64_t n, bool keep)
     return needed <= gpu_free_vram_bytes(dg) + held;
 }
 
+/* A failed build is not tried again for DELTA_TAIL_QUIET_US: a lasting failure would otherwise repeat a whole
+ * upload under g_index_mutex for every search or micro-batch. */
+static bool
+delta_build_backoff(const IndexEntry *e)
+{
+    return e->delta_build_failed != 0 && admission_mono_us() - e->delta_build_failed < DELTA_TAIL_QUIET_US;
+}
+
 /* Build delta_idx over all n_delta cached rows; the caller found room (delta_vram_fits with the same keep).
  * With keep, the current index is replaced only once the new one is built: a failed build leaves it serving its
  * prefix, with the rows past it scored on the CPU, so a rebuild that was only an optimization never loses a
@@ -2693,6 +2703,7 @@ delta_reindex(IndexEntry *e, uint32_t dg, bool keep)
                                       0 /* float32: CPU-exact equivalence */, dg);
     if (!built)
     {
+        e->delta_build_failed = admission_mono_us();
         if (keep)
         {
             LOG_WARN("pg_cuvs_server: delta cache %u/%u rebuild failed; %lld rows stay indexed, %lld on the CPU\n",
@@ -2707,6 +2718,7 @@ delta_reindex(IndexEntry *e, uint32_t dg, bool keep)
     e->delta_idx        = built;
     e->delta_n_indexed  = e->n_delta;
     e->delta_vram_bytes = needed;
+    e->delta_build_failed = 0;
     if (from > 0)
         LOG_INFO("pg_cuvs_server: delta cache %u/%u incremental (%lld -> %lld rows)\n",
                 e->db_oid, e->index_oid, (long long) from, (long long) e->n_delta);
@@ -3100,6 +3112,18 @@ refresh_delta_cache(IndexEntry **entry)
                 free_delta_cache(e);
                 e->delta_file = read.file;
                 e->delta_tids_file = read.tids_file;
+                delta_rows_release(read.rows);
+                return DELTA_CACHE_MISS;
+            }
+            rebuild = 0;
+        }
+        /* Shortly after a failed build: keep the index and the tail while they serve, else miss without
+         * remembering the file, so a search after the backoff builds again. */
+        if (rebuild && delta_build_backoff(e))
+        {
+            if (!keep)
+            {
+                free_delta_cache(e);
                 delta_rows_release(read.rows);
                 return DELTA_CACHE_MISS;
             }
@@ -20537,7 +20561,7 @@ cagra_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
     int               n_dc = 0;
     /* Bound the tail work of a coalesced group. Optional: a failed rebuild keeps the current index. */
     if (delta_ready && e->delta_idx && (e->n_delta - e->delta_n_indexed) * Q * dim > DELTA_TAIL_BATCH_OPS
-        && delta_vram_fits(e, delta_gpu_of(e), e->n_delta, true))
+        && !delta_build_backoff(e) && delta_vram_fits(e, delta_gpu_of(e), e->n_delta, true))
         (void) delta_reindex(e, delta_gpu_of(e), true);
     if (delta_ready && e->delta_idx)
     {

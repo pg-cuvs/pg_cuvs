@@ -304,12 +304,12 @@ exists for 0.9.0.
   it has recorded the search's statistics, so a search does not wait for that lock again;
   the latency statistics leave out that CPU work. It rebuilds the GPU index of the delta
   when more than 32 rows plus 1/128 of the indexed ones are waiting, when they have not
-  changed for a second, or when they would cost a micro-batch too much. With no VRAM for
-  that rebuild it keeps the index it has while no more than twice that many rows wait, and
-  drops the cache past that. The new index is built beside the old one, so a rebuild that
-  fails keeps the old index while that many rows wait; past that, or for a file that was
-  replaced or shrank, a failed rebuild drops the cache and the next search reads the file
-  again.
+  changed for a second, or when they would cost a micro-batch too much. With no VRAM to
+  build the new index beside the old one it keeps the index it has while no more than
+  twice that many rows wait, and drops the cache past that. The new index is built beside
+  the old one, so a rebuild that fails keeps the old index while that many rows wait; past
+  that, or for a file that was replaced or shrank, a failed rebuild drops the cache and
+  the next search reads the file again. A failed build is not tried again for a second.
 
 - A rebuild (`REINDEX`, or a `CREATE INDEX` that reuses an OID) left parts of the old build in
   the daemon. The unsharded CAGRA rebuild kept the old resident brute-force cache, and freed the

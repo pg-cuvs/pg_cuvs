@@ -216,6 +216,7 @@ quiet_rebuild_failure(void)
     assert(build_calls == 1 && e->delta_idx == kept);
     assert(e->n_delta == 3 && e->delta_n_indexed == 2);
     assert(e->delta_vram_bytes == held && total_vram_used(0) == used);
+    e->delta_tail_since = admission_mono_us();
     assert(refresh_delta_cache(&e) == DELTA_CACHE_READY && e->delta_idx == kept);
 
     /* A build that succeeds replaces the index and its VRAM. */
@@ -247,6 +248,7 @@ append_rebuild_failure(void)
     assert(refresh_delta_cache(&e) == DELTA_CACHE_READY);
     assert(build_calls == 1 && e->delta_idx == kept && e->delta_vram_bytes == held);
     assert(e->n_delta == 2 + tail && e->delta_n_indexed == 2);
+    e->delta_build_failed -= DELTA_TAIL_QUIET_US;   /* the backoff has passed */
     pthread_mutex_unlock(&g_index_mutex);
 
     /* Past twice the threshold, a failed build drops the cache and forgets the file. */
@@ -257,7 +259,11 @@ append_rebuild_failure(void)
     assert(refresh_delta_cache(&e) == DELTA_CACHE_MISS);
     assert(build_calls == 1 && !e->delta_idx && e->delta_vram_bytes == 0);
     assert(e->delta_file.size == 0);
-    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY);
+    /* Within the backoff the file is read again but no build is tried. */
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_MISS && build_calls == 1);
+    assert(!e->delta_idx && e->delta_file.size == 0);
+    e->delta_build_failed -= DELTA_TAIL_QUIET_US;
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY && build_calls == 2);
     assert(e->n_delta == 2 + tail + delta_tail_max(2) && e->delta_n_indexed == e->n_delta);
     release_entry(e);
 }
@@ -270,10 +276,15 @@ mandatory_rebuild_failure(void)
     pthread_mutex_lock(&g_index_mutex);
     IndexEntry *e = register_entry();
     fail_builds = 1;
+    build_calls = 0;
     assert(refresh_delta_cache(&e) == DELTA_CACHE_MISS);
     assert(!e->delta_idx && e->delta_vram_bytes == 0 && e->delta_file.size == 0);
-    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY);
-    assert(e->n_delta == 2 && e->delta_n_indexed == 2);
+    /* Within the backoff the file is read again but no build is tried; after it, a build is. */
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_MISS && build_calls == 1);
+    assert(e->delta_file.size == 0);
+    e->delta_build_failed -= DELTA_TAIL_QUIET_US;
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY && build_calls == 2);
+    assert(e->n_delta == 2 && e->delta_n_indexed == 2 && e->delta_build_failed == 0);
     release_entry(e);
 }
 
@@ -323,9 +334,20 @@ batch_rebuild_failure(void)
         assert(requests[i].status == CUVS_STATUS_OK && requests[i].delta_merged &&
                requests[i].n_out == 1 && out[i].tid == 900 + 150 && out[i].distance == 0);
 
+    /* The next group, within the backoff, does not try the build again. */
+    pthread_mutex_lock(&g_index_mutex);
+    find_index(db, idx)->delta_tail_since = admission_mono_us();
+    pthread_mutex_unlock(&g_index_mutex);
+    cagra_batch_run_group(batch, gid, CUVS_BATCH_MAX, 0);
+    assert(build_calls == 1);
+    for (int i = 0; i < CUVS_BATCH_MAX; i++)
+        assert(requests[i].status == CUVS_STATUS_OK && requests[i].delta_merged &&
+               out[i].tid == 900 + 150);
+
     pthread_mutex_lock(&g_index_mutex);
     e = find_index(db, idx);
     assert(e && e->delta_idx == kept && e->delta_n_indexed == 128 && e->n_delta == 128 + tail);
+    e->delta_tail_since = admission_mono_us();
     assert(refresh_delta_cache(&e) == DELTA_CACHE_READY && e->delta_idx == kept);
     free(query);
     release_entry(e);
