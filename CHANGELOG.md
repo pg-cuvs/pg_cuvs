@@ -187,6 +187,8 @@ exists for 0.9.0.
   before heap TIDs can be reused. An unreadable common metapage prefix is
   replaced with a minimal marker in a full-page WAL record.
 
+- `pg_stat_gpu_cache.bf_vram_mb` now counts the brute-force copies of
+  experimental page-format CAGRA graphs. `vram_used_mb` already included them.
 - Experimental page-format CAGRA scans now raise the same errors as legacy
   storage: a parameterized NULL query vector fails with SQLSTATE 0A000 instead
   of returning rows from an exact scan, and a query of the wrong dimension

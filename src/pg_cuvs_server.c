@@ -13727,6 +13727,20 @@ handle_export_hnsw_upper(int client_fd, const CuvsCmdFrame *cmd)
     pthread_mutex_unlock(&g_upper_mutex);
 }
 
+/* Add one page graph's brute-force copies on dev to a CACHE_STATS row. */
+static void
+page_cache_stats_bf(CuvsCacheStats *cs, const PageCagraGraph *page, int dev)
+{
+    if (page->gpu != dev)
+        return;
+    for (uint32_t precision = 0; precision < 2; ++precision)
+        if (page->bf[precision])
+        {
+            cs->bf_vram_bytes += page->bf_bytes[precision];
+            cs->bf_precision = precision;
+        }
+}
+
 /* ----------------------------------------------------------------
  * Handle CACHE_STATS command (CUVS_OP_CACHE_STATS): per-GPU counters.
  * Phase 3E: one CuvsCacheStats row per usable GPU device.
@@ -13783,6 +13797,13 @@ handle_cache_stats(int client_fd)
                 }
             }
         }
+        /* #297: page-format brute-force copies, on registered graphs and on
+         * fold ancestors that still serve older snapshots. A retired graph
+         * awaiting its last unpin stays only in vram_used_bytes. */
+        for (const PageCagraGraph *page = g_page_graphs; page; page = page->next)
+            page_cache_stats_bf(cs, page, dev);
+        for (const PageCagraGraph *page = g_page_ancestors; page; page = page->next)
+            page_cache_stats_bf(cs, page, dev);
         cs->vram_used_bytes  = total_vram_used(dev);
         cs->vram_budget_bytes = g_max_vram_per_gpu[dev];
     }

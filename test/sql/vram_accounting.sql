@@ -11,6 +11,10 @@
 -- large enough to be visible at the view's MB granularity (tiny corpora round
 -- bf_vram_mb to 0; see brute_force.sql).
 --
+-- A page-format build (CUVS_PAGE_FORMAT=1) keeps a brute-force copy of the
+-- resident page graph instead (#297), built after the first search replies;
+-- bf_vram_mb must count that copy too.
+--
 -- REQUIRES: pg_cuvs_server running; cuvs.index_dir writable. Runs in Tier-1 CI
 -- (CPU shim): the shim's VRAM accounting is a deterministic in-process counter.
 
@@ -36,6 +40,12 @@ CREATE INDEX vram_acct_idx ON vram_acct USING cagra (embedding vector_l2_ops);
 -- Snapshot 1: CAGRA resident, no BF index yet.
 SELECT vram_used_mb AS v1 FROM pg_stat_gpu_cache WHERE gpu_device_id = 0 \gset
 
+-- A page-format index has a page_cagra row; record its bytes before the
+-- search. A legacy index has no such row.
+CREATE TEMP TABLE vram_acct_page AS
+SELECT vram_bytes FROM pg_cuvs_index_status()
+WHERE index_oid = 'vram_acct_idx'::regclass AND kind = 'page_cagra';
+
 -- Capture a query vector as a literal so the index (GPU path) is used; a
 -- subquery operand would prevent the index scan and skip the BF build.
 SELECT embedding::text AS qv FROM vram_acct WHERE id = 1 \gset
@@ -50,6 +60,33 @@ SELECT count(*) FROM (
     ORDER BY embedding <-> :'qv'::vector
     LIMIT 5
 ) s;
+
+-- A legacy index built its BF index before replying. A page-format index
+-- answered from the heap and builds the copy afterwards: wait until its row
+-- holds the FP32 copy, 8000 rows x (64 x 4 + 4) bytes of vectors and norms.
+DO $$
+DECLARE
+    q vector := (SELECT embedding FROM vram_acct WHERE id = 1);
+    target bigint := (SELECT vram_bytes + 8000 * (64 * 4 + 4) FROM vram_acct_page);
+    deadline timestamptz := clock_timestamp() + interval '30 seconds';
+    bytes bigint;
+BEGIN
+    IF target IS NULL THEN
+        RETURN;
+    END IF;
+    LOOP
+        SELECT vram_bytes INTO STRICT bytes FROM pg_cuvs_index_status()
+        WHERE index_oid = 'vram_acct_idx'::regclass AND kind = 'page_cagra';
+        EXIT WHEN bytes = target;
+        IF clock_timestamp() >= deadline THEN
+            RAISE EXCEPTION 'page BF copy did not become resident: % bytes, expected %',
+                bytes, target;
+        END IF;
+        -- A busy daemon can defer the copy. A batch search asks again.
+        PERFORM count(*) FROM pg_cuvs_batch_search('vram_acct', ARRAY[q], 5);
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END $$;
 
 -- Snapshot 2: total must now include the BF index VRAM (Bug #1 fix).
 SELECT (vram_used_mb > :v1) AND (bf_vram_mb > 0) AS bug1_total_includes_bf

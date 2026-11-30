@@ -1253,6 +1253,10 @@ vram_budget_mb, bf_vram_mb, bf_precision`
 Watch `vram_used_mb` vs `vram_budget_mb` for headroom, and `evictions`/`reloads` for thrashing.
 **`persist_failures > 0` is serious** — eviction could not serialize an index to disk.
 
+`bf_vram_mb` counts the brute-force indexes resident on the GPU: legacy caches built from
+`.vectors` and the per-precision copies of experimental page-format CAGRA graphs. `vram_used_mb`
+includes them. When several are resident, `bf_precision` reports the precision of one of them.
+
 ### `pg_stat_gpu_fallback` — per-index CPU fallback (backend-shmem sourced)
 
 `index_oid, fallback_count, last_reason, last_fallback_at`
