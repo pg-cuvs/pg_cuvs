@@ -67,7 +67,7 @@ exists for 0.9.0.
   refusal is a daemon error, so a REINDEX or table maintenance of an existing
   target fails with it too. The daemon answers it with new status 31 when the
   extension sets the new export flag in the command's `n_vecs`, and with
-  status 26 to an older extension.
+  status 32 to an older extension.
 - Experimental page-format CAGRA scans can reuse the daemon's pending rows
   with `cuvs.page_resident_search=on`. `cuvs.resident_supply=on` enables
   background supply on builds with native page-format folding. Both settings

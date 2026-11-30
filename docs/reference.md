@@ -992,6 +992,8 @@ it, are refused with `was rebuilt with placeholder rows` (SQLSTATE `55000`).
 The daemon reports this refusal, so a `REINDEX` of an existing target fails
 with it too (see below). `REINDEX` the source first. Placeholders among proxy
 rows do not matter, because the conversion reads those slots from the heap.
+After a fold of such a restored graph they are graph rows too, and the folded
+graph is refused the same way.
 
 These messages differ from the legacy messages about `.delta`, `.tombstone`
 and `.stale` files. Without a running daemon the conversion fails with
