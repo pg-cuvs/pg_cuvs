@@ -5166,6 +5166,19 @@ cuvs_report_stale(Oid index_oid)
                      name ? quote_identifier(name) : "<index>")));
 }
 
+/* #150: a parameterized NULL query vector reaches the scan. Fail instead of
+ * returning a silent zero-row or arbitrary-order answer. */
+static void
+cuvs_reject_null_query(IndexScanDesc scan)
+{
+    if (scan->numberOfOrderBys > 0 && scan->orderByData &&
+        (scan->orderByData[0].sk_flags & SK_ISNULL))
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("cagra index scan does not support a NULL query vector"),
+                 errhint("Bind a non-NULL vector, or guard the query with "
+                         "IS NOT NULL. See issue #150.")));
+}
 
 #ifdef CUVS_PAGE_FORMAT
 #ifdef CUVS_TEST_HOOKS
@@ -5259,7 +5272,7 @@ page_search_request(Relation index, Relation heap, Snapshot snapshot, int dim, b
         XidInMVCCSnapshot((TransactionId) meta->last_fold_xid, snapshot))
         return false;
 #endif
-    cuvs_cagra_check_dim(meta->dim, dim);
+    cuvs_cagra_check_query_vector_dim(meta->dim, dim);
     if (!meta->graph_nonce || !cuvs_cagra_read_tail(index, meta, *blocks, &request->tail) ||
         request->tail < meta->folded)
         return false;
@@ -6490,6 +6503,7 @@ page_gettuple(IndexScanDesc scan, CuvsScanState *ss)
     if (!ss->searched)
     {
         ss->searched = true;
+        cuvs_reject_null_query(scan);
 #ifdef CUVS_TEST_HOOKS
         if (page_resident_proof.index_oid == RelationGetRelid(scan->indexRelation))
         {
@@ -6620,12 +6634,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
          * in arbitrary order for an all-NULL sort key. An ERROR is never a
          * wrong answer, and a NULL query vector is in practice an unbound
          * parameter. Same call as DIM_MISMATCH below. */
-        if (scan->orderByData[0].sk_flags & SK_ISNULL)
-            ereport(ERROR,
-                    (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                     errmsg("cagra index scan does not support a NULL query vector"),
-                     errhint("Bind a non-NULL vector, or guard the query with "
-                             "IS NOT NULL. See issue #150.")));
+        cuvs_reject_null_query(scan);
 
         Datum query_datum = scan->orderByData[0].sk_argument;
         PgVector *qvec    = DatumGetPgVector(query_datum);
