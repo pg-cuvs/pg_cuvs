@@ -33,11 +33,13 @@ FROM generate_series(1, 8000) g;
 CREATE INDEX vram_acct_idx ON vram_acct USING cagra (embedding vector_l2_ops);
 -- Snapshot 1: CAGRA resident, no BF index yet.
 SELECT vram_used_mb AS v1 FROM pg_stat_gpu_cache WHERE gpu_device_id = 0 \gset
--- A page-format index has a page_cagra row; record its bytes before the
--- search. A legacy index has no such row.
+-- A page-format index has relation pages and a page_cagra row; record the
+-- row's bytes before the search. A legacy index has no relation pages.
 CREATE TEMP TABLE vram_acct_page AS
-SELECT vram_bytes FROM pg_cuvs_index_status()
-WHERE index_oid = 'vram_acct_idx'::regclass AND kind = 'page_cagra';
+SELECT pg_relation_size('vram_acct_idx') > 0 AS page,
+       (SELECT vram_bytes FROM pg_cuvs_index_status()
+        WHERE db_oid = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND index_oid = 'vram_acct_idx'::regclass AND kind = 'page_cagra') AS bytes;
 -- Capture a query vector as a literal so the index (GPU path) is used; a
 -- subquery operand would prevent the index scan and skip the BF build.
 SELECT embedding::text AS qv FROM vram_acct WHERE id = 1 \gset
@@ -62,16 +64,20 @@ SELECT count(*) FROM (
 DO $$
 DECLARE
     q vector := (SELECT embedding FROM vram_acct WHERE id = 1);
-    target bigint := (SELECT vram_bytes + 8000 * (64 * 4 + 4) FROM vram_acct_page);
+    target bigint := (SELECT bytes + 8000 * (64 * 4 + 4) FROM vram_acct_page);
     deadline timestamptz := clock_timestamp() + interval '30 seconds';
     bytes bigint;
 BEGIN
-    IF target IS NULL THEN
+    IF NOT (SELECT page FROM vram_acct_page) THEN
         RETURN;
+    END IF;
+    IF target IS NULL THEN
+        RAISE EXCEPTION 'the page-format index had no resident page graph after CREATE INDEX';
     END IF;
     LOOP
         SELECT vram_bytes INTO STRICT bytes FROM pg_cuvs_index_status()
-        WHERE index_oid = 'vram_acct_idx'::regclass AND kind = 'page_cagra';
+        WHERE db_oid = (SELECT oid FROM pg_database WHERE datname = current_database())
+          AND index_oid = 'vram_acct_idx'::regclass AND kind = 'page_cagra';
         EXIT WHEN bytes = target;
         IF clock_timestamp() >= deadline THEN
             RAISE EXCEPTION 'page BF copy did not become resident: % bytes, expected %',

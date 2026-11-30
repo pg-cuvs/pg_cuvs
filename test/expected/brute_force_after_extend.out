@@ -16,7 +16,8 @@ SET cuvs.search_mode = 'brute_force';
 CREATE FUNCTION pg_temp.bf_page_row(idx regclass, OUT n bigint, OUT bytes bigint, OUT hits bigint)
 LANGUAGE sql AS $$
     SELECT count(*), max(vram_bytes), max(hits) FROM pg_cuvs_index_status()
-    WHERE index_oid = idx AND kind = 'page_cagra'
+    WHERE db_oid = (SELECT oid FROM pg_database WHERE datname = current_database())
+      AND index_oid = idx AND kind = 'page_cagra'
 $$;
 CREATE FUNCTION pg_temp.bf_page_search(tbl regclass, idx regclass, q vector,
     OUT found_id int, OUT found_distance real, OUT by_daemon boolean)
@@ -38,24 +39,33 @@ BEGIN
     EXECUTE format('SELECT id FROM %s WHERE ctid = $1', tbl) INTO found_id USING row_tid;
 END
 $$;
+-- One search must find `want` at distance 0, answered by the daemon or not.
+CREATE FUNCTION pg_temp.bf_page_answer(tbl regclass, idx regclass, q vector, want int,
+    daemon boolean, what text)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    r record;
+BEGIN
+    SELECT * INTO r FROM pg_temp.bf_page_search(tbl, idx, q);
+    IF r.by_daemon IS DISTINCT FROM daemon OR r.found_id IS DISTINCT FROM want OR
+            r.found_distance IS DISTINCT FROM 0 THEN
+        RAISE EXCEPTION '%: id %, distance %, answered by the daemon %',
+            what, r.found_id, r.found_distance, r.by_daemon;
+    END IF;
+END
+$$;
 -- The current graph must have no copy, so the daemon cannot answer the first
 -- search. It then copies this graph: the copy holds exactly `slots` FP32 rows
--- of vectors and norms, and the daemon answers the next search from it. Each
--- search must find `want` at distance 0.
+-- of vectors and norms, and the daemon answers the next search from it.
 CREATE FUNCTION pg_temp.bf_page_copy(tbl regclass, idx regclass, q vector, want int, slots bigint)
 RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
     graph record;
-    r record;
     target bigint;
     deadline timestamptz := clock_timestamp() + interval '30 seconds';
 BEGIN
     SELECT * INTO graph FROM pg_temp.bf_page_row(idx);
-    SELECT * INTO r FROM pg_temp.bf_page_search(tbl, idx, q);
-    IF r.by_daemon OR r.found_id IS DISTINCT FROM want OR r.found_distance IS DISTINCT FROM 0 THEN
-        RAISE EXCEPTION 'first search of the graph: id %, distance %, answered by the daemon %',
-            r.found_id, r.found_distance, r.by_daemon;
-    END IF;
+    PERFORM pg_temp.bf_page_answer(tbl, idx, q, want, false, 'first search of the graph');
     target := graph.bytes + slots * (vector_dims(q) * 4 + 4);
     LOOP
         SELECT * INTO graph FROM pg_temp.bf_page_row(idx);
@@ -68,11 +78,7 @@ BEGIN
         PERFORM pg_temp.bf_page_search(tbl, idx, q);
         PERFORM pg_sleep(0.05);
     END LOOP;
-    SELECT * INTO r FROM pg_temp.bf_page_search(tbl, idx, q);
-    IF NOT r.by_daemon OR r.found_id IS DISTINCT FROM want OR r.found_distance IS DISTINCT FROM 0 THEN
-        RAISE EXCEPTION 'search of the copy: id %, distance %, answered by the daemon %',
-            r.found_id, r.found_distance, r.by_daemon;
-    END IF;
+    PERFORM pg_temp.bf_page_answer(tbl, idx, q, want, true, 'search of the copy');
 END
 $$;
 CREATE TABLE bf_extend (id int, v vector(8)) WITH (autovacuum_enabled = false);
@@ -80,12 +86,17 @@ INSERT INTO bf_extend
 SELECT g, format('[%s,0,0,0,0,0,0,0]', g)::vector
 FROM generate_series(1, 256) g;
 CREATE INDEX bf_extend_idx ON bf_extend USING cagra (v vector_l2_ops);
+-- legacy: a legacy index has no relation pages. page: a page-format index
+-- without native fold support. page_fold: with it (PGCUVS_BETA3A_GPU_FOLD=1),
+-- which a preloaded server shows by defining cuvs.resident_supply.
 CREATE TEMP TABLE bf_format AS
-SELECT (SELECT n FROM pg_temp.bf_page_row('bf_extend_idx')) = 1 AS page;
+SELECT CASE WHEN pg_relation_size('bf_extend_idx') = 0 THEN 'legacy'
+            WHEN current_setting('cuvs.resident_supply', true) IS NULL THEN 'page'
+            ELSE 'page_fold' END AS mode;
 -- On page format, copy the CREATE INDEX graph before the warm search.
 DO $$
 BEGIN
-    IF (SELECT page FROM bf_format) THEN
+    IF (SELECT mode FROM bf_format) <> 'legacy' THEN
         PERFORM pg_temp.bf_page_copy('bf_extend', 'bf_extend_idx', '[32,0,0,0,0,0,0,0]', 32, 256);
     END IF;
 END
@@ -98,7 +109,7 @@ WHERE t.id = 32 AND b.distance = 0;
 t
 INSERT INTO bf_extend VALUES (0, '[0,0,0,0,0,0,0,0]');
 -- A page-format INSERT leaves the row pending and the warmed graph in place.
-SELECT CASE WHEN page
+SELECT CASE WHEN mode <> 'legacy'
     THEN (SELECT n = 1 AND hits > 0 FROM pg_temp.bf_page_row('bf_extend_idx'))
     ELSE (SELECT n_vecs = 257 AND extend_count = 1 AND compact_count = 0
           FROM pg_stat_gpu_search WHERE index_oid = 'bf_extend_idx'::regclass)
@@ -106,18 +117,14 @@ SELECT CASE WHEN page
 FROM bf_format;
 t
 -- The new vector is the unique exact match. The build sidecar lacks it.
--- A legacy index reports the stale .vectors sidecar. A page-format index
--- answers from the heap while the row is pending.
+-- A legacy index reports the stale .vectors sidecar. While a page-format index
+-- has a pending row, the whole search uses the exact heap search, although the
+-- graph still has its pre-EXTEND copy.
 DO $$
-DECLARE
-    r record;
 BEGIN
-    IF (SELECT page FROM bf_format) THEN
-        SELECT * INTO r FROM pg_temp.bf_page_search('bf_extend', 'bf_extend_idx', '[0,0,0,0,0,0,0,0]');
-        IF r.by_daemon OR r.found_id IS DISTINCT FROM 0 OR r.found_distance IS DISTINCT FROM 0 THEN
-            RAISE EXCEPTION 'search with the row pending: id %, distance %, answered by the daemon %',
-                r.found_id, r.found_distance, r.by_daemon;
-        END IF;
+    IF (SELECT mode FROM bf_format) <> 'legacy' THEN
+        PERFORM pg_temp.bf_page_answer('bf_extend', 'bf_extend_idx', '[0,0,0,0,0,0,0,0]', 0, false,
+                                       'search with the row pending');
         RETURN;
     END IF;
     BEGIN
@@ -130,12 +137,12 @@ BEGIN
     END;
 END;
 $$;
--- On page format, pg_cuvs_compact folds the pending row into a new graph. The
--- daemon answers from the heap, then from a copy of the folded 257-row graph:
--- the pre-EXTEND 256-row copy lacks the row.
+-- With native fold, pg_cuvs_compact folds the pending row into a new graph.
+-- The daemon answers from the heap, then from a copy of the folded 257-row
+-- graph: the pre-EXTEND 256-row copy lacks the row.
 DO $$
 BEGIN
-    IF (SELECT page FROM bf_format) THEN
+    IF (SELECT mode FROM bf_format) = 'page_fold' THEN
         PERFORM pg_cuvs_compact('bf_extend_idx');
         PERFORM pg_temp.bf_page_copy('bf_extend', 'bf_extend_idx', '[0,0,0,0,0,0,0,0]', 0, 257);
     END IF;
