@@ -248,12 +248,27 @@ class Fixture:
         self.replace(901, 902, 903)
 
         def truncate_in_place():
-            # A non-cooperating file rewrite, while the reader holds LOCK_SH.
+            # A non-cooperating rewrite that shrinks the file after the read,
+            # before the daemon publishes it: the read is repeated.
             inode = self.delta.stat().st_ino
             self.delta.write_bytes(self.image(901, 902))
             assert self.delta.stat().st_ino == inode
 
         assert self.race("read", lambda: self.nearest(990), truncate_in_place) == 902
+
+    def append_after_read(self):
+        self.replace(901, 902)
+
+        def append():
+            # The daemon released LOCK_SH after the read, before it waits for
+            # the registry lock: an append does not wait for that search.
+            started = time.monotonic()
+            self.append(903)
+            assert time.monotonic() - started < 2, "append waited for the reader"
+
+        # The search read 901 and 902 before 903 was appended, and publishes that.
+        assert self.race("read", lambda: self.nearest(990), append) == 902
+        assert self.nearest(990) == 903
 
     def late_header(self):
         self.replace(901, 902)
@@ -438,6 +453,7 @@ class Fixture:
             "competing-publish": self.competing_publish,
             "delta-replace": self.delta_replace,
             "delta-truncate": self.delta_truncate,
+            "append-after-read": self.append_after_read,
             "late-header": self.late_header,
             "unreadable-delta": self.unreadable_delta,
             "tids-during-read": lambda: self.generation_change(warm=False),

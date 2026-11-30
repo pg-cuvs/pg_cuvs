@@ -1559,9 +1559,10 @@ test-legacy-bf-sidecar:
 	@set -e; for scenario in $(LEGACY_BF_CASES); do ./$@ "$$scenario"; done
 
 # The .delta cache through the actual daemon source with the CPU wrapper: failed
-# rebuilds of the GPU delta index (cuvs_bf_build is a fixture that can fail).
+# rebuilds of the GPU delta index (cuvs_bf_build is a fixture that can fail) and
+# the .delta file lock around g_index_mutex (pthread_mutex_lock is a fixture).
 DELTA_CACHE_CASES ?= quiet-rebuild-failure append-rebuild-failure mandatory-rebuild-failure \
-	batch-rebuild-failure
+	batch-rebuild-failure file-lock-released append-after-read truncate-after-read
 EXTRA_CLEAN += test-delta-cache-daemon
 .PHONY: test-delta-cache-daemon
 test-delta-cache-daemon:

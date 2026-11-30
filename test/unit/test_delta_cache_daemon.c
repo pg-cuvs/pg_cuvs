@@ -2,17 +2,24 @@
  * real sidecars. A rebuild of the GPU delta index that is only an optimization
  * keeps a working cache when it fails; a failed rebuild of a changed file does
  * not leave the file remembered without an index, which would make every later
- * search skip its rows. cuvs_bf_build is a fixture that can fail. */
+ * search skip its rows. cuvs_bf_build is a fixture that can fail.
+ *
+ * The daemon takes g_index_mutex back after reading .delta with no lock on the
+ * file. pthread_mutex_lock is a fixture that, on g_index_mutex, tries LOCK_EX
+ * on .delta as an appender would, and can append or truncate the file there. */
 #define _GNU_SOURCE
 #include <pthread.h>
 #include "cuvs_wrapper.h"
 
 static CuvsBfIndex fixture_bf_build(const float *vecs, int64_t n, int d, uint32_t metric,
                                     uint32_t precision, int device_id);
+static int fixture_mutex_lock(pthread_mutex_t *mutex);
 #define cuvs_bf_build fixture_bf_build
+#define pthread_mutex_lock fixture_mutex_lock
 #define main pg_cuvs_server_program_main
 #include "../../src/pg_cuvs_server.c"
 #undef main
+#undef pthread_mutex_lock
 #undef cuvs_bf_build
 #include <assert.h>
 
@@ -83,20 +90,59 @@ write_files(int64_t n)
     assert(close(fd) == 0 && rename(tmp, path) == 0);
 }
 
-/* As cuvs_delta_append: the records, then the header, under LOCK_EX. */
+/* As cuvs_delta_append: the records, then the header. fd holds LOCK_EX. */
 static void
-append_rows(int64_t count)
+append_locked(int fd, int64_t count)
 {
-    char path[512];
     CuvsDeltaHeader h;
-    delta_file_path(path, sizeof(path), g_index_dir, db, idx);
-    int fd = open(path, O_RDWR);
-    assert(fd >= 0 && flock(fd, LOCK_EX) == 0);
     assert(pread(fd, &h, sizeof(h), 0) == (ssize_t) sizeof(h));
     for (int64_t i = 0; i < count; i++)
         write_record(fd, h.n_rows + i);
     write_header(fd, h.n_rows + count);
+}
+
+static void
+append_rows(int64_t count)
+{
+    char path[512];
+    delta_file_path(path, sizeof(path), g_index_dir, db, idx);
+    int fd = open(path, O_RDWR);
+    assert(fd >= 0 && flock(fd, LOCK_EX) == 0);
+    append_locked(fd, count);
     assert(close(fd) == 0);
+}
+
+/* What happens to .delta each time the daemon takes g_index_mutex. */
+static enum { PROBE_OFF, PROBE_LOCK, PROBE_APPEND, PROBE_TRUNCATE } probe;
+static int probe_locks, probe_conflicts;
+
+static int
+fixture_mutex_lock(pthread_mutex_t *mutex)
+{
+    if (mutex == &g_index_mutex && probe != PROBE_OFF)
+    {
+        char path[512];
+        delta_file_path(path, sizeof(path), g_index_dir, db, idx);
+        int fd = open(path, O_RDWR);
+        assert(fd >= 0);
+        probe_locks++;
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0)
+        {
+            assert(errno == EWOULDBLOCK);
+            probe_conflicts++;   /* a reader still holds LOCK_SH */
+        }
+        else if (probe == PROBE_APPEND)
+            append_locked(fd, 1);
+        else if (probe == PROBE_TRUNCATE)
+        {
+            /* The same inode, one row shorter than any snapshot the reader took. */
+            assert(ftruncate(fd, (off_t) (sizeof(CuvsDeltaHeader) + row_bytes())) == 0);
+            write_header(fd, 1);
+            probe = PROBE_LOCK;
+        }
+        assert(close(fd) == 0);
+    }
+    return pthread_mutex_lock(mutex);
 }
 
 /* A resident unsharded entry over four base vectors. Caller holds g_index_mutex. */
@@ -285,6 +331,63 @@ batch_rebuild_failure(void)
     release_entry(e);
 }
 
+/* The registry lock is taken back with no lock on .delta. */
+static void
+file_lock_released(void)
+{
+    write_files(2);
+    pthread_mutex_lock(&g_index_mutex);
+    IndexEntry *e = register_entry();
+    probe = PROBE_LOCK;
+    probe_locks = probe_conflicts = 0;
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY);
+    assert(probe_locks == 1 && probe_conflicts == 0 && e->n_delta == 2);
+    pthread_mutex_unlock(&g_index_mutex);
+
+    append_rows(1);
+    pthread_mutex_lock(&g_index_mutex);
+    probe_locks = 0;
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY);
+    assert(probe_locks == 1 && probe_conflicts == 0);
+    assert(e->n_delta == 3 && e->delta_n_indexed == 2);
+    probe = PROBE_OFF;
+    release_entry(e);
+}
+
+/* Rows appended after the read are left to the next search, not retried. */
+static void
+append_after_read(void)
+{
+    write_files(2);
+    pthread_mutex_lock(&g_index_mutex);
+    IndexEntry *e = register_entry();
+    probe = PROBE_APPEND;
+    probe_locks = probe_conflicts = 0;
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY);
+    assert(probe_locks == 1 && probe_conflicts == 0);
+    assert(e->n_delta == 2 && e->delta_file.size == (off_t) (sizeof(CuvsDeltaHeader) + 2 * row_bytes()));
+    probe = PROBE_OFF;
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY);
+    assert(e->n_delta == 3 && e->delta_n_indexed == 2 && e->delta_rows->tids[2] == 902);
+    release_entry(e);
+}
+
+/* A file that shrank after the read is read again. */
+static void
+truncate_after_read(void)
+{
+    write_files(3);
+    pthread_mutex_lock(&g_index_mutex);
+    IndexEntry *e = register_entry();
+    probe = PROBE_TRUNCATE;
+    probe_locks = probe_conflicts = 0;
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY);
+    assert(probe_locks == 2 && probe_conflicts == 0);
+    assert(e->n_delta == 1 && e->delta_n_indexed == 1 && e->delta_rows->tids[0] == 900);
+    probe = PROBE_OFF;
+    release_entry(e);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -305,6 +408,12 @@ main(int argc, char **argv)
         mandatory_rebuild_failure();
     else if (strcmp(argv[1], "batch-rebuild-failure") == 0)
         batch_rebuild_failure();
+    else if (strcmp(argv[1], "file-lock-released") == 0)
+        file_lock_released();
+    else if (strcmp(argv[1], "append-after-read") == 0)
+        append_after_read();
+    else if (strcmp(argv[1], "truncate-after-read") == 0)
+        truncate_after_read();
     else
         return 2;
 

@@ -2742,7 +2742,6 @@ delta_residency(IndexEntry *e)
 }
 
 typedef struct DeltaRead {
-    FILE *stream;                  /* keeps LOCK_SH through path revalidation */
     DeltaRows *rows;
     DeltaFileStamp file, tids_file;
     bool have_file;
@@ -2781,42 +2780,14 @@ delta_test_pause(const char *phase)
 }
 #endif
 
-/* Read the latest complete file under LOCK_SH, with no registry lock. The
- * caller owns stream after this call, so a normal appender cannot change the
- * snapshot before registry revalidation. The writer releases LOCK_EX before
- * calling the daemon. */
+/* Read the latest complete file from f, which holds LOCK_SH. */
 static int
-delta_read_change(const char *path, const char *tids_path, DeltaFileStamp cached_file,
+delta_read_locked(FILE *f, const char *tids_path, DeltaFileStamp cached_file,
                   int64_t max_rows, uint32_t dim, uint32_t metric,
                   const DeltaRows *prefix, int64_t from, uint32_t generation,
                   bool try_same_size_prefix, int read_body, DeltaRead *read)
 {
-    int fd = open(path, O_RDONLY | O_NONBLOCK);
-    if (fd < 0)
-    {
-        read->open_missing = errno == ENOENT;
-        return 0;
-    }
-    FILE *f = fdopen(fd, "rb");
-    if (!f)
-    {
-        close(fd);
-        return 0;
-    }
-    int locked;
-#ifdef CUVS_TEST_HOOKS
-    locked = flock(fd, LOCK_SH | LOCK_NB);
-    if (locked != 0 && errno == EWOULDBLOCK)
-        delta_test_pause("wait-file-lock");
-    if (locked != 0)
-#endif
-    {
-        do {
-            locked = flock(fd, LOCK_SH);
-        } while (locked != 0 && errno == EINTR);
-    }
-    read->stream = f;
-
+    int fd = fileno(f);
     CuvsDeltaHeader hdr;
     CuvsTidsHeader th;
     struct stat st;
@@ -2825,7 +2796,7 @@ delta_read_change(const char *path, const char *tids_path, DeltaFileStamp cached
     size_t rec_bytes = cuvs_delta_record_bytes(dim);
     size_t vec_bytes = (size_t) dim * sizeof(float);
 
-    if (locked != 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
         return 0;
     read->file = delta_file_stamp(&st);
     read->have_file = true;
@@ -2915,6 +2886,51 @@ done:
     else if (!delta_same_stamp(read->file, delta_file_stamp(&st)))
         ready = 0;
     free(rec);
+    return ready;
+}
+
+/* Read the latest complete file under LOCK_SH, with no registry lock, and
+ * release LOCK_SH before returning. The caller waits for g_index_mutex next:
+ * an appender blocked in flock(LOCK_EX) behind this reader must not also wait
+ * for whatever holds the registry, which can be a long compaction or load.
+ * The snapshot stays a complete prefix of the file while the file keeps its
+ * inode and does not shrink; later appends change the stamp it publishes, so
+ * the next search reads them. */
+static int
+delta_read_change(const char *path, const char *tids_path, DeltaFileStamp cached_file,
+                  int64_t max_rows, uint32_t dim, uint32_t metric,
+                  const DeltaRows *prefix, int64_t from, uint32_t generation,
+                  bool try_same_size_prefix, int read_body, DeltaRead *read)
+{
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0)
+    {
+        read->open_missing = errno == ENOENT;
+        return 0;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f)
+    {
+        close(fd);
+        return 0;
+    }
+    int locked;
+#ifdef CUVS_TEST_HOOKS
+    locked = flock(fd, LOCK_SH | LOCK_NB);
+    if (locked != 0 && errno == EWOULDBLOCK)
+        delta_test_pause("wait-file-lock");
+    if (locked != 0)
+#endif
+    {
+        do {
+            locked = flock(fd, LOCK_SH);
+        } while (locked != 0 && errno == EINTR);
+    }
+    int ready = locked == 0
+        ? delta_read_locked(f, tids_path, cached_file, max_rows, dim, metric, prefix, from,
+                            generation, try_same_size_prefix, read_body, read)
+        : 0;
+    fclose(f);   /* releases LOCK_SH */
     return ready;
 }
 
@@ -3012,14 +3028,15 @@ refresh_delta_cache(IndexEntry **entry)
         int can_check_path = same_entry && (read.have_file || read.open_missing);
         int path_stat = can_check_path ? stat(path, &st) : -1;
         int path_missing = can_check_path && path_stat != 0 && errno == ENOENT;
+        /* The file lock was released before the registry lock, so appends may
+         * have landed since the read. The snapshot still covers every append
+         * committed before the query began while the path names the same file
+         * and it did not shrink; a replaced or truncated file is read again. */
         int same_delta = path_stat == 0 && read.have_file
-                         && delta_same_stamp(read.file, delta_file_stamp(&st));
+                         && delta_same_file(read.file, delta_file_stamp(&st))
+                         && st.st_size >= read.file.size;
         int same_tids = same_delta && ready > 0 && stat(tids_path, &tids_st) == 0
                         && delta_same_stamp(read.tids_file, delta_file_stamp(&tids_st));
-        /* No writer lock is held during host publication or GPU work. The
-         * verified snapshot covers appends committed before the query began. */
-        if (read.stream)
-            fclose(read.stream);
         *entry = same_entry ? e : NULL;
         if (!same_entry)
         {
