@@ -2355,6 +2355,16 @@ hnsw_reject_conflicting_source_tids(void)
              errhint("REINDEX the source CAGRA index before converting it, or build the HNSW index from the heap.")));
 }
 
+static void
+hnsw_reject_missing_file_binding(void)
+{
+    ereport(ERROR,
+            (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+             errmsg("pg_cuvs: hnswlib_file sidecar has no matching CAGRA generation binding"),
+             errhint("Use mode 'nsw' to convert the current CAGRA graph, or REINDEX the source with cuvs.cpu_hnsw_fallback enabled. "
+                     "If CREATE INDEX CONCURRENTLY left an invalid target index, drop that index before retrying.")));
+}
+
 static bool
 hnsw_source_binding_cancel_pending(void)
 {
@@ -2573,11 +2583,7 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
     if (!use_shm && !hnsw_source_binding_matches(hnsw_path, hf, tf))
     {
         FreeFile(tf);
-        ereport(ERROR,
-                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-                 errmsg("pg_cuvs: hnswlib_file sidecar has no matching CAGRA generation binding"),
-                 errhint("Use mode 'nsw' to convert the current CAGRA graph, or REINDEX the source with cuvs.cpu_hnsw_fallback enabled. "
-                         "If CREATE INDEX CONCURRENTLY left an invalid target index, drop that index before retrying.")));
+        hnsw_reject_missing_file_binding();
     }
 
     CuvsTidsHeader tids_hdr;
