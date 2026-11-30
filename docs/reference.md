@@ -725,16 +725,19 @@ started, polling every 100 ms while the daemon prepares a fold. A call that
 finishes is silent and logs each step at `DEBUG1`. Supply stops before the
 first pending row the step's snapshot cannot see, such as a row of an open
 transaction or a deleted row that VACUUM has not processed. Once the rows
-before it are folded, the call returns without a message. If no step makes
-progress for 30 seconds, the call returns with a `NOTICE` that pending rows
-remain. Call it again to continue. `statement_timeout` and query cancellation
+before it are folded, the call returns without a message. If no step
+supplies rows or folds for 30 seconds, the call returns with a `NOTICE` that
+pending rows remain. Supplying rows appended after the call started also
+counts as progress, so while the daemon defers folds and rows keep arriving,
+the call keeps running until the overlay is full or the call is cancelled. Call it again to continue. `statement_timeout` and query cancellation
 interrupt the call during or between steps. An unavailable daemon or graph, a
 missing base GPU graph, a full overlay host budget and a shortage of shared
 memory or worker slots end the call with a `NOTICE`. The call's supply
 requests make the rows they cover eligible for a fold at once, so the default
 `CUVS_PAGE_FOLD_BATCH_ROWS` policy's 100-position minimum and 300-second wait
-do not apply to them. Rows supplied later, for example by the background
-supplier, keep the normal policy. A daemon without this request support
+do not apply to them. Until those rows are folded, the exemption covers every
+row supplied to that graph, including rows the background supplier supplies
+meanwhile; after that, rows supplied later keep the normal policy. A daemon without this request support
 ignores it and applies the normal policy. The function uses the existing
 index-owner check. Use a writable statement outside a transaction block or
 subtransaction: each step publishes in its own background-worker
