@@ -800,6 +800,9 @@ not reclaimed either.
 On a preloaded primary, a background worker recovers WAL-logged page-format
 CAGRA indexes after a daemon or PostgreSQL restart. It checks a saved GPU graph
 against the committed page history and reads any missing rows from PostgreSQL.
+It visits a database only when the daemon reports that the database may need
+recovery or checkpoint reconciliation, so a database whose graphs are all
+resident gets no recovery sessions.
 The daemon stores checkpoints and their manifests in the index's storage
 directory, honoring its `index_dir` option.
 A compaction rebuild checkpoints the new base before PostgreSQL publishes it.

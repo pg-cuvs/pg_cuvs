@@ -629,12 +629,38 @@ typedef struct CuvsPageRebuildResult
     uint64_t transition_lsn;
 } CuvsPageRebuildResult;
 
+/* The recovery launcher asks before it starts a sweep of one database.
+ * QUERY: the reply's n_results is 1 when the database may have recovery or
+ * reconciliation work, and a uint64_t generation follows an OK reply. DONE:
+ * the worker checked every CAGRA index with that generation and found no
+ * recovery to do; the daemon keeps the database quiet until it changes. */
+#define CUVS_OP_PAGE_SWEEP 80
+
+enum CuvsPageSweepOperation
+{
+    CUVS_PAGE_SWEEP_QUERY = 1,
+    CUVS_PAGE_SWEEP_DONE
+};
+
+typedef struct CuvsPageSweepRequest
+{
+    uint32_t length;
+    uint32_t operation;
+    uint64_t system_identifier;
+    uint64_t boot_id;
+    uint64_t generation;
+} CuvsPageSweepRequest;
+
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 int cuvs_ipc_page_rebuild(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
     const CuvsPageRebuildRequest *request, const uint32_t *keep, CuvsPageRebuildReply *reply);
 int cuvs_ipc_page_rebuild_result(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     const CuvsPageRebuildResult *result);
+/* QUERY fills request->generation. Any reply other than OK, including an
+ * older daemon's unknown op, leaves *work true. */
+int cuvs_ipc_page_sweep(const char *socket_path, uint32_t db_oid,
+    CuvsPageSweepRequest *request, bool *work);
 int cuvs_ipc_page_recover(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
     uint32_t algo, const char *root, const CuvsPageRecoveryRequest *request,
@@ -848,6 +874,7 @@ static_assert(sizeof(CuvsPageSearchRequest) == 80 &&
               "page search request wire layout");
 static_assert(offsetof(CuvsCmdFrame, n_vecs) == 32,
               "page HNSW exports carry CUVS_PAGE_EXPORT_PREFIX_OK in n_vecs");
+static_assert(sizeof(CuvsPageSweepRequest) == 32, "page sweep wire size");
 #else
 _Static_assert(CUVS_PROTO_VERSION == CUVS_ADMISSION_IPC_VERSION,
                "the I3 wire version is the shared admission contract version");
@@ -868,6 +895,7 @@ _Static_assert(sizeof(CuvsPageSearchRequest) == 80 &&
 /* A daemon that predates CUVS_PAGE_EXPORT_PREFIX_OK ignores this field. */
 _Static_assert(offsetof(CuvsCmdFrame, n_vecs) == 32,
                "page HNSW exports carry CUVS_PAGE_EXPORT_PREFIX_OK in n_vecs");
+_Static_assert(sizeof(CuvsPageSweepRequest) == 32, "page sweep wire size");
 #endif
 
 /* err_out / notice_out of the last reply header this thread received through

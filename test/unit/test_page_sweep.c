@@ -1,0 +1,384 @@
+/* The daemon's answer to the recovery launcher's sweep query, against the
+ * real registry with a CPU shim. A wrong "nothing to do" leaves a page-format
+ * index without its GPU graph; a wrong "work" starts sweeps whose snapshots
+ * hold back VACUUM. */
+#ifndef CUVS_CAGRA_FOLD_ENABLED
+#error "the recovery sweep query exists only with the native fold"
+#endif
+#define _GNU_SOURCE
+#define main pg_cuvs_server_program_main
+#include "../../src/pg_cuvs_server.c"
+#undef main
+
+#define CHECK(condition, message) \
+    do { if (!(condition)) { fprintf(stderr, "FAIL: %s\n", message); exit(1); } } while (0)
+
+#define SYSTEM 11
+#define BOOT 21
+#define DB 31
+
+void __wrap_cuvs_cagra_free(CuvsCagraIndex index, int device);
+
+/* Recovery installs need the GPU fold library; a CHECK never reaches it. */
+int
+cuvs_cagra_fold_shape(CuvsCagraIndex source, CuvsCagraFoldShape *shape)
+{
+    (void) source;
+    (void) shape;
+    return -1;
+}
+
+void
+__wrap_cuvs_cagra_free(CuvsCagraIndex index, int device)
+{
+    (void) index;
+    (void) device;
+}
+
+typedef struct SweepAnswer
+{
+    uint32_t status;
+    bool work;
+    uint64_t generation;
+} SweepAnswer;
+
+static SweepAnswer
+sweep(uint32_t operation, uint32_t db, uint64_t boot, uint64_t generation)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_SWEEP, .db_oid = db};
+    CuvsPageSweepRequest request = {
+        .length = sizeof(request), .operation = operation, .system_identifier = SYSTEM,
+        .boot_id = boot, .generation = generation,
+    };
+    CuvsReplyHeader reply;
+    SweepAnswer answer = {0};
+    int peers[2];
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, peers) == 0, "create sweep peers");
+    CHECK(send_all(peers[0], &request, sizeof(request)) == 0, "send sweep request");
+    handle_page_sweep(peers[1], &cmd);
+    CHECK(recv_all(peers[0], &reply, sizeof(reply)) == 0, "receive sweep reply");
+    answer.status = reply.status;
+    answer.work = reply.n_results != 0;
+    if (reply.status == CUVS_STATUS_OK && operation == CUVS_PAGE_SWEEP_QUERY)
+        CHECK(recv_all(peers[0], &answer.generation, sizeof(answer.generation)) == 0,
+              "receive sweep generation");
+    close(peers[0]);
+    close(peers[1]);
+    return answer;
+}
+
+/* A sweep found nothing to recover: the database is quiet afterwards. */
+static void
+settle(uint32_t db, uint64_t boot)
+{
+    SweepAnswer query = sweep(CUVS_PAGE_SWEEP_QUERY, db, boot, 0);
+
+    CHECK(query.status == CUVS_STATUS_OK, "query failed");
+    CHECK(sweep(CUVS_PAGE_SWEEP_DONE, db, boot, query.generation).status == CUVS_STATUS_OK,
+          "a sweep at the current generation was not accepted");
+}
+
+static bool
+work(uint32_t db, uint64_t boot)
+{
+    SweepAnswer query = sweep(CUVS_PAGE_SWEEP_QUERY, db, boot, 0);
+
+    CHECK(query.status == CUVS_STATUS_OK, "query failed");
+    return query.work;
+}
+
+/* A graph a recovery check of this PostgreSQL life adopted, with no
+ * reconciliation due. */
+static PageCagraGraph *
+add_graph(uint32_t index, uint64_t boot)
+{
+    PageCagraGraph *entry = calloc(1, sizeof(*entry));
+
+    CHECK(entry, "allocate graph");
+    entry->system_identifier = SYSTEM;
+    entry->db_oid = DB;
+    entry->index_oid = index;
+    entry->index_nonce = index;
+    entry->graph_nonce = 1;
+    entry->n_slots = 64;
+    entry->overlay.boot_id = boot;
+    entry->reconcile_after_us = admission_mono_us() + PAGE_SWEEP_QUIET_US;
+    pthread_mutex_lock(&g_index_mutex);
+    entry->next = g_page_graphs;
+    g_page_graphs = entry;
+    ++g_n_page_graphs;
+    pthread_mutex_unlock(&g_index_mutex);
+    return entry;
+}
+
+static void
+remove_graphs(void)
+{
+    pthread_mutex_lock(&g_index_mutex);
+    while (g_page_graphs)
+        free_page_graph(&g_page_graphs);
+    while (g_page_sweep_missing)
+        page_sweep_found_locked(0, g_page_sweep_missing->db_oid, g_page_sweep_missing->index_oid, 0);
+    pthread_mutex_unlock(&g_index_mutex);
+}
+
+/* A recovery CHECK of one incarnation through the daemon's handler. */
+static uint32_t
+check_index(uint32_t index, uint64_t nonce)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_RECOVERY, .db_oid = DB, .index_oid = index, .dim = 8,
+                        .graph_degree = 32, .intermediate_graph_degree = 64};
+    CuvsPageRecoveryRequest request = {
+        .length = sizeof(request), .operation = CUVS_PAGE_RECOVERY_CHECK,
+        .system_identifier = SYSTEM, .index_nonce = nonce, .base_nonce = 1, .boot_id = BOOT,
+        .target = {.graph_nonce = 1, .n_slots = 64},
+    };
+    char root[CUVS_PAGE_INDEX_DIR_SIZE] = "/nonexistent";
+    CuvsReplyHeader reply;
+    int peers[2];
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, peers) == 0, "create CHECK peers");
+    CHECK(send_all(peers[0], &request, sizeof(request)) == 0 &&
+          cuvs_fd_send(peers[0], -1, root, sizeof(root)) == 0, "send CHECK");
+    handle_page_recovery(peers[1], &cmd);
+    CHECK(recv_all(peers[0], &reply, sizeof(reply)) == 0, "receive CHECK reply");
+    close(peers[0]);
+    close(peers[1]);
+    return reply.status;
+}
+
+/* PostgreSQL acknowledges a fold the daemon no longer holds. */
+static uint32_t
+commit_unknown_fold(uint32_t index, uint64_t nonce)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_FOLD_COMMITTED, .db_oid = DB, .index_oid = index};
+    CuvsPageFoldResult result = {
+        .event = {.length = sizeof(result.event), .db_oid = DB, .index_oid = index, .positions = 1,
+                  .system_identifier = SYSTEM, .boot_id = BOOT, .index_nonce = nonce, .base_nonce = 1,
+                  .parent_graph_nonce = 1, .graph_nonce = 2, .parent_n_slots = 64},
+        .transition_lsn = 1,
+    };
+    CuvsReplyHeader reply;
+    int peers[2];
+
+    (void) pthread_once(&g_page_daemon_once, initialize_page_daemon_id);
+    result.event.daemon_id = g_page_daemon_id;
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, peers) == 0, "create COMMITTED peers");
+    CHECK(send_all(peers[0], &result, sizeof(result)) == 0, "send COMMITTED");
+    handle_page_fold_result(peers[1], &cmd);
+    CHECK(recv_all(peers[0], &reply, sizeof(reply)) == 0, "receive COMMITTED reply");
+    close(peers[0]);
+    close(peers[1]);
+    return reply.status;
+}
+
+static void
+expire_missing(void)
+{
+    pthread_mutex_lock(&g_index_mutex);
+    for (PageSweepMissing *missing = g_page_sweep_missing; missing; missing = missing->next)
+        missing->quiet_until_us = 0;
+    pthread_mutex_unlock(&g_index_mutex);
+}
+
+static void
+test_quiet_after_a_sweep(void)
+{
+    CHECK(work(DB, BOOT), "an unknown database was reported quiet");
+    settle(DB, BOOT);
+    CHECK(!work(DB, BOOT), "a database stayed busy after a sweep found nothing to do");
+    CHECK(work(DB + 1, BOOT), "a sweep of one database quieted another");
+    puts("PASS a database is quiet only after its own sweep");
+}
+
+static void
+test_new_postgres_life(void)
+{
+    settle(DB, BOOT);
+    CHECK(work(DB, BOOT + 1), "a new PostgreSQL life inherited the quiet database");
+    settle(DB, BOOT + 1);
+    CHECK(!work(DB, BOOT + 1), "the new life did not settle");
+    puts("PASS a new PostgreSQL life sweeps again");
+}
+
+static void
+test_stale_sweep(void)
+{
+    SweepAnswer query;
+
+    add_graph(41, BOOT);
+    settle(DB, BOOT);
+    query = sweep(CUVS_PAGE_SWEEP_QUERY, DB, BOOT, 0);
+    CHECK(!query.work, "the adopted graph kept the database busy");
+    pthread_mutex_lock(&g_index_mutex);
+    free_page_graph(&g_page_graphs);
+    pthread_mutex_unlock(&g_index_mutex);
+    CHECK(work(DB, BOOT), "an evicted graph left the database quiet");
+    CHECK(sweep(CUVS_PAGE_SWEEP_DONE, DB, BOOT, query.generation).status == CUVS_STATUS_NOT_FOUND,
+          "a sweep that started before the eviction quieted the database");
+    CHECK(work(DB, BOOT), "a stale sweep result cleared the eviction");
+    remove_graphs();
+    puts("PASS a sweep that started before an eviction does not quiet the database");
+}
+
+static void
+test_evicted_until_checked(void)
+{
+    uint64_t first;
+
+    add_graph(42, BOOT);
+    settle(DB, BOOT);
+    pthread_mutex_lock(&g_index_mutex);
+    free_page_graph(&g_page_graphs);
+    pthread_mutex_unlock(&g_index_mutex);
+    /* A sweep that cannot see the index yet (its build has not committed)
+     * settles the database, but the evicted index asks again later, each
+     * time after a longer wait. */
+    settle(DB, BOOT);
+    CHECK(!work(DB, BOOT), "an unseen evicted index did not wait after a settled sweep");
+    first = g_page_sweep_missing->backoff_us;
+    expire_missing();
+    CHECK(work(DB, BOOT), "an evicted index was forgotten before a check saw it");
+    settle(DB, BOOT);
+    CHECK(first == PAGE_SWEEP_QUIET_US && g_page_sweep_missing->backoff_us == 2 * first,
+          "an index no sweep could see did not wait longer each time");
+    expire_missing();
+    /* REINDEX keeps the OID: a check of another incarnation leaves it due. */
+    CHECK(check_index(42, 43) == CUVS_STATUS_NOT_FOUND, "CHECK of an absent graph");
+    CHECK(work(DB, BOOT), "a check of another incarnation cleared the evicted one");
+    CHECK(check_index(42, 42) == CUVS_STATUS_NOT_FOUND, "CHECK of the evicted graph");
+    settle(DB, BOOT);
+    CHECK(!g_page_sweep_missing && !work(DB, BOOT), "a recovery check did not clear the evicted index");
+    remove_graphs();
+    puts("PASS an evicted incarnation stays due, with a growing wait, until a check of it");
+}
+
+static void
+test_drop_clears_evicted(void)
+{
+    add_graph(43, BOOT);
+    settle(DB, BOOT);
+    pthread_mutex_lock(&g_index_mutex);
+    free_page_graph(&g_page_graphs);
+    drop_page_graphs(DB, 43);
+    pthread_mutex_unlock(&g_index_mutex);
+    settle(DB, BOOT);
+    pthread_mutex_lock(&g_index_mutex);
+    CHECK(!g_page_sweep_missing, "DROP left the evicted index due");
+    pthread_mutex_unlock(&g_index_mutex);
+    CHECK(!work(DB, BOOT), "a dropped index kept the database busy");
+    puts("PASS DROP clears an evicted index");
+}
+
+static void
+test_graph_states(void)
+{
+    PageCagraGraph *graph = add_graph(44, BOOT);
+    PageCagraGraph candidate = {0};
+
+    settle(DB, BOOT);
+    CHECK(!work(DB, BOOT), "an adopted graph with no reconciliation due kept the database busy");
+
+    graph->fold_candidate = &candidate;
+    CHECK(!work(DB, BOOT), "a fold never offered to PostgreSQL asked for a sweep");
+    candidate.fold_protected_us = 1;
+    CHECK(work(DB, BOOT), "a fold PostgreSQL may have committed left the database quiet");
+    settle(DB, BOOT);
+    CHECK(!work(DB, BOOT), "an offered fold no sweep saw committed asked again at once");
+    graph->sweep_quiet_us = 0;
+    CHECK(work(DB, BOOT), "an offered fold was forgotten after the wait");
+    candidate.fold_seen_by_pg = true;
+    CHECK(!work(DB, BOOT), "a fold PostgreSQL committed kept the database busy");
+    graph->fold_candidate = NULL;
+
+    graph->sweep_quiet_us = 0;
+    graph->reconcile_after_us = 0;
+    CHECK(work(DB, BOOT), "a due reconciliation left the database quiet");
+    settle(DB, BOOT);
+    CHECK(!work(DB, BOOT), "a reconciliation the sweep did not reach asked again at once");
+    graph->sweep_quiet_us = 0;
+    CHECK(work(DB, BOOT), "a due reconciliation was forgotten after the quiet interval");
+    graph->reconcile_after_us = admission_mono_us() + PAGE_SWEEP_QUIET_US;
+
+    graph->overlay.boot_id = BOOT - 1;
+    CHECK(work(DB, BOOT), "a graph from an earlier PostgreSQL life left the database quiet");
+    graph->overlay.boot_id = 0;
+    graph->sweep_quiet_us = admission_mono_us() + PAGE_SWEEP_QUIET_US;
+    CHECK(!work(DB, BOOT), "a new build asked for a sweep before its first reconciliation");
+    graph->sweep_quiet_us = 0;
+    CHECK(work(DB, BOOT), "a build no check adopted was never swept");
+    graph->overlay.boot_id = BOOT;
+
+    graph->system_identifier = SYSTEM + 1;
+    graph->reconcile_after_us = 0;
+    CHECK(!work(DB, BOOT), "another cluster's graph kept this database busy");
+    graph->system_identifier = SYSTEM;
+    remove_graphs();
+    puts("PASS graph states that need a sweep");
+}
+
+static void
+test_discard_and_missing_build(void)
+{
+    PageCagraGraph *graph = add_graph(45, BOOT);
+    PageCagraGraph *candidate = calloc(1, sizeof(*candidate));
+
+    CHECK(candidate, "allocate candidate");
+    settle(DB, BOOT);
+    pthread_mutex_lock(&g_index_mutex);
+    graph->fold_candidate = candidate;
+    candidate->fold_seen_by_pg = true;
+    discard_page_fold_locked(graph, "test");
+    pthread_mutex_unlock(&g_index_mutex);
+    CHECK(work(DB, BOOT), "a discarded fold left the database quiet");
+    remove_graphs();
+    release_retired_fold_graphs();
+
+    settle(DB, BOOT);
+    CHECK(commit_unknown_fold(46, 46) == CUVS_STATUS_NOT_FOUND, "COMMITTED of a fold the daemon lacks");
+    CHECK(work(DB, BOOT), "a committed fold the daemon could not apply left the database quiet");
+    CHECK(g_page_sweep_missing && g_page_sweep_missing->index_oid == 46 &&
+          g_page_sweep_missing->index_nonce == 46, "the unapplied fold did not mark its incarnation");
+    remove_graphs();
+    puts("PASS a discarded fold or an unapplied committed fold asks for a sweep");
+}
+
+static void
+test_malformed(void)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_SWEEP, .db_oid = DB};
+    CuvsPageSweepRequest request = {
+        .length = sizeof(request) - 1, .operation = CUVS_PAGE_SWEEP_QUERY,
+        .system_identifier = SYSTEM, .boot_id = BOOT,
+    };
+    CuvsReplyHeader reply;
+    int peers[2];
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, peers) == 0, "create sweep peers");
+    CHECK(send_all(peers[0], &request, sizeof(request)) == 0, "send sweep request");
+    handle_page_sweep(peers[1], &cmd);
+    CHECK(recv_all(peers[0], &reply, sizeof(reply)) == 0 && reply.status == CUVS_STATUS_ERROR,
+          "a malformed sweep request was accepted");
+    close(peers[0]);
+    close(peers[1]);
+    CHECK(sweep(CUVS_PAGE_SWEEP_QUERY, DB, 0, 0).status == CUVS_STATUS_ERROR,
+          "a sweep query without a PostgreSQL life was accepted");
+    puts("PASS malformed sweep requests are refused");
+}
+
+int
+main(void)
+{
+    alarm(10);
+    test_quiet_after_a_sweep();
+    test_new_postgres_life();
+    test_stale_sweep();
+    test_evicted_until_checked();
+    test_drop_clears_evicted();
+    test_graph_states();
+    test_discard_and_missing_build();
+    test_malformed();
+    alarm(0);
+    return 0;
+}

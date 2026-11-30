@@ -631,8 +631,10 @@ authorize_index_recovery(Relation index, const CuvsCagraMeta *meta,
 }
 
 /* One attempt on the committed metapage. Use the same current head for
- * selecting an artifact, reading its missing rows, and registering it. */
-static void
+ * selecting an artifact, reading its missing rows, and registering it.
+ * Returns true when the index needs nothing: the sweep cannot recover it,
+ * or the daemon holds its head. */
+static bool
 recover_index(Relation index)
 {
     CuvsCagraMeta meta;
@@ -652,7 +654,7 @@ recover_index(Relation index)
 
     if (!RelationNeedsWAL(index) || !cuvs_cagra_has_pages(index) ||
         !cuvs_cagra_read_meta(index, &meta) || !meta.graph_nonce || meta.n_slots < 2)
-        return;
+        return true;
     request.index_nonce = meta.index_nonce;
     request.base_nonce = meta.base_nonce;
     request.target = (CuvsPageRecoveryHead) {
@@ -664,10 +666,10 @@ recover_index(Relation index)
     if (reconcile_due)
         reconcile_index_checkpoints(index, &meta, request, root, degree, intermediate, algo);
     if (status != CUVS_STATUS_NOT_FOUND)
-        return;
+        return status == CUVS_STATUS_OK;
     lineage = cuvs_cagra_read_lineage(index, &meta, &remaining, &lsn);
     if (!lineage)
-        return;
+        return false;
     XLogFlush(lsn);
     /* A previous PG life may hold the only copy that fits the VRAM budget.
      * Confirm its retirement before staging a replacement or selecting a file. */
@@ -677,7 +679,7 @@ recover_index(Relation index)
     if (status != CUVS_STATUS_OK)
     {
         pfree(lineage);
-        return;
+        return false;
     }
 
     for (;;)
@@ -763,6 +765,26 @@ recover_index(Relation index)
     if (corpus >= 0)
         FileClose(corpus);
     pfree(lineage);
+    /* The next sweep confirms what this attempt registered. */
+    return false;
+}
+
+/* The launcher's answer for one database, passed in bgw_extra. */
+typedef struct RecoverySweepGrant
+{
+    uint64 generation;
+    bool reported; /* the daemon answered, so a sweep with nothing to do says DONE */
+} RecoverySweepGrant;
+
+StaticAssertDecl(sizeof(RecoverySweepGrant) <= BGW_EXTRALEN, "recovery sweep grant fits bgw_extra");
+
+static void
+recovery_sweep_request(CuvsPageSweepRequest *request, uint32 operation, uint64 generation)
+{
+    *request = (CuvsPageSweepRequest) {
+        .length = sizeof(*request), .operation = operation, .generation = generation,
+        .system_identifier = GetSystemIdentifier(), .boot_id = cuvs_cagra_pg_boot_id(),
+    };
 }
 
 void
@@ -775,6 +797,8 @@ cuvs_cagra_recovery_worker_main(Datum arg)
     SysScanDesc scan;
     HeapTuple tuple;
     Oid am;
+    RecoverySweepGrant grant;
+    volatile bool settled = true;
 
     if (!IsBackgroundWorker || !OidIsValid(database) || RecoveryInProgress() ||
         !cuvs_cagra_pg_boot_id() || !cuvs_socket_path || !cuvs_socket_path[0])
@@ -782,6 +806,7 @@ cuvs_cagra_recovery_worker_main(Datum arg)
     pqsignal(SIGTERM, die);
     BackgroundWorkerUnblockSignals();
     BackgroundWorkerInitializeConnectionByOid(database, InvalidOid, 0);
+    memcpy(&grant, MyBgworkerEntry->bgw_extra, sizeof(grant));
     sweep = AllocSetContextCreate(TopMemoryContext, "CAGRA recovery sweep", ALLOCSET_SMALL_SIZES);
 
     SetCurrentStatementStartTimestamp();
@@ -827,11 +852,14 @@ cuvs_cagra_recovery_worker_main(Datum arg)
 
                 InvalidateCatalogSnapshot();
                 if (index && index->rd_rel->relkind == RELKIND_INDEX && index->rd_rel->relam == am &&
-                    index->rd_index->indisvalid && index->rd_index->indisready && index->rd_index->indislive)
-                    recover_index(index);
+                    index->rd_index->indisvalid && index->rd_index->indisready &&
+                    index->rd_index->indislive && !recover_index(index))
+                    settled = false;
                 if (index)
                     relation_close(index, NoLock);
             }
+            else
+                settled = false;
             CommitTransactionCommand();
         }
         PG_CATCH();
@@ -839,14 +867,42 @@ cuvs_cagra_recovery_worker_main(Datum arg)
             MemoryContextSwitchTo(TopMemoryContext);
             FlushErrorState();
             AbortCurrentTransaction();
+            settled = false;
             elog(DEBUG1, "CAGRA recovery deferred for index %u", oid);
         }
         PG_END_TRY();
     }
     MemoryContextDelete(sweep);
+    if (settled && grant.reported)
+    {
+        CuvsPageSweepRequest request;
+        bool work;
+
+        recovery_sweep_request(&request, CUVS_PAGE_SWEEP_DONE, grant.generation);
+        (void) cuvs_ipc_page_sweep(cuvs_socket_path, database, &request, &work);
+    }
 }
 
 #define CUVS_RECOVERY_WORKERS 4
+
+/* Asks the daemon whether the database has recovery work. A daemon that does
+ * not answer, or an older one without the query, gets a sweep as before;
+ * *answering then turns false so the rest of this pass does not ask again. */
+static bool
+recovery_sweep_due(Oid database, RecoverySweepGrant *grant, bool *answering)
+{
+    CuvsPageSweepRequest request;
+    bool work = true;
+
+    *grant = (RecoverySweepGrant) {0};
+    if (!*answering)
+        return true;
+    recovery_sweep_request(&request, CUVS_PAGE_SWEEP_QUERY, 0);
+    grant->reported = cuvs_ipc_page_sweep(cuvs_socket_path, database, &request, &work) == CUVS_STATUS_OK;
+    grant->generation = request.generation;
+    *answering = grant->reported;
+    return work;
+}
 
 void
 cuvs_cagra_recovery_launcher_main(Datum arg)
@@ -854,6 +910,7 @@ cuvs_cagra_recovery_launcher_main(Datum arg)
     BackgroundWorkerHandle *running[CUVS_RECOVERY_WORKERS] = {0};
     Oid active[CUVS_RECOVERY_WORKERS] = {0};
     Oid last = InvalidOid;
+    MemoryContext pass;
 
     (void) arg;
     if (!IsBackgroundWorker || RecoveryInProgress() || !cuvs_cagra_pg_boot_id())
@@ -862,9 +919,11 @@ cuvs_cagra_recovery_launcher_main(Datum arg)
     BackgroundWorkerUnblockSignals();
     /* No database connection: only the shared database catalog is read. */
     BackgroundWorkerInitializeConnection(NULL, NULL, 0);
+    pass = AllocSetContextCreate(TopMemoryContext, "CAGRA recovery launcher pass", ALLOCSET_SMALL_SIZES);
     for (;;)
     {
         Oid candidates[CUVS_RECOVERY_WORKERS] = {0};
+        RecoverySweepGrant grants[CUVS_RECOVERY_WORKERS] = {0};
         int available = 0;
 
         CHECK_FOR_INTERRUPTS();
@@ -885,6 +944,9 @@ cuvs_cagra_recovery_launcher_main(Datum arg)
             Relation catalog;
             SysScanDesc scan;
             HeapTuple tuple;
+            List *databases = NIL;
+            ListCell *cell;
+            bool answering = true;
 
             SetCurrentStatementStartTimestamp();
             StartTransactionCommand();
@@ -894,6 +956,7 @@ cuvs_cagra_recovery_launcher_main(Datum arg)
             {
                 Form_pg_database row = (Form_pg_database) GETSTRUCT(tuple);
                 bool busy = false;
+                MemoryContext previous;
 
                 if (!row->datallowconn)
                     continue;
@@ -901,23 +964,42 @@ cuvs_cagra_recovery_launcher_main(Datum arg)
                     busy |= active[i] == row->oid;
                 if (busy)
                     continue;
+                previous = MemoryContextSwitchTo(pass);
+                databases = lappend_oid(databases, row->oid);
+                MemoryContextSwitchTo(previous);
+            }
+            systable_endscan(scan);
+            table_close(catalog, AccessShareLock);
+            CommitTransactionCommand();
+
+            /* Ask outside the transaction. A database with nothing to recover
+             * gets no worker, so no snapshot of it holds back VACUUM. */
+            foreach(cell, databases)
+            {
+                Oid next = lfirst_oid(cell);
+                RecoverySweepGrant grant;
+
+                CHECK_FOR_INTERRUPTS();
+                if (!recovery_sweep_due(next, &grant, &answering))
+                    continue;
                 /* Round-robin by OID, wrapping after the last database. */
-                Oid next = row->oid;
                 for (int i = 0; i < available; ++i)
                     if (!OidIsValid(candidates[i]) ||
                         (next > last && candidates[i] <= last) ||
                         ((next > last) == (candidates[i] > last) && next < candidates[i]))
                     {
                         Oid displaced = candidates[i];
+                        RecoverySweepGrant moved = grants[i];
+
                         candidates[i] = next;
+                        grants[i] = grant;
                         if (!OidIsValid(displaced))
                             break;
                         next = displaced;
+                        grant = moved;
                     }
             }
-            systable_endscan(scan);
-            table_close(catalog, AccessShareLock);
-            CommitTransactionCommand();
+            MemoryContextReset(pass);
 
             int next = 0;
             for (int i = 0; i < CUVS_RECOVERY_WORKERS && next < available && OidIsValid(candidates[next]); ++i)
@@ -931,6 +1013,7 @@ cuvs_cagra_recovery_launcher_main(Datum arg)
                 strlcpy(worker.bgw_function_name, "cuvs_cagra_recovery_worker_main",
                         sizeof(worker.bgw_function_name));
                 worker.bgw_main_arg = ObjectIdGetDatum(candidates[next]);
+                memcpy(worker.bgw_extra, &grants[next], sizeof(grants[next]));
                 MemoryContext previous = MemoryContextSwitchTo(TopMemoryContext);
                 bool registered = RegisterDynamicBackgroundWorker(&worker, &running[i]);
 
