@@ -49,7 +49,12 @@ exists for 0.9.0.
   a file that no longer matches its record fails with the legacy
   `hnswlib_file sidecar has no matching CAGRA generation binding`.
   REINDEX and table maintenance of an existing target rebuild it from the
-  heap in these cases, as for a legacy source.
+  heap, as for a legacy source, when PostgreSQL finds the problem before the
+  export (pending inserts, removed slots, no GPU graph, a new heap
+  generation) or the head has no hnswlib file. Errors that the daemon
+  reports (`is not resident in pg_cuvs_server`, `was restored without all of
+  its rows`, an unavailable or older daemon, an unreadable hnswlib file)
+  fail that command, as for a legacy source whose daemon cannot export it.
 - Experimental page-format CAGRA scans can reuse the daemon's pending rows
   with `cuvs.page_resident_search=on`. `cuvs.resident_supply=on` enables
   background supply on builds with native page-format folding. Both settings

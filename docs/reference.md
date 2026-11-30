@@ -998,10 +998,19 @@ binding`, SQLSTATE `55000`). `REINDEX` the source with the setting on to write
 a new file, except below 16 rows, where only modes `nsw`, `hnsw` and
 `hnswlib` or a heap build apply. A failure to read the file reports
 `could not read the hnswlib file` (SQLSTATE `58030`).
-During a regular `REINDEX` or table
-maintenance of an existing target, these conditions rebuild the target from
-the heap as for a legacy source. `VACUUM FULL` and `CLUSTER` also rebuild it
-from the heap while the source still waits for its own rebuild.
+During a regular `REINDEX` or table maintenance of an existing target, the
+conditions that PostgreSQL finds in the index and heap before it asks the
+daemon (pending inserts, slots removed by VACUUM, no GPU graph, a different
+heap generation, an unreadable index page) rebuild the target from the heap
+as for a legacy source, and so does a `hnswlib_file` head without its file.
+`VACUUM FULL` and `CLUSTER` also rebuild it from the heap while the source
+still waits for its own rebuild. Errors that the daemon reports (`is not
+resident in pg_cuvs_server`, `was restored without all of its rows`,
+`pg_cuvs_server is unavailable`, `unknown op`, `could not read the hnswlib
+file`) fail the `REINDEX` or maintenance command, as a legacy source fails
+when its daemon cannot export it. Retry once the daemon holds the head,
+`REINDEX` the source first, or drop and recreate the target without a
+source.
 
 Source-based `CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY`
 require a source without pending changes. Rebuild that source before retrying,
