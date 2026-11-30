@@ -2854,15 +2854,19 @@ delta_read_locked(FILE *f, const char *tids_path, DeltaFileStamp cached_file,
     if (lock_free)
     {
         /* The header first, then the stamp: the file then holds at least every record the header counts. The
-         * appender rewrites the header in place, so two equal reads rule out a torn one. */
+         * appender rewrites the header in place, so two equal reads rule out a torn one. Both are pread: the stdio
+         * buffer would hand back the first read. The records are read after the header (acquire fence), and the
+         * appender wrote them before it (two pwrite calls, ordered on x86). */
         CuvsDeltaHeader again;
         int stable = 0;
 
         for (int attempt = 0; attempt < 3 && !stable; attempt++)
-            stable = fseeko(f, 0, SEEK_SET) == 0 && cuvs_delta_read_header(f, &hdr) == 0
+            stable = pread(fd, &hdr, sizeof(hdr), 0) == (ssize_t) sizeof(hdr)
                      && pread(fd, &again, sizeof(again), 0) == (ssize_t) sizeof(again)
                      && memcmp(&hdr, &again, sizeof(hdr)) == 0;
-        if (!stable || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (!stable || hdr.n_rows < 0 || hdr.n_rows > CUVS_TIDS_MAX_VECS
+            || fseeko(f, (off_t) sizeof(hdr), SEEK_SET) != 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
             return 0;
         read->file = delta_file_stamp(&st);
         read->have_file = true;

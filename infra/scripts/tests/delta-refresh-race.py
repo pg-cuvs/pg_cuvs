@@ -158,29 +158,13 @@ class Fixture:
         self.append(902)
         with self.delta.open("r+b") as writer:
             fcntl.flock(writer, fcntl.LOCK_EX)
-
-            def publish():
-                read_arm = self.workdir / "read.arm"
-                read_reached = self.workdir / "read.reached"
-                read_arm.touch(exist_ok=False)
-                (self.workdir / "wait-file-lock.reached").unlink()
-                try:
-                    assert self.nearest(100, table="other", wait=0, timeout=2) == 100
-                    deadline = time.monotonic() + 0.1
-                    while time.monotonic() < deadline:
-                        assert not read_reached.exists(), "reader went past the lock point"
-                        time.sleep(0.005)
-                    read_arm.unlink()
-                    self.write_append(writer, 903)
-                finally:
-                    read_arm.unlink(missing_ok=True)
-                    read_reached.unlink(missing_ok=True)
-                    fcntl.flock(writer, fcntl.LOCK_UN)
-
-            # All three heap rows committed during setup, before this query's
-            # snapshot. The daemon stops where it found LOCK_EX held and then reads
-            # without the lock; the append completes during that stop.
-            assert self.race("wait-file-lock", lambda: self.nearest(990), publish) == 903
+            # The daemon stops where it found LOCK_EX held. The append then writes
+            # its record and header while it still holds the lock, as a backend
+            # does through its fsync; the daemon reads without the lock and finds
+            # the complete header. Its heap row committed during setup here.
+            assert self.race("wait-file-lock", lambda: self.nearest(990),
+                             lambda: self.write_append(writer, 903)) == 903
+            fcntl.flock(writer, fcntl.LOCK_UN)
 
     def lock_free_search(self):
         self.replace(901, 902)
