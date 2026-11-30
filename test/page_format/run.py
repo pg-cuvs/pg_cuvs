@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import errno
 import hashlib
 import os
+import re
 from pathlib import Path
 import select
 import shutil
@@ -1225,6 +1226,39 @@ def old_daemon_search(cluster):
     cluster.file("old_build", "old_daemon")
 
 
+def protocol_version(source):
+    header = (source / "src/cuvs_ipc.h").read_text()
+    match = re.search(r"^#define CUVS_PROTO_VERSION (\d+)u", header, re.M)
+    if match is None:
+        raise RuntimeError(f"no CUVS_PROTO_VERSION in {source}")
+    return int(match.group(1))
+
+
+def mismatched_search(cluster, daemon, label):
+    """A legacy request between builds of different IPC protocols fails with the mismatch error."""
+    with cluster.daemon(daemon, label):
+        cluster.start(label)
+        try:
+            cluster.run("createdb", [label], f"createdb-{label}")
+            cluster.sql(label, f"{label}-mismatch", "-c", """
+                CREATE EXTENSION vector;
+                CREATE EXTENSION pg_cuvs;
+                CREATE TABLE legacy_cagra (id int, v vector);
+                INSERT INTO legacy_cagra VALUES (1, '[0,0,0]'), (2, '[1,1,1]');
+                CREATE INDEX legacy_cagra_idx ON legacy_cagra USING cagra (v vector_l2_ops);
+            """, expect=["IPC protocol mismatch"])
+            if any(cluster.indexdir.glob("*.cagra")):
+                raise RuntimeError(f"{label}: a mismatched daemon wrote a legacy graph")
+            # The daemon is still up and answers the next connection with the same error.
+            cluster.sql(label, f"{label}-mismatch-again", "-c", """
+                CREATE TABLE again (id int, v vector);
+                INSERT INTO again VALUES (1, '[0,0,0]');
+                CREATE INDEX again_idx ON again USING cagra (v vector_l2_ops);
+            """, expect=["IPC protocol mismatch"])
+        finally:
+            cluster.stop()
+
+
 def legacy_search(cluster, daemon, label):
     with cluster.daemon(daemon, label):
         cluster.start(label)
@@ -1950,15 +1984,26 @@ def run(work, logs, *, u12_only=False):
     shutil.copy2(disabled, lib)
 
     if legacy_source:
-        legacy_search(cluster, source_base / "pg_cuvs_server", "candidate_off")
-        build(source_base, 0, logs / "install-base.log", install=stage)
-        old_cluster = Cluster(work / "old", bindir, logs)
-        legacy_search(old_cluster, original_daemon, "old_extension")
-        for log in logs.glob("daemon-*.log"):
-            if "IPC protocol mismatch" in log.read_text():
-                raise RuntimeError(f"protocol mismatch reported in {log.name}")
-        print("G14: old daemon and new extension in both modes; old extension and new daemon: PASS",
-              flush=True)
+        # Builds of the same IPC protocol must work in either mixed pair. Across a protocol change
+        # the extension and the daemon must be deployed together, so a mixed pair must fail cleanly.
+        old_protocol, new_protocol = protocol_version(source_base), protocol_version(source_off)
+        if old_protocol == new_protocol:
+            legacy_search(cluster, source_base / "pg_cuvs_server", "candidate_off")
+            build(source_base, 0, logs / "install-base.log", install=stage)
+            old_cluster = Cluster(work / "old", bindir, logs)
+            legacy_search(old_cluster, original_daemon, "old_extension")
+            for log in logs.glob("daemon-*.log"):
+                if "IPC protocol mismatch" in log.read_text():
+                    raise RuntimeError(f"protocol mismatch reported in {log.name}")
+            print("G14: old daemon and new extension in both modes; old extension and new daemon: PASS",
+                  flush=True)
+        else:
+            mismatched_search(cluster, source_base / "pg_cuvs_server", "candidate_off")
+            build(source_base, 0, logs / "install-base.log", install=stage)
+            old_cluster = Cluster(work / "old", bindir, logs)
+            mismatched_search(old_cluster, original_daemon, "old_extension")
+            print(f"G14: IPC protocol {old_protocol} and {new_protocol}: both mixed pairs fail with the "
+                  "protocol mismatch error: PASS", flush=True)
     else:
         print("G14 mixed builds skipped: set PAGE_TEST_LEGACY_SOURCE to the reference checkout",
               flush=True)
