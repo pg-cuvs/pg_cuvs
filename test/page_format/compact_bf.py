@@ -15,6 +15,11 @@ graph. Then:
 The index's page_cagra row of pg_cuvs_index_status() shows both: its bytes
 are the graph plus its copies, and its hits count the searches the daemon
 answered rather than the exact heap search.
+
+A second cluster runs with cuvs.page_resident_search = on, where a fold keeps
+the replaced graph as an ancestor for older snapshots. pg_stat_gpu_cache must
+count the ancestor's copy in bf_vram_mb until a resident scan whose horizon
+has passed the fold prunes the ancestor.
 """
 
 import argparse
@@ -170,6 +175,93 @@ def check(cluster, gate, daemon):
     print("PASS the rebuilt graph answers from its own copy", flush=True)
 
 
+HISTORY_TABLE = "bf_history"
+HISTORY_INDEX = "bf_history_idx"
+HISTORY_DIM = 128
+HISTORY_ROWS = 8000
+HISTORY_COPY_MB = HISTORY_ROWS * (HISTORY_DIM * 4 + 4) // (1 << 20)  # 3 MiB, whole
+
+
+def history_vector(x):
+    return f"(ARRAY[{x}::real] || array_fill(0::real, ARRAY[{HISTORY_DIM - 1}]))::vector"
+
+
+def cache(cluster, label):
+    """Return vram_used_mb and bf_vram_mb of GPU 0."""
+    out = fold_query(cluster, DB, label, """
+        SELECT vram_used_mb || '|' || bf_vram_mb FROM pg_stat_gpu_cache WHERE gpu_device_id = 0;
+    """)
+    return tuple(int(value) for value in out.split("|"))
+
+
+def history_rows(cluster, label):
+    out = fold_query(cluster, DB, label, f"""
+        SELECT count(*) || '|' || coalesce(max(hits), 0) FROM pg_cuvs_index_status()
+        WHERE index_oid = '{HISTORY_INDEX}'::regclass AND kind = 'page_cagra';
+    """)
+    return tuple(int(value) for value in out.split("|"))
+
+
+def check_ancestor(cluster):
+    execute(cluster, "history-setup", f"""
+        CREATE EXTENSION vector;
+        CREATE EXTENSION pg_cuvs;
+        CREATE TABLE {HISTORY_TABLE} (id integer, v vector({HISTORY_DIM}))
+            WITH (autovacuum_enabled = off);
+        INSERT INTO {HISTORY_TABLE}
+        SELECT i, {history_vector('i')} FROM generate_series(1, {HISTORY_ROWS}) i;
+    """)
+    execute(cluster, "history-index",
+            f"CREATE INDEX {HISTORY_INDEX} ON {HISTORY_TABLE} USING cagra (v vector_l2_ops)")
+    bf_search = f"""
+        SET cuvs.search_mode = 'brute_force';
+        SET cuvs.bf_precision = 'float32';
+        SELECT count(*) FROM pg_cuvs_batch_search('{HISTORY_TABLE}', ARRAY[{history_vector(32)}], 1);
+    """
+
+    def copied():
+        if cache(cluster, "history-copy")[1] >= HISTORY_COPY_MB:
+            return True
+        fold_query(cluster, DB, "history-copy-search", bf_search)  # a miss asks for the copy
+        return False
+
+    wait_for(copied, "the CREATE INDEX graph did not get its brute-force copy")
+
+    # Under resident search the fold keeps the CREATE INDEX graph, with its
+    # copy, as an ancestor. No brute-force search runs on the new graph.
+    execute(cluster, "history-insert", f"INSERT INTO {HISTORY_TABLE} VALUES (0, {history_vector(0)})")
+    execute(cluster, "history-fold", f"SELECT pg_cuvs_compact('{HISTORY_INDEX}')")
+    rows, hits = history_rows(cluster, "history-folded")
+    if (rows, hits) != (1, 0):
+        raise RuntimeError(f"the fold left {rows} registered page graphs with {hits} hits")
+    folded = cache(cluster, "history-folded-cache")
+
+    # A resident scan in a new transaction reports a horizon past the fold,
+    # and the daemon prunes the ancestor.
+    scan = f"""
+        SET enable_seqscan = off;
+        SET cuvs.search_mode = 'cagra';
+        SELECT id FROM {HISTORY_TABLE} ORDER BY v <-> {history_vector(32)} LIMIT 1;
+    """
+    deadline = time.monotonic() + 30
+    while True:
+        fold_query(cluster, DB, "history-prune-scan", scan)
+        pruned = cache(cluster, "history-pruned-cache")
+        if (pruned[1] == 0 and folded[0] - pruned[0] >= HISTORY_COPY_MB) or \
+                time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    if folded[0] - pruned[0] < HISTORY_COPY_MB:
+        raise RuntimeError(f"fixture: vram_used_mb went from {folded[0]} to {pruned[0]}; the fold "
+                           "did not keep its parent as an ancestor, or the scan did not prune it")
+    if folded[1] < HISTORY_COPY_MB:
+        raise RuntimeError(f"bf_vram_mb was {folded[1]} with the ancestor's copy resident, "
+                           f"expected at least {HISTORY_COPY_MB}")
+    if pruned[1] != 0:
+        raise RuntimeError(f"bf_vram_mb was {pruned[1]} after the ancestor was pruned")
+    print("PASS bf_vram_mb counts an ancestor's copy until the ancestor is pruned", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pg_config", type=Path)
@@ -189,6 +281,15 @@ def main():
                 check(cluster, gate, daemon)
         finally:
             cluster.stop()
+        history = Cluster(Path(work) / "compact-bf-history", bindir, args.logs.resolve())
+        with (history.data / "postgresql.conf").open("a") as config:
+            config.write("cuvs.page_resident_search = 'on'\n")
+        history.start()
+        try:
+            with history.daemon(args.daemon.resolve(), "compact-bf-history", overlay_host_bytes=1 << 30):
+                check_ancestor(history)
+        finally:
+            history.stop()
     print("PASS page-format brute-force copies across a compaction rebuild")
 
 
