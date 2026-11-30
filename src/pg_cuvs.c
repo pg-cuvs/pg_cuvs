@@ -3214,6 +3214,7 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
     double rows = path->path.rows;
     Oid    index_oid = path->indexinfo->indexoid;
     bool   gpu_off;
+    bool   page_format = false;
 
     (void) root;
     (void) loop_count;
@@ -3240,39 +3241,40 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 
         if (index != NULL)
         {
-            bool page_format = cuvs_cagra_has_pages(index);
+            page_format = cuvs_cagra_has_pages(index);
 #ifndef CUVS_PAGE_FORMAT
             if (page_format)
                 cuvs_cagra_require_legacy(index);
 #endif
             index_close(index, NoLock);
-#ifdef CUVS_PAGE_FORMAT
-            if (page_format)
-            {
-                bool protected = list_length(path->indexorderbys) != 1 || path->indexclauses != NIL ||
-                    root->parse->hasRowSecurity ||
-                    check_enable_rls(planner_rt_fetch(path->indexinfo->rel->relid, root)->relid,
-                                     InvalidOid, true) != RLS_NONE;
-
-                /* Record the legacy gates that also send a page scan to the
-                 * exact heap search (page_search_request / daemon IPC). The
-                 * sidecar gates do not apply to page storage; the plan choice
-                 * stays as below. */
-                if (!enable_cuvs)
-                    cuvs_fb_record(index_oid, CUVS_FB_DISABLED);
-                else if (!cuvs_daemon_socket_ready())
-                    cuvs_fb_record(index_oid, CUVS_FB_DAEMON_DOWN);
-
-                *indexStartupCost = protected ? 1e15 : 100.0;
-                *indexTotalCost = *indexStartupCost + path->indexinfo->rel->tuples;
-                *indexSelectivity = 1.0;
-                *indexCorrelation = 0.0;
-                *indexPages = 0.0;
-                return;
-            }
-#endif
         }
     }
+
+#ifdef CUVS_PAGE_FORMAT
+    if (page_format)
+    {
+        bool protected = list_length(path->indexorderbys) != 1 || path->indexclauses != NIL ||
+            root->parse->hasRowSecurity ||
+            check_enable_rls(planner_rt_fetch(path->indexinfo->rel->relid, root)->relid,
+                             InvalidOid, true) != RLS_NONE;
+
+        /* Record the legacy gates that also send a page scan to the
+         * exact heap search (page_search_request / daemon IPC). The
+         * sidecar gates do not apply to page storage; the plan choice
+         * stays as below. */
+        if (!enable_cuvs)
+            cuvs_fb_record(index_oid, CUVS_FB_DISABLED);
+        else if (!cuvs_daemon_socket_ready())
+            cuvs_fb_record(index_oid, CUVS_FB_DAEMON_DOWN);
+
+        *indexStartupCost = protected ? 1e15 : 100.0;
+        *indexTotalCost = *indexStartupCost + path->indexinfo->rel->tuples;
+        *indexSelectivity = 1.0;
+        *indexCorrelation = 0.0;
+        *indexPages = 0.0;
+        return;
+    }
+#endif
 
     /* Eight gates turn the GPU path off — all local file/state reads, no IPC.
      * Cost is set to 1e15 (> PG disable_cost 1e10) so the gated index loses
