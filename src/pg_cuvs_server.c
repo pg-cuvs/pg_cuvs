@@ -8350,6 +8350,47 @@ objstore_upload_sharded_thread(void *arg)
 
 static bool build_publish_allowed(int fd);
 
+/* Put any prior vector sidecar out of reach of readers before publishing
+ * a new shard generation. Keep it available until the first base rename. */
+static bool
+retire_sharded_vectors(const char *dir, const char *path, char *saved, size_t saved_len)
+{
+    int len = snprintf(saved, saved_len, "%s/.sharded-vectors-XXXXXX", dir);
+    int fd;
+
+    if (len < 0 || (size_t)len >= saved_len || (fd = mkstemp(saved)) < 0)
+    {
+        saved[0] = '\0';
+        return false;
+    }
+    close(fd);
+    if (rename(path, saved) != 0)
+    {
+        int err = errno;
+
+        unlink(saved);
+        saved[0] = '\0';
+        if (err != ENOENT)
+            return false;
+    }
+#ifdef CUVS_TEST_HOOKS
+    if (cuvs_fault("CUVS_FAULT_SHARD_RETIRE_SYNC"))
+        return false;
+#endif
+    return fsync_path(dir) == 0;
+}
+
+static void
+restore_sharded_vectors(const char *dir, const char *path, const char *saved)
+{
+    if (saved[0] == '\0')
+        return;
+    if (rename(saved, path) != 0)
+        LOG_ERROR("[build_sharded] could not restore prior vectors; retained %s\n", saved);
+    else if (fsync_path(dir) != 0)
+        LOG_ERROR("[build_sharded] could not sync restored vectors %s\n", path);
+}
+
 /* ----------------------------------------------------------------
  * Phase 3F: sharded BUILD path (cuvs.shard_count >= 2).
  *
@@ -8574,7 +8615,7 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
      * as the global `.tids`) while `vecs` is still mapped. Per-shard BF indexes
      * are sliced from this at load time by tid_offset. Best-effort: a failure
      * leaves brute_force unavailable but never fails the sharded build. */
-    char vecs_final[512], vecs_tmp[576];
+    char vecs_final[512], vecs_tmp[576], vecs_saved[576] = {0};
     int  vectors_committed = 0;
     vectors_file_path(vecs_final, sizeof(vecs_final), save_dir, cmd->db_oid, cmd->index_oid);
     snprintf(vecs_tmp, sizeof(vecs_tmp), "%s.tmp", vecs_final);
@@ -8648,8 +8689,24 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
             unlink(tids_tmp);
     }
 
-    if (!persisted || !build_publish_allowed(client_fd))
+    const char *persist_error = NULL;
+    int persist_status = CUVS_STATUS_PERSIST_FAILED;
+
+    if (!persisted)
+        persist_error = "sharded persist failed";
+    else if (!build_publish_allowed(client_fd))
     {
+        persist_error = "BUILD publication was not approved";
+        persist_status = CUVS_STATUS_ERROR;
+    }
+    /* Rebuilds can keep the same TID CRC with different vectors. Make the
+     * old sidecar durably absent before any new base files can become visible. */
+    else if (!retire_sharded_vectors(save_dir, vecs_final, vecs_saved, sizeof(vecs_saved)))
+        persist_error = "could not durably retire the prior sharded vectors";
+
+    if (persist_error)
+    {
+        restore_sharded_vectors(save_dir, vecs_final, vecs_saved);
         for (int j = 0; j < sc; j++)
         {
             cuvs_cagra_free(shards[j].handle, shards[j].gpu_device_id);
@@ -8660,13 +8717,13 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
         unlink(vecs_tmp);   /* Phase 3L: drop our un-committed sidecar tmp */
         pthread_mutex_unlock(&g_index_mutex);
         free(new_tids); free(shards); free(recs); free(shard_tmp); free(shard_final);
-        if (persisted)
-            send_error_code(client_fd, CUVS_STATUS_ERROR, "BUILD publication was not approved");
-        else
-            send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "sharded persist failed");
+        send_error_code(client_fd, persist_status, persist_error);
         return;
     }
 
+#ifdef CUVS_TEST_HOOKS
+    page_overlay_test_gate("CUVS_TEST_SHARD_AFTER_VECTOR_RETIRE_FIFO");
+#endif
     /* --- Commit: rename shard cagras, then .tids, then .shards LAST. --- */
     int commit_ok = 1, renamed = 0;
     for (int j = 0; j < sc; j++)
@@ -8680,7 +8737,14 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
     if (!commit_ok)
     {
         for (int j = 0; j < renamed; j++) unlink(shard_final[j]);
-        unlink(tids_final); unlink(shards_finalp);
+        if (renamed == 0)
+            restore_sharded_vectors(save_dir, vecs_final, vecs_saved);
+        else
+        {
+            unlink(tids_final); unlink(shards_finalp);
+            if (vecs_saved[0])
+                unlink(vecs_saved);
+        }
         unlink(tids_tmp);   unlink(shards_tmp);
         unlink(vecs_tmp);   /* Phase 3L: .vectors not yet renamed; drop tmp */
         for (int j = renamed; j < sc; j++) unlink(shard_tmp[j]);
@@ -8694,9 +8758,11 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
 
     int dir_fd = open(save_dir, O_RDONLY);
     if (dir_fd >= 0) { fsync(dir_fd); close(dir_fd); }
+    if (vecs_saved[0])
+        unlink(vecs_saved);
 
     /* Phase 3L: commit the global .vectors sidecar (non-fatal, like unsharded).
-     * The generation token guards a torn post-commit, pre-vectors crash. */
+     * A crash before this rename leaves no sidecar to pair with the new base. */
     if (vectors_committed) {
         if (rename(vecs_tmp, vecs_final) != 0) {
             LOG_WARN("[build_sharded] rename %s -> %s failed errno=%d; brute_force unavailable\n",
@@ -8708,8 +8774,6 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
             if (vdir_fd >= 0) { fsync(vdir_fd); close(vdir_fd); }
         }
     }
-    else
-        unlink(vecs_final);   /* the new sharded generation has no vectors */
 
     /* Clear staleness marker and any legacy unsharded .cagra for this OID so a
      * reload sees only the sharded artifacts. Also remove orphan shard files

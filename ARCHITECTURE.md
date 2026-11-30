@@ -275,8 +275,10 @@ in `pg_stat_gpu_fallback`; daemon replies are recorded in `pg_stat_gpu_search`.
   keep their 600-second connect and send budgets. Approval-aware BUILD requests wait
   interruptibly without a fixed build receive deadline. Once the build is ready to publish,
   the daemon sends an intermediate reply and publishes only after the owner approves on the
-  same socket. A cancel before approval closes the socket and releases the PostgreSQL DDL
-  locks through the normal error path. After approval the backend reads the complete
+  same socket. The backend takes the final cancel snapshot with cancel, timeout and
+  termination signals masked across its nonblocking approval write. A cancel seen at or
+  before that decision closes the socket and releases the DDL locks. After approval
+  the backend reads the complete
   terminal result, including any page graph nonce, before servicing further work. An
   explicit PostgreSQL rollback after approval can leave the published artifacts on disk.
 - **Connect (#224):** each request opens its own connection. A `connect()` that waits for

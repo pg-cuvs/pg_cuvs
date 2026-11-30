@@ -19,20 +19,61 @@
 
 int __real_setsockopt(int fd, int level, int name, const void *value, socklen_t size);
 ssize_t __real_read(int fd, void *buf, size_t size);
+ssize_t __real_send(int fd, const void *buf, size_t size, int flags);
 
 static _Thread_local int shortened_receive;
 static _Thread_local long send_timeout_sec;
 static _Thread_local bool cancel_when_ready;
 static atomic_bool pending_late_cancel;
+static _Thread_local bool signal_on_approval;
+static _Thread_local bool signal_was_blocked;
+static _Thread_local bool alarm_when_ready;
+static _Thread_local bool post_alarm_at_snapshot;
+static volatile sig_atomic_t delivered_cancel_signal;
+static volatile sig_atomic_t delivered_noncancel_alarm;
+
+static void
+mark_cancel_signal(int signum)
+{
+    (void) signum;
+    delivered_cancel_signal = 1;
+}
+
+static void
+mark_noncancel_alarm(int signum)
+{
+    (void) signum;
+    delivered_noncancel_alarm = 1;
+}
+
+ssize_t
+__wrap_send(int fd, const void *buf, size_t size, int flags)
+{
+    if (signal_on_approval && size == 1 &&
+        *(const unsigned char *) buf == CUVS_BUILD_APPROVE_BYTE)
+    {
+        sigset_t pending;
+
+        signal_on_approval = false;
+        signal_was_blocked = raise(SIGINT) == 0 && !delivered_cancel_signal &&
+            sigpending(&pending) == 0 && sigismember(&pending, SIGINT) == 1;
+    }
+    return __real_send(fd, buf, size, flags);
+}
 
 ssize_t
 __wrap_read(int fd, void *buf, size_t size)
 {
     ssize_t n = __real_read(fd, buf, size);
 
-    if (cancel_when_ready && n == (ssize_t) sizeof(CuvsReplyHeader) &&
+    if (n == (ssize_t) sizeof(CuvsReplyHeader) &&
         ((const CuvsReplyHeader *) buf)->status == CUVS_STATUS_BUILD_READY)
-        atomic_store(&pending_late_cancel, true);
+    {
+        if (cancel_when_ready)
+            atomic_store(&pending_late_cancel, true);
+        if (alarm_when_ready)
+            post_alarm_at_snapshot = true;
+    }
     return n;
 }
 
@@ -68,7 +109,8 @@ __wrap_setsockopt(int fd, int level, int name, const void *value, socklen_t size
 }
 
 enum BuildOp { BUILD, BUILD_FLAT, BUILD_MULTI, BUILD_IVFPQ, BUILD_PAGES, BUILD_COUNT };
-enum ReplyMode { LATE_OK, PEER_LOST, SILENT, CANCEL_AT_READY, LATE_CANCEL, APPROVED_ERROR, UNFENCED_OK };
+enum ReplyMode { LATE_OK, PEER_LOST, SILENT, CANCEL_AT_READY, SIGNAL_AT_APPROVAL,
+                 NONCANCEL_TIMER, LATE_CANCEL, APPROVED_ERROR, UNFENCED_OK };
 
 static const char *const op_names[BUILD_COUNT] = {
     "BUILD", "BUILD_FLAT", "BUILD_MULTI", "BUILD_IVFPQ", "BUILD_PAGES"
@@ -112,14 +154,23 @@ static int
 wait_cb(void)
 {
     cb_calls++;
-    return atomic_load(&pending_late_cancel) || (cancel_after > 0 && cb_calls >= cancel_after);
+    if (post_alarm_at_snapshot)
+    {
+        post_alarm_at_snapshot = false;
+        (void) raise(SIGALRM);
+    }
+    return delivered_cancel_signal || atomic_load(&pending_late_cancel) ||
+        (cancel_after > 0 && cb_calls >= cancel_after);
 }
 
 static void
 terminal_cb(void)
 {
+    bool pending = atomic_exchange(&pending_late_cancel, false);
+
     terminal_cb_calls++;
-    terminal_cb_saw_cancel = atomic_exchange(&pending_late_cancel, false);
+    terminal_cb_saw_cancel = pending || delivered_cancel_signal;
+    delivered_cancel_signal = 0;
 }
 
 static long
@@ -280,6 +331,12 @@ run_case(enum BuildOp op, const char *path, enum ReplyMode mode)
     cb_calls = 0;
     cancel_after = mode == SILENT ? 2 : 0;
     cancel_when_ready = mode == CANCEL_AT_READY;
+    signal_on_approval = mode == SIGNAL_AT_APPROVAL;
+    alarm_when_ready = mode == NONCANCEL_TIMER;
+    post_alarm_at_snapshot = false;
+    signal_was_blocked = false;
+    delivered_cancel_signal = 0;
+    delivered_noncancel_alarm = 0;
     atomic_store(&pending_late_cancel, false);
     terminal_cb_calls = terminal_cb_saw_cancel = 0;
     shortened_receive = 0;
@@ -294,7 +351,8 @@ run_case(enum BuildOp op, const char *path, enum ReplyMode mode)
     check(op_names[op], "mock daemon read request and completed its script", mock.ok, 1);
     check(op_names[op], "600-second receive timeout was shortened by the fixture", shortened_receive, 1);
     check(op_names[op], "send timeout after connect", send_timeout_sec, 600);
-    bool expect_approval = mode == LATE_OK || mode == LATE_CANCEL || mode == APPROVED_ERROR;
+    bool expect_approval = mode == LATE_OK || mode == LATE_CANCEL ||
+        mode == APPROVED_ERROR || mode == SIGNAL_AT_APPROVAL || mode == NONCANCEL_TIMER;
     check(op_names[op], "approval byte", mock.approved, expect_approval);
     check(op_names[op], "terminal callback count", terminal_cb_calls, expect_approval);
     switch (mode)
@@ -317,6 +375,16 @@ run_case(enum BuildOp op, const char *path, enum ReplyMode mode)
             break;
         case CANCEL_AT_READY:
             check(op_names[op], "cancel after READY and before approval", rc, CUVS_STATUS_CANCELED);
+            break;
+        case SIGNAL_AT_APPROVAL:
+            check(op_names[op], "SIGINT remains blocked during the approval write", signal_was_blocked, 1);
+            check(op_names[op], "approved BUILD with a signal in the decision window", rc, CUVS_STATUS_OK);
+            check(op_names[op], "terminal callback consumed late SIGINT", terminal_cb_saw_cancel, 1);
+            break;
+        case NONCANCEL_TIMER:
+            check(op_names[op], "non-cancel timer permits approval", rc, CUVS_STATUS_OK);
+            check(op_names[op], "non-cancel timer was delivered after masking", delivered_noncancel_alarm, 1);
+            check(op_names[op], "terminal callback saw no query cancel", terminal_cb_saw_cancel, 0);
             break;
         case LATE_CANCEL:
             check(op_names[op], "approved BUILD status despite late cancel", rc, CUVS_STATUS_OK);
@@ -347,6 +415,8 @@ main(void)
     }
     snprintf(path, sizeof(path), "%s/mock.sock", dir);
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, mark_cancel_signal);
+    signal(SIGALRM, mark_noncancel_alarm);
     alarm(90);
     cuvs_ipc_set_wait_callback(wait_cb);
     cuvs_ipc_set_build_terminal_callback(terminal_cb);
@@ -357,6 +427,8 @@ main(void)
         run_case(op, path, PEER_LOST);
         run_case(op, path, SILENT);
         run_case(op, path, CANCEL_AT_READY);
+        run_case(op, path, SIGNAL_AT_APPROVAL);
+        run_case(op, path, NONCANCEL_TIMER);
         run_case(op, path, LATE_CANCEL);
         run_case(op, path, APPROVED_ERROR);
         run_case(op, path, UNFENCED_OK);

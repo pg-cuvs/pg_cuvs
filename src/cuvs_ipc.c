@@ -45,6 +45,8 @@
 #include <fcntl.h>
 #include <time.h>
 #include <poll.h>   /* 3S: interruptible reply wait */
+#include <signal.h>
+#include <pthread.h>
 
 /* Circuit breaker state machine moved to cuvs_util.c (structural commit). */
 
@@ -437,13 +439,52 @@ recv_reply_interruptible(int fd, CuvsReplyHeader *hdr, int timeout_sec)
     return rc;
 }
 
-/* Cancellation can close the socket until the approval byte has been sent.
- * From that point, receive the complete result (including a page nonce)
+/* Commit the approval decision with PostgreSQL cancel, timeout and
+ * termination signals masked. The final cancel snapshot under that mask
+ * orders those interrupts against the single nonblocking approval write. */
+static int
+send_build_approval(int fd)
+{
+    const unsigned char approval = CUVS_BUILD_APPROVE_BYTE;
+    sigset_t blocked, previous, pending;
+    int flags = MSG_DONTWAIT;
+    int result = CUVS_STATUS_ERROR;
+    bool canceled;
+
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGINT);
+    sigaddset(&blocked, SIGALRM);
+    sigaddset(&blocked, SIGTERM);
+    if (pthread_sigmask(SIG_BLOCK, &blocked, &previous) != 0)
+        return CUVS_STATUS_ERROR;
+
+    canceled = g_wait_cb && g_wait_cb();
+    if (sigpending(&pending) == 0)
+    {
+        /* SIGALRM also carries non-cancel PostgreSQL timers. Its handler
+         * must actually set the backend cancel flag before it is a cancel. */
+        bool queued_cancel =
+            (sigismember(&pending, SIGINT) && !sigismember(&previous, SIGINT)) ||
+            (sigismember(&pending, SIGTERM) && !sigismember(&previous, SIGTERM));
+
+        if (canceled || (g_wait_cb && queued_cancel))
+            result = CUVS_STATUS_CANCELED;
+        else if (send(fd, &approval, sizeof(approval), flags) == (ssize_t) sizeof(approval))
+            result = CUVS_STATUS_OK;
+    }
+
+    (void) pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    return result;
+}
+
+/* Once approved, receive the complete result (including a page nonce)
  * without running the interruptible wait callback. */
 static int
 recv_build_result(int fd, uint64_t *graph_nonce_out)
 {
-    const unsigned char approval = CUVS_BUILD_APPROVE_BYTE;
     CuvsReplyHeader hdr;
     int waiting;
 
@@ -458,9 +499,10 @@ recv_build_result(int fd, uint64_t *graph_nonce_out)
         return hdr.status == CUVS_STATUS_OK ? CUVS_STATUS_PROTO_MISMATCH : (int) hdr.status;
     }
 
-    if (g_wait_cb && g_wait_cb())
-        return CUVS_STATUS_CANCELED;
-    if (send_all(fd, &approval, sizeof(approval)) != 0 || recv_reply(fd, &hdr) != 0)
+    waiting = send_build_approval(fd);
+    if (waiting != CUVS_STATUS_OK)
+        return waiting;
+    if (recv_reply(fd, &hdr) != 0)
         return CUVS_STATUS_ERROR;
     if (hdr.status == CUVS_STATUS_BUILD_READY)
         return CUVS_STATUS_PROTO_MISMATCH;
