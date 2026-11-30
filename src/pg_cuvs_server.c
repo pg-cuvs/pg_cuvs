@@ -19545,6 +19545,8 @@ shutdown_join(pthread_t thread, uint64_t deadline, const char *label)
     pthread_join(thread, NULL);
 }
 
+static void save_shutdown_indexes_locked(bool dirty_only);
+
 /* Enter and return with g_index_mutex held. Each owner releases its count
  * under the same lock, after returning its last GPU reference. */
 static void
@@ -19555,21 +19557,38 @@ drain_shutdown_gpu_owners_locked(const unsigned *owners, const char *label, uint
     while (*owners)
     {
         unsigned active = *owners;
+
+        if (cuvs_hnsw_monotonic_us() >= deadline)
+        {
+            /* A command that finished during the drain can leave a legacy
+             * entry dirty again. Save it before the fail-stop skips the
+             * final pass. */
+            save_shutdown_indexes_locked(true);
+            shutdown_wait(deadline, label, active);
+        }
         pthread_mutex_unlock(&g_index_mutex);
-        shutdown_wait(deadline, label, active);
+        (void) poll(NULL, 0, 10);
         shutdown_lock(&g_index_mutex, deadline, "index registry lock");
     }
 }
 
 static uint64_t
-shutdown_deadline(void)
+shutdown_deadline(uint64_t seconds)
 {
 #if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
-    return cuvs_hnsw_monotonic_us() + UINT64_C(10000000);
+    return cuvs_hnsw_monotonic_us() + seconds * UINT64_C(1000000);
 #else
+    (void) seconds;
     return 0;
 #endif
 }
+
+/* GPU owners and worker joins fail-stop after this limit. */
+#define SHUTDOWN_OWNER_SECONDS 10
+/* Legacy EXTEND, COMPACT and sharded builds hold the registry lock for their
+ * whole GPU call. Wait for them before the first save, but stay below the
+ * Brev unit's TimeoutStopSec=300 so the reason reaches the log. */
+#define SHUTDOWN_SAVE_LOCK_SECONDS 240
 
 static void
 save_shutdown_indexes_locked(bool dirty_only)
@@ -19588,10 +19607,8 @@ save_shutdown_indexes_locked(bool dirty_only)
                       e->db_oid, e->index_oid);
             rc = -1;
         }
-        /* The registry lock excludes legacy writers. Let existing unlocked
-         * readers finish before serializing an entry they still own. */
-        if (dirty_only && e->inflight > 0)
-            continue;
+        /* The registry lock excludes legacy writers. Unlocked readers only
+         * read the graph, as during the final pass. */
         if (rc == 0)
             rc = e->compact_save_pending ? save_pending_compact(e) : save_index(e);
         if (rc == 0) {
@@ -19610,7 +19627,7 @@ save_shutdown_indexes_locked(bool dirty_only)
 static void
 graceful_shutdown(void)
 {
-    uint64_t deadline = shutdown_deadline();
+    uint64_t deadline = shutdown_deadline(SHUTDOWN_SAVE_LOCK_SECONDS);
 
     LOG_INFO("pg_cuvs_server: SIGTERM received, serializing indexes...\n");
     /* Persist dirty legacy indexes before a blocked GPU owner can force
@@ -19621,7 +19638,7 @@ graceful_shutdown(void)
         shutdown_lock(&g_index_mutex, deadline, "index registry before save");
         save_shutdown_indexes_locked(true);
         pthread_mutex_unlock(&g_index_mutex);
-        deadline = shutdown_deadline();
+        deadline = shutdown_deadline(SHUTDOWN_OWNER_SECONDS);
     }
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -19661,7 +19678,7 @@ graceful_shutdown(void)
     }
 
     /* A slow join does not consume the GPU owners' drain window. */
-    deadline = shutdown_deadline();
+    deadline = shutdown_deadline(SHUTDOWN_OWNER_SECONDS);
     shutdown_lock(&g_index_mutex, deadline, "index registry lock");
     if (deadline)
     {
