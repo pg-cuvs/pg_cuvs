@@ -12650,62 +12650,13 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
  *   delta_merged = dim
  *   error[]    = shm_key (null-terminated)
  * ---------------------------------------------------------------- */
+/* Pack an extracted graph, its vectors and its TIDs into a sealed segment and
+ * reply. Takes ownership of adj, vecs and tids. */
 static void
-handle_export_adjacency(int client_fd, const CuvsCmdFrame *cmd)
+export_adjacency_send(int client_fd, uint32_t db, uint32_t idx, uint32_t *adj, float *vecs,
+                      uint64_t *tids, size_t n_vecs, int graph_degree, uint32_t dim,
+                      uint32_t metric, uint64_t lock_held_us)
 {
-    uint32_t db  = cmd->db_oid;
-    uint32_t idx = cmd->index_oid;
-
-    pthread_mutex_lock(&g_index_mutex);
-    uint64_t lock_t0 = cuvs_hnsw_monotonic_us();
-    IndexEntry *e = find_index(db, idx);
-    if (!e || !e->valid || !e->handle || e->shard_count >= 2)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
-                        "index not loaded or sharded (call after CREATE INDEX USING cagra)");
-        return;
-    }
-    if (!entry_current_as(e, cmd, 1))   /* never export a build of another index or heap state */
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        send_error_code(client_fd, CUVS_STATUS_NOT_CURRENT, ENTRY_NOT_CURRENT_TEXT);
-        return;
-    }
-
-    /* Hold the mutex while extracting from VRAM to prevent eviction. */
-    uint32_t *adj  = NULL;
-    float    *vecs = NULL;
-    size_t    n_vecs;
-    int       graph_degree;
-    int       gpu  = (int)e->gpu_device_id;
-
-    int       vec_dim = 0;
-    if (cuvs_cagra_extract_adjacency(e->handle, &adj, &vecs, &n_vecs,
-                                      &graph_degree, &vec_dim, gpu) != 0)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "cuvs_cagra_extract_adjacency failed");
-        return;
-    }
-
-    uint32_t dim     = e->dim;
-    int64_t   n_vecs_i = e->n_vecs;
-    /* I3-B: copy the TIDs under the lock; the registry's array can be freed
-     * by an eviction (e.g. the reclaim thread) once the lock is released. */
-    uint64_t *tids   = malloc((size_t)n_vecs_i * sizeof(uint64_t));
-    if (!tids)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "out of memory for export");
-        return;
-    }
-    memcpy(tids, e->tids, (size_t)n_vecs_i * sizeof(uint64_t));
-    uint64_t lock_held_us = cuvs_hnsw_monotonic_us() - lock_t0;
-    pthread_mutex_unlock(&g_index_mutex);
-
     /* Pack into shared memory:
      *   [uint32_t n_vecs][uint32_t graph_degree][uint32_t dim][uint32_t pad]
      *   [uint32_t adj[n_vecs * graph_degree]]
@@ -12789,7 +12740,7 @@ handle_export_adjacency(int client_fd, const CuvsCmdFrame *cmd)
     hp[0] = (uint32_t)n_vecs;
     hp[1] = (uint32_t)graph_degree;
     hp[2] = (uint32_t)dim;
-    hp[3] = e->metric;  /* CUVS_METRIC_* for source metric validation */
+    hp[3] = metric;  /* CUVS_METRIC_* for source metric validation */
 
     char *dp = (char *)mem + hdr_bytes;
     memcpy(dp, adj,  adj_bytes);   dp += adj_bytes;
@@ -12816,7 +12767,66 @@ handle_export_adjacency(int client_fd, const CuvsCmdFrame *cmd)
     if (cuvs_fd_send(client_fd, pass_fd, &reply, sizeof(reply)) != 0)
         LOG_ERROR("[handle_export_adjacency] fd handoff failed for %u/%u\n", db, idx);
     close(pass_fd);
-    (void)n_vecs_i;
+}
+
+static void
+handle_export_adjacency(int client_fd, const CuvsCmdFrame *cmd)
+{
+    uint32_t db  = cmd->db_oid;
+    uint32_t idx = cmd->index_oid;
+
+    pthread_mutex_lock(&g_index_mutex);
+    uint64_t lock_t0 = cuvs_hnsw_monotonic_us();
+    IndexEntry *e = find_index(db, idx);
+    if (!e || !e->valid || !e->handle || e->shard_count >= 2)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
+                        "index not loaded or sharded (call after CREATE INDEX USING cagra)");
+        return;
+    }
+    if (!entry_current_as(e, cmd, 1))   /* never export a build of another index or heap state */
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_NOT_CURRENT, ENTRY_NOT_CURRENT_TEXT);
+        return;
+    }
+
+    /* Hold the mutex while extracting from VRAM to prevent eviction. */
+    uint32_t *adj  = NULL;
+    float    *vecs = NULL;
+    size_t    n_vecs;
+    int       graph_degree;
+    int       gpu  = (int)e->gpu_device_id;
+
+    int       vec_dim = 0;
+    if (cuvs_cagra_extract_adjacency(e->handle, &adj, &vecs, &n_vecs,
+                                      &graph_degree, &vec_dim, gpu) != 0)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "cuvs_cagra_extract_adjacency failed");
+        return;
+    }
+
+    uint32_t dim     = e->dim;
+    int64_t   n_vecs_i = e->n_vecs;
+    /* I3-B: copy the TIDs under the lock; the registry's array can be freed
+     * by an eviction (e.g. the reclaim thread) once the lock is released. */
+    uint64_t *tids   = malloc((size_t)n_vecs_i * sizeof(uint64_t));
+    if (!tids)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "out of memory for export");
+        return;
+    }
+    memcpy(tids, e->tids, (size_t)n_vecs_i * sizeof(uint64_t));
+    uint32_t metric = e->metric;
+    uint64_t lock_held_us = cuvs_hnsw_monotonic_us() - lock_t0;
+    pthread_mutex_unlock(&g_index_mutex);
+    export_adjacency_send(client_fd, db, idx, adj, vecs, tids, n_vecs, graph_degree, dim,
+                          metric, lock_held_us);
 }
 
 /* ----------------------------------------------------------------
@@ -12855,6 +12865,83 @@ hnsw_export_tids_fd(int64_t n, uint32_t dim, uint32_t metric, const uint64_t *ti
         return -1;
     }
     return fd;
+}
+
+/* Reply to a serialization of one CAGRA graph into mfd, with its paired TID
+ * file when requested. Takes ownership of mfd and tids_fd. */
+static void
+export_hnsw_shm_send(int client_fd, uint32_t db, uint32_t idx, int mfd, int hrc,
+                     bool paired, int tids_fd)
+{
+    if (hrc != CUVS_HNSW_SERIALIZE_OK)
+    {
+        /*
+         * A failed serialize may have written into the memfd — the CPU shim
+         * opens before it can fail on write or close, and the GPU wrapper
+         * catches serialization exceptions after the stream exists. There is
+         * nothing to unlink: closing the descriptor frees the inode.
+         */
+        close(mfd);
+        if (hrc == CUVS_HNSW_SERIALIZE_SKIPPED)
+            send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
+                            "index too small for an HNSW sidecar");
+        else
+            send_error(client_fd, "from_cagra/serialize failed");
+        return;
+    }
+    if (paired && tids_fd < 0)
+    {
+        close(mfd);
+        send_error(client_fd, "cannot export matching HNSW TIDs");
+        return;
+    }
+
+    /*
+     * Seal the sidecar read-only before it leaves this process.
+     *
+     * memfd_create returns an O_RDWR description, and SCM_RIGHTS hands the
+     * receiver that same description — so without this the PG backend (a
+     * different uid) would gain write access the previous scheme never gave
+     * it: the old code passed a descriptor from open(path, O_RDONLY). Sealing
+     * is stronger than restoring O_RDONLY, because it makes the bytes
+     * immutable for *every* holder rather than for one descriptor, so neither
+     * side can mutate the buffer between the importer's two read passes.
+     *
+     * F_SEAL_WRITE can only fail with EBUSY if a writable mapping exists; the
+     * serializers write through stdio/ofstream, never mmap. Treat a failure as
+     * fatal rather than shipping a writable descriptor.
+     */
+    if (fcntl(mfd, F_ADD_SEALS,
+              F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) != 0)
+    {
+        LOG_ERROR("[handle_export_hnsw_shm] F_ADD_SEALS failed errno=%d\n", errno);
+        close(mfd);
+        if (tids_fd >= 0) close(tids_fd);
+        send_error(client_fd, "cannot seal hnsw sidecar");
+        return;
+    }
+
+    LOG_INFO("[handle_export_hnsw_shm] %u/%u → memfd (sealed, fd-passed)\n", db, idx);
+
+    /*
+     * #165: hand the serialized sidecar over as an SCM_RIGHTS fd. There is no
+     * path to unlink and no reopen to fail — the memfd created above *is* what
+     * gets passed. The serializer wrote through its own file description, so
+     * this descriptor's offset is untouched; the consumer dup()s it and
+     * rewind()s the dup anyway (hnsw_open_stream).
+     */
+    CuvsReplyHeader reply = {0};
+    reply.status = CUVS_STATUS_OK;
+    reply.n_results = paired ? 2 : 0;
+    /* error[] carries a label for log correlation only (#165); there is no
+     * longer a filesystem path to report. */
+    snprintf(reply.error, sizeof(reply.error), "memfd:pg_cuvs_hnsw %u/%u", db, idx);
+    if (cuvs_fd_send(client_fd, mfd, &reply, sizeof(reply)) != 0)
+        LOG_ERROR("[handle_export_hnsw_shm] fd handoff failed for %u/%u\n", db, idx);
+    else if (paired && cuvs_fd_send(client_fd, tids_fd, "", 1) != 0)
+        LOG_ERROR("[handle_export_hnsw_shm] TID handoff failed for %u/%u\n", db, idx);
+    close(mfd);
+    if (tids_fd >= 0) close(tids_fd);
 }
 
 static void
@@ -12963,75 +13050,7 @@ handle_export_hnsw_shm(int client_fd, const CuvsCmdFrame *cmd)
     if (e && e->handle == handle && e->inflight > 0)
         e->inflight--;
     pthread_mutex_unlock(&g_index_mutex);
-    if (hrc != CUVS_HNSW_SERIALIZE_OK)
-    {
-        /*
-         * A failed serialize may have written into the memfd — the CPU shim
-         * opens before it can fail on write or close, and the GPU wrapper
-         * catches serialization exceptions after the stream exists. There is
-         * nothing to unlink: closing the descriptor frees the inode.
-         */
-        close(mfd);
-        if (hrc == CUVS_HNSW_SERIALIZE_SKIPPED)
-            send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
-                            "index too small for an HNSW sidecar");
-        else
-            send_error(client_fd, "from_cagra/serialize failed");
-        return;
-    }
-    if (paired && tids_fd < 0)
-    {
-        close(mfd);
-        send_error(client_fd, "cannot export matching HNSW TIDs");
-        return;
-    }
-
-    /*
-     * Seal the sidecar read-only before it leaves this process.
-     *
-     * memfd_create returns an O_RDWR description, and SCM_RIGHTS hands the
-     * receiver that same description — so without this the PG backend (a
-     * different uid) would gain write access the previous scheme never gave
-     * it: the old code passed a descriptor from open(path, O_RDONLY). Sealing
-     * is stronger than restoring O_RDONLY, because it makes the bytes
-     * immutable for *every* holder rather than for one descriptor, so neither
-     * side can mutate the buffer between the importer's two read passes.
-     *
-     * F_SEAL_WRITE can only fail with EBUSY if a writable mapping exists; the
-     * serializers write through stdio/ofstream, never mmap. Treat a failure as
-     * fatal rather than shipping a writable descriptor.
-     */
-    if (fcntl(mfd, F_ADD_SEALS,
-              F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) != 0)
-    {
-        LOG_ERROR("[handle_export_hnsw_shm] F_ADD_SEALS failed errno=%d\n", errno);
-        close(mfd);
-        if (tids_fd >= 0) close(tids_fd);
-        send_error(client_fd, "cannot seal hnsw sidecar");
-        return;
-    }
-
-    LOG_INFO("[handle_export_hnsw_shm] %u/%u → memfd (sealed, fd-passed)\n", db, idx);
-
-    /*
-     * #165: hand the serialized sidecar over as an SCM_RIGHTS fd. There is no
-     * path to unlink and no reopen to fail — the memfd created above *is* what
-     * gets passed. The serializer wrote through its own file description, so
-     * this descriptor's offset is untouched; the consumer dup()s it and
-     * rewind()s the dup anyway (hnsw_open_stream).
-     */
-    CuvsReplyHeader reply = {0};
-    reply.status = CUVS_STATUS_OK;
-    reply.n_results = paired ? 2 : 0;
-    /* error[] carries a label for log correlation only (#165); there is no
-     * longer a filesystem path to report. */
-    snprintf(reply.error, sizeof(reply.error), "memfd:pg_cuvs_hnsw %u/%u", db, idx);
-    if (cuvs_fd_send(client_fd, mfd, &reply, sizeof(reply)) != 0)
-        LOG_ERROR("[handle_export_hnsw_shm] fd handoff failed for %u/%u\n", db, idx);
-    else if (paired && cuvs_fd_send(client_fd, tids_fd, "", 1) != 0)
-        LOG_ERROR("[handle_export_hnsw_shm] TID handoff failed for %u/%u\n", db, idx);
-    close(mfd);
-    if (tids_fd >= 0) close(tids_fd);
+    export_hnsw_shm_send(client_fd, db, idx, mfd, hrc, paired, tids_fd);
 }
 
 static int
@@ -13549,68 +13568,16 @@ done:
  * over those copies (cuvs_hnsw_upper.c: no GPU memory, several threads,
  * stopped when the client goes) and written as the hnswlib file.
  * ---------------------------------------------------------------- */
+/* Build the upper layers over an extracted graph on the host, then reply with
+ * the hnswlib file and its TID file. Takes ownership of adj, vecs and tids. */
 static void
-export_hnsw_upper_locked_out(int client_fd, const CuvsCmdFrame *cmd)
+export_hnsw_upper_send(int client_fd, uint32_t db, uint32_t idx, uint32_t *adj, float *vecs,
+                       uint64_t *tids, size_t n_vecs, int graph_degree, uint32_t dim,
+                       uint32_t metric, uint64_t lock_held_us)
 {
-    uint32_t  db  = cmd->db_oid;
-    uint32_t  idx = cmd->index_oid;
-    uint32_t *adj  = NULL;
-    float    *vecs = NULL;
-    uint64_t *tids = NULL;
-    size_t    n_vecs = 0;
-    int       graph_degree = 0, vec_dim = 0;
     int       hfd = -1, tfd = -1;
     char      err[160];
     CuvsHnswUpperStats st;
-
-    pthread_mutex_lock(&g_index_mutex);
-    uint64_t lock_t0 = cuvs_hnsw_monotonic_us();
-    IndexEntry *e = find_index(db, idx);
-    if (!e || !e->valid || !e->handle || e->shard_count >= 2)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
-                        "index not loaded or sharded (call after CREATE INDEX USING cagra)");
-        return;
-    }
-    if (!entry_current_as(e, cmd, 1))   /* never export a build of another index or heap state */
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        send_error_code(client_fd, CUVS_STATUS_NOT_CURRENT, ENTRY_NOT_CURRENT_TEXT);
-        return;
-    }
-    int      gpu    = (int)e->gpu_device_id;
-    uint32_t dim    = e->dim;
-    uint32_t metric = e->metric;
-    int64_t  n_reg  = e->n_vecs;
-    if (cuvs_cagra_extract_adjacency(e->handle, &adj, &vecs, &n_vecs,
-                                      &graph_degree, &vec_dim, gpu) != 0)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "cuvs_cagra_extract_adjacency failed");
-        return;
-    }
-    if ((int64_t)n_vecs != n_reg || n_vecs > UINT32_MAX || vec_dim != (int)dim)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "graph rows or vector width do not match the registered index");
-        return;
-    }
-    tids = malloc(n_vecs * sizeof(uint64_t));
-    if (!tids)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "out of memory for export");
-        return;
-    }
-    memcpy(tids, e->tids, n_vecs * sizeof(uint64_t));
-    uint64_t lock_held_us = cuvs_hnsw_monotonic_us() - lock_t0;
-    pthread_mutex_unlock(&g_index_mutex);
-    e = NULL;   /* not read again */
-    (void)gpu;
 
     /* Level 0 as the backend's own conversion takes it: the first
      * min(graph_degree, 64) CAGRA neighbors, rounded down to even. */
@@ -13710,19 +13677,91 @@ export_hnsw_upper_locked_out(int client_fd, const CuvsCmdFrame *cmd)
 }
 
 static void
-handle_export_hnsw_upper(int client_fd, const CuvsCmdFrame *cmd)
+export_hnsw_upper_locked_out(int client_fd, const CuvsCmdFrame *cmd)
 {
-    /* Wait for the one running build, as long as the client still waits. */
+    uint32_t  db  = cmd->db_oid;
+    uint32_t  idx = cmd->index_oid;
+    uint32_t *adj  = NULL;
+    float    *vecs = NULL;
+    uint64_t *tids = NULL;
+    size_t    n_vecs = 0;
+    int       graph_degree = 0, vec_dim = 0;
+
+    pthread_mutex_lock(&g_index_mutex);
+    uint64_t lock_t0 = cuvs_hnsw_monotonic_us();
+    IndexEntry *e = find_index(db, idx);
+    if (!e || !e->valid || !e->handle || e->shard_count >= 2)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
+                        "index not loaded or sharded (call after CREATE INDEX USING cagra)");
+        return;
+    }
+    if (!entry_current_as(e, cmd, 1))   /* never export a build of another index or heap state */
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_NOT_CURRENT, ENTRY_NOT_CURRENT_TEXT);
+        return;
+    }
+    int      gpu    = (int)e->gpu_device_id;
+    uint32_t dim    = e->dim;
+    uint32_t metric = e->metric;
+    int64_t  n_reg  = e->n_vecs;
+    if (cuvs_cagra_extract_adjacency(e->handle, &adj, &vecs, &n_vecs,
+                                      &graph_degree, &vec_dim, gpu) != 0)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "cuvs_cagra_extract_adjacency failed");
+        return;
+    }
+    if ((int64_t)n_vecs != n_reg || n_vecs > UINT32_MAX || vec_dim != (int)dim)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "graph rows or vector width do not match the registered index");
+        return;
+    }
+    tids = malloc(n_vecs * sizeof(uint64_t));
+    if (!tids)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "out of memory for export");
+        return;
+    }
+    memcpy(tids, e->tids, n_vecs * sizeof(uint64_t));
+    uint64_t lock_held_us = cuvs_hnsw_monotonic_us() - lock_t0;
+    pthread_mutex_unlock(&g_index_mutex);
+    e = NULL;   /* not read again */
+    (void)gpu;
+    export_hnsw_upper_send(client_fd, db, idx, adj, vecs, tids, n_vecs, graph_degree, dim,
+                           metric, lock_held_us);
+}
+
+/* Wait for the one running build, as long as the client still waits. False
+ * when the client went away; true with g_upper_mutex held. */
+static bool
+export_hnsw_upper_enter(int client_fd, const CuvsCmdFrame *cmd)
+{
     while (pthread_mutex_trylock(&g_upper_mutex) != 0)
     {
         if (client_gone(&client_fd))
         {
             LOG_INFO("[handle_export_hnsw_upper] %u/%u: client gone while queued\n",
                      cmd->db_oid, cmd->index_oid);
-            return;
+            return false;
         }
         (void)poll(NULL, 0, 50);
     }
+    return true;
+}
+
+static void
+handle_export_hnsw_upper(int client_fd, const CuvsCmdFrame *cmd)
+{
+    if (!export_hnsw_upper_enter(client_fd, cmd))
+        return;
     export_hnsw_upper_locked_out(client_fd, cmd);
     pthread_mutex_unlock(&g_upper_mutex);
 }
