@@ -84,6 +84,9 @@ corpora that require exhaustive search; use `cagra`/`ivfpq` for approximate sear
 > that require that sidecar report an error until it is rebuilt. This
 > includes index scans and `pg_cuvs_batch_search` in `brute_force` mode, and
 > `cuvs_filtered_knn` with a NULL filter. Use `REINDEX` to rebuild the sidecar.
+> An experimental page-format CAGRA index has no `.vectors` sidecar and returns
+> results instead of this error after an INSERT, a fold or a compaction; see
+> the page-format note under the SQL functions.
 
 > If a legacy CAGRA compaction fails to save or remove its tombstones, an
 > INSERT that would extend that resident index reports SQLSTATE `40001`.
@@ -1112,6 +1115,17 @@ an index does the same. Build such an index without `CONCURRENTLY` at a quiet ti
 > heap search. The daemon can prepare the GPU copy after replying. Later
 > requests can use the ready copy, and searches continue to use the heap while
 > GPU capacity is unavailable or a copy is being built.
+>
+> A copy belongs to one page graph. A fold or a compaction rebuild (VACUUM or
+> `pg_cuvs_compact`) replaces the graph, and the daemon frees the copies of
+> the replaced graph with it; a copy that was still being built is discarded.
+> A replaced graph that still serves an older snapshot after a fold keeps its
+> copies until it is released. The first `brute_force` request on the new graph
+> uses exact heap search, and the daemon then builds a copy of the new graph.
+> Rows inserted but not yet folded are always searched in the heap. So in
+> `brute_force` mode these functions return the current rows after an INSERT,
+> a fold or a compaction, where a legacy index reports that its `.vectors`
+> sidecar is missing or stale until `REINDEX`.
 >
 > In the `pg_cuvs_batch_search` visibility benchmark on an A100 80 GB PCIe,
 > an FP32 brute-force test fixture held 100,000 vectors of 128 dimensions.

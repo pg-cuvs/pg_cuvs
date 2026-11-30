@@ -81,6 +81,14 @@ exists for 0.9.0.
   brute-force copies on demand for resident page graphs. The exact heap path
   serves search requests while the copy is unavailable.
 
+- With experimental page-format CAGRA indexes, `brute_force` searches return
+  the current rows after an INSERT, a fold or a compaction rebuild. A legacy
+  index reports that its `.vectors` sidecar is missing or stale until
+  `REINDEX`. A fold or rebuild frees the brute-force copies of the graph it
+  replaces; the first request on the new graph uses exact heap search while
+  the daemon builds a copy of the new graph, and rows not yet folded are
+  searched in the heap.
+
 - A CAGRA build that the daemon receives in several partials does less work while it
   holds the daemon's index lock after the GPU build. A helper thread writes the
   `.vectors` sidecar and the dataset body of the `.cagra` file while the GPU builds;
