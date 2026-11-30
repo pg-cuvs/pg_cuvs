@@ -2690,6 +2690,15 @@ delta_rebuild_recent(const IndexEntry *e)
     return e->delta_build_tried != 0 && admission_mono_us() - e->delta_build_tried < DELTA_TAIL_QUIET_US;
 }
 
+/* Build the replacement beside the index over the prefix, so a failed build keeps it serving with the rest on the
+ * CPU, while no more than twice the threshold waits or there is room for both. Past that with no room for both,
+ * the index is freed before the build, and a failed build drops the cache. */
+static bool
+delta_keep_index(const IndexEntry *e, uint32_t dg, int64_t n, int64_t indexed)
+{
+    return indexed > 0 && (n - indexed <= 2 * delta_tail_max(indexed) || delta_vram_fits(e, dg, n, true));
+}
+
 /* Is a rebuild due for n cached rows of which the first indexed are in the index? */
 static int
 delta_rebuild_due(const IndexEntry *e, int64_t n, int64_t indexed)
@@ -3010,10 +3019,11 @@ refresh_delta_cache(IndexEntry **entry)
                     uint64_t now = admission_mono_us();
                     if (now - e->delta_tail_since >= DELTA_TAIL_QUIET_US)
                     {
-                        /* Optional: a failed rebuild keeps the current index, tried again a second later. */
+                        /* Optional: a failed rebuild beside the index keeps it, tried again a second later. */
+                        bool keep = delta_keep_index(e, dg, e->n_delta, e->delta_n_indexed);
                         e->delta_tail_since = now;
-                        if (delta_vram_fits(e, dg, e->n_delta, true))
-                            (void) delta_reindex(e, dg, true);
+                        if (delta_vram_fits(e, dg, e->n_delta, keep))
+                            (void) delta_reindex(e, dg, keep);
                     }
                 }
                 return e->delta_idx ? DELTA_CACHE_READY : DELTA_CACHE_MISS;
@@ -3127,7 +3137,7 @@ refresh_delta_cache(IndexEntry **entry)
         }
         /* While no more than twice the threshold waits, the index over the prefix stays usable with the rest
          * on the CPU: build its replacement beside it, or keep it when there is no room for both. */
-        bool keep = indexed > 0 && n - indexed <= 2 * delta_tail_max(indexed);
+        bool keep = delta_keep_index(e, dg, n, indexed);
         if (rebuild && !delta_vram_fits(e, dg, n, keep))
         {
             if (!keep)

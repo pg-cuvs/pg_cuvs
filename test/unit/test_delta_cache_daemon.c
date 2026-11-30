@@ -253,12 +253,15 @@ append_rebuild_failure(void)
     e->delta_build_tried -= DELTA_TAIL_QUIET_US;
     pthread_mutex_unlock(&g_index_mutex);
 
-    /* Past twice the threshold, a failed build drops the cache and forgets the file. */
+    /* Past twice the threshold with room for the new index but not for both, a failed build drops the cache and
+     * forgets the file. */
     append_rows(delta_tail_max(2));
     pthread_mutex_lock(&g_index_mutex);
+    g_max_vram_per_gpu[0] = total_vram_used(0) + (size_t) (2 + tail + delta_tail_max(2)) * row_bytes() - held;
     fail_builds = 1;
     build_calls = 0;
     assert(refresh_delta_cache(&e) == DELTA_CACHE_MISS);
+    g_max_vram_per_gpu[0] = 0;
     assert(build_calls == 1 && !e->delta_idx && e->delta_vram_bytes == 0);
     assert(e->delta_file.size == 0);
     /* Within the backoff the file is read again but no build is tried. */
@@ -328,8 +331,17 @@ batch_rebuild_failure(void)
         batch[i] = &requests[i];
         gid[i] = 0;
     }
+    /* Within a second of the first build the group scores the tail on the CPU. */
+    build_calls = 0;
+    cagra_batch_run_group(batch, gid, CUVS_BATCH_MAX, 0);
+    assert(build_calls == 0);
+    for (int i = 0; i < CUVS_BATCH_MAX; i++)
+        assert(requests[i].status == CUVS_STATUS_OK && requests[i].delta_merged &&
+               requests[i].n_out == 1 && out[i].tid == 900 + 150 && out[i].distance == 0);
+
     pthread_mutex_lock(&g_index_mutex);
     find_index(db, idx)->delta_build_tried -= DELTA_TAIL_QUIET_US;   /* a second after the first build */
+    find_index(db, idx)->delta_tail_since = admission_mono_us();     /* no quiet rebuild in the group */
     pthread_mutex_unlock(&g_index_mutex);
     fail_builds = 1;
     build_calls = 0;
@@ -389,18 +401,29 @@ rebuild_once_a_second(void)
     assert(e->delta_rows->tids[n + more - 1] == 900 + (uint64_t) (n + more - 1));
     pthread_mutex_unlock(&g_index_mutex);
 
-    /* A second after the last build, the next search moves them into the index. */
+    /* A second after the last build, the next search builds the new index beside the old one, past twice the
+     * threshold too: a failed build keeps the old index and the rows on the CPU. */
     append_rows(1);
     pthread_mutex_lock(&g_index_mutex);
     e->delta_build_tried -= DELTA_TAIL_QUIET_US;
+    fail_builds = 1;
     assert(refresh_delta_cache(&e) == DELTA_CACHE_READY && build_calls == 3);
-    assert(e->n_delta == n + more + 1 && e->delta_n_indexed == e->n_delta);
+    assert(e->delta_idx == kept && e->delta_n_indexed == n && e->n_delta == n + more + 1);
+    pthread_mutex_unlock(&g_index_mutex);
+
+    /* After the backoff, the next search moves them into the index. */
+    append_rows(1);
+    pthread_mutex_lock(&g_index_mutex);
+    e->delta_build_tried -= DELTA_TAIL_QUIET_US;
+    e->delta_build_failed -= DELTA_TAIL_QUIET_US;
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY && build_calls == 4);
+    assert(e->n_delta == n + more + 2 && e->delta_n_indexed == e->n_delta);
     pthread_mutex_unlock(&g_index_mutex);
 
     /* A new file has no index over any of its rows: it is built at once. */
     write_files(3);
     pthread_mutex_lock(&g_index_mutex);
-    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY && build_calls == 4);
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY && build_calls == 5);
     assert(e->n_delta == 3 && e->delta_n_indexed == 3);
     release_entry(e);
 }
