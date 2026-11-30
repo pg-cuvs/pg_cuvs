@@ -1610,6 +1610,19 @@ typedef enum HnswSourceTidResult
     HNSW_SOURCE_TIDS_CONFLICTING
 } HnswSourceTidResult;
 
+/* A page-format HNSW source: the exact published head that the daemon exports
+ * and the heap TIDs of its slots, read from the index's TID pages. A legacy
+ * source leaves active false. */
+typedef struct HnswPageSource
+{
+    bool        active;
+    CuvsPageSearchRequest head;
+    uint32      dim;
+    uint32      metric;
+    uint64      delete_generation;
+    uint64     *tids;           /* head.n_slots entries */
+} HnswPageSource;
+
 typedef struct HnswFillRes
 {
     FILE     *hf;           /* .hnsw sidecar */
@@ -1625,7 +1638,90 @@ typedef struct HnswFillRes
     int       shm_fd;       /* #165: SCM_RIGHTS sidecar fd (-1 = none) */
     int       tids_fd;      /* EXPORT_HNSW_UPPER TID memfd (-1 = none) */
     HnswSourceTidResult tid_result;
+#ifdef CUVS_PAGE_FORMAT
+    File      page_tids;    /* slot TIDs handed to the daemon (-1 = none) */
+#endif
 } HnswFillRes;
+
+#ifdef CUVS_PAGE_FORMAT
+/* Write the slot TIDs as a CuvsTidsHeader file and describe the export of
+ * the page head. hnsw_fill_res_free closes the temporary file. */
+static const CuvsPageExportSource *
+hnsw_page_export_source(const HnswPageSource *page, HnswFillRes *res,
+                        CuvsPageExportSource *out)
+{
+    const size_t chunk = (size_t) 64 << 20;
+    CuvsTidsHeader header = {0};
+    size_t bytes;
+    File file;
+
+    if (page == NULL || !page->active)
+        return NULL;
+    bytes = (size_t) page->head.n_slots * sizeof(uint64);
+    header.magic = CUVS_TIDS_MAGIC;
+    header.version = CUVS_TIDS_VERSION;
+    header.n_vecs = (int64_t) page->head.n_slots;
+    header.dim = page->dim;
+    header.metric = page->metric;
+    header.body_crc32 = cuvs_crc32(page->tids, bytes);
+    file = OpenTemporaryFile(false);
+    res->page_tids = file;
+    if (FileWrite(file, &header, sizeof(header), 0, 0) != (int) sizeof(header))
+        ereport(ERROR, (errcode_for_file_access(),
+                        errmsg("pg_cuvs: could not write the source CAGRA TIDs: %m")));
+    for (size_t done = 0; done < bytes;)
+    {
+        size_t amount = Min(chunk, bytes - done);
+
+        CHECK_FOR_INTERRUPTS();
+        if (FileWrite(file, (const char *) page->tids + done, amount,
+                      (off_t) (sizeof(header) + done), 0) != (int) amount)
+            ereport(ERROR, (errcode_for_file_access(),
+                            errmsg("pg_cuvs: could not write the source CAGRA TIDs: %m")));
+        done += amount;
+    }
+    out->head = page->head;
+    out->tids_fd = FileGetRawDesc(file);
+    out->dim = page->dim;
+    out->metric = page->metric;
+    return out;
+}
+
+/* A page-format export failed in the daemon. Explain the states that the
+ * source check cannot see from PostgreSQL. */
+static void
+hnsw_report_page_export(Oid cagra_oid, int rc)
+{
+    const char *name = get_rel_name(cagra_oid);
+
+    if (rc == CUVS_STATUS_CANCELED)
+        CHECK_FOR_INTERRUPTS();
+    cuvs_report_proto_mismatch(rc);
+    if (rc == CUVS_STATUS_UNAVAILABLE)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pg_cuvs: pg_cuvs_server is unavailable to export source CAGRA index \"%s\"",
+                        name),
+                 errhint("Start pg_cuvs_server and retry, or build the HNSW index from the heap.")));
+    if (rc == CUVS_STATUS_NOT_FOUND)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pg_cuvs: the GPU graph of source CAGRA index \"%s\" is not resident in pg_cuvs_server",
+                        name),
+                 errhint("Retry after pg_cuvs_server has loaded the index again, REINDEX the source CAGRA index, or build the HNSW index from the heap.")));
+    if (rc == CUVS_STATUS_PAGE_GRAPH_PARTIAL)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pg_cuvs: the GPU graph of source CAGRA index \"%s\" was restored without all of its rows",
+                        name),
+                 errhint("REINDEX the source CAGRA index before converting it, or build the HNSW index from the heap.")));
+    ereport(ERROR,
+            (errmsg("pg_cuvs: pg_cuvs_server could not export source CAGRA index \"%s\" (status %d)",
+                    name, rc),
+             errhint("A daemon older than this extension answers this request with status 1 (unknown op): "
+                     "restart pg_cuvs_server after installing the extension. Otherwise check the daemon log.")));
+}
+#endif
 
 /*
  * #166 review: read the hnswlib sidecar through the descriptor the daemon
@@ -1663,6 +1759,9 @@ hnsw_fill_res_free(HnswFillRes *r)
     if (r->hf)        { fclose(r->hf);      r->hf = NULL; }
     if (r->shm_fd >= 0) { close(r->shm_fd); r->shm_fd = -1; }
     if (r->tids_fd >= 0) { close(r->tids_fd); r->tids_fd = -1; }
+#ifdef CUVS_PAGE_FORMAT
+    if (r->page_tids >= 0) { FileClose(r->page_tids); r->page_tids = -1; }
+#endif
     if (r->tids)      { free(r->tids);      r->tids = NULL; }
     if (r->lv0_block) { free(r->lv0_block); r->lv0_block = NULL; }
     if (r->llbuf)     { free(r->llbuf);     r->llbuf = NULL; }
@@ -2287,8 +2386,20 @@ hnsw_source_binding_matches(const char *graph_path, FILE *graph, FILE *tids)
  * use_shm=false → reads pre-built .hnsw sidecar from index_dir */
 static void
 fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
-                           int source_m, uint16_t metapage_ef, HnswFillRes *res)
+                           int source_m, uint16_t metapage_ef, HnswFillRes *res,
+                           const HnswPageSource *page)
 {
+    const CuvsPageExportSource *page_export = NULL;
+#ifdef CUVS_PAGE_FORMAT
+    CuvsPageExportSource page_buffer;
+#endif
+
+    /* A page-format index keeps no sidecar files for hnswlib_file to read. */
+    if (page != NULL && !use_shm)
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("pg_cuvs_hnsw: mode \"hnswlib_file\" needs a legacy CAGRA source"),
+                 errhint("Use mode nsw, hnsw or hnswlib with a page-format source.")));
 
     /* ---- 0. pgvector compatibility check ---- */
     /* pg_cuvs_import_hnsw is pinned to pgvector HNSW_VERSION=1 (stable since
@@ -2415,12 +2526,19 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
         /* Request daemon to run from_cagra() → /dev/shm (no disk I/O) */
         if (!cuvs_socket_path || cuvs_socket_path[0] == '\0')
             ereport(ERROR, (errmsg("pg_cuvs: daemon socket not set")));
+#ifdef CUVS_PAGE_FORMAT
+        page_export = hnsw_page_export_source(page, res, &page_buffer);
+#endif
         cuvs_identity_oid(cagra_oid);
         int shm_rc = cuvs_ipc_export_hnsw_shm(
             cuvs_socket_path, db_oid, index_oid, hnsw_path, sizeof(hnsw_path),
-            &res->shm_fd, &res->tids_fd);
+            &res->shm_fd, &res->tids_fd, page_export);
         if (shm_rc != CUVS_STATUS_OK)
         {
+#ifdef CUVS_PAGE_FORMAT
+            if (page_export != NULL)
+                hnsw_report_page_export(cagra_oid, shm_rc);
+#endif
             cuvs_report_proto_mismatch(shm_rc);
             ereport(ERROR,
                     (errmsg("pg_cuvs: export_hnsw_shm failed (status=%d); "
@@ -2931,7 +3049,8 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
  * skips the return entirely — no stale-value case to guard against. */
 static size_t
 fill_hnsw_from_hnswlib(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
-                      int source_m, uint16_t metapage_ef, HnswSourceTidResult *tid_result)
+                      int source_m, uint16_t metapage_ef, HnswSourceTidResult *tid_result,
+                      const HnswPageSource *page)
 {
     /*
      * #166 review 3: `res` is written inside PG_TRY (through the pointer the
@@ -2950,10 +3069,13 @@ fill_hnsw_from_hnswlib(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
     memset((void *) &res, 0, sizeof(res));
     res.shm_fd = -1;            /* #165: 0 is stdin — never a valid sentinel */
     res.tids_fd = -1;
+#ifdef CUVS_PAGE_FORMAT
+    res.page_tids = -1;
+#endif
     PG_TRY();
     {
         fill_hnsw_from_hnswlib_impl(cagra_oid, hnsw_oid, use_shm, source_m, metapage_ef,
-                                    (HnswFillRes *) &res);
+                                    (HnswFillRes *) &res, page);
     }
     PG_FINALLY();
     {
@@ -4080,8 +4202,14 @@ cagra_assign_level(int M, unsigned int *seed)
  * heuristic neighbor selection among each row's CAGRA neighbors only when it builds none ('nsw' was level 0 only) */
 static void
 fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
-                             int source_m, uint16_t metapage_ef, HnswFillRes *res)
+                             int source_m, uint16_t metapage_ef, HnswFillRes *res,
+                             const HnswPageSource *page)
 {
+    const CuvsPageExportSource *page_export = NULL;
+#ifdef CUVS_PAGE_FORMAT
+    CuvsPageExportSource page_buffer;
+#endif
+
     /* 'nsw' assigns levels and links the upper layers too. A graph with layer 0 only lets pgvector's insert make a new element
      * the entry point (hnswinsert.c, HNSW_UPDATE_ENTRY_GREATER) and link the upper layers among inserted rows only, so a search
      * descends to them and misses the converted rows when the inserted rows lie elsewhere. */
@@ -4197,6 +4325,10 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
         ereport(ERROR,
                 (errmsg("pg_cuvs: daemon socket not set (cuvs.socket_path); "
                         "is pg_cuvs_server running?")));
+#ifdef CUVS_PAGE_FORMAT
+    /* Both requests below export the same pinned head with these TIDs. */
+    page_export = hnsw_page_export_source(page, res, &page_buffer);
+#endif
 
     /* the upper layers come from the daemon, built by hnswlib insertion
      * over a copy of this graph (CUVS_OP_EXPORT_HNSW_UPPER), and are written by
@@ -4213,7 +4345,8 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
         cuvs_identity_oid(cagra_oid);   /* the daemon refuses a build that is not the source's current one */
         urc = cuvs_ipc_export_hnsw_upper(cuvs_socket_path, (uint32_t)MyDatabaseId,
                                          (uint32_t)cagra_oid, &res->shm_fd,
-                                         &res->tids_fd, &up_n, &up_degree, &up_dim);
+                                         &res->tids_fd, &up_n, &up_degree, &up_dim,
+                                         page_export);
 
         if (urc == CUVS_STATUS_OK)
         {
@@ -4262,6 +4395,10 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
             CHECK_FOR_INTERRUPTS();     /* the wait stopped for a pending cancel */
         if (urc != CUVS_STATUS_HNSW_UPPER_SKIPPED)
         {
+#ifdef CUVS_PAGE_FORMAT
+            if (page_export != NULL)
+                hnsw_report_page_export(cagra_oid, urc);
+#endif
             cuvs_report_proto_mismatch(urc);
             ereport(ERROR,
                     (errmsg("pg_cuvs: IPC export_hnsw_upper failed (status=%d); "
@@ -4287,10 +4424,14 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
         (uint32_t)cagra_oid,
         &adj, &vecs, &tids,
         &N, &graph_degree, &ipc_dim,
-        &src_metric);
+        &src_metric, page_export);
 
     if (rc != CUVS_STATUS_OK)
     {
+#ifdef CUVS_PAGE_FORMAT
+        if (page_export != NULL)
+            hnsw_report_page_export(cagra_oid, rc);
+#endif
         cuvs_report_proto_mismatch(rc);
         ereport(ERROR,
                 (errmsg("pg_cuvs: IPC export_adjacency failed (status=%d); "
@@ -4559,7 +4700,8 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
  * fill_hnsw_from_hnswlib(). */
 static size_t
 fill_hnsw_from_cagra_ipc(Oid cagra_oid, Oid hnsw_oid, const char *mode,
-                        int source_m, uint16_t metapage_ef, HnswSourceTidResult *tid_result)
+                        int source_m, uint16_t metapage_ef, HnswSourceTidResult *tid_result,
+                        const HnswPageSource *page)
 {
     /* #166 review 3: volatile across the longjmp — see fill_hnsw_from_hnswlib. */
     volatile HnswFillRes res;
@@ -4573,10 +4715,13 @@ fill_hnsw_from_cagra_ipc(Oid cagra_oid, Oid hnsw_oid, const char *mode,
     memset((void *) &res, 0, sizeof(res));
     res.shm_fd = -1;            /* #165: 0 is stdin — never a valid sentinel */
     res.tids_fd = -1;
+#ifdef CUVS_PAGE_FORMAT
+    res.page_tids = -1;
+#endif
     PG_TRY();
     {
         fill_hnsw_from_cagra_ipc_impl(cagra_oid, hnsw_oid, mode, source_m, metapage_ef,
-                                      (HnswFillRes *) &res);
+                                      (HnswFillRes *) &res, page);
     }
     PG_FINALLY();
     {
@@ -4587,14 +4732,17 @@ fill_hnsw_from_cagra_ipc(Oid cagra_oid, Oid hnsw_oid, const char *mode,
     return res.n_elems;
 }
 
+/* page is NULL for a legacy source. */
 static size_t
 hnsw_fill_source(Oid source, Oid target, const char *mode, int source_m,
-                 uint16_t metapage_ef, HnswSourceTidResult *tid_result)
+                 uint16_t metapage_ef, HnswSourceTidResult *tid_result,
+                 const HnswPageSource *page)
 {
     if (strcmp(mode, "nsw") == 0 || strcmp(mode, "hnsw") == 0)
-        return fill_hnsw_from_cagra_ipc(source, target, mode, source_m, metapage_ef, tid_result);
+        return fill_hnsw_from_cagra_ipc(source, target, mode, source_m, metapage_ef, tid_result,
+                                        page);
     return fill_hnsw_from_hnswlib(source, target, strcmp(mode, "hnswlib") == 0,
-                                  source_m, metapage_ef, tid_result);
+                                  source_m, metapage_ef, tid_result, page);
 }
 
 /* ================================================================
@@ -4715,17 +4863,119 @@ create_empty_hnsw(Relation heap_rel, Relation cagra_rel)
     return hnsw_oid;
 }
 
+#ifdef CUVS_PAGE_FORMAT
+/*
+ * A page-format source is exported from the daemon's graph of the published
+ * head read here, with the heap TIDs of its slots [0, n_slots).
+ *
+ * The caller holds ShareLock on the heap (ShareUpdateExclusiveLock for a
+ * concurrent build) and AccessShareLock on the source. VACUUM, the only
+ * writer of slot TIDs, cannot run. Folding publishes only appended slots, and
+ * without a pending position nothing can be folded; a concurrent build that
+ * admits new inserts still exports this head, whose slots stay fixed.
+ * hnsw_page_source_recheck() confirms that after the import.
+ *
+ * Dead slots are refused: an element without a heap TID is not a valid
+ * pgvector element (see hnsw_read_tid_window). Pending positions are refused
+ * as the legacy .delta is. Both checks precede any daemon request.
+ */
+static const char *
+hnsw_page_source_problem(Relation source, HnswPageSource *page, char **hint)
+{
+    CuvsCagraMeta meta;
+    BlockNumber nblocks;
+    uint64 tail, dead;
+    uint64 *tids;
+
+    /* VACUUM FULL and CLUSTER rebuild the indexes of the new heap one at a
+     * time. A source not rebuilt yet still holds the old heap's TIDs. */
+    if (ReindexIsProcessingIndex(RelationGetRelid(source)))
+        return "does not match the current heap generation";
+    nblocks = RelationGetNumberOfBlocks(source);
+    if (cuvs_cagra_reindex_required(source) || !cuvs_cagra_read_meta(source, &meta))
+        return "has an unreadable page-format metapage";
+    if (meta.graph_nonce == 0 || meta.n_slots == 0)
+    {
+        *hint = pstrdup("A source needs a GPU graph: REINDEX the source CAGRA index once its table has at least two rows, or build the HNSW index from the heap.");
+        return "has no GPU graph";
+    }
+    if (meta.n_slots > INT32_MAX)
+        return "has more rows than an HNSW conversion supports";
+    tids = palloc_extended((Size) meta.n_slots * sizeof(*tids), MCXT_ALLOC_HUGE);
+    if (!cuvs_cagra_copy_slot_tids(source, &meta, nblocks, tids, &dead))
+    {
+        pfree(tids);
+        return "has an unreadable TID page";
+    }
+    /* Page format has no compaction, so only a REINDEX removes these. */
+    if (dead != 0)
+    {
+        pfree(tids);
+        return "has rows removed by VACUUM";
+    }
+    if (!cuvs_cagra_read_tail(source, &meta, nblocks, &tail) || tail < meta.folded)
+    {
+        pfree(tids);
+        return "has an unreadable pending list";
+    }
+    if (tail > meta.folded)
+    {
+        pfree(tids);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        *hint = psprintf("Fold them by repeating SELECT pg_cuvs_compact('%s') until none remain, "
+                         "REINDEX the source CAGRA index, or build the HNSW index from the heap.",
+                         quote_qualified_identifier(get_namespace_name(RelationGetNamespace(source)),
+                                                    RelationGetRelationName(source)));
+#endif
+        return "has pending inserts";
+    }
+
+    page->active = true;
+    page->head = (CuvsPageSearchRequest) {
+        .length = sizeof(page->head),
+        .system_identifier = GetSystemIdentifier(),
+        .index_nonce = meta.index_nonce,
+        .base_nonce = meta.base_nonce,
+        .graph_nonce = meta.graph_nonce,
+        .n_slots = meta.n_slots,
+        .folded = meta.folded,
+        .tail = tail,
+    };
+    page->dim = meta.dim;
+    page->metric = meta.metric;
+    page->delete_generation = meta.delete_generation;
+    page->tids = tids;
+    return NULL;
+}
+#endif
+
+/* The exported head is still the published prefix of the source: same
+ * incarnation and base, no VACUUM since the check, at least as many slots. */
 static void
-hnsw_require_legacy_cagra_source(Relation source)
+hnsw_page_source_recheck(Relation source, const HnswPageSource *page)
 {
 #ifdef CUVS_PAGE_FORMAT
-    if (cuvs_cagra_has_pages(source))
-        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                        errmsg("page-format CAGRA is not yet a supported HNSW source"),
-                        errhint("Build the HNSW index from the heap without a source.")));
-#else
-    cuvs_cagra_require_legacy(source);
+    CuvsCagraMeta meta;
+
+    if (!page->active)
+        return;
+    if (!cuvs_cagra_read_meta(source, &meta) ||
+        meta.index_nonce != page->head.index_nonce || meta.base_nonce != page->head.base_nonce ||
+        meta.n_slots < page->head.n_slots || meta.delete_generation != page->delete_generation)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pg_cuvs: source CAGRA index \"%s\" changed during the conversion",
+                        RelationGetRelationName(source)),
+                 errhint("Retry the conversion.")));
 #endif
+}
+
+static void
+hnsw_page_source_free(HnswPageSource *page)
+{
+    if (page->tids != NULL)
+        pfree(page->tids);
+    page->tids = NULL;
 }
 
 /* A pending file with a valid empty header contains no work. Treat missing
@@ -4769,8 +5019,10 @@ hnsw_pending_file_empty(const char *stem,
     return empty;
 }
 
+/* A non-NULL hint replaces the default REINDEX hint. A usable page-format
+ * source fills page. */
 static const char *
-hnsw_cagra_source_problem(Relation source, Relation heap)
+hnsw_cagra_source_problem(Relation source, Relation heap, HnswPageSource *page, char **hint)
 {
     char stem[MAXPGPATH];
     char path[MAXPGPATH];
@@ -4779,9 +5031,17 @@ hnsw_cagra_source_problem(Relation source, Relation heap)
     uint32 heap_rfn, table_oid;
     bool same_heap;
 
-    hnsw_require_legacy_cagra_source(source);
+    memset(page, 0, sizeof(*page));
+    *hint = NULL;
+#ifndef CUVS_PAGE_FORMAT
+    cuvs_cagra_require_legacy(source);
+#endif
     if (!source->rd_index->indisvalid || !source->rd_index->indislive)
         return "is not valid";
+#ifdef CUVS_PAGE_FORMAT
+    if (cuvs_cagra_has_pages(source))
+        return hnsw_page_source_problem(source, page, hint);
+#endif
 
     if ((size_t) snprintf(stem, sizeof(stem), "%s/%u_%u",
                           cuvs_resolve_index_dir_rel(source), MyDatabaseId,
@@ -4818,13 +5078,14 @@ hnsw_cagra_source_problem(Relation source, Relation heap)
 }
 
 static void
-hnsw_report_source_problem(Relation source, const char *problem)
+hnsw_report_source_problem(Relation source, const char *problem, const char *hint)
 {
     ereport(ERROR,
             (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
              errmsg("pg_cuvs: source CAGRA index \"%s\" %s",
                     RelationGetRelationName(source), problem),
-             errhint("REINDEX the source CAGRA index before converting it, or build the HNSW index from the heap.")));
+             errhint("%s", hint != NULL ? hint :
+                     "REINDEX the source CAGRA index before converting it, or build the HNSW index from the heap.")));
 }
 
 static bool
@@ -4941,9 +5202,11 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
                 (errmsg("pg_cuvs_build_hnsw: \"%s\" is not a cagra index",
                         get_rel_name(cagra_oid))));
     cuvs_require_maintained_index(cagra_rel, true, "pg_cuvs_build_hnsw");
-    const char *problem = hnsw_cagra_source_problem(cagra_rel, heap_rel);
+    HnswPageSource page;
+    char *hint;
+    const char *problem = hnsw_cagra_source_problem(cagra_rel, heap_rel, &page, &hint);
     if (problem != NULL)
-        hnsw_report_source_problem(cagra_rel, problem);
+        hnsw_report_source_problem(cagra_rel, problem, hint);
     dim = (int) TupleDescAttr(RelationGetDescr(cagra_rel), 0)->atttypmod;
     graph_degree = cuvs_cagra_reloption_graph_degree(cagra_rel);
     check_hnsw_page_fit(dim, 4, Min(graph_degree, 64) / 2, 5);
@@ -4968,7 +5231,10 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
      */
     HnswSourceTidResult tid_result;
 
-    (void) hnsw_fill_source(cagra_oid, hnsw_oid, mode, 0, 0, &tid_result);
+    (void) hnsw_fill_source(cagra_oid, hnsw_oid, mode, 0, 0, &tid_result,
+                            page.active ? &page : NULL);
+    hnsw_page_source_recheck(cagra_rel, &page);
+    hnsw_page_source_free(&page);
     if (tid_result == HNSW_SOURCE_TIDS_CONFLICTING)
         hnsw_reject_conflicting_source_tids();
     if (tid_result == HNSW_SOURCE_TIDS_REDUNDANT)
@@ -5498,7 +5764,9 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     }
 
     int source_m = cuvs_hnsw_m_is_explicit(self_oid) ? (int) requested_m : 0;
-    const char *problem = hnsw_cagra_source_problem(cagra_rel, heapRel);
+    HnswPageSource page;
+    char *hint;
+    const char *problem = hnsw_cagra_source_problem(cagra_rel, heapRel, &page, &hint);
     bool predicate_matches = equal(RelationGetIndexPredicate(cagra_rel),
                                   RelationGetIndexPredicate(indexRel));
     bool key_matches = predicate_matches && hnsw_source_key_matches(cagra_rel, indexRel);
@@ -5515,12 +5783,13 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
         char *reason = psprintf("source CAGRA index \"%s\" %s",
                                 RelationGetRelationName(cagra_rel), problem);
 
+        hnsw_page_source_free(&page);
         index_close(cagra_rel, AccessShareLock);
         pfree(result);
         return hnsw_cpu_build(heapRel, indexRel, indexInfo, reason);
     }
     if (problem != NULL)
-        hnsw_report_source_problem(cagra_rel, problem);
+        hnsw_report_source_problem(cagra_rel, problem, hint);
     if (!predicate_matches)
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_TABLE_DEFINITION),
@@ -5541,7 +5810,11 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
      * happens. */
     HnswSourceTidResult tid_result;
     size_t n_elems_written = hnsw_fill_source(cagra_oid, self_oid, mode, source_m,
-                                             (uint16_t)requested_ef, &tid_result);
+                                             (uint16_t)requested_ef, &tid_result,
+                                             page.active ? &page : NULL);
+
+    hnsw_page_source_recheck(cagra_rel, &page);
+    hnsw_page_source_free(&page);
 
     if (tid_result == HNSW_SOURCE_TIDS_CONFLICTING && !rebuilding)
         hnsw_reject_conflicting_source_tids();

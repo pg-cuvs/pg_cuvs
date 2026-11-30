@@ -70,6 +70,19 @@ BEGIN
 END;
 $$;
 
+-- A page-format source (CUVS_PAGE_FORMAT=1 builds) keeps pending rows and
+-- VACUUM marks in its own pages, not in .delta, .tombstone or .stale files,
+-- and its daemon statistics are not in pg_stat_gpu_search. Each such check
+-- has a page-format counterpart that prints the same line. Error messages
+-- that differ by format are in hnsw_source_conversion_1.out.
+CREATE FUNCTION pg_temp.no_sidecar(source regclass, suffix text) RETURNS boolean
+LANGUAGE sql AS $$
+    SELECT pg_relation_size(source) > 0 AND
+           pg_stat_file(format('%s/%s_%s.%s', current_setting('cuvs.index_dir'),
+                        (SELECT oid FROM pg_database WHERE datname = current_database()),
+                        source::oid, suffix), true) IS NULL
+$$;
+
 -- A. Leave a real pending row without stopping the shared test daemon.
 CREATE TABLE hsc_delta (id int PRIMARY KEY, v vector(3)) WITH (autovacuum_enabled = off);
 INSERT INTO hsc_delta
@@ -81,9 +94,14 @@ SET cuvs.socket_path = '';
 INSERT INTO hsc_delta VALUES (1000, '[500,500,500]');
 RESET cuvs.socket_path;
 
+SELECT pg_relation_size('hsc_delta_src') > 0 AS page_source \gset
+\if :page_source
+SELECT pg_temp.no_sidecar('hsc_delta_src', 'delta') AS pending_in_pages;
+\else
 SELECT (pg_stat_file(format('%s/%s_%s.delta', current_setting('cuvs.index_dir'),
        (SELECT oid FROM pg_database WHERE datname = current_database()),
        'hsc_delta_src'::regclass::oid))).size > 32 AS pending_on_disk;
+\endif
 SELECT mode, pg_temp.check_conversion(
     format('CREATE INDEX hsc_delta_dst ON hsc_delta USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = hsc_delta_src, mode = %L)', mode),
     'hsc_delta_dst', 'SELECT id FROM hsc_delta ORDER BY v <-> ''[500,500,500]'' LIMIT 1',
@@ -163,13 +181,21 @@ DELETE FROM hsc_tomb WHERE id = 50;
 SET cuvs.socket_path = '';
 VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) hsc_tomb;
 RESET cuvs.socket_path;
+SELECT pg_relation_size('hsc_tomb_src') > 0 AS page_source \gset
+\if :page_source
+-- VACUUM invalidated the slot's TID. Page format has no compaction.
+SELECT pg_temp.no_sidecar('hsc_tomb_src', 'tombstone') AS dead_slot_in_pages;
+\set tomb_refusal 'removed by VACUUM'
+\else
 SELECT (pg_stat_file(format('%s/%s_%s.tombstone', current_setting('cuvs.index_dir'),
        (SELECT oid FROM pg_database WHERE datname = current_database()),
        'hsc_tomb_src'::regclass::oid))).size > 32 AS tombstone_on_disk;
+\set tomb_refusal 'pending deletes'
+\endif
 SELECT pg_temp.check_conversion(
     'CREATE INDEX hsc_tomb_dst ON hsc_tomb USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = hsc_tomb_src)',
     'hsc_tomb_dst', 'SELECT id FROM hsc_tomb ORDER BY v <-> ''[51,0,0]'' LIMIT 1',
-    'pending deletes') AS tombstone_rejected;
+    :'tomb_refusal') AS tombstone_rejected;
 DROP TABLE hsc_tomb;
 
 -- VACUUM cannot see an EXTEND-only row in the build-time TID file. Reusing
@@ -184,14 +210,23 @@ VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) hsc_reuse;
 INSERT INTO hsc_reuse VALUES (1000, '[1000,0,0]');
 SELECT r.ctid=o.old_tid
 FROM hsc_reuse r, hsc_reuse_old o WHERE r.id=1000;
+SELECT pg_relation_size('hsc_reuse_src') > 0 AS page_source \gset
+\if :page_source
+-- Page-format VACUUM invalidates the deleted pending row's TID, so the source
+-- cannot export one TID twice. Both rows are still pending.
+SELECT pg_temp.no_sidecar('hsc_reuse_src', 'delta') AS rows_in_pages;
+\set reuse_refusal 'pending inserts'
+\else
 SELECT extend_count=2 FROM pg_stat_gpu_search WHERE index_oid='hsc_reuse_src'::regclass;
+\set reuse_refusal 'duplicate heap TIDs'
+\endif
 SELECT pg_temp.check_conversion(
     'CREATE INDEX hsc_reuse_dst ON hsc_reuse USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = hsc_reuse_src)',
     'hsc_reuse_dst', 'SELECT id FROM hsc_reuse ORDER BY v <-> ''[200,0,0]'' LIMIT 1',
-    'duplicate heap TIDs') AS duplicate_ddl_rejected,
+    :'reuse_refusal') AS duplicate_ddl_rejected,
     pg_temp.check_conversion('SELECT pg_cuvs_build_hnsw(''hsc_reuse_src'', ''hnsw'')',
     NULL, 'SELECT id FROM hsc_reuse ORDER BY v <-> ''[200,0,0]'' LIMIT 1',
-    'duplicate heap TIDs') AS duplicate_function_rejected;
+    :'reuse_refusal') AS duplicate_function_rejected;
 DROP TABLE hsc_reuse;
 
 -- C. Reuse dead heap slots while the source still has the old vectors.
@@ -210,18 +245,27 @@ SELECT g + 50000, (SELECT array_agg(random()::real) FROM generate_series(1,8) WH
 FROM generate_series(1,10001) g;
 SELECT count(*) > 0 AS reused_heap_slot
 FROM hsc_stale t JOIN hsc_old o ON t.ctid = o.old_tid WHERE t.id > 50000;
+SELECT pg_relation_size('hsc_stale_src') > 0 AS page_source \gset
+\if :page_source
+-- VACUUM invalidated the deleted rows' slots before the heap reused them, so
+-- the page source has dead slots instead of a stale marker.
+SELECT pg_temp.no_sidecar('hsc_stale_src', 'stale') AS dead_slots_in_pages;
+\set stale_refusal 'removed by VACUUM'
+\else
 SELECT EXISTS (
     SELECT FROM pg_stat_file(format('%s/%s_%s.stale', current_setting('cuvs.index_dir'),
             (SELECT oid FROM pg_database WHERE datname = current_database()),
             'hsc_stale_src'::regclass::oid), true) WHERE size IS NOT NULL
 ) AS stale_on_disk;
+\set stale_refusal 'is stale'
+\endif
 SELECT format('SELECT id FROM hsc_stale ORDER BY v <-> %L LIMIT 1', o.v) AS stale_probe
 FROM hsc_old o JOIN hsc_stale t ON t.ctid = o.old_tid WHERE t.id > 50000 ORDER BY o.id LIMIT 1 \gset
 SELECT pg_temp.check_conversion(
     'CREATE INDEX hsc_stale_dst ON hsc_stale USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = hsc_stale_src)',
-    'hsc_stale_dst', :'stale_probe', 'is stale') AS stale_ddl_rejected,
+    'hsc_stale_dst', :'stale_probe', :'stale_refusal') AS stale_ddl_rejected,
     pg_temp.check_conversion('SELECT pg_cuvs_build_hnsw(''hsc_stale_src'', ''nsw'')',
-    NULL, :'stale_probe', 'is stale') AS stale_function_rejected;
+    NULL, :'stale_probe', :'stale_refusal') AS stale_function_rejected;
 \set ON_ERROR_STOP off
 CREATE INDEX CONCURRENTLY hsc_stale_cic ON hsc_stale USING pg_cuvs_hnsw (v vector_l2_ops)
     WITH (source = hsc_stale_src);
@@ -241,10 +285,20 @@ DELETE FROM hsc_same WHERE id=200;
 VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) hsc_same;
 INSERT INTO hsc_same VALUES (1000, '[200,0,0]');
 SELECT r.ctid=o.old_tid FROM hsc_same r, hsc_same_old o WHERE r.id=1000;
+SELECT pg_relation_size('hsc_same_src') > 0 AS page_source \gset
+\if :page_source
+-- The page source cannot hold the duplicate (see hsc_reuse); both rows are pending.
+SELECT pg_temp.no_sidecar('hsc_same_src', 'delta') AS rows_in_pages;
+\set same_refusal 'pending inserts'
+\else
 SELECT n_vecs=102 AND extend_count=2 FROM pg_stat_gpu_search WHERE index_oid='hsc_same_src'::regclass;
+\set same_refusal ''
+\endif
 SELECT pg_temp.check_conversion(
     'CREATE INDEX hsc_same_dst ON hsc_same USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = hsc_same_src)',
-    'hsc_same_dst', 'SELECT id FROM hsc_same ORDER BY v <-> ''[200,0,0]'' LIMIT 1'),
+    'hsc_same_dst', 'SELECT id FROM hsc_same ORDER BY v <-> ''[200,0,0]'' LIMIT 1',
+    NULLIF(:'same_refusal', '')),
     pg_temp.check_conversion('SELECT pg_cuvs_build_hnsw(''hsc_same_src'', ''hnsw'')',
-    NULL, 'SELECT id FROM hsc_same ORDER BY v <-> ''[200,0,0]'' LIMIT 1', NULL, true);
+    NULL, 'SELECT id FROM hsc_same ORDER BY v <-> ''[200,0,0]'' LIMIT 1',
+    NULLIF(:'same_refusal', ''), true);
 DROP TABLE hsc_same;

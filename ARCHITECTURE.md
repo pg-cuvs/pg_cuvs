@@ -255,8 +255,12 @@ in `pg_stat_gpu_fallback`; daemon replies are recorded in `pg_stat_gpu_search`.
   the daemon builds the upper layers on the host over the copies outside the lock
   (`cuvs_hnsw_upper.c`: no GPU memory, one build at a time, stopped when the client
   goes) and two sealed memfds
-  carry the hnswlib file and the TIDs to the `pg_cuvs_hnsw` source conversion), and
-  HNSW/CAGRA preflight (40/41).
+  carry the hnswlib file and the TIDs to the `pg_cuvs_hnsw` source conversion),
+  HNSW/CAGRA preflight (40/41), and the page-format source exports
+  **EXPORT_PAGE_ADJACENCY/HNSW_SHM/HNSW_UPPER** (76–78: the backend names the
+  published head and passes its slot TIDs as an `SCM_RIGHTS` file; the daemon
+  pins that page graph, exports it outside the registry lock and replies as the
+  matching legacy op).
   See `src/cuvs_ipc.h` for the full list. Synthetic build/extend OOM injection
   dispatch is compiled only with `CUVS_TEST_HOOKS`; use the separate test daemon.
 - **Reply status** (`CUVS_STATUS_*`): OK, ERROR, OOM_FALLBACK, NOT_FOUND, UNAVAILABLE,

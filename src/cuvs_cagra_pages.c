@@ -1998,6 +1998,39 @@ cuvs_cagra_slot_filter(Relation index, const CuvsCagraMeta *meta,
     return true;
 }
 
+/* Copy the heap TIDs of slots [0, meta->n_slots) in cuvs_tid_encode form. A
+ * slot whose TID VACUUM invalidated is counted in *dead and copied as zero. */
+bool
+cuvs_cagra_copy_slot_tids(Relation index, const CuvsCagraMeta *meta, BlockNumber nblocks,
+                          uint64 *tids, uint64 *dead)
+{
+    ItemPointerData segment[CUVS_CAGRA_TIDS_PER_PAGE];
+
+    *dead = 0;
+    for (uint64 slot = 0; slot < meta->n_slots; slot += CUVS_CAGRA_TIDS_PER_PAGE)
+    {
+        uint32 count = Min((uint64) CUVS_CAGRA_TIDS_PER_PAGE, meta->n_slots - slot);
+
+        CHECK_FOR_INTERRUPTS();
+        if (!read_slots(index, meta, nblocks, slot, count, segment))
+            return false;
+        for (uint32 i = 0; i < count; ++i)
+        {
+            ItemPointer tid = &segment[i];
+
+            if (ItemPointerIsValid(tid))
+                tids[slot + i] = cuvs_tid_encode(ItemPointerGetBlockNumber(tid),
+                                                 ItemPointerGetOffsetNumber(tid));
+            else
+            {
+                tids[slot + i] = 0;
+                ++*dead;
+            }
+        }
+    }
+    return true;
+}
+
 /* The ANN window is exhausted. Enumerate only the selected graph's index
  * slots, and inspect visibility without reading ranking vectors. */
 bool

@@ -98,9 +98,19 @@ CREATE INDEX hsm_wide_h ON hsm_wide USING pg_cuvs_hnsw (v vector_l2_ops)
 SET cuvs.socket_path = '';
 INSERT INTO hsm_wide VALUES (1000, '[1000,0,0]');
 RESET cuvs.socket_path;
+-- A page-format source (CUVS_PAGE_FORMAT=1 builds) keeps the row in its
+-- pending pages, not in a .delta file. Messages that differ by format are in
+-- hnsw_source_maintenance_1.out.
+SELECT pg_relation_size('hsm_wide_c') > 0 AS page_source \gset
+\if :page_source
+SELECT pg_stat_file(format('%s/%s_%s.delta', current_setting('cuvs.index_dir'),
+       (SELECT oid FROM pg_database WHERE datname = current_database()),
+       'hsm_wide_c'::regclass::oid), true) IS NULL AS pending_in_pages;
+\else
 SELECT (pg_stat_file(format('%s/%s_%s.delta', current_setting('cuvs.index_dir'),
        (SELECT oid FROM pg_database WHERE datname = current_database()),
        'hsm_wide_c'::regclass::oid))).size > 32 AS pending_on_disk;
+\endif
 BEGIN;
 SET LOCAL max_parallel_maintenance_workers = 2;
 SET LOCAL client_min_messages = notice;

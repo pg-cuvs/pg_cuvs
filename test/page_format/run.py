@@ -1261,6 +1261,12 @@ def old_daemon_search(cluster):
             END IF;
         END $$;
     """)
+    # A daemon without the page-format HNSW export opcodes answers "unknown op".
+    cluster.sql("beta1a", "old-daemon-hnsw-source", "-c",
+                "CREATE INDEX g14_hnsw ON g14_pages USING pg_cuvs_hnsw (v vector_l2_ops) "
+                "WITH (source = g14_idx)",
+                expect=['could not export source CAGRA index "g14_idx" (status 1)',
+                        "status 1 (unknown op): restart pg_cuvs_server"])
     cluster.run("createdb", ["old_build"], "createdb-old-build")
     cluster.file("old_build", "old_daemon")
 
@@ -1931,7 +1937,7 @@ def run(work, logs, *, u12_only=False):
         try:
             for case in ("alpha1", "alpha2_basic", "truncate", "relcache", "beta1a", "page_bf",
                          "page_bf_scan", "beta1b_expression", "beta3a_fold_prepare", "plan_gates",
-                         "search_stats"):
+                         "search_stats", "hnsw_source"):
                 cluster.run("createdb", [case], f"createdb-{case}")
                 cluster.file(case, case)
                 print(f"{case}: PASS", flush=True)

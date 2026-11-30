@@ -220,6 +220,8 @@ typedef struct CuvsCagraSlotExtent
  * A valid stamp describes only the populated prefix. Discard the copy on false. */
 bool cuvs_cagra_copy_slot_extent(Relation index, uint32 extent, ItemPointer tids,
                                CuvsCagraSlotExtent *stamp);
+bool cuvs_cagra_copy_slot_tids(Relation index, const CuvsCagraMeta *meta,
+                               BlockNumber nblocks, uint64 *tids, uint64 *dead);
 bool cuvs_cagra_slot_filter(Relation index, const CuvsCagraMeta *meta,
                             BlockNumber nblocks, const uint64 *roots, int nroots,
                             uint32 *excluded);

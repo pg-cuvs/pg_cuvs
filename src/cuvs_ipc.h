@@ -190,6 +190,20 @@ int cuvs_ipc_build_hnsw_file_idle(const char *socket_path, int vectors_fd,
 #define CUVS_OP_BUILD_PAGES_APPROVAL     71
 #define CUVS_OP_BUILD_FLAT_APPROVAL      72
 #define CUVS_OP_BUILD_IVFPQ_APPROVAL     73
+
+/* Page-format HNSW source exports. Each keeps the v6 command frame and the
+ * reply of its legacy opcode: EXPORT_ADJACENCY, EXPORT_HNSW_SHM (always
+ * paired) and EXPORT_HNSW_UPPER. The command carries the index dim and metric.
+ * After it the backend sends one CuvsPageSearchRequest naming the exact
+ * published head (tail == folded, dead_slots == 0, resume fields zero) with one
+ * SCM_RIGHTS descriptor: a CuvsTidsHeader file whose n_vecs == n_slots TIDs are
+ * the heap TIDs of slots [0, n_slots), read by PostgreSQL from the TID pages.
+ * The daemon pins that registered graph and exports it with those TIDs. A
+ * daemon without these opcodes replies "unknown op" (CUVS_STATUS_ERROR). */
+#define CUVS_OP_EXPORT_PAGE_ADJACENCY    76
+#define CUVS_OP_EXPORT_PAGE_HNSW_SHM     77
+#define CUVS_OP_EXPORT_PAGE_HNSW_UPPER   78
+
 #define CUVS_EXTRA_SEARCH_VERSION         1u
 #define CUVS_EXTRA_SEARCH_MAX_K         512u
 #define CUVS_EXTRA_SEARCH_MAX_DIM      3072u
@@ -675,6 +689,10 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
 #define CUVS_STATUS_BUILD_ACCEPTED    28 /* approval-aware command accepted; payload may follow */
 #define CUVS_BUILD_APPROVE_BYTE       1u
 
+/* Page-format HNSW export: the registered graph of that head does not hold
+ * every slot as a graph row (recovery proxy or placeholder rows). */
+#define CUVS_STATUS_PAGE_GRAPH_PARTIAL 26
+
 /* ----------------------------------------------------------------
  * Command frame (sent over UDS, fixed size)
  * ---------------------------------------------------------------- */
@@ -797,6 +815,13 @@ static_assert(sizeof(CuvsPageResidentFoldQuery) == 40 &&
               sizeof(CuvsPageResidentFoldResult) == 104, "resident page fold wire sizes");
 static_assert(sizeof(CuvsPageResidentWindow) == 16 && sizeof(CuvsPageResidentAdvance) == 16,
               "page resident search wire sizes");
+static_assert(sizeof(CuvsPageSearchRequest) == 80 &&
+              offsetof(CuvsPageSearchRequest, graph_nonce) == 32 &&
+              offsetof(CuvsPageSearchRequest, n_slots) == 40 &&
+              offsetof(CuvsPageSearchRequest, tail) == 56 &&
+              offsetof(CuvsPageSearchRequest, dead_slots) == 64 &&
+              offsetof(CuvsPageSearchRequest, reserved) == 76,
+              "page search request wire layout");
 #else
 _Static_assert(CUVS_PROTO_VERSION == CUVS_ADMISSION_IPC_VERSION,
                "the I3 wire version is the shared admission contract version");
@@ -806,6 +831,14 @@ _Static_assert(sizeof(CuvsPageResidentFoldQuery) == 40 &&
                sizeof(CuvsPageResidentFoldResult) == 104, "resident page fold wire sizes");
 _Static_assert(sizeof(CuvsPageResidentWindow) == 16 && sizeof(CuvsPageResidentAdvance) == 16,
                "page resident search wire sizes");
+/* Page search and page HNSW export requests share this frame. */
+_Static_assert(sizeof(CuvsPageSearchRequest) == 80 &&
+               offsetof(CuvsPageSearchRequest, graph_nonce) == 32 &&
+               offsetof(CuvsPageSearchRequest, n_slots) == 40 &&
+               offsetof(CuvsPageSearchRequest, tail) == 56 &&
+               offsetof(CuvsPageSearchRequest, dead_slots) == 64 &&
+               offsetof(CuvsPageSearchRequest, reserved) == 76,
+               "page search request wire layout");
 #endif
 
 /* err_out / notice_out of the last reply header this thread received through
@@ -1418,6 +1451,17 @@ int cuvs_ipc_build_multi(
  * Returns CUVS_STATUS_OK on success, NOT_FOUND if index not loaded.
  */
 #define CUVS_HNSW_EXPORT_PAIRED 1
+
+/* A page-format source for the three HNSW exports below (NULL: legacy). The
+ * caller keeps tids_fd open until the call returns and closes it. */
+typedef struct CuvsPageExportSource
+{
+    CuvsPageSearchRequest head;
+    int      tids_fd;
+    uint32_t dim;
+    uint32_t metric;
+} CuvsPageExportSource;
+
 int cuvs_ipc_export_hnsw_shm(
     const char *socket_path,
     uint32_t    db_oid,
@@ -1425,7 +1469,8 @@ int cuvs_ipc_export_hnsw_shm(
     char       *shm_path_out,  /* caller-allocated, at least 128 chars */
     size_t      shm_path_len,
     int        *fd_out,
-    int        *tids_fd_out
+    int        *tids_fd_out,
+    const CuvsPageExportSource *page
 );
 
 int cuvs_ipc_export_adjacency(
@@ -1438,7 +1483,8 @@ int cuvs_ipc_export_adjacency(
     size_t      *n_vecs_out,
     int         *graph_degree_out,
     int         *dim_out,
-    uint32_t    *metric_out      /* CUVS_METRIC_* of the source CAGRA index */
+    uint32_t    *metric_out,     /* CUVS_METRIC_* of the source CAGRA index */
+    const CuvsPageExportSource *page
 );
 
 /* CUVS_OP_EXPORT_HNSW_UPPER. On CUVS_STATUS_OK the caller owns and
@@ -1451,7 +1497,8 @@ int cuvs_ipc_export_hnsw_upper(
     int         *tids_fd_out,
     size_t      *n_vecs_out,
     int         *degree_out,
-    int         *dim_out
+    int         *dim_out,
+    const CuvsPageExportSource *page
 );
 
 /*

@@ -881,7 +881,7 @@ force exact heap search.
 
 | Reloption | Type | Default | Values | Notes |
 |-----------|------|---------|--------|-------|
-| `source` | string | `` | a legacy `cagra` index name on the same table | empty = private direct HNSW file build from the heap (op23), without a persistent CAGRA index |
+| `source` | string | `` | a `cagra` index name on the same table, legacy or experimental page format | empty = private direct HNSW file build from the heap (op23), without a persistent CAGRA index |
 | `mode` | string | `nsw` | `nsw`, `hnswlib`, `hnsw`, `hnswlib_file` | `nsw` and `hnswlib` are recommended. With `source`, `nsw` and `hnsw` give the same graph: level 0 from the CAGRA graph and upper layers built by the daemon on the host. Since 0.9.3 this path checks the pgvector version as the heap build does (outside the supported range is an error, not a warning) |
 | `m` | int | `32` | 2–100 | Heap builds use `m` as the HNSW neighbor capacity, including the pgvector maintenance fallback of a source index. With `source`, the converted graph supplies M. A differing explicit value produces a warning. |
 | `ef_construction` | int | `64` | 4–1000 | Sets construction effort for direct heap builds. The build records the configured value in the index metapage. A conversion from a legacy CAGRA index uses the option only for that metapage value during the build. pgvector maintenance fallback uses at least `2 * m`. |
@@ -958,6 +958,36 @@ The heap build can take longer and uses `maintenance_work_mem`. Its graph
 may differ from the source graph. It uses the stored `m` and raises
 `ef_construction` to at least `2 * m` for the build if needed. When it raises
 that value, the build runs serially and leaves the catalog options unchanged.
+
+**Experimental page-format sources (`CUVS_PAGE_FORMAT=1`).** A page-format
+CAGRA index can be a source in modes `nsw`, `hnsw` and `hnswlib` and for
+`pg_cuvs_build_hnsw()`. The conversion reads the index's published head and
+the heap TIDs of its slots, and the daemon exports the GPU graph of exactly
+that head (IPC opcodes 76–78). A source is refused with SQLSTATE `55000` and
+a hint when it
+
+- has pending inserts (`has pending inserts`). With native page-format
+  folding the hint names `pg_cuvs_compact`: repeat it until the pending rows
+  are folded, or `REINDEX` the source.
+- has slots that VACUUM removed (`has rows removed by VACUUM`). Page format
+  has no compaction, so only a `REINDEX` of the source removes them.
+- has no GPU graph (`has no GPU graph`), which a build of fewer than two rows
+  leaves.
+- is not resident in the daemon with that head (`is not resident in
+  pg_cuvs_server`), for example while the daemon restores it after a restart,
+  or was restored from an older checkpoint without all of its rows as graph
+  rows (`was restored without all of its rows`).
+
+These messages differ from the legacy messages about `.delta`, `.tombstone`
+and `.stale` files. Without a running daemon the conversion fails with
+`pg_cuvs_server is unavailable`. A daemon older than the extension answers
+the new opcodes with `unknown op`; the error reports status 1 and the hint
+asks to restart `pg_cuvs_server` after installing the extension.
+`mode = 'hnswlib_file'` reads sidecar files that a page-format index does not
+have and fails with SQLSTATE `0A000`. During a regular `REINDEX` or table
+maintenance of an existing target, these conditions rebuild the target from
+the heap as for a legacy source. `VACUUM FULL` and `CLUSTER` also rebuild it
+from the heap while the source still waits for its own rebuild.
 
 Source-based `CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY`
 require a source without pending changes. Rebuild that source before retrying,
