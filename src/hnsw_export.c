@@ -2624,6 +2624,25 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
             FreeFile(tf);
     }
     PG_END_TRY();
+#ifdef CUVS_PAGE_FORMAT
+    /* A page-format hnswlib_file is a file the daemon read from disk. Check
+     * its whole layout against the TIDs before parsing it. */
+    if (page_export != NULL && !use_shm)
+    {
+        HnswlibHeader checked;
+        char error[160];
+
+        if (!hnsw_file_preflight(res->shm_fd, res->tids_fd, (uint64_t) tids_hdr.n_vecs,
+                                 tids_hdr.dim, tids_hdr.metric, bytes_per_dim, false, 0,
+                                 &checked, NULL, NULL, NULL, hnsw_pg_check_interrupts,
+                                 error, sizeof(error)))
+            ereport(ERROR,
+                    (errcode(ERRCODE_DATA_CORRUPTED),
+                     errmsg("pg_cuvs: the hnswlib file of source CAGRA index %u is invalid: %s",
+                            cagra_oid, error),
+                     errhint("REINDEX the source CAGRA index with cuvs.cpu_hnsw_fallback enabled, or use mode hnswlib.")));
+    }
+#endif
     if (res->tid_result != HNSW_SOURCE_TIDS_UNIQUE)
         return;
 
@@ -2661,6 +2680,22 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
     {
         ereport(ERROR, (errmsg("pg_cuvs: invalid M=%d M0=%d in .hnsw header",
                                M, M0)));
+    }
+
+    /* Every field the parser reads must lie inside one element slot, and the
+     * level-0 block must fit in memory arithmetic. A file need not have been
+     * written by this daemon's serializer. */
+    {
+        uint64_t links_end, label_end, block_bytes;
+
+        if (!hnsw_add_u64(hdr.offsetLevel0, ((uint64_t) M0 + 1) * sizeof(int), &links_end) ||
+            !hnsw_add_u64(hdr.labelOffset, sizeof(size_t), &label_end) ||
+            links_end > hdr.sizeDataPerElement || label_end > hdr.sizeDataPerElement ||
+            !hnsw_mul_u64(N, hdr.sizeDataPerElement, &block_bytes) || block_bytes > SIZE_MAX / 2)
+            ereport(ERROR,
+                    (errcode(ERRCODE_DATA_CORRUPTED),
+                     errmsg("pg_cuvs: .hnsw header in \"%s\" places links or labels outside an element",
+                            hnsw_path)));
     }
 
     hnsw_report_source_m(source_m, M);
@@ -2756,6 +2791,10 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
     res->n_elems     = N;
     res->elems_maxM0 = (size_t)M0;
 
+    /* Each label names one TID row once. A zero-filled or repeated label
+     * would otherwise bind several elements to one heap TID. */
+    uint8 *label_seen = palloc_extended((N + 7) / 8, MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+
     for (size_t i = 0; i < N; i++)
     {
         char *base = lv0_block + i * hdr.sizeDataPerElement;
@@ -2788,6 +2827,12 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
                     (errmsg("pg_cuvs: .hnsw element %zu has label %zu but "
                             ".tids has only %lld entries",
                             i, label, (long long)tids_hdr.n_vecs)));
+        if (label_seen[label / 8] & (1u << (label % 8)))
+            ereport(ERROR,
+                    (errcode(ERRCODE_DATA_CORRUPTED),
+                     errmsg("pg_cuvs: .hnsw element %zu repeats label %zu in \"%s\"",
+                            i, label, hnsw_path)));
+        label_seen[label / 8] |= (uint8) (1u << (label % 8));
         elems[i].tid_encoded = tids[label];
 
         /* level and upper links come from the upper-level block; set defaults */
@@ -2796,6 +2841,7 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
         elems[i].upper_counts = NULL;
     }
 
+    pfree(label_seen);
     free(lv0_block);
     res->lv0_block = NULL;
 
