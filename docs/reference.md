@@ -995,8 +995,9 @@ fewer than 16 rows (which serializes no hnswlib file even with the setting)
 or a file that no longer matches its record fails as a legacy source without
 a binding does (`hnswlib_file sidecar has no matching CAGRA generation
 binding`, SQLSTATE `55000`). `REINDEX` the source with the setting on to write
-a new file, except below 16 rows, where only modes `nsw`, `hnsw` and
-`hnswlib` or a heap build apply. A failure to read the file reports
+a new file, except below 16 rows, where only modes `nsw` and `hnsw` or a heap
+build apply: mode `hnswlib` serializes no stream there either and fails with
+the not-resident error. A failure to read the file reports
 `could not read the hnswlib file` (SQLSTATE `58030`).
 During a regular `REINDEX` or table maintenance of an existing target, the
 conditions that PostgreSQL finds in the index and heap before it asks the

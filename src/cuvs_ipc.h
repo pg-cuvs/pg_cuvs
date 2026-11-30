@@ -1463,7 +1463,7 @@ int cuvs_ipc_build_multi(
 
 /* A page-format source for the three HNSW exports below (NULL: legacy). The
  * caller keeps tids_fd open until the call returns and closes it. */
-#define CUVS_PAGE_EXPORT_HNSW_FILE 1u  /* cuvs_ipc_export_hnsw_shm: send op 73 */
+#define CUVS_PAGE_EXPORT_HNSW_FILE 1u  /* cuvs_ipc_export_hnsw_shm: send op 79 */
 
 typedef struct CuvsPageExportSource
 {
