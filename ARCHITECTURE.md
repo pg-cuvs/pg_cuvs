@@ -270,8 +270,8 @@ in `pg_stat_gpu_fallback`; daemon replies are recorded in `pg_stat_gpu_search`.
   CANCELED, PROTO_MISMATCH, HNSW_RESIDENT_BUDGET_EXCEEDED, HNSW_UPPER_SKIPPED (no
   upper layers from EXPORT_HNSW_UPPER: graph degree below 4), and for the page-format
   source exports PAGE_GRAPH_PARTIAL (26: the head's graph was restored with proxy or
-  placeholder rows), PAGE_HNSW_FILE_ABSENT (27: no build-time hnswlib file, or it no
-  longer matches its recorded identity and CRC-32) and PAGE_HNSW_FILE_IO (28: reading
+  placeholder rows), PAGE_HNSW_FILE_ABSENT (29: no build-time hnswlib file, or it no
+  longer matches its recorded identity and CRC-32) and PAGE_HNSW_FILE_IO (30: reading
   that file failed). Admission replies also carry structured rejection/NOTICE fields. The caller determines the reaction:
   scan-time STALE/OOM/connection failures raise errors, while future plans can
   choose CPU paths. Deploy both binaries together; HNSW op 23 additionally checks

@@ -191,7 +191,7 @@ int cuvs_ipc_build_hnsw_file_idle(const char *socket_path, int vectors_fd,
 #define CUVS_OP_BUILD_FLAT_APPROVAL      72
 #define CUVS_OP_BUILD_IVFPQ_APPROVAL     73
 
-/* Page-format HNSW source exports. Each keeps the v6 command frame and the
+/* Page-format HNSW source exports. Each keeps the command frame and the
  * reply of its legacy opcode: EXPORT_ADJACENCY, EXPORT_HNSW_SHM (always
  * paired) and EXPORT_HNSW_UPPER. The command carries the index dim and metric.
  * After it the backend sends one CuvsPageSearchRequest naming the exact
@@ -698,9 +698,9 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
 #define CUVS_STATUS_PAGE_GRAPH_PARTIAL 26
 /* EXPORT_PAGE_HNSW_FILE: the head has no build-time hnswlib file, or the
  * file no longer matches the identity, size and CRC-32 its build recorded. */
-#define CUVS_STATUS_PAGE_HNSW_FILE_ABSENT 27
+#define CUVS_STATUS_PAGE_HNSW_FILE_ABSENT 29
 /* EXPORT_PAGE_HNSW_FILE: reading or copying that file failed (see the daemon log). */
-#define CUVS_STATUS_PAGE_HNSW_FILE_IO 28
+#define CUVS_STATUS_PAGE_HNSW_FILE_IO 30
 
 /* ----------------------------------------------------------------
  * Command frame (sent over UDS, fixed size)
