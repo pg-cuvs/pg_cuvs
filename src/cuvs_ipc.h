@@ -630,10 +630,11 @@ typedef struct CuvsPageRebuildResult
 } CuvsPageRebuildResult;
 
 /* The recovery launcher asks before it starts a sweep of one database.
- * QUERY: the reply's n_results is 1 when the database may have recovery or
- * reconciliation work, and a uint64_t generation follows an OK reply. DONE:
- * the worker checked every CAGRA index with that generation and found no
- * recovery to do; the daemon keeps the database quiet until it changes. */
+ * QUERY: the reply's n_results is 1 when the database is due for a sweep, and
+ * a uint64_t generation follows an OK reply. DONE: the worker checked every
+ * CAGRA index it could see with that generation and found no recovery to do;
+ * the daemon then postpones the database's next sweep for at most one quiet
+ * interval, or until it observes a lost graph there. */
 #define CUVS_OP_PAGE_SWEEP 80
 
 enum CuvsPageSweepOperation

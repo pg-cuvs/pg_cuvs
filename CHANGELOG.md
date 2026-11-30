@@ -202,9 +202,10 @@ exists for 0.9.0.
   index that a sweep could not see when the daemon restarted (a build not yet
   committed, or not yet validated by `CREATE INDEX CONCURRENTLY`) is recovered by
   a sweep within 60 seconds of becoming visible, and answers from the heap until
-  then. Sweeps that have nothing to do no longer take snapshots that hold back
-  VACUUM. With an older daemon, which does not answer the question, the launcher
-  keeps sweeping every database as before.
+  then. A database with nothing to recover is swept, and takes a catalog
+  snapshot, once a minute instead of continuously. With an older daemon, which
+  does not answer the question, the launcher keeps sweeping every database as
+  before.
 - An index scan, `pg_cuvs_batch_search` or `cuvs_filtered_knn` on a `cagra`, `flat` or
   `ivfpq` index could return wrong rows without an error after the index was rebuilt
   under the same OID while the daemon kept another build: after `TRUNCATE` (and after

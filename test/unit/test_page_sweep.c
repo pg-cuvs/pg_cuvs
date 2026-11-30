@@ -213,6 +213,16 @@ search_index(bool overlay, uint32_t index, uint64_t nonce, uint32_t n_slots)
     return reply.status;
 }
 
+/* T passed since the last scan miss asked for a sweep. */
+static void
+expire_absent(void)
+{
+    pthread_mutex_lock(&g_index_mutex);
+    for (PageSweepState *state = g_page_sweeps; state; state = state->next)
+        state->absent_at_us = 0;
+    pthread_mutex_unlock(&g_index_mutex);
+}
+
 /* T passed since every quiet database was last settled. */
 static void
 expire_quiet(void)
@@ -371,6 +381,7 @@ test_search_of_an_unknown_incarnation(void)
     CHECK(work(DB, BOOT), "a search of a graph the daemon lacks left the database quiet");
     remove_graphs();
     settle(DB, BOOT);
+    expire_absent();
     CHECK(search_index(true, 46, 46, 64) == CUVS_STATUS_NOT_FOUND, "overlay search of an unknown graph");
     CHECK(work(DB, BOOT), "an overlay search of a graph the daemon lacks left the database quiet");
     /* Repeated misses within the interval do not restart sweeps each time:
@@ -381,6 +392,16 @@ test_search_of_an_unknown_incarnation(void)
         CHECK(search_index(false, 46, 46, 64) == CUVS_STATUS_NOT_FOUND, "repeated search of an unknown graph");
         CHECK(sweep(CUVS_PAGE_SWEEP_QUERY, DB, BOOT, 0).generation == first.generation,
               "every search miss advanced the generation");
+        /* Misses of other incarnations in the same database share the limit,
+         * so a quiet database is swept once per interval however many
+         * indexes a sweep cannot give a graph (unlogged ones never get one). */
+        CHECK(search_index(false, 48, 48, 64) == CUVS_STATUS_NOT_FOUND, "search of another unknown graph");
+        CHECK(sweep(CUVS_PAGE_SWEEP_QUERY, DB, BOOT, 0).generation == first.generation,
+              "a miss of another index restarted sweeps within the interval");
+        expire_absent();
+        CHECK(search_index(false, 48, 48, 64) == CUVS_STATUS_NOT_FOUND, "search after the interval");
+        CHECK(sweep(CUVS_PAGE_SWEEP_QUERY, DB, BOOT, 0).generation != first.generation,
+              "a miss after the interval did not ask for a sweep");
     }
     remove_graphs();
 

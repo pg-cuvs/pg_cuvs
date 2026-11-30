@@ -1498,8 +1498,8 @@ ifeq ($(shell uname -s),Linux)
 test-unit: test-page-sweep
 endif
 # the daemon's answer to the recovery launcher: a database is quiet only after
-# its own sweep at the current generation, and evictions, discarded folds,
-# unadopted graphs and due reconciliations ask for another.
+# its own sweep at the current generation and for at most one interval, and
+# evictions, discarded folds, missed checks and scans ask for another.
 test-page-sweep:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_CAGRA_FOLD_ENABLED -ffunction-sections -fdata-sections -I src \
 	    test/unit/test_page_sweep.c src/cuvs_ipc.c src/cuvs_util.c \

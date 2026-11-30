@@ -548,8 +548,10 @@ static unsigned g_shutdown_commands;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 /* How long a database stays quiet after a sweep found nothing to do: the
  * longest a committed index the daemon has no record of waits for a sweep,
- * and the interval of routine reconciliation sweeps. A lost graph that a
- * sweep could not settle asks again after the same wait. */
+ * and the interval of routine reconciliation sweeps. A lost graph of an
+ * index a sweep could not see asks again after the same wait. A sweep that
+ * sees an index but cannot recover it reports no DONE, so the launcher
+ * sweeps that database again on its next pass. */
 #define PAGE_SWEEP_QUIET_US (UINT64_C(60) * 1000000)
 
 /* Recovery sweeps of one database, under g_index_mutex. A database is quiet
@@ -569,6 +571,7 @@ typedef struct PageSweepState
     uint64_t boot_id;
     uint64_t generation;
     uint64_t quiet_until_us;
+    uint64_t absent_at_us;   /* last scan miss that asked for a sweep */
     uint32_t db_oid;
     bool quiet;
 } PageSweepState;
@@ -583,7 +586,6 @@ typedef struct PageSweepMissing
     uint64_t system_identifier;
     uint64_t index_nonce;
     uint64_t quiet_until_us;
-    uint64_t absent_at_us;   /* last scan miss that asked for a sweep */
     uint32_t db_oid;
     uint32_t index_oid;
 } PageSweepMissing;
@@ -650,8 +652,8 @@ static uint64_t admission_mono_us(void);
 /* PostgreSQL searched an incarnation the daemon holds no graph of. A sweep
  * may have settled the database while the index was not visible to it, such
  * as a build that committed after a daemon restart, so ask for one, at most
- * once per PAGE_SWEEP_QUIET_US for each incarnation: scans keep missing until
- * a sweep recovers the graph, and some indexes (unlogged ones) never get one. */
+ * once per PAGE_SWEEP_QUIET_US for each database: scans keep missing until a
+ * sweep recovers the graph, and some indexes (unlogged ones) never get one. */
 static void
 page_sweep_absent_locked(uint32_t db, uint32_t index, const CuvsPageSearchRequest *head)
 {
@@ -661,16 +663,14 @@ page_sweep_absent_locked(uint32_t db, uint32_t index, const CuvsPageSearchReques
         if (entry->system_identifier == head->system_identifier && entry->db_oid == db &&
             entry->index_oid == index && entry->index_nonce == head->index_nonce)
             return;
-    for (const PageSweepMissing *missing = g_page_sweep_missing; missing; missing = missing->next)
-        if (missing->system_identifier == head->system_identifier && missing->db_oid == db &&
-            missing->index_oid == index && missing->index_nonce == head->index_nonce &&
-            missing->absent_at_us && now - missing->absent_at_us < PAGE_SWEEP_QUIET_US)
-            return;
+    for (PageSweepState *state = g_page_sweeps; state; state = state->next)
+        if (state->system_identifier == head->system_identifier && state->db_oid == db)
+        {
+            if (state->absent_at_us && now - state->absent_at_us < PAGE_SWEEP_QUIET_US)
+                return;
+            state->absent_at_us = now;
+        }
     page_sweep_lost_locked(head->system_identifier, db, index, head->index_nonce);
-    for (PageSweepMissing *missing = g_page_sweep_missing; missing; missing = missing->next)
-        if (missing->system_identifier == head->system_identifier && missing->db_oid == db &&
-            missing->index_oid == index && missing->index_nonce == head->index_nonce)
-            missing->absent_at_us = now;
 }
 #endif
 #ifdef CUVS_CAGRA_FOLD_ENABLED
