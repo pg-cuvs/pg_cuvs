@@ -428,6 +428,40 @@ rebuild_once_a_second(void)
     release_entry(e);
 }
 
+/* A backend holds LOCK_EX through an append: the search does not wait, reads the rows the header counts, and
+ * publishes the size they take, so the append's header makes the next search read the file again. */
+static void
+lock_free_read(void)
+{
+    char path[512];
+    write_files(2);
+    pthread_mutex_lock(&g_index_mutex);
+    IndexEntry *e = register_entry();
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY && e->n_delta == 2);
+    pthread_mutex_unlock(&g_index_mutex);
+
+    delta_file_path(path, sizeof(path), g_index_dir, db, idx);
+    int writer = open(path, O_RDWR);
+    assert(writer >= 0 && flock(writer, LOCK_EX) == 0);
+    write_record(writer, 2);             /* the record, not yet the header that counts it */
+    struct stat st;
+    assert(fstat(writer, &st) == 0 && st.st_size == (off_t) (sizeof(CuvsDeltaHeader) + 3 * row_bytes()));
+
+    alarm(5);                            /* waiting for LOCK_EX would hang here */
+    pthread_mutex_lock(&g_index_mutex);
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY);
+    assert(e->n_delta == 2 && e->delta_file.size == (off_t) (sizeof(CuvsDeltaHeader) + 2 * row_bytes()));
+    pthread_mutex_unlock(&g_index_mutex);
+
+    write_header(writer, 3);             /* the size stays; the published stamp does not match it */
+    pthread_mutex_lock(&g_index_mutex);
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY);
+    assert(e->n_delta == 3 && e->delta_rows->tids[2] == 902);
+    alarm(0);
+    assert(flock(writer, LOCK_UN) == 0 && close(writer) == 0);
+    release_entry(e);
+}
+
 /* The registry lock is taken back with no lock on .delta. */
 static void
 file_lock_released(void)
@@ -560,6 +594,8 @@ main(int argc, char **argv)
         batch_one_registry_lock();
     else if (strcmp(argv[1], "rebuild-once-a-second") == 0)
         rebuild_once_a_second();
+    else if (strcmp(argv[1], "lock-free-read") == 0)
+        lock_free_read();
     else
         return 2;
 

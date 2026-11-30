@@ -2830,12 +2830,17 @@ delta_test_pause(const char *phase)
 }
 #endif
 
-/* Read the latest complete file from f, which holds LOCK_SH. */
+/* Read the latest complete file from f, which holds LOCK_SH, or, with lock_free, while a backend holds LOCK_EX for an
+ * append. An append writes its record, then the header that counts it, and releases LOCK_EX after fsync, before its
+ * transaction commits: the rows the header counts are complete, and a row whose append still holds the lock is not
+ * committed yet. Without the lock the file may already hold the record of that append, so the stamp published for
+ * this read has the size the header accounts for; the append's own writes make the file differ from it, whatever
+ * the timestamps' resolution, and the next search reads it again. */
 static int
 delta_read_locked(FILE *f, const char *tids_path, DeltaFileStamp cached_file,
                   int64_t max_rows, uint32_t dim, uint32_t metric,
                   const DeltaRows *prefix, int64_t from, uint32_t generation,
-                  bool try_same_size_prefix, int read_body, DeltaRead *read)
+                  bool try_same_size_prefix, int read_body, bool lock_free, DeltaRead *read)
 {
     int fd = fileno(f);
     CuvsDeltaHeader hdr;
@@ -2846,14 +2851,38 @@ delta_read_locked(FILE *f, const char *tids_path, DeltaFileStamp cached_file,
     size_t rec_bytes = cuvs_delta_record_bytes(dim);
     size_t vec_bytes = (size_t) dim * sizeof(float);
 
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
-        return 0;
-    read->file = delta_file_stamp(&st);
-    read->have_file = true;
-    if (read->file.size < (off_t) sizeof(hdr) || cuvs_delta_read_header(f, &hdr) != 0
-        || hdr.dim != dim || hdr.metric != metric
-        || cuvs_delta_validate(&hdr, read->file.size - (off_t) sizeof(hdr)) != 0)
-        return 0;
+    if (lock_free)
+    {
+        /* The header first, then the stamp: the file then holds at least every record the header counts. The
+         * appender rewrites the header in place, so two equal reads rule out a torn one. */
+        CuvsDeltaHeader again;
+        int stable = 0;
+
+        for (int attempt = 0; attempt < 3 && !stable; attempt++)
+            stable = fseeko(f, 0, SEEK_SET) == 0 && cuvs_delta_read_header(f, &hdr) == 0
+                     && pread(fd, &again, sizeof(again), 0) == (ssize_t) sizeof(again)
+                     && memcmp(&hdr, &again, sizeof(hdr)) == 0;
+        if (!stable || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+            return 0;
+        read->file = delta_file_stamp(&st);
+        read->have_file = true;
+        if (hdr.dim != dim || hdr.metric != metric
+            || cuvs_delta_validate(&hdr, (int64_t) hdr.n_rows * (int64_t) rec_bytes) != 0
+            || read->file.size < (off_t) sizeof(hdr) + (off_t) hdr.n_rows * (off_t) rec_bytes)
+            return 0;
+        read->file.size = (off_t) sizeof(hdr) + (off_t) hdr.n_rows * (off_t) rec_bytes;
+    }
+    else
+    {
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+            return 0;
+        read->file = delta_file_stamp(&st);
+        read->have_file = true;
+        if (read->file.size < (off_t) sizeof(hdr) || cuvs_delta_read_header(f, &hdr) != 0
+            || hdr.dim != dim || hdr.metric != metric
+            || cuvs_delta_validate(&hdr, read->file.size - (off_t) sizeof(hdr)) != 0)
+            return 0;
+    }
 
     int64_t n = hdr.n_rows;
     if (!delta_same_file(read->file, cached_file) || n <= from)
@@ -2927,20 +2956,24 @@ delta_read_locked(FILE *f, const char *tids_path, DeltaFileStamp cached_file,
     ready = 1;
 
 done:
-    /* Catch a truncate or rewrite during the read even if it did not flock. */
+    /* Catch a truncate or rewrite during the read even if it did not flock. Without the lock the appender keeps
+     * writing past the rows read, which only grows the file. */
     if (fstat(fd, &st) != 0)
     {
         read->have_file = false;
         ready = 0;
     }
-    else if (!delta_same_stamp(read->file, delta_file_stamp(&st)))
+    else if (lock_free ? !delta_same_file(read->file, delta_file_stamp(&st)) || st.st_size < read->file.size
+                       : !delta_same_stamp(read->file, delta_file_stamp(&st)))
         ready = 0;
     free(rec);
     return ready;
 }
 
-/* Read the latest complete file under LOCK_SH, with no registry lock, and
- * release LOCK_SH before returning. The caller waits for g_index_mutex next:
+/* Read the latest complete file under LOCK_SH, or without it while an append
+ * holds LOCK_EX, with no registry lock, and release LOCK_SH before returning.
+ * Waiting for that append would add its fsync to the search for a row that is
+ * not committed yet. The caller waits for g_index_mutex next:
  * an appender blocked in flock(LOCK_EX) behind this reader must not also wait
  * for whatever holds the registry, which can be a long compaction or load.
  * The snapshot stays a complete prefix of the file while the file keeps its
@@ -2964,21 +2997,25 @@ delta_read_change(const char *path, const char *tids_path, DeltaFileStamp cached
         close(fd);
         return 0;
     }
-    int locked;
-#ifdef CUVS_TEST_HOOKS
-    locked = flock(fd, LOCK_SH | LOCK_NB);
+    /* A backend holds LOCK_EX through the fsync of an append: do not wait for it (see delta_read_locked). */
+    bool lock_free = false;
+    int locked = flock(fd, LOCK_SH | LOCK_NB);
     if (locked != 0 && errno == EWOULDBLOCK)
+    {
+#ifdef CUVS_TEST_HOOKS
         delta_test_pause("wait-file-lock");
-    if (locked != 0)
 #endif
+        lock_free = true;
+    }
+    else if (locked != 0)
     {
         do {
             locked = flock(fd, LOCK_SH);
         } while (locked != 0 && errno == EINTR);
     }
-    int ready = locked == 0
+    int ready = locked == 0 || lock_free
         ? delta_read_locked(f, tids_path, cached_file, max_rows, dim, metric, prefix, from,
-                            generation, try_same_size_prefix, read_body, read)
+                            generation, try_same_size_prefix, read_body, lock_free, read)
         : 0;
     fclose(f);   /* releases LOCK_SH */
     return ready;

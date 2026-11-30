@@ -298,7 +298,9 @@ exists for 0.9.0.
   whole seconds. It now compares file identity, size and nanosecond timestamps for the
   delta and its TID sidecar. It takes a shared file lock to read the latest complete
   append and releases it before it waits for the index registry, so an INSERT does not
-  wait for another index's load or compaction; it reports a retryable error in GPU-only
+  wait for another index's load or compaction. While a backend holds the file's lock
+  through an append and its fsync, a search does not wait: it reads the rows the
+  header already counts (that append's row is not committed yet); it reports a retryable error in GPU-only
   mode if repeated file or cache changes prevent validation. After an append the daemon
   reads the new rows and computes their CPU distances outside the shared index lock, after
   it has recorded the search's statistics, so a search does not wait for that lock again;

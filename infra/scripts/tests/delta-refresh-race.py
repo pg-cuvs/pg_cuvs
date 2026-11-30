@@ -168,7 +168,7 @@ class Fixture:
                     assert self.nearest(100, table="other", wait=0, timeout=2) == 100
                     deadline = time.monotonic() + 0.1
                     while time.monotonic() < deadline:
-                        assert not read_reached.exists(), "reader ignored LOCK_EX"
+                        assert not read_reached.exists(), "reader went past the lock point"
                         time.sleep(0.005)
                     read_arm.unlink()
                     self.write_append(writer, 903)
@@ -178,8 +178,30 @@ class Fixture:
                     fcntl.flock(writer, fcntl.LOCK_UN)
 
             # All three heap rows committed during setup, before this query's
-            # snapshot. The daemon must read the completed append after LOCK_SH.
+            # snapshot. The daemon stops where it found LOCK_EX held and then reads
+            # without the lock; the append completes during that stop.
             assert self.race("wait-file-lock", lambda: self.nearest(990), publish) == 903
+
+    def lock_free_search(self):
+        self.replace(901, 902)
+        assert self.nearest(990) == 902
+        with self.delta.open("r+b") as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            # An append in progress: its record is written, its header not yet. A
+            # backend appends before its transaction commits, so the row is not
+            # committed; the search answers from the rows the header counts.
+            writer.seek(0, os.SEEK_END)
+            writer.write(self.records[2])
+            writer.flush()
+            started = time.monotonic()
+            assert self.nearest(990, timeout=5) == 902
+            assert time.monotonic() - started < 2, "search waited for LOCK_EX"
+            writer.seek(0)
+            writer.write(self.header_for(3))
+            writer.flush()
+            os.fsync(writer.fileno())
+            fcntl.flock(writer, fcntl.LOCK_UN)
+        assert self.nearest(990) == 903
 
     def metadata_append(self, *, rewrite_boundary=False):
         self.replace(901)
@@ -448,6 +470,7 @@ class Fixture:
     def cases(self):
         return {
             "writer-lock": self.writer_lock,
+            "lock-free-search": self.lock_free_search,
             "metadata-append": self.metadata_append,
             "metadata-append-boundary": lambda: self.metadata_append(rewrite_boundary=True),
             "competing-publish": self.competing_publish,
