@@ -16,7 +16,11 @@ The index's page_cagra row of pg_cuvs_index_status() shows both: its bytes
 are the graph plus its copies, and its hits count the searches the daemon
 answered rather than the exact heap search.
 
-A second cluster runs with cuvs.page_resident_search = on, where a fold keeps
+A second cluster folds an inserted row with pg_cuvs_compact (the daemon has
+an overlay host budget, which the fold supply needs): the first search of the
+folded graph uses the heap, and its copy has the folded graph's 257 rows.
+
+A third cluster runs with cuvs.page_resident_search = on, where a fold keeps
 the replaced graph as an ancestor for older snapshots. pg_stat_gpu_cache must
 count the ancestor's copy in bf_vram_mb until a resident scan whose horizon
 has passed the fold prunes the ancestor.
@@ -44,12 +48,12 @@ def execute(cluster, label, sql):
     cluster.sql(DB, label, "-qAt", "-c", sql)
 
 
-def page_row(cluster, label):
+def page_row(cluster, label, index=INDEX):
     """Return the index's page graph rows, their bytes and their hits."""
     out = fold_query(cluster, DB, label, f"""
         SELECT count(*) || '|' || coalesce(max(vram_bytes), 0) || '|' || coalesce(max(hits), 0)
         FROM pg_cuvs_index_status()
-        WHERE index_oid = '{INDEX}'::regclass AND kind = 'page_cagra';
+        WHERE index_oid = '{index}'::regclass AND kind = 'page_cagra';
     """)
     return tuple(int(value) for value in out.split("|"))
 
@@ -59,18 +63,18 @@ def pending(cluster, label):
                           "SELECT pending_bytes FROM pg_cuvs_memory_status() WHERE gpu = 0;"))
 
 
-def search(cluster, label):
+def search(cluster, label, table=TABLE, index=INDEX, probe=PROBE):
     """Return the id and distance one brute-force search finds, and whether
     the daemon answered it rather than the exact heap search."""
-    rows, _, hits = page_row(cluster, f"{label}-before")
+    rows, _, hits = page_row(cluster, f"{label}-before", index)
     found = fold_query(cluster, DB, label, f"""
         SET cuvs.search_mode = 'brute_force';
         SET cuvs.bf_precision = 'float32';
         SELECT t.id || '|' || b.distance
-        FROM pg_cuvs_batch_search('{TABLE}', ARRAY['{PROBE}']::vector[], 1) b
-        JOIN {TABLE} t ON t.ctid = b.ctid;
+        FROM pg_cuvs_batch_search('{table}', ARRAY['{probe}']::vector[], 1) b
+        JOIN {table} t ON t.ctid = b.ctid;
     """)
-    after_rows, _, after_hits = page_row(cluster, f"{label}-after")
+    after_rows, _, after_hits = page_row(cluster, f"{label}-after", index)
     if "|" not in found:
         raise RuntimeError(f"{label}: the search returned no row")
     if rows != 1 or after_rows != 1 or after_hits - hits not in (0, 1):
@@ -173,6 +177,70 @@ def check(cluster, gate, daemon):
     if pending(cluster, "new-done") != 0:
         raise RuntimeError("a completed copy left a BF reservation")
     print("PASS the rebuilt graph answers from its own copy", flush=True)
+
+
+FOLD_TABLE = "bf_fold"
+FOLD_INDEX = "bf_fold_idx"
+FOLD_PROBE = "[0,0,0,0,0,0,0,0]"
+
+
+def copy_of(cluster, label, graph_bytes, rows):
+    """Wait until the graph holds a copy of `rows` rows; a miss asks again."""
+    target = graph_bytes + rows * ROW_BYTES
+
+    def ready():
+        if page_row(cluster, f"{label}-bytes", FOLD_INDEX)[1] == target:
+            return True
+        search(cluster, f"{label}-retry", FOLD_TABLE, FOLD_INDEX, FOLD_PROBE)
+        return False
+
+    wait_for(ready, f"{label}: no {rows}-row copy ({target} bytes)")
+
+
+def check_fold(cluster):
+    """A fold replaces the graph; the folded graph gets its own copy."""
+    execute(cluster, "fold-setup", f"""
+        CREATE EXTENSION vector;
+        CREATE EXTENSION pg_cuvs;
+        CREATE TABLE {FOLD_TABLE} (id integer, v vector(8)) WITH (autovacuum_enabled = off);
+        INSERT INTO {FOLD_TABLE}
+        SELECT i, ('[' || i || ',0,0,0,0,0,0,0]')::vector FROM generate_series(1, 256) i;
+    """)
+    execute(cluster, "fold-index", f"CREATE INDEX {FOLD_INDEX} ON {FOLD_TABLE} USING cagra (v vector_l2_ops)")
+    _, base_bytes, _ = page_row(cluster, "fold-created", FOLD_INDEX)
+
+    # Give the CREATE INDEX graph a 256-row copy, which lacks the row below.
+    found = search(cluster, "fold-base-miss", FOLD_TABLE, FOLD_INDEX, FOLD_PROBE)
+    if found != ("1", "1", False):
+        raise RuntimeError(f"first search of the CREATE INDEX graph returned {found}")
+    copy_of(cluster, "fold-base-copy", base_bytes, 256)
+    found = search(cluster, "fold-base-hit", FOLD_TABLE, FOLD_INDEX, FOLD_PROBE)
+    if found != ("1", "1", True):
+        raise RuntimeError(f"search of the CREATE INDEX graph's copy returned {found}")
+
+    # The new row is the unique exact match. While it is pending, the whole
+    # search uses the heap although the graph has a copy.
+    execute(cluster, "fold-insert", f"INSERT INTO {FOLD_TABLE} VALUES (0, '{FOLD_PROBE}')")
+    found = search(cluster, "fold-pending", FOLD_TABLE, FOLD_INDEX, FOLD_PROBE)
+    if found != ("0", "0", False):
+        raise RuntimeError(f"search with the row pending returned {found}")
+
+    output = (cluster.logs / f"{cluster.data.parent.name}-fold-compact.log")
+    execute(cluster, "fold-compact", f"SELECT pg_cuvs_compact('{FOLD_INDEX}')")
+    rows, folded_bytes, hits = page_row(cluster, "fold-folded", FOLD_INDEX)
+    if (rows, hits) != (1, 0) or folded_bytes == base_bytes + 256 * ROW_BYTES:
+        raise RuntimeError(f"pg_cuvs_compact did not fold with an overlay budget: {rows} graphs, "
+                           f"{folded_bytes} bytes, {hits} hits; {output.read_text()!r}")
+
+    # The folded graph has no copy: a heap answer, then a 257-row copy.
+    found = search(cluster, "fold-miss", FOLD_TABLE, FOLD_INDEX, FOLD_PROBE)
+    if found != ("0", "0", False):
+        raise RuntimeError(f"first search of the folded graph returned {found}")
+    copy_of(cluster, "fold-copy", folded_bytes, 257)
+    found = search(cluster, "fold-hit", FOLD_TABLE, FOLD_INDEX, FOLD_PROBE)
+    if found != ("0", "0", True):
+        raise RuntimeError(f"search of the folded graph's copy returned {found}")
+    print("PASS a fold replaces the copy with one of the 257-row folded graph", flush=True)
 
 
 HISTORY_TABLE = "bf_history"
@@ -281,6 +349,13 @@ def main():
                 check(cluster, gate, daemon)
         finally:
             cluster.stop()
+        folding = Cluster(Path(work) / "compact-bf-fold", bindir, args.logs.resolve())
+        folding.start()
+        try:
+            with folding.daemon(args.daemon.resolve(), "compact-bf-fold", overlay_host_bytes=1 << 30):
+                check_fold(folding)
+        finally:
+            folding.stop()
         history = Cluster(Path(work) / "compact-bf-history", bindir, args.logs.resolve())
         with (history.data / "postgresql.conf").open("a") as config:
             config.write("cuvs.page_resident_search = 'on'\n")
