@@ -109,29 +109,39 @@ def setup(cluster, cpu_hnsw=False):
             PERFORM set_config('enable_cuvs', 'off', true);
             PERFORM set_config('hnsw.ef_search', '200', true);
             plan_ok := false;
-            PERFORM set_config('enable_seqscan', 'off', true);
-            FOR line IN EXECUTE format('EXPLAIN (COSTS OFF) SELECT id FROM src ORDER BY v <-> %L LIMIT {K}',
-                                       (SELECT v FROM probes WHERE j = 1)) LOOP
-                plan_ok := plan_ok OR position('Index Scan using ' || target::text || ' ' IN line) > 0;
-            END LOOP;
-            FOR p IN SELECT v FROM probes ORDER BY j LOOP
-                PERFORM set_config('enable_seqscan', 'on', true);
-                PERFORM set_config('enable_indexscan', 'off', true);
-                PERFORM set_config('enable_bitmapscan', 'off', true);
-                EXECUTE format(probe, p.v) INTO exact;
+            -- A page-format CAGRA index keeps its plan cost under
+            -- enable_cuvs = off, so it can win over the target. Drop the
+            -- source in a subtransaction that the final RAISE rolls back.
+            -- The variables keep their values; the drop never commits.
+            BEGIN
+                DROP INDEX {SOURCE};
                 PERFORM set_config('enable_seqscan', 'off', true);
-                PERFORM set_config('enable_indexscan', 'on', true);
-                EXECUTE format(probe, p.v) INTO approx;
-                hits := hits + cardinality(ARRAY(SELECT unnest(exact) INTERSECT SELECT unnest(approx)));
-                total := total + cardinality(exact);
-            END LOOP;
-            recall := hits::float8 / total;
-            FOR p IN EXECUTE format('SELECT id, v FROM src WHERE %s ORDER BY id', sample) LOOP
-                EXECUTE format('SELECT id FROM src ORDER BY v <-> %L LIMIT 1', p.v) INTO found;
-                rows_seen := rows_seen + 1;
-                rows_hit := rows_hit + (found = p.id)::integer;
-            END LOOP;
-            self_hits := rows_hit::float8 / rows_seen;
+                FOR line IN EXECUTE format('EXPLAIN (COSTS OFF) SELECT id FROM src ORDER BY v <-> %L LIMIT {K}',
+                                           (SELECT v FROM probes WHERE j = 1)) LOOP
+                    plan_ok := plan_ok OR position('Index Scan using ' || target::text || ' ' IN line) > 0;
+                END LOOP;
+                FOR p IN SELECT v FROM probes ORDER BY j LOOP
+                    PERFORM set_config('enable_seqscan', 'on', true);
+                    PERFORM set_config('enable_indexscan', 'off', true);
+                    PERFORM set_config('enable_bitmapscan', 'off', true);
+                    EXECUTE format(probe, p.v) INTO exact;
+                    PERFORM set_config('enable_seqscan', 'off', true);
+                    PERFORM set_config('enable_indexscan', 'on', true);
+                    EXECUTE format(probe, p.v) INTO approx;
+                    hits := hits + cardinality(ARRAY(SELECT unnest(exact) INTERSECT SELECT unnest(approx)));
+                    total := total + cardinality(exact);
+                END LOOP;
+                recall := hits::float8 / total;
+                FOR p IN EXECUTE format('SELECT id, v FROM src WHERE %s ORDER BY id', sample) LOOP
+                    EXECUTE format('SELECT id FROM src ORDER BY v <-> %L LIMIT 1', p.v) INTO found;
+                    rows_seen := rows_seen + 1;
+                    rows_hit := rows_hit + (found = p.id)::integer;
+                END LOOP;
+                self_hits := rows_hit::float8 / rows_seen;
+                RAISE SQLSTATE 'PCHQ1';
+            EXCEPTION WHEN SQLSTATE 'PCHQ1' THEN
+                NULL;
+            END;
         END;
         $fn$;
     """)
@@ -150,10 +160,18 @@ def ids(cluster):
 
 
 def check_target(cluster, target, rows, sample, label):
-    elements = query(cluster, f"{label}-elements",
-                     f"SELECT elements FROM pg_cuvs_hnsw_layer_counts('{target}')")
-    if int(elements) != rows:
-        raise RuntimeError(f"{label}: {target} has {elements} elements, expected {rows}")
+    """The element count of a pg_cuvs_hnsw target; the function form builds a
+    pgvector hnsw index, whose count the caller takes from the import NOTICE."""
+    am = query(cluster, f"{label}-am",
+               f"SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam "
+               f"WHERE c.oid = '{target}'::regclass")
+    if am == "pg_cuvs_hnsw":
+        elements = query(cluster, f"{label}-elements",
+                         f"SELECT elements FROM pg_cuvs_hnsw_layer_counts('{target}')")
+        if int(elements) != rows:
+            raise RuntimeError(f"{label}: {target} has {elements} elements, expected {rows}")
+    elif am != "hnsw":
+        raise RuntimeError(f"{label}: {target} uses access method {am}")
     recall, self_hits, plan_ok = query(cluster, f"{label}-quality",
         f"SELECT * FROM hnsw_quality('{target}', $${sample}$$)").split("|")
     if plan_ok != "t":
@@ -179,6 +197,10 @@ def check_exported_head(cluster, daemon_label, op, state, before):
         raise RuntimeError(f"the daemon did not export the published head: missing {line!r}")
 
 
+def imported_notice(mode, rows):
+    return f"direct import {rows} elements" if mode in ("nsw", "hnsw") else f"imported {rows} elements"
+
+
 def convert(cluster, daemon_label, name, mode, rows, sample, state, keep=False):
     """Convert with the DDL and prove the import came from the source graph.
     The probe plan must use this target, so drop it unless the case keeps it."""
@@ -188,9 +210,7 @@ def convert(cluster, daemon_label, name, mode, rows, sample, state, keep=False):
         CREATE INDEX {name} ON src USING pg_cuvs_hnsw (v vector_l2_ops)
             WITH (source = {SOURCE}, mode = '{mode}');
     """)
-    imported = (f"direct import {rows} elements" if mode in ("nsw", "hnsw")
-                else f"imported {rows} elements")
-    if imported not in output or "rebuilt from the heap" in output:
+    if imported_notice(mode, rows) not in output or "rebuilt from the heap" in output:
         raise RuntimeError(f"{name}: the target was not imported from the source graph:\n{output}")
     check_exported_head(cluster, daemon_label, EXPORT_OPS[mode], state, before)
     check_target(cluster, name, rows, sample, name)
@@ -199,9 +219,20 @@ def convert(cluster, daemon_label, name, mode, rows, sample, state, keep=False):
 
 
 def convert_function(cluster, daemon_label, rows, sample, state):
+    mode = "nsw"
     before = daemon_log(cluster, daemon_label)
-    target = query(cluster, "function-convert", f"SELECT pg_cuvs_build_hnsw('{SOURCE}', 'nsw')::text")
-    check_exported_head(cluster, daemon_label, "upper", state, before)
+    output = execute(cluster, f"function-convert-{mode}", f"""
+        SET client_min_messages = notice;
+        SELECT pg_cuvs_build_hnsw('{SOURCE}', '{mode}');
+    """)
+    if imported_notice(mode, rows) not in output:
+        raise RuntimeError(f"function {mode}: the target was not imported from the source graph:\n{output}")
+    # The function form builds a pgvector hnsw index, the only one on src here.
+    target = query(cluster, f"function-target-{mode}", """
+        SELECT c.oid::regclass::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+        JOIN pg_am a ON a.oid = c.relam WHERE i.indrelid = 'src'::regclass AND a.amname = 'hnsw'
+    """)
+    check_exported_head(cluster, daemon_label, EXPORT_OPS[mode], state, before)
     check_target(cluster, target, rows, sample, "function")
     execute(cluster, "function-drop", f"DROP INDEX {target}")
 

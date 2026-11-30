@@ -10,6 +10,9 @@ SET cuvs.index_dir = '/tmp/cuvs_indexes';
 SET cuvs.cpu_hnsw_fallback = on;
 SET enable_cuvs = off;
 SET hnsw.ef_search = 400;
+-- A page-format CAGRA index keeps its plan cost under enable_cuvs = off and
+-- can win over the target. Each target probe drops the source in a
+-- transaction that rolls back, so only the target can serve it.
 
 CREATE TABLE hsc_file (id int PRIMARY KEY, v vector(3)) WITH (autovacuum_enabled = off);
 INSERT INTO hsc_file
@@ -25,10 +28,12 @@ CREATE INDEX hsc_file_src ON hsc_file USING cagra (v vector_l2_ops);
 SELECT pg_relation_size('hsc_file_src') > 0 AS page_source \gset
 CREATE INDEX hsc_file_dst ON hsc_file USING pg_cuvs_hnsw (v vector_l2_ops)
     WITH (source = hsc_file_src, mode = 'hnswlib_file');
-SET enable_seqscan = off;
+BEGIN;
+DROP INDEX hsc_file_src;
+SET LOCAL enable_seqscan = off;
 SELECT id FROM hsc_file ORDER BY v <-> '[53,4,9]' LIMIT 1;
+ROLLBACK;
 DROP INDEX hsc_file_dst;
-RESET enable_seqscan;
 
 -- The on-disk .tids and .hnsw still have the same count after an in-memory
 -- EXTEND. A count comparison between just those two files misses this case.
@@ -66,19 +71,23 @@ REINDEX INDEX hsc_file_src;
 -- generation's TIDs. The original disk TID file still has only 100 rows.
 CREATE INDEX hsc_file_shm ON hsc_file USING pg_cuvs_hnsw (v vector_l2_ops)
     WITH (source = hsc_file_src, mode = 'hnswlib');
-SET enable_seqscan = off;
+BEGIN;
+DROP INDEX hsc_file_src;
+SET LOCAL enable_seqscan = off;
 EXPLAIN (COSTS OFF) SELECT id FROM hsc_file ORDER BY v <-> '[500,500,500]' LIMIT 1;
 SELECT id FROM hsc_file ORDER BY v <-> '[500,500,500]' LIMIT 1;
+ROLLBACK;
 DROP INDEX hsc_file_shm;
-RESET enable_seqscan;
 
 -- The resident export sees that row. It remains a valid conversion source.
 CREATE INDEX hsc_file_nsw ON hsc_file USING pg_cuvs_hnsw (v vector_l2_ops)
     WITH (source = hsc_file_src, mode = 'nsw');
-SET enable_seqscan = off;
+BEGIN;
+DROP INDEX hsc_file_src;
+SET LOCAL enable_seqscan = off;
 EXPLAIN (COSTS OFF) SELECT id FROM hsc_file ORDER BY v <-> '[500,500,500]' LIMIT 1;
 SELECT id FROM hsc_file ORDER BY v <-> '[500,500,500]' LIMIT 1;
-RESET enable_seqscan;
+ROLLBACK;
 SET enable_indexscan = off;
 SET enable_bitmapscan = off;
 SELECT id FROM hsc_file ORDER BY v <-> '[500,500,500]' LIMIT 1;
@@ -93,10 +102,12 @@ CREATE INDEX hsc_file_dst ON hsc_file USING pg_cuvs_hnsw (v vector_l2_ops)
     WITH (source = hsc_file_src, mode = 'hnswlib_file');
 RESET cuvs.cpu_hnsw_fallback;
 REINDEX TABLE hsc_file;
-SET enable_seqscan = off;
+BEGIN;
+DROP INDEX hsc_file_src;
+SET LOCAL enable_seqscan = off;
 EXPLAIN (COSTS OFF) SELECT id FROM hsc_file ORDER BY v <-> '[500,500,500]' LIMIT 1;
 SELECT id FROM hsc_file ORDER BY v <-> '[500,500,500]' LIMIT 1;
-RESET enable_seqscan;
+ROLLBACK;
 DROP INDEX hsc_file_dst;
 
 INSERT INTO hsc_file VALUES (2000, '[700,700,700]');
@@ -111,10 +122,12 @@ REINDEX INDEX hsc_file_src;
 \endif
 CREATE INDEX hsc_file_shm ON hsc_file USING pg_cuvs_hnsw (v vector_l2_ops)
     WITH (source = hsc_file_src, mode = 'hnswlib');
-SET enable_seqscan = off;
+BEGIN;
+DROP INDEX hsc_file_src;
+SET LOCAL enable_seqscan = off;
 EXPLAIN (COSTS OFF) SELECT id FROM hsc_file ORDER BY v <-> '[700,700,700]' LIMIT 1;
 SELECT id FROM hsc_file ORDER BY v <-> '[700,700,700]' LIMIT 1;
-RESET enable_seqscan;
+ROLLBACK;
 SET enable_indexscan = off;
 SET enable_bitmapscan = off;
 SELECT id FROM hsc_file ORDER BY v <-> '[700,700,700]' LIMIT 1;

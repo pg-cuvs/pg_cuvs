@@ -4,6 +4,9 @@ CREATE EXTENSION pg_cuvs;
 SET hnsw.ef_search = 400;
 
 -- The target scan must return the exact nearest row for every probe.
+-- A pg_cuvs_hnsw target reports its element count. pg_cuvs_build_hnsw()
+-- builds a pgvector hnsw index; with hnsw.ef_search above the row count, its
+-- scan returns each element's row once.
 CREATE FUNCTION pg_temp.check_target(target regclass, expected bigint) RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -13,30 +16,57 @@ DECLARE
     exact_id integer;
     found_id integer;
     stmt text;
+    am name;
+    scanned bigint;
+    distinct_ids bigint;
 BEGIN
-    IF (SELECT elements FROM pg_cuvs_hnsw_layer_counts(target)) <> expected THEN
-        RAISE EXCEPTION '% has % elements, expected %', target,
-            (SELECT elements FROM pg_cuvs_hnsw_layer_counts(target)), expected;
+    SELECT a.amname INTO am FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.oid = target;
+    IF am = 'pg_cuvs_hnsw' THEN
+        IF (SELECT elements FROM pg_cuvs_hnsw_layer_counts(target)) <> expected THEN
+            RAISE EXCEPTION '% has % elements, expected %', target,
+                (SELECT elements FROM pg_cuvs_hnsw_layer_counts(target)), expected;
+        END IF;
+    ELSIF am <> 'hnsw' THEN
+        RAISE EXCEPTION '% uses access method %', target, am;
     END IF;
     PERFORM set_config('enable_cuvs', 'off', true);
-    FOREACH probe IN ARRAY ARRAY[3, 51, 117, 199] LOOP
-        stmt := format('SELECT id FROM hs ORDER BY v <-> %L LIMIT 1',
-                       format('[%s,%s,%s]', probe, probe % 7, probe % 11));
-        PERFORM set_config('enable_seqscan', 'on', true);
-        PERFORM set_config('enable_indexscan', 'off', true);
-        EXECUTE stmt INTO exact_id;
-        PERFORM set_config('enable_seqscan', 'off', true);
-        PERFORM set_config('enable_indexscan', 'on', true);
-        used := false;
-        FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || stmt LOOP
-            used := used OR position('Index Scan using ' || target::text || ' ' IN line) > 0;
-        END LOOP;
-        EXECUTE stmt INTO found_id;
-        IF NOT used OR found_id IS DISTINCT FROM exact_id THEN
-            RAISE EXCEPTION '% returned % for probe %, exact % (index scan %)',
-                target, found_id, probe, exact_id, used;
+    -- A page-format CAGRA index keeps its plan cost under enable_cuvs = off,
+    -- so it can win over the target. Drop the source in a subtransaction
+    -- that the final RAISE rolls back; the drop never commits.
+    BEGIN
+        DROP INDEX hs_c;
+        IF am = 'hnsw' THEN
+            PERFORM set_config('enable_seqscan', 'off', true);
+            EXECUTE format('SELECT count(*), count(DISTINCT id) FROM '
+                           '(SELECT id FROM hs ORDER BY v <-> %L LIMIT %s) s', '[0,0,0]', expected + 1)
+                INTO scanned, distinct_ids;
+            IF scanned <> expected OR distinct_ids <> expected THEN
+                RAISE EXCEPTION '% scan returned % rows (% distinct), expected %',
+                    target, scanned, distinct_ids, expected;
+            END IF;
         END IF;
-    END LOOP;
+        FOREACH probe IN ARRAY ARRAY[3, 51, 117, 199] LOOP
+            stmt := format('SELECT id FROM hs ORDER BY v <-> %L LIMIT 1',
+                           format('[%s,%s,%s]', probe, probe % 7, probe % 11));
+            PERFORM set_config('enable_seqscan', 'on', true);
+            PERFORM set_config('enable_indexscan', 'off', true);
+            EXECUTE stmt INTO exact_id;
+            PERFORM set_config('enable_seqscan', 'off', true);
+            PERFORM set_config('enable_indexscan', 'on', true);
+            used := false;
+            FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || stmt LOOP
+                used := used OR position('Index Scan using ' || target::text || ' ' IN line) > 0;
+            END LOOP;
+            EXECUTE stmt INTO found_id;
+            IF NOT used OR found_id IS DISTINCT FROM exact_id THEN
+                RAISE EXCEPTION '% returned % for probe %, exact % (index scan %)',
+                    target, found_id, probe, exact_id, used;
+            END IF;
+        END LOOP;
+        RAISE SQLSTATE 'PCHQ1';
+    EXCEPTION WHEN SQLSTATE 'PCHQ1' THEN
+        NULL;
+    END;
 END $$;
 
 -- Expect a refusal of the page source with the named problem.
