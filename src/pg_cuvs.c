@@ -4151,32 +4151,9 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     int64_t n_vecs    = 0;
     double  reltuples = 0.0;
 
-#ifdef CUVS_PAGE_FORMAT
-    {
-        int dim = TupleDescAttr(RelationGetDescr(indexRel), 0)->atttypmod;
-        bool expression = indexInfo->ii_IndexAttrNumbers[0] == 0;
-
-        if (!expression || (dim > 0 && cuvs_cagra_can_store_pending_vector(dim)))
-        {
-            int gd, igd;
-            uint32_t algo;
-            bool page_format;
-
-            cuvs_resolve_build_params_rel(indexRel, &gd, &igd, &algo);
-            page_format = cuvs_build_cagra_from_heap_impl(heapRel, indexRel, indexInfo,
-                RelationGetRelid(indexRel), cuvs_shard_count, cuvs_cpu_hnsw_fallback,
-                gd, igd, algo, &n_vecs, &reltuples, true);
-            result->heap_tuples = reltuples;
-            result->index_tuples = n_vecs;
-            if (!page_format && n_vecs != 0)
-                cuvs_finish_legacy_cagra_build(heapRel, indexRel);
-            return result;
-        }
-    }
-#endif
-
     /* Wave 1 release-hardening: build-time advisories (ADR-043 / OBJSTORE-03).
-     * Emitted once per CREATE INDEX / REINDEX; never force a change. */
+     * Emitted once per CREATE INDEX / REINDEX, for page and legacy storage;
+     * never force a change. */
     {
         /* (1) TOAST: a toastable vector column pays detoast overhead when rows
          * are large enough to be stored out-of-line. Measured (ADR-044, 1M×1024):
@@ -4223,6 +4200,30 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
                                  "See docs/best-practices.md and ops-gpu-playbook section 6.")));
         }
     }
+
+#ifdef CUVS_PAGE_FORMAT
+    {
+        int dim = TupleDescAttr(RelationGetDescr(indexRel), 0)->atttypmod;
+        bool expression = indexInfo->ii_IndexAttrNumbers[0] == 0;
+
+        if (!expression || (dim > 0 && cuvs_cagra_can_store_pending_vector(dim)))
+        {
+            int gd, igd;
+            uint32_t algo;
+            bool page_format;
+
+            cuvs_resolve_build_params_rel(indexRel, &gd, &igd, &algo);
+            page_format = cuvs_build_cagra_from_heap_impl(heapRel, indexRel, indexInfo,
+                RelationGetRelid(indexRel), cuvs_shard_count, cuvs_cpu_hnsw_fallback,
+                gd, igd, algo, &n_vecs, &reltuples, true);
+            result->heap_tuples = reltuples;
+            result->index_tuples = n_vecs;
+            if (!page_format && n_vecs != 0)
+                cuvs_finish_legacy_cagra_build(heapRel, indexRel);
+            return result;
+        }
+    }
+#endif
 
     /* Scan the heap and build the CAGRA index on the daemon under this index's
      * own OID (shard_count / cpu_hnsw from GUCs; 3R build params from reloptions). */
