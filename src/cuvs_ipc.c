@@ -483,11 +483,30 @@ send_build_approval(int fd)
 /* Once approved, receive the complete result (including a page nonce)
  * without running the interruptible wait callback. */
 static int
-recv_build_result(int fd, uint64_t *graph_nonce_out)
+recv_build_terminal(int fd, uint64_t *graph_nonce_out, bool approved)
+{
+    CuvsReplyHeader hdr;
+
+    if (recv_reply(fd, &hdr) != 0)
+        return CUVS_STATUS_ERROR;
+    if (hdr.status == CUVS_STATUS_BUILD_READY || hdr.status == CUVS_STATUS_BUILD_ACCEPTED)
+        return CUVS_STATUS_PROTO_MISMATCH;
+    if (hdr.status == CUVS_STATUS_OK && graph_nonce_out &&
+        recv_all(fd, graph_nonce_out, sizeof(*graph_nonce_out)) != 0)
+        return CUVS_STATUS_ERROR;
+    if (approved && g_build_terminal_cb)
+        g_build_terminal_cb();
+    return (int) hdr.status;
+}
+
+static int
+recv_build_result(int fd, bool approval_protocol, uint64_t *graph_nonce_out)
 {
     CuvsReplyHeader hdr;
     int waiting;
 
+    if (!approval_protocol)
+        return recv_build_terminal(fd, graph_nonce_out, false);
     if (g_wait_cb && g_wait_cb())
         return CUVS_STATUS_CANCELED;
     waiting = recv_all_interruptible(fd, &hdr, sizeof(hdr), 0);
@@ -496,22 +515,14 @@ recv_build_result(int fd, uint64_t *graph_nonce_out)
     if (hdr.status != CUVS_STATUS_BUILD_READY)
     {
         remember_reply(&hdr);
-        return hdr.status == CUVS_STATUS_OK ? CUVS_STATUS_PROTO_MISMATCH : (int) hdr.status;
+        return hdr.status == CUVS_STATUS_OK || hdr.status == CUVS_STATUS_BUILD_ACCEPTED ?
+            CUVS_STATUS_PROTO_MISMATCH : (int) hdr.status;
     }
 
     waiting = send_build_approval(fd);
     if (waiting != CUVS_STATUS_OK)
         return waiting;
-    if (recv_reply(fd, &hdr) != 0)
-        return CUVS_STATUS_ERROR;
-    if (hdr.status == CUVS_STATUS_BUILD_READY)
-        return CUVS_STATUS_PROTO_MISMATCH;
-    if (hdr.status == CUVS_STATUS_OK && graph_nonce_out &&
-        recv_all(fd, graph_nonce_out, sizeof(*graph_nonce_out)) != 0)
-        return CUVS_STATUS_ERROR;
-    if (g_build_terminal_cb)
-        g_build_terminal_cb();
-    return (int) hdr.status;
+    return recv_build_terminal(fd, graph_nonce_out, true);
 }
 
 /*
@@ -867,6 +878,50 @@ static int
 recv_all_interruptible(int fd, void *buf, size_t len, int timeout_sec)
 {
     return recv_all_interruptible_with_deadline(fd, buf, len, timeout_sec, false);
+}
+
+/* Negotiate before sending a corpus descriptor, so a daemon that rejects the
+ * command cannot have started a build. The legacy receive behavior is retained
+ * on a fresh socket only for an explicit old-daemon rejection. */
+static int
+begin_build_request(const char *socket_path, CuvsCmdFrame *cmd, uint32_t legacy_op,
+                    int *fd, bool *approval_protocol)
+{
+    CuvsReplyHeader hdr;
+    int waiting;
+
+    *approval_protocol = false;
+    *fd = uds_connect_build(socket_path);
+    if (*fd < 0)
+        return g_wait_cb && g_wait_cb() ? CUVS_STATUS_CANCELED : CUVS_STATUS_UNAVAILABLE;
+    if (send_cmd(*fd, cmd) != 0)
+        return CUVS_STATUS_ERROR;
+    waiting = recv_all_interruptible_with_deadline(*fd, &hdr, sizeof(hdr), 30, true);
+    if (waiting != 0)
+        return waiting == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
+
+    if (hdr.status == CUVS_STATUS_BUILD_ACCEPTED)
+    {
+        *approval_protocol = true;
+        return CUVS_STATUS_OK;
+    }
+    if (hdr.status != CUVS_STATUS_ERROR ||
+        strncmp(hdr.error, "unknown op", sizeof(hdr.error)) != 0)
+    {
+        remember_reply(&hdr);
+        return hdr.status == CUVS_STATUS_OK || hdr.status == CUVS_STATUS_BUILD_READY ?
+            CUVS_STATUS_PROTO_MISMATCH : (int) hdr.status;
+    }
+
+    close(*fd);
+    *fd = -1;
+    if (g_wait_cb && g_wait_cb())
+        return CUVS_STATUS_CANCELED;
+    *fd = uds_connect_ex(socket_path, 600);
+    if (*fd < 0)
+        return g_wait_cb && g_wait_cb() ? CUVS_STATUS_CANCELED : CUVS_STATUS_UNAVAILABLE;
+    cmd->op = legacy_op;
+    return send_cmd(*fd, cmd) == 0 ? CUVS_STATUS_OK : CUVS_STATUS_ERROR;
 }
 
 /* ----------------------------------------------------------------
@@ -2539,13 +2594,7 @@ cuvs_ipc_build(
     LOG_DEBUG("[cuvs_ipc_build] tier=%d shm_key=%s pass_fd=%d socket=%s n_vecs=%lld dim=%d\n",
         (int)corpus->kind, shm_key, pass_fd, socket_path, (long long)n_vecs, dim);
 
-    sock = uds_connect_build(socket_path);
-    if (sock < 0) {
-        LOG_ERROR("[cuvs_ipc_build] uds_connect FAILED errno=%d (%s)\n",
-                errno, strerror(errno));
-        rc = CUVS_STATUS_UNAVAILABLE;   /* daemon not reachable */
-        goto cleanup;
-    }
+    bool approval_protocol;
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.op           = page_build ? CUVS_OP_BUILD_PAGES_APPROVAL : CUVS_OP_BUILD_APPROVAL;
@@ -2563,8 +2612,10 @@ cuvs_ipc_build(
     cmd.build_algo                = build_algo;                /* 3R; 0 = AUTO */
     strncpy(cmd.shm_key, shm_key, sizeof(cmd.shm_key) - 1);  /* "" for memfd tier */
 
-    if (send_cmd(sock, &cmd) < 0)
+    rc = begin_build_request(socket_path, &cmd, page_build ? CUVS_OP_BUILD_PAGES : CUVS_OP_BUILD, &sock, &approval_protocol);
+    if (rc != CUVS_STATUS_OK)
         goto cleanup;
+    rc = CUVS_STATUS_ERROR;
 
     if (page_build && send_all(sock, page_build, sizeof(*page_build)) < 0)
         goto cleanup;
@@ -2576,7 +2627,7 @@ cuvs_ipc_build(
     if (cuvs_fd_send(sock, pass_fd, dir_buf, sizeof(dir_buf)) < 0)
         goto cleanup;
 
-    rc = recv_build_result(sock, page_build ? graph_nonce_out : NULL);
+    rc = recv_build_result(sock, approval_protocol, page_build ? graph_nonce_out : NULL);
 
 cleanup:
     if (sock >= 0)
@@ -2646,13 +2697,7 @@ cuvs_ipc_build_flat(
     LOG_DEBUG("[cuvs_ipc_build_flat] tier=%d shm_key=%s pass_fd=%d socket=%s n_vecs=%lld dim=%d\n",
         (int)corpus->kind, shm_key, pass_fd, socket_path, (long long)n_vecs, dim);
 
-    sock = uds_connect_build(socket_path);
-    if (sock < 0) {
-        LOG_ERROR("[cuvs_ipc_build_flat] uds_connect FAILED errno=%d (%s)\n",
-                errno, strerror(errno));
-        rc = CUVS_STATUS_UNAVAILABLE;   /* daemon not reachable */
-        goto cleanup;
-    }
+    bool approval_protocol;
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.op           = CUVS_OP_BUILD_FLAT_APPROVAL;
@@ -2666,8 +2711,10 @@ cuvs_ipc_build_flat(
     cmd.shard_count  = 1;   /* flat is always unsharded; daemon ignores this */
     strncpy(cmd.shm_key, shm_key, sizeof(cmd.shm_key) - 1);  /* "" for memfd tier */
 
-    if (send_cmd(sock, &cmd) < 0)
+    rc = begin_build_request(socket_path, &cmd, CUVS_OP_BUILD_FLAT, &sock, &approval_protocol);
+    if (rc != CUVS_STATUS_OK)
         goto cleanup;
+    rc = CUVS_STATUS_ERROR;
 
     /* index_dir (fixed 256B) carries the SCM_RIGHTS fd for the memfd tier; for
      * shm/heap pass_fd is -1 and only the bytes are sent. Daemon recvmsg's both. */
@@ -2676,7 +2723,7 @@ cuvs_ipc_build_flat(
     if (cuvs_fd_send(sock, pass_fd, dir_buf, sizeof(dir_buf)) < 0)
         goto cleanup;
 
-    rc = recv_build_result(sock, NULL);
+    rc = recv_build_result(sock, approval_protocol, NULL);
 
 cleanup:
     if (sock >= 0)
@@ -2728,12 +2775,7 @@ cuvs_ipc_build_multi(
         return CUVS_STATUS_ERROR;
     }
 
-    sock = uds_connect_build(socket_path);
-    if (sock < 0) {
-        LOG_ERROR("[cuvs_ipc_build_multi] uds_connect FAILED errno=%d (%s)\n",
-                errno, strerror(errno));
-        return CUVS_STATUS_UNAVAILABLE;
-    }
+    bool approval_protocol;
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.op           = CUVS_OP_BUILD_APPROVAL;
@@ -2755,8 +2797,10 @@ cuvs_ipc_build_multi(
     LOG_DEBUG("[cuvs_ipc_build_multi] n_partials=%u total=%lld dim=%d socket=%s\n",
         n_partials, (long long)total, dim, socket_path);
 
-    if (send_cmd(sock, &cmd) < 0)
+    rc = begin_build_request(socket_path, &cmd, CUVS_OP_BUILD, &sock, &approval_protocol);
+    if (rc != CUVS_STATUS_OK)
         goto cleanup;
+    rc = CUVS_STATUS_ERROR;
 
     /* index_dir frame: no SCM_RIGHTS fd for the multi-partial path. */
     if (index_dir)
@@ -2768,7 +2812,7 @@ cuvs_ipc_build_multi(
     if (send_all(sock, partials, (size_t)n_partials * sizeof(CuvsPartialDesc)) < 0)
         goto cleanup;
 
-    rc = recv_build_result(sock, NULL);
+    rc = recv_build_result(sock, approval_protocol, NULL);
 
 cleanup:
     if (sock >= 0)
@@ -3578,13 +3622,7 @@ cuvs_ipc_build_ivfpq(
         goto cleanup;
     }
 
-    sock = uds_connect_build(socket_path);
-    if (sock < 0) {
-        LOG_ERROR("[cuvs_ipc_build_ivfpq] uds_connect FAILED errno=%d (%s)\n",
-                  errno, strerror(errno));
-        rc = CUVS_STATUS_UNAVAILABLE;
-        goto cleanup;
-    }
+    bool approval_protocol;
 
     memset(&cmd, 0, sizeof(cmd));
     cmd.op          = CUVS_OP_BUILD_IVFPQ_APPROVAL;
@@ -3600,15 +3638,17 @@ cuvs_ipc_build_ivfpq(
     cmd.pq_dim      = pq_dim;
     strncpy(cmd.shm_key, shm_key, sizeof(cmd.shm_key) - 1);
 
-    if (send_cmd(sock, &cmd) < 0)
+    rc = begin_build_request(socket_path, &cmd, CUVS_OP_BUILD_IVFPQ, &sock, &approval_protocol);
+    if (rc != CUVS_STATUS_OK)
         goto cleanup;
+    rc = CUVS_STATUS_ERROR;
 
     if (index_dir)
         strncpy(dir_buf, index_dir, sizeof(dir_buf) - 1);
     if (cuvs_fd_send(sock, -1, dir_buf, sizeof(dir_buf)) < 0)
         goto cleanup;
 
-    rc = recv_build_result(sock, NULL);
+    rc = recv_build_result(sock, approval_protocol, NULL);
 
 cleanup:
     if (sock >= 0) close(sock);

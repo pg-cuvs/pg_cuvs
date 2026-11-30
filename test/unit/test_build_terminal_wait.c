@@ -25,6 +25,7 @@ static _Thread_local int shortened_receive;
 static _Thread_local long send_timeout_sec;
 static _Thread_local bool cancel_when_ready;
 static atomic_bool pending_late_cancel;
+static atomic_bool silent_payload_received;
 static _Thread_local bool signal_on_approval;
 static _Thread_local bool signal_was_blocked;
 static _Thread_local bool alarm_when_ready;
@@ -110,7 +111,8 @@ __wrap_setsockopt(int fd, int level, int name, const void *value, socklen_t size
 
 enum BuildOp { BUILD, BUILD_FLAT, BUILD_MULTI, BUILD_IVFPQ, BUILD_PAGES, BUILD_COUNT };
 enum ReplyMode { LATE_OK, PEER_LOST, SILENT, CANCEL_AT_READY, SIGNAL_AT_APPROVAL,
-                 NONCANCEL_TIMER, LATE_CANCEL, APPROVED_ERROR, UNFENCED_OK };
+                 NONCANCEL_TIMER, LATE_CANCEL, APPROVED_ERROR, UNFENCED_OK,
+                 LEGACY, NEGOTIATION_LOST };
 
 static const char *const op_names[BUILD_COUNT] = {
     "BUILD", "BUILD_FLAT", "BUILD_MULTI", "BUILD_IVFPQ", "BUILD_PAGES"
@@ -118,6 +120,10 @@ static const char *const op_names[BUILD_COUNT] = {
 static const uint32_t wire_ops[BUILD_COUNT] = {
     CUVS_OP_BUILD_APPROVAL, CUVS_OP_BUILD_FLAT_APPROVAL, CUVS_OP_BUILD_APPROVAL,
     CUVS_OP_BUILD_IVFPQ_APPROVAL, CUVS_OP_BUILD_PAGES_APPROVAL
+};
+static const uint32_t legacy_ops[BUILD_COUNT] = {
+    CUVS_OP_BUILD, CUVS_OP_BUILD_FLAT, CUVS_OP_BUILD,
+    CUVS_OP_BUILD_IVFPQ, CUVS_OP_BUILD_PAGES
 };
 static const uint64_t page_nonce = 12345;
 static const char build_notice[] = "mock build notice";
@@ -160,7 +166,7 @@ wait_cb(void)
         (void) raise(SIGALRM);
     }
     return delivered_cancel_signal || atomic_load(&pending_late_cancel) ||
-        (cancel_after > 0 && cb_calls >= cancel_after);
+        (cancel_after > 0 && cb_calls >= cancel_after && atomic_load(&silent_payload_received));
 }
 
 static void
@@ -182,18 +188,25 @@ mono_ms(void)
 }
 
 static int
-read_request(int fd, enum BuildOp op)
+read_command(int fd, enum BuildOp op, bool approval)
 {
     CuvsCmdFrame cmd;
-    CuvsPageBuildRequest page;
-    char index_dir[CUVS_PAGE_INDEX_DIR_SIZE];
-    CuvsPartialDesc partial;
     uint32_t n_partials = op == BUILD_MULTI ? 1 : 0;
 
     return recv(fd, &cmd, sizeof(cmd), MSG_WAITALL) == (ssize_t) sizeof(cmd) &&
-           cmd.op == wire_ops[op] && cmd.n_partials == n_partials &&
-           cmd.proto_magic == CUVS_PROTO_MAGIC && cmd.proto_version == CUVS_PROTO_VERSION &&
-           (op != BUILD_PAGES ||
+           cmd.op == (approval ? wire_ops[op] : legacy_ops[op]) &&
+           cmd.n_partials == n_partials && cmd.proto_magic == CUVS_PROTO_MAGIC &&
+           cmd.proto_version == CUVS_PROTO_VERSION;
+}
+
+static int
+read_payload(int fd, enum BuildOp op)
+{
+    CuvsPageBuildRequest page;
+    char index_dir[CUVS_PAGE_INDEX_DIR_SIZE];
+    CuvsPartialDesc partial;
+
+    return (op != BUILD_PAGES ||
             (recv(fd, &page, sizeof(page), MSG_WAITALL) == (ssize_t) sizeof(page) &&
              page.length == sizeof(page))) &&
            recv(fd, index_dir, sizeof(index_dir), MSG_WAITALL) == (ssize_t) sizeof(index_dir) &&
@@ -208,6 +221,7 @@ mock_daemon(void *arg)
     struct pollfd listener = {.fd = mock->listener, .events = POLLIN};
     struct timeval timeout = {.tv_sec = MOCK_TIMEOUT_MS / 1000};
     CuvsReplyHeader reply = {.status = CUVS_STATUS_OK};
+    CuvsReplyHeader accepted = {.status = CUVS_STATUS_BUILD_ACCEPTED};
     int fd;
 
     if (poll(&listener, 1, MOCK_TIMEOUT_MS) <= 0)
@@ -216,7 +230,34 @@ mock_daemon(void *arg)
     if (fd < 0)
         return NULL;
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
-        !read_request(fd, mock->op))
+        !read_command(fd, mock->op, true))
+        goto done;
+
+    if (mock->mode == NEGOTIATION_LOST)
+    {
+        close(fd);
+        mock->ok = poll(&listener, 1, 150) == 0;
+        return NULL;
+    }
+    if (mock->mode == LEGACY)
+    {
+        CuvsReplyHeader rejected = {.status = CUVS_STATUS_ERROR, .error = "unknown op"};
+
+        if (write(fd, &rejected, sizeof(rejected)) != (ssize_t) sizeof(rejected))
+            goto done;
+        close(fd);
+        if (poll(&listener, 1, MOCK_TIMEOUT_MS) <= 0)
+            return NULL;
+        fd = accept(mock->listener, NULL, NULL);
+        if (fd < 0)
+            return NULL;
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+            !read_command(fd, mock->op, false))
+            goto done;
+    }
+    else if (write(fd, &accepted, sizeof(accepted)) != (ssize_t) sizeof(accepted))
+        goto done;
+    if (!read_payload(fd, mock->op))
         goto done;
 
     if (mock->mode == LATE_OK)
@@ -227,6 +268,7 @@ mock_daemon(void *arg)
         struct pollfd client = {.fd = fd, .events = POLLIN};
         unsigned char unexpected;
         /* Stay connected without a reply until the cancelled client closes. */
+        atomic_store(&silent_payload_received, true);
         if (poll(&client, 1, MOCK_TIMEOUT_MS) <= 0 || read(fd, &unexpected, 1) != 0)
             goto done;
         mock->ok = 1;
@@ -238,7 +280,7 @@ mock_daemon(void *arg)
         goto done;
     }
 
-    if (mock->mode != UNFENCED_OK)
+    if (mock->mode != UNFENCED_OK && mock->mode != LEGACY)
     {
         CuvsReplyHeader ready = {.status = CUVS_STATUS_BUILD_READY};
         unsigned char approval;
@@ -272,7 +314,8 @@ mock_daemon(void *arg)
         atomic_store(&pending_late_cancel, true);
         usleep(REPLY_DELAY_MS * 1000);
     }
-    if (mock->approved && reply.status == CUVS_STATUS_OK && mock->op == BUILD_PAGES &&
+    if ((mock->approved || mock->mode == LEGACY) &&
+        reply.status == CUVS_STATUS_OK && mock->op == BUILD_PAGES &&
         write(fd, &page_nonce, sizeof(page_nonce)) != (ssize_t) sizeof(page_nonce))
         goto done;
 
@@ -338,6 +381,7 @@ run_case(enum BuildOp op, const char *path, enum ReplyMode mode)
     delivered_cancel_signal = 0;
     delivered_noncancel_alarm = 0;
     atomic_store(&pending_late_cancel, false);
+    atomic_store(&silent_payload_received, false);
     terminal_cb_calls = terminal_cb_saw_cancel = 0;
     shortened_receive = 0;
     send_timeout_sec = -1;
@@ -399,6 +443,14 @@ run_case(enum BuildOp op, const char *path, enum ReplyMode mode)
         case UNFENCED_OK:
             check(op_names[op], "success without approval is rejected", rc, CUVS_STATUS_PROTO_MISMATCH);
             break;
+        case LEGACY:
+            check(op_names[op], "legacy status after explicit rejection", rc, CUVS_STATUS_OK);
+            if (op == BUILD_PAGES)
+                check(op_names[op], "legacy graph nonce", (long) nonce, (long) page_nonce);
+            break;
+        case NEGOTIATION_LOST:
+            check(op_names[op], "negotiation loss is an error", rc, CUVS_STATUS_ERROR);
+            break;
     }
 }
 
@@ -432,6 +484,8 @@ main(void)
         run_case(op, path, LATE_CANCEL);
         run_case(op, path, APPROVED_ERROR);
         run_case(op, path, UNFENCED_OK);
+        run_case(op, path, LEGACY);
+        run_case(op, path, NEGOTIATION_LOST);
     }
     alarm(0);
     rmdir(dir);

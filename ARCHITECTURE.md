@@ -272,7 +272,11 @@ in `pg_stat_gpu_fallback`; daemon replies are recorded in `pg_stat_gpu_search`.
   callback, so `statement_timeout` / query-cancel break a long GPU search (~sub-second) instead
   of blocking indefinitely. The daemon ignores `SIGPIPE` to survive mid-reply client disconnect.
 - **BUILD replies:** CAGRA (including page format and parallel builds), flat and IVF-PQ
-  keep their 600-second connect and send budgets. Approval-aware BUILD requests wait
+  keep their 600-second connect and send budgets. The daemon acknowledges the
+  approval-aware command before the backend sends any build payload. If an older
+  daemon explicitly rejects the command as unknown, the backend reconnects with
+  the original BUILD command and uses its original blocking reply wait.
+  Approval-aware BUILD requests wait
   interruptibly without a fixed build receive deadline. Once the build is ready to publish,
   the daemon sends an intermediate reply and publishes only after the owner approves on the
   same socket. The backend takes the final cancel snapshot with cancel, timeout and

@@ -19365,6 +19365,16 @@ connection_thread(void *arg)
         case CUVS_OP_BUILD_IVFPQ_APPROVAL: cmd.op = CUVS_OP_BUILD_IVFPQ; break;
         default: t_build_publish_approval = false; break;
     }
+    if (t_build_publish_approval)
+    {
+        const CuvsReplyHeader accepted = {.status = CUVS_STATUS_BUILD_ACCEPTED};
+
+        if (send_all(client_fd, &accepted, sizeof(accepted)) != 0)
+        {
+            close(client_fd);
+            return NULL;
+        }
+    }
 
 #ifdef CUVS_PAGE_FORMAT
     pthread_mutex_lock(&g_index_mutex);
