@@ -163,6 +163,17 @@ exists for 0.9.0.
   reports `pg_cuvs: query vector dimension N does not match the cagra index
   dimension`. Page-format builds also emit the TOAST storage NOTICE and the
   `index_dir` inside the data directory WARNING.
+- Experimental page-format CAGRA indexes report VRAM admission refusals as legacy
+  indexes do. A refused `CREATE INDEX` or `REINDEX` raises SQLSTATE `54000` with the
+  admission message, detail and hint and updates `pg_cuvs_last_rejection()`; it used to
+  raise `55000` "page-format CAGRA build failed". The pre-scan AR0 check from table
+  statistics now also runs for page-format builds.
+
+- Experimental page-format CAGRA indexes record plan-time fallbacks in
+  `pg_stat_gpu_fallback`: `disabled` with `enable_cuvs = off` and `daemon_down` when
+  the daemon socket is missing, the two cases in which their scans use the exact heap
+  search. Page-format plan costs are unchanged.
+
 - Documentation: `docs/reference.md` now says that CAGRA compaction rebuilds the graph
   with cuVS's automatic builder choice whatever the index's `build_algo` is, why (it runs
   inside VACUUM and falls back to another builder when memory is short), the recall@10
