@@ -9,6 +9,8 @@
 #   alter  s1 inserts into the table in an open transaction; s3 calls pg_cuvs_build_hnsw and waits for s1's RowExclusiveLock;
 #          s1 then runs ALTER TABLE in the same transaction, which would need s3's AccessShareLock to go: a deadlock.
 # Without the weaker lock held, both orders only wait: s2 finishes, then s3 converts; s1's ALTER goes ahead, then s3 converts.
+# On a page-format build s1's committed row is still pending in blo_src when s3 checks it, so alter's conversion is refused
+# with "has pending inserts" (build_hnsw_lock_order_1.out). The order still completes without a deadlock.
 
 setup
 {
