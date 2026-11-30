@@ -172,9 +172,14 @@ def check_dead_slots(cluster):
     if messages(output, "NOTICE") or messages(output, "WARNING") or meta(cluster)["raw"] != idle["raw"]:
         raise RuntimeError(f"compacting an index without dead slots was not a silent no-op: {output}")
 
+    # Every deletion is strided. A contiguous gap wider than the graph's
+    # neighbour radius splits this one-dimensional corpus into separate graph
+    # components, and an exact top-k assertion then fails whenever no search
+    # seed lands in the probe's component.
     execute(cluster, "pending-and-deletes", f"""
         INSERT INTO {TABLE} SELECT i, {vec('i')} FROM generate_series(2001, 2300) i;
-        DELETE FROM {TABLE} WHERE id BETWEEN 100 AND 399 OR id BETWEEN 2101 AND 2150;
+        DELETE FROM {TABLE} WHERE (id BETWEEN 100 AND 999 AND id % 3 = 0)
+            OR (id BETWEEN 2101 AND 2250 AND id % 3 = 0);
     """)
     vacuum(cluster, "vacuum-keep-dead", rebuild=False)
     before = meta(cluster)
@@ -204,7 +209,7 @@ def check_dead_slots(cluster):
 
 def check_vacuum(cluster):
     before = meta(cluster)
-    execute(cluster, "vacuum-delete", f"DELETE FROM {TABLE} WHERE id BETWEEN 500 AND 699")
+    execute(cluster, "vacuum-delete", f"DELETE FROM {TABLE} WHERE id BETWEEN 400 AND 999 AND id % 3 = 1")
     output = vacuum(cluster, "vacuum-rebuild")
     if messages(output, "NOTICE") or messages(output, "WARNING"):
         raise RuntimeError(f"a same-width VACUUM compaction was not silent: {output}")
@@ -229,7 +234,7 @@ def check_width(cluster):
         raise RuntimeError(f"a second compaction at the new width was not a no-op: {output}")
 
     execute(cluster, "alter-inconsistent", f"ALTER INDEX {INDEX} SET (graph_degree = 128)")
-    execute(cluster, "keep-delete", f"DELETE FROM {TABLE} WHERE id BETWEEN 700 AND 749")
+    execute(cluster, "keep-delete", f"DELETE FROM {TABLE} WHERE id BETWEEN 1000 AND 1149 AND id % 3 = 0")
     output = vacuum(cluster, "vacuum-keep-width")
     warning = (f'WARNING:  pg_cuvs: compaction of index "{INDEX}" kept graph width 16: '
                "intermediate_graph_degree (64) is below graph_degree (128)")
@@ -238,7 +243,7 @@ def check_width(cluster):
     assert_rebuilt(cluster, "vacuum-keep-width", rebuilt)
     # Recovery validates the reloptions. Leave them consistent.
     execute(cluster, "alter-back", f"ALTER INDEX {INDEX} SET (graph_degree = 16)")
-    assert_knn(cluster, "after-width", (720.25, 10.25))
+    assert_knn(cluster, "after-width", (1020.25, 10.25))
     print("PASS width changes use the legacy NOTICE and WARNING", flush=True)
 
 
@@ -298,7 +303,7 @@ def check_race(cluster, daemon_log):
     # call are still live slots when the worker copies them, and the VACUUM
     # below removes them between the daemon build and publication.
     execute(cluster, "race-alter", f"ALTER INDEX {INDEX} SET (graph_degree = 16)")
-    execute(cluster, "race-delete", f"DELETE FROM {TABLE} WHERE id BETWEEN 800 AND 849")
+    execute(cluster, "race-delete", f"DELETE FROM {TABLE} WHERE id BETWEEN 1150 AND 1299 AND id % 3 = 0")
     before = meta(cluster)
     offset = cluster.log.stat().st_size
     daemon_offset = daemon_log.stat().st_size
@@ -306,7 +311,9 @@ def check_race(cluster, daemon_log):
     try:
         wait_paused(cluster, offset, 1, process)
         # The unpublished graph is registered. Searches still use the old one.
-        assert_knn(cluster, "during-rebuild", (900.25, 1200.25))
+        # Probe away from the rows deleted above: until VACUUM they are live
+        # slots, and a top-k that includes them returns fewer rows.
+        assert_knn(cluster, "during-rebuild", (900.25, 1600.25))
         vacuum(cluster, "race-vacuum", rebuild=False)
         if process.wait(timeout=180) != 0:
             raise RuntimeError(f"pg_cuvs_compact failed: {output.read_text()}")
@@ -321,19 +328,19 @@ def check_race(cluster, daemon_log):
     lines = daemon_log.read_text()[daemon_offset:]
     if "[page_rebuild_discard]" not in lines or "[page_rebuild_commit]" not in lines:
         raise RuntimeError("the daemon did not see one discarded and one committed rebuild")
-    assert_knn(cluster, "after-race", (825.25, 1300.25))
+    assert_knn(cluster, "after-race", (1225.25, 1300.25))
 
     # Twice: a snapshot holds the second batch of deletes through the first
     # VACUUM, so each attempt sees its own generation change.
     execute(cluster, "race2-alter", f"ALTER INDEX {INDEX} SET (graph_degree = 24)")
-    execute(cluster, "race2-delete-first", f"DELETE FROM {TABLE} WHERE id BETWEEN 900 AND 919")
+    execute(cluster, "race2-delete-first", f"DELETE FROM {TABLE} WHERE id BETWEEN 1300 AND 1359 AND id % 3 = 0")
     with subprocess.Popen(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", DB], env=cluster.env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
         holder.stdin.write("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;\n")
         holder.stdin.flush()
         if not select.select([holder.stdout], [], [], 30)[0] or holder.stdout.readline().strip() != "1":
             raise RuntimeError("the holder session did not take its snapshot")
-        execute(cluster, "race2-delete-second", f"DELETE FROM {TABLE} WHERE id BETWEEN 920 AND 939")
+        execute(cluster, "race2-delete-second", f"DELETE FROM {TABLE} WHERE id BETWEEN 1360 AND 1419 AND id % 3 = 0")
         offset = cluster.log.stat().st_size
         process, output, log = background_compact(cluster, "race-twice", 2)
         try:
