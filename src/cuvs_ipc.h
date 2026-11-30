@@ -182,6 +182,13 @@ int cuvs_ipc_build_hnsw_file_idle(const char *socket_path, int vectors_fd,
 #define CUVS_OP_FOLD_RESIDENT_COMMITTED  63
 #define CUVS_OP_FOLD_RESIDENT_READY      66
 #define CUVS_OP_PAGE_HISTORY_PRUNE       68
+/* These use their corresponding BUILD payloads and require publication
+ * approval on the request socket. Distinct operations fail closed against
+ * daemons that only understand the original BUILD protocol. */
+#define CUVS_OP_BUILD_APPROVAL           70
+#define CUVS_OP_BUILD_PAGES_APPROVAL     71
+#define CUVS_OP_BUILD_FLAT_APPROVAL      72
+#define CUVS_OP_BUILD_IVFPQ_APPROVAL     73
 #define CUVS_EXTRA_SEARCH_VERSION         1u
 #define CUVS_EXTRA_SEARCH_MAX_K         512u
 #define CUVS_EXTRA_SEARCH_MAX_DIM      3072u
@@ -599,6 +606,9 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
 #define CUVS_EXTRA_SEARCH_BUDGET      23
 #define CUVS_EXTRA_SEARCH_DEADLINE    24
 #define CUVS_EXTRA_SEARCH_ANN_FAILED  25 /* initial ANN ran and failed */
+#define CUVS_STATUS_BUILD_READY       27 /* intermediate reply; approval byte follows from client */
+#define CUVS_STATUS_BUILD_ACCEPTED    28 /* approval-aware command accepted; payload may follow */
+#define CUVS_BUILD_APPROVE_BYTE       1u
 
 /* ----------------------------------------------------------------
  * Command frame (sent over UDS, fixed size)
@@ -943,6 +953,8 @@ typedef struct CuvsIndexStats {
  * caller raises the interrupt after cuvs_ipc_search returns. NULL = no cancel
  * checking (blocking wait, legacy behavior). */
 void cuvs_ipc_set_wait_callback(int (*cb)(void));
+/* Called after an approved BUILD's complete terminal reply has been read. */
+void cuvs_ipc_set_build_terminal_callback(void (*cb)(void));
 
 /* #119: register the expected owner uid of cuvs.socket_path. Backend refuses
  * to connect() if the socket is owned by a different uid (pre-bind squat —

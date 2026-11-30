@@ -268,9 +268,23 @@ in `pg_stat_gpu_fallback`; daemon replies are recorded in `pg_stat_gpu_search`.
   choose CPU paths. Deploy both binaries together; HNSW op 23 additionally checks
   its own payload v6 and returns a stored build-policy receipt with the ACE or
   NN-descent readback of the route it used.
-- **Interruptibility (Phase 3S):** the backend's reply wait is a `poll()` loop with a wait
+- **Search interruptibility (Phase 3S):** the backend's reply wait is a `poll()` loop with a wait
   callback, so `statement_timeout` / query-cancel break a long GPU search (~sub-second) instead
   of blocking indefinitely. The daemon ignores `SIGPIPE` to survive mid-reply client disconnect.
+- **BUILD replies:** CAGRA (including page format and parallel builds), flat and IVF-PQ
+  keep their 600-second connect and send budgets. The daemon acknowledges the
+  approval-aware command before the backend sends any build payload. If an older
+  daemon explicitly rejects the command as unknown, the backend reconnects with
+  the original BUILD command and uses its original blocking reply wait.
+  Approval-aware BUILD requests wait
+  interruptibly without a fixed build receive deadline. Once the build is ready to publish,
+  the daemon sends an intermediate reply and publishes only after the owner approves on the
+  same socket. The backend takes the final cancel snapshot with cancel, timeout and
+  termination signals masked across its nonblocking approval write. A cancel seen at or
+  before that decision closes the socket and releases the DDL locks. After approval
+  the backend reads the complete
+  terminal result, including any page graph nonce, before servicing further work. An
+  explicit PostgreSQL rollback after approval can leave the published artifacts on disk.
 - **Connect (#224):** each request opens its own connection. A `connect()` that waits for
   room in the daemon's listen backlog waits in 250 ms slices and is retried after a signal
   or an expired slice, within the call's timeout (30 s for SEARCH). The wait callback is

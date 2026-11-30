@@ -30,6 +30,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/timestamp.h"
+#include "utils/timeout.h"
 #include "portability/instr_time.h"
 #include "utils/tuplestore.h"
 #include "utils/json.h"          /* escape_json: I4 pool status text */
@@ -964,6 +965,20 @@ cuvs_search_wait_should_abort(void)
     return (QueryCancelPending || ProcDiePending) ? 1 : 0;
 }
 
+/* A query cancel delivered during approved publication must not turn the
+ * daemon's terminal BUILD result into a cancellation. Leave termination
+ * and other interrupt flags for PostgreSQL to process normally. */
+static void
+cuvs_build_terminal_received(void)
+{
+    if (QueryCancelPending && !ProcDiePending)
+    {
+        QueryCancelPending = false;
+        (void) get_timeout_indicator(LOCK_TIMEOUT, true);
+        (void) get_timeout_indicator(STATEMENT_TIMEOUT, true);
+    }
+}
+
 /* ----------------------------------------------------------------
  * Fallback observability (shared memory)
  *
@@ -1873,6 +1888,7 @@ _PG_init(void)
     RegisterXactCallback(cuvs_xact_callback, NULL);
     RegisterSubXactCallback(cuvs_subxact_callback, NULL);  /* ADR-060 */
     cuvs_ipc_set_wait_callback(cuvs_search_wait_should_abort);  /* 3S: cancelable search */
+    cuvs_ipc_set_build_terminal_callback(cuvs_build_terminal_received);
     cuvs_ipc_set_daemon_uid(cuvs_daemon_uid);  /* #119: seed from GUC default at load time */
 
     /* ADR-057: test seam — CUVS_FORCE_CORPUS=memfd|shm|heap pins the build tier
@@ -3817,6 +3833,7 @@ cuvs_build_parallel(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
                 (uint32_t) graph_degree, (uint32_t) intermediate_graph_degree, build_algo);
 
             cuvs_report_build_notice(build_index_oid);
+            if (rc == CUVS_STATUS_CANCELED) CHECK_FOR_INTERRUPTS();
             if (rc != CUVS_STATUS_OK)
             {
                 cuvs_report_proto_mismatch(rc);
@@ -4087,6 +4104,7 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
                 check_page_build_root(rc);
 #endif
             cuvs_report_build_notice(build_index_oid);
+            if (rc == CUVS_STATUS_CANCELED) CHECK_FOR_INTERRUPTS();
             if (rc != CUVS_STATUS_OK)
             {
                 if (page_format)
@@ -4430,6 +4448,7 @@ cuvs_build_flat_from_heap(Relation heapRel, Relation indexRel, IndexInfo *indexI
                 heap_table_oid,
                 heap_relfilenode);
 
+            if (rc == CUVS_STATUS_CANCELED) CHECK_FOR_INTERRUPTS();
             if (rc != CUVS_STATUS_OK)
             {
                 const char *hint;
@@ -7694,6 +7713,7 @@ ivfpq_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
                 n_lists, pq_bits, pq_dim);
 
             cuvs_report_build_notice(RelationGetRelid(indexRel));
+            if (rc == CUVS_STATUS_CANCELED) CHECK_FOR_INTERRUPTS();
 
             if (rc != CUVS_STATUS_OK)
             {

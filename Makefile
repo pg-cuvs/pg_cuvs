@@ -171,7 +171,7 @@ PG_CPPFLAGS += $(CUVS_FOLD_PRODUCT_CPPFLAGS)
 # -Wl,-rpath embeds the cuVS lib path so postmaster finds libcuvs.so
 # without LD_LIBRARY_PATH being set (ADR-007).
 SHLIB_LINK     = $(CUVS_SO_LINK) $(CUVS_LOGGER_LINK) $(CUVS_SDK_PLAN_LINK) $(CUVS_FOLD_LINK) \
-                 -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -lrt -lcrypto
+                 -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -lrt -lcrypto -lpthread
 
 EXTRA_CLEAN += src/.cuvs-fold-mode src/cuvs_cagra_fold_sdk.o src/cuvs_cagra_fold_sdk.bc \
                src/cuvs_cagra_fold_unavailable.o src/cuvs_cagra_fold_unavailable.bc
@@ -755,6 +755,20 @@ test-admission-ipc: test/unit/test_admission_ipc.c src/cuvs_ipc.c src/cuvs_ipc.h
 		test/unit/test_admission_ipc.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_build_corpus.c \
 		-lpthread -lm $(TEST_RT_LIB)
 	./$@
+
+# Linux UDS fixture with a shortened receive timeout injected at setsockopt().
+ifeq ($(shell uname -s),Linux)
+test-unit: test-build-terminal-wait
+endif
+test-build-terminal-wait: test/unit/test_build_terminal_wait.c src/cuvs_ipc.c \
+                          src/cuvs_util.c src/cuvs_build_corpus.c $(wildcard src/*.h)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror $(ADMISSION_TEST_SAN) -Wl,--wrap=setsockopt,--wrap=read,--wrap=send \
+		-I src -o $@ test/unit/test_build_terminal_wait.c src/cuvs_ipc.c \
+		src/cuvs_util.c src/cuvs_build_corpus.c -lpthread -lm $(TEST_RT_LIB)
+	./$@
+
+EXTRA_CLEAN += test-build-terminal-wait
+.PHONY: test-build-terminal-wait
 
 test-unit: test-extra-search-ipc
 test-extra-search-ipc: test/unit/test_extra_search_ipc.c src/cuvs_ipc.c src/cuvs_ipc.h \
