@@ -173,6 +173,18 @@ commit_unknown_fold(uint32_t index, uint64_t nonce)
     return reply.status;
 }
 
+static bool
+missing_record(uint32_t index, uint64_t nonce)
+{
+    bool found = false;
+
+    pthread_mutex_lock(&g_index_mutex);
+    for (PageSweepMissing *missing = g_page_sweep_missing; missing; missing = missing->next)
+        found |= missing->index_oid == index && missing->index_nonce == nonce;
+    pthread_mutex_unlock(&g_index_mutex);
+    return found;
+}
+
 static void
 expire_missing(void)
 {
@@ -225,6 +237,7 @@ test_stale_sweep(void)
 static void
 test_evicted_until_checked(void)
 {
+    PageCagraGraph *graph;
     uint64_t first;
 
     add_graph(42, BOOT);
@@ -247,11 +260,27 @@ test_evicted_until_checked(void)
     /* REINDEX keeps the OID: a check of another incarnation leaves it due. */
     CHECK(check_index(42, 43) == CUVS_STATUS_NOT_FOUND, "CHECK of an absent graph");
     CHECK(work(DB, BOOT), "a check of another incarnation cleared the evicted one");
-    CHECK(check_index(42, 42) == CUVS_STATUS_NOT_FOUND, "CHECK of the evicted graph");
+    /* The database is quiet again when a later sweep checks the evicted
+     * incarnation. A check that misses its graph keeps the database busy, so a
+     * recovery that fails after the check is tried again. */
     settle(DB, BOOT);
-    CHECK(!g_page_sweep_missing && !work(DB, BOOT), "a recovery check did not clear the evicted index");
+    CHECK(!work(DB, BOOT), "the evicted index did not wait after a settled sweep");
+    CHECK(check_index(42, 42) == CUVS_STATUS_NOT_FOUND, "CHECK of the evicted graph");
+    CHECK(work(DB, BOOT), "a check that missed the graph left the database quiet");
+    settle(DB, BOOT);
+    expire_missing();
+    CHECK(work(DB, BOOT), "a check that missed the graph cleared the evicted index");
+    /* Recovery installed the graph: a check of it settles the index. */
+    graph = add_graph(42, BOOT);
+    graph->base_nonce = 1;
+    graph->dim = 8;
+    CHECK(check_index(42, 42) == CUVS_STATUS_OK, "CHECK of the recovered graph");
+    CHECK(!missing_record(42, 42), "a recovery check did not clear the evicted index");
+    settle(DB, BOOT);
+    expire_missing();
+    CHECK(!missing_record(42, 42), "a settled sweep brought back the recovered index");
     remove_graphs();
-    puts("PASS an evicted incarnation stays due, with a growing wait, until a check of it");
+    puts("PASS an evicted incarnation stays due, with a growing wait, until a check finds it resident");
 }
 
 static void

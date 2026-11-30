@@ -195,7 +195,8 @@ exists for 0.9.0.
   launcher now asks the daemon before it starts a sweep of a database, and starts
   none while the daemon holds the GPU graph of every index there. A database is
   swept after a daemon or PostgreSQL restart; after the daemon evicts a graph,
-  discards a fold or cannot apply a committed one; when a fold offered to
+  discards a fold or cannot apply a committed one; after a recovery check finds
+  a graph missing, until a later check finds it resident; when a fold offered to
   PostgreSQL has not been seen committed; and when a graph's checkpoint
   reconciliation is due (every 60 seconds, and 60 seconds after a build). What a
   sweep cannot settle, such as an index whose build has not committed, asks again

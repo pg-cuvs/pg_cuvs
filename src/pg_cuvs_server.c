@@ -21297,11 +21297,18 @@ handle_page_recovery(int client_fd, const CuvsCmdFrame *cmd)
         pthread_mutex_lock(&g_index_mutex);
         if (scope)
             page_storage_observe_locked(scope, &request);
-        /* This incarnation is committed and the sweep sees it: its result decides. */
-        page_sweep_found_locked(request.system_identifier, cmd->db_oid, cmd->index_oid,
-                                request.index_nonce);
         reply.status = page_recovery_resident_locked(cmd, &request) ?
             CUVS_STATUS_OK : CUVS_STATUS_NOT_FOUND;
+        /* This incarnation is committed and the sweep sees it, so its result
+         * decides. A missing graph counts as lost until a later check finds
+         * it resident: the database may already be quiet, and the recovery
+         * after this check can still fail. */
+        if (reply.status == CUVS_STATUS_OK)
+            page_sweep_found_locked(request.system_identifier, cmd->db_oid, cmd->index_oid,
+                                    request.index_nonce);
+        else
+            page_sweep_lost_locked(request.system_identifier, cmd->db_oid, cmd->index_oid,
+                                   request.index_nonce);
         if (reply.status == CUVS_STATUS_OK)
         {
             PageCagraGraph *entry = page_reconcile_current_locked(cmd, &request);
