@@ -18,6 +18,7 @@ matching daemon. Every case runs in one private cluster:
 """
 
 import argparse
+import os
 from pathlib import Path
 import select
 import struct
@@ -247,15 +248,23 @@ def check_old_snapshot(cluster):
     with subprocess.Popen(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-d", DB], env=cluster.env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True) as reader:
+        pending = [""]
+
         def ask(sql, lines):
+            # Read the pipe directly: readline() on the text wrapper can
+            # buffer a second line that select() then never reports.
             reader.stdin.write(sql + "\n")
             reader.stdin.flush()
-            out = []
-            while len(out) < lines:
+            while pending[0].count("\n") < lines:
                 if not select.select([reader.stdout], [], [], 30)[0]:
                     raise RuntimeError(f"old snapshot session did not answer {sql!r}")
-                out.append(reader.stdout.readline().strip())
-            return out
+                chunk = os.read(reader.stdout.fileno(), 65536).decode()
+                if not chunk:
+                    raise RuntimeError(f"old snapshot session ended before answering {sql!r}")
+                pending[0] += chunk
+            out = pending[0].split("\n")
+            pending[0] = "\n".join(out[lines:])
+            return [line.strip() for line in out[:lines]]
 
         try:
             ask("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;", 1)
