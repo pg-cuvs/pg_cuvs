@@ -191,6 +191,18 @@ typedef struct DeltaFileStamp {
     struct timespec ctime;
 } DeltaFileStamp;
 
+/* Search stats (pg_stat_gpu_search) shared by a legacy IndexEntry and a
+ * page-format graph lineage. record_search_stat / record_page_search_stat
+ * update them under g_index_mutex. */
+typedef struct SearchStats {
+    uint64_t        search_count;     /* CUVS_STATUS_OK searches */
+    uint64_t        error_count;      /* attributable non-OK searches */
+    uint64_t        total_latency_us; /* sum of OK latencies (for avg) */
+    uint32_t        lat_buckets[CUVS_LAT_BUCKETS];
+    uint32_t        last_status;       /* CUVS_STATUS_* of most recent search */
+    char            last_error[128];
+} SearchStats;
+
 typedef struct IndexEntry {
     uint32_t        db_oid;
     uint32_t        index_oid;
@@ -277,11 +289,7 @@ typedef struct IndexEntry {
 
     /* Search stats (pg_stat_gpu_search). Reset on (re)build/load — they
      * describe the currently resident index instance, not a persisted total. */
-    uint64_t        search_count;     /* CUVS_STATUS_OK searches */
-    uint64_t        error_count;      /* attributable non-OK searches */
-    uint64_t        total_latency_us; /* sum of OK latencies (for avg) */
-    uint32_t        lat_buckets[CUVS_LAT_BUCKETS];
-    uint32_t        last_status;       /* CUVS_STATUS_* of most recent search */
+    SearchStats     stats;
     uint32_t        last_requested_k;  /* top-k of last OK search (reflects cuvs.k) */
     uint32_t        last_returned_k;   /* rows last OK search returned */
     uint64_t        delta_merged_count; /* searches where daemon merged delta on GPU */
@@ -292,7 +300,6 @@ typedef struct IndexEntry {
                                                 * after a short-fill (mean_returned<<k)
                                                 * detection actually falls back (not merely
                                                 * detects; see the handle_search comment) */
-    char            last_error[128];
     WarmupState      warmup_state;     /* Phase 3D: WARMUP_HOT for resident indexes */
     /* Phase 3D: warmup observability — populated when an index is hydrated from
      * GCS by the warmup worker; stays 0 for locally-built indexes (never warmed). */
@@ -337,11 +344,7 @@ typedef struct IndexEntry {
 static void
 reset_entry_stats(IndexEntry *e)
 {
-    e->search_count     = 0;
-    e->error_count      = 0;
-    e->total_latency_us = 0;
-    memset(e->lat_buckets, 0, sizeof(e->lat_buckets));
-    e->last_status      = 0;
+    memset(&e->stats, 0, sizeof(e->stats));
     e->last_requested_k    = 0;
     e->last_returned_k    = 0;
     e->delta_merged_count = 0;
@@ -352,7 +355,6 @@ reset_entry_stats(IndexEntry *e)
     e->bf_batch_count     = 0;
     e->cagra_batch_count  = 0;
     e->prefilter_fallback_count = 0;
-    e->last_error[0]      = '\0';
     e->last_warmup_at     = 0;   /* Phase 3D warmup observability */
     e->warmup_duration_ms = 0;
     e->download_count     = 0;
@@ -381,29 +383,38 @@ reset_entry_stats(IndexEntry *e)
     e->extra_search_default_dir = 0;
 }
 
+/* Count one completed search. Caller MUST hold g_index_mutex. */
+static void
+search_stats_record(SearchStats *st, uint32_t status, uint32_t latency_us,
+                    const char *err)
+{
+    st->last_status = status;
+    if (status == CUVS_STATUS_OK)
+    {
+        st->search_count++;
+        st->total_latency_us += latency_us;
+        st->lat_buckets[cuvs_lat_bucket_index(latency_us)]++;
+    }
+    else
+    {
+        st->error_count++;
+        if (err)
+        {
+            strncpy(st->last_error, err, sizeof(st->last_error) - 1);
+            st->last_error[sizeof(st->last_error) - 1] = '\0';
+        }
+    }
+}
+
 /* Record a completed search on an entry. Caller MUST hold g_index_mutex. */
 static void
 record_search_stat(IndexEntry *e, uint32_t status, uint32_t latency_us,
                    const char *err)
 {
-    e->last_status = status;
     e->last_search = time(NULL);
     if (status == CUVS_STATUS_OK)
-    {
-        e->search_count++;
         e->hits++;
-        e->total_latency_us += latency_us;
-        e->lat_buckets[cuvs_lat_bucket_index(latency_us)]++;
-    }
-    else
-    {
-        e->error_count++;
-        if (err)
-        {
-            strncpy(e->last_error, err, sizeof(e->last_error) - 1);
-            e->last_error[sizeof(e->last_error) - 1] = '\0';
-        }
-    }
+    search_stats_record(&e->stats, status, latency_us, err);
 }
 
 static int         g_max_indexes = CUVS_DEFAULT_MAX_INDEXES;  /* registry capacity; --max-indexes */
@@ -12159,6 +12170,19 @@ fail:
         send_error_code(client_fd, status, err ? err : "multi-partial build failed");
 }
 
+static void
+fill_search_stats(CuvsIndexStats *s, const SearchStats *st)
+{
+    s->last_status      = st->last_status;
+    s->search_count     = st->search_count;
+    s->error_count      = st->error_count;
+    s->total_latency_us = st->total_latency_us;
+    s->p50_us = cuvs_lat_percentile(st->lat_buckets, CUVS_LAT_BUCKETS, 0.50);
+    s->p95_us = cuvs_lat_percentile(st->lat_buckets, CUVS_LAT_BUCKETS, 0.95);
+    s->p99_us = cuvs_lat_percentile(st->lat_buckets, CUVS_LAT_BUCKETS, 0.99);
+    strncpy(s->last_error, st->last_error, sizeof(s->last_error) - 1);
+}
+
 /* ----------------------------------------------------------------
  * Handle STATS command (CUVS_OP_STATUS)
  *
@@ -12215,19 +12239,12 @@ handle_stats(int client_fd, const CuvsCmdFrame *cmd)
         else
             s->vram_bytes = e->vram_bytes;
         s->resident         = 1;
-        s->last_status      = e->last_status;
+        fill_search_stats(s, &e->stats);
         s->last_requested_k = e->last_requested_k;
         s->last_returned_k  = e->last_returned_k;
-        s->search_count     = e->search_count;
-        s->error_count      = e->error_count;
-        s->total_latency_us = e->total_latency_us;
-        s->p50_us = cuvs_lat_percentile(e->lat_buckets, CUVS_LAT_BUCKETS, 0.50);
-        s->p95_us = cuvs_lat_percentile(e->lat_buckets, CUVS_LAT_BUCKETS, 0.95);
-        s->p99_us = cuvs_lat_percentile(e->lat_buckets, CUVS_LAT_BUCKETS, 0.99);
         s->last_search_at   = (int64_t)e->last_search;
         s->stale            = (uint32_t)e->stale;
         s->stale_since      = (int64_t)e->stale_since;
-        strncpy(s->last_error, e->last_error, sizeof(s->last_error) - 1);
         s->delta_rows         = e->n_delta;
         s->delta_generation   = e->delta_generation;
         s->delta_vram_bytes   = e->delta_vram_bytes;

@@ -559,7 +559,7 @@ batch_one_registry_lock(void)
 
     pthread_mutex_lock(&g_index_mutex);
     e = find_index(db, idx);
-    assert(e && e->search_count == 2 && e->delta_merged_count == 2);
+    assert(e && e->stats.search_count == 2 && e->delta_merged_count == 2);
     assert(e->cagra_batch_count == 1 && e->last_returned_k == 1);
     release_entry(e);
 }
