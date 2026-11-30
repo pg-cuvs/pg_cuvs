@@ -106,6 +106,30 @@ exists for 0.9.0.
 
 ### Fixed
 
+- An index scan, `pg_cuvs_batch_search` or `cuvs_filtered_knn` on a `cagra`, `flat` or
+  `ivfpq` index could return wrong rows without an error after the index was rebuilt
+  under the same OID while the daemon kept another build: after `TRUNCATE` (and after
+  any rebuild that found no rows: `REINDEX`, `VACUUM FULL`, `CLUSTER` or a rewriting
+  `ALTER TABLE` of a table with no live rows), the rebuild returned without telling the
+  daemon; after a rolled-back `REINDEX` of a refilled table, or one inside a rolled-back
+  savepoint, the daemon kept the rolled-back build; and an index with a per-index
+  `index_dir` kept its old files after `TRUNCATE` (on `main` it answered with them: in
+  one run the ids `1200,1199,1003,1002,1001` where the table gives
+  `1200,1199,1198,1197,1196`). Reproduced on `main` and on 0.9.2 for all three access
+  methods. A build is now used only for the index relfilenode it was built for: the
+  build records it, the planner takes the index only while the record matches the
+  catalog, and the daemon refuses requests that carry another value. An index that is
+  not current answers from the heap (`pg_stat_gpu_fallback.last_reason = not_current`)
+  until `REINDEX INDEX`; the functions fail with 55000. A rebuild with no rows writes no
+  record and drops the old build from the daemon at commit. A `cagra` source whose build
+  is not current is handled like a stale source: `CREATE INDEX ... USING pg_cuvs_hnsw
+  WITH (source = ...)` and `pg_cuvs_build_hnsw` fail with 55000, and a rebuild of an
+  existing `pg_cuvs_hnsw` index builds it from the table with pgvector, with a NOTICE.
+- The same rule sends three cases to the heap until `REINDEX INDEX` although the build
+  would still be right: a rolled-back `REINDEX` of an unchanged table, `ALTER INDEX ...
+  SET TABLESPACE`, and the index of an `UNLOGGED` table after any restart of PostgreSQL
+  (a crash resets it without a new relfilenode).
+
 - `DROP INDEX CONCURRENTLY` on a `cagra`, `flat` or `ivfpq` index notified the daemon at
   its first internal commit, while it still waited for older transactions that could be
   scanning the index: the daemon had already dropped the entry and the files. The notice
@@ -332,6 +356,21 @@ exists for 0.9.0.
   Explicit conversions require matching definitions and the current heap
   generation. The deprecated conversion function blocks table writes through
   transaction end.
+- The extension and the daemon must be upgraded together: the IPC protocol is 7
+  (requests carry the index's and its table's relfilenodes). With a mixed pair every request to the
+  daemon fails with a protocol-mismatch error, index scans included, until both are the
+  same version.
+- Most `cagra` and `flat` indexes are used as before: their build record of an earlier
+  version is accepted when it still matches the table (its contents are not rewritten, so
+  standbys and read-only index directories recover the same way). `ivfpq` indexes (no record) and
+  indexes of `UNLOGGED` tables answer from the heap until `REINDEX INDEX`, and
+  `pg_cuvs_batch_search` and `cuvs_filtered_knn` fail with SQLSTATE 55000 on them; `SELECT
+  * FROM pg_cuvs_build_identity_status() WHERE NOT current` lists them, and the first
+  backend that plans one says so once. Rebuild also an index that may have gone through a
+  state an earlier record cannot reveal (docs/reference.md): rebuilt with no rows while its
+  table kept its relfilenode (a `TRUNCATE` that emptied the table in place, a `REINDEX`
+  committed while no row had a vector), or a `REINDEX` rolled back inside a savepoint after
+  a committed `TRUNCATE`.
 
 ## [0.9.2] - 2026-11-15
 

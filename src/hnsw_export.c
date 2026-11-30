@@ -102,6 +102,11 @@ extern char *cuvs_socket_path;
  * used by the pre-GPU dim-ceiling check below. */
 extern int cuvs_cagra_reloption_graph_degree(Relation cagra_rel);
 extern void cuvs_require_maintained_index(Relation index_rel, bool require_valid, const char *caller);
+/* (pg_cuvs.c): the build identity of the source cagra index. */
+extern bool cuvs_build_current_oid(Oid index_oid);
+extern bool cuvs_build_current_strict_oid(Oid index_oid);   /* exports need the table's relfilenode too */
+extern void cuvs_identity_oid(Oid index_oid);
+extern void cuvs_report_not_current(Oid index_oid) pg_attribute_noreturn();
 
 static uint32_t cagra_index_metric(Oid index_oid);
 
@@ -2410,6 +2415,7 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
         /* Request daemon to run from_cagra() → /dev/shm (no disk I/O) */
         if (!cuvs_socket_path || cuvs_socket_path[0] == '\0')
             ereport(ERROR, (errmsg("pg_cuvs: daemon socket not set")));
+        cuvs_identity_oid(cagra_oid);
         int shm_rc = cuvs_ipc_export_hnsw_shm(
             cuvs_socket_path, db_oid, index_oid, hnsw_path, sizeof(hnsw_path),
             &res->shm_fd, &res->tids_fd);
@@ -2934,6 +2940,12 @@ fill_hnsw_from_hnswlib(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
      * usual idiom, safe because the value is only consumed after the jump.
      */
     volatile HnswFillRes res;
+
+    /* the source's build must be the one made for the cagra index as the catalog has it now (not a rolled-back or emptied one,
+     * which names other rows); there is no exact path to take instead. Both entries (pg_cuvs_hnsw source mode, pg_cuvs_build_hnsw)
+     * come through here. */
+    if (!cuvs_build_current_strict_oid(cagra_oid))
+        cuvs_report_not_current(cagra_oid);
 
     memset((void *) &res, 0, sizeof(res));
     res.shm_fd = -1;            /* #165: 0 is stdin — never a valid sentinel */
@@ -4196,9 +4208,12 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
     {
         size_t up_n = 0;
         int    up_degree = 0, up_dim = 0;
-        int    urc = cuvs_ipc_export_hnsw_upper(cuvs_socket_path, (uint32_t)MyDatabaseId,
-                                                (uint32_t)cagra_oid, &res->shm_fd,
-                                                &res->tids_fd, &up_n, &up_degree, &up_dim);
+        int    urc;
+
+        cuvs_identity_oid(cagra_oid);   /* the daemon refuses a build that is not the source's current one */
+        urc = cuvs_ipc_export_hnsw_upper(cuvs_socket_path, (uint32_t)MyDatabaseId,
+                                         (uint32_t)cagra_oid, &res->shm_fd,
+                                         &res->tids_fd, &up_n, &up_degree, &up_dim);
 
         if (urc == CUVS_STATUS_OK)
         {
@@ -4265,6 +4280,7 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
     int       graph_degree, ipc_dim;
     uint32_t  src_metric;
 
+    cuvs_identity_oid(cagra_oid);
     int rc = cuvs_ipc_export_adjacency(
         cuvs_socket_path,
         (uint32_t)MyDatabaseId,
@@ -4548,6 +4564,12 @@ fill_hnsw_from_cagra_ipc(Oid cagra_oid, Oid hnsw_oid, const char *mode,
     /* #166 review 3: volatile across the longjmp — see fill_hnsw_from_hnswlib. */
     volatile HnswFillRes res;
 
+    /* the source's build must be the one made for the cagra index as the catalog has it now (not a rolled-back or emptied one,
+     * which names other rows); there is no exact path to take instead. Both entries (pg_cuvs_hnsw source mode, pg_cuvs_build_hnsw)
+     * come through here. */
+    if (!cuvs_build_current_strict_oid(cagra_oid))
+        cuvs_report_not_current(cagra_oid);
+
     memset((void *) &res, 0, sizeof(res));
     res.shm_fd = -1;            /* #165: 0 is stdin — never a valid sentinel */
     res.tids_fd = -1;
@@ -4783,6 +4805,10 @@ hnsw_cagra_source_problem(Relation source, Relation heap)
         FreeFile(file);
     if (!same_heap)
         return "does not match the current heap generation";
+    /* the build must also be the one made for the source index as the catalog has it now (not a rolled-back
+     * or emptied one, which names other rows): its build record names the index's current relfilenode. */
+    if (!cuvs_build_current_strict_oid(RelationGetRelid(source)))
+        return "has no GPU build for its current contents";
 
     if (!hnsw_pending_file_empty(stem, "delta"))
         return "has pending inserts or an unreadable delta file";

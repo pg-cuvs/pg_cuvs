@@ -130,6 +130,8 @@ static const char build_notice[] = "mock build notice";
 
 #define REPLY_DELAY_MS 600        /* longer than the injected 100 ms timeout */
 #define MOCK_TIMEOUT_MS 3000
+#define MOCK_INDEX_RFN 77u
+#define MOCK_HEAP_RFN 88u
 #define PROMPT_LIMIT_MS 2000
 
 typedef struct Mock {
@@ -196,7 +198,8 @@ read_command(int fd, enum BuildOp op, bool approval)
     return recv(fd, &cmd, sizeof(cmd), MSG_WAITALL) == (ssize_t) sizeof(cmd) &&
            cmd.op == (approval ? wire_ops[op] : legacy_ops[op]) &&
            cmd.n_partials == n_partials && cmd.proto_magic == CUVS_PROTO_MAGIC &&
-           cmd.proto_version == CUVS_PROTO_VERSION;
+           cmd.proto_version == CUVS_PROTO_VERSION &&
+           cmd.index_relfilenode == MOCK_INDEX_RFN && cmd.heap_relfilenode == MOCK_HEAP_RFN;
 }
 
 static int
@@ -334,6 +337,8 @@ call_op(enum BuildOp op, const char *path, uint64_t *nonce_out)
     const float vecs[4] = {1, 2, 3, 4};
     const uint64_t tids[2] = {1, 2};
 
+    /* every call names index 2; each frame, the resent legacy one included, carries this identity. */
+    cuvs_ipc_set_index_identity(2, MOCK_INDEX_RFN, MOCK_HEAP_RFN);
     switch (op)
     {
         case BUILD:

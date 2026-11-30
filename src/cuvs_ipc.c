@@ -72,6 +72,16 @@ cuvs_ipc_set_cagra_search_params(uint32_t itopk_size, uint32_t search_width)
     g_cagra_search_width = search_width;
 }
 
+/* see send_cmd. */
+static uint32_t g_identity_oid, g_identity_rfn, g_identity_heap;
+void
+cuvs_ipc_set_index_identity(uint32_t index_oid, uint32_t index_relfilenode, uint32_t heap_relfilenode)
+{
+    g_identity_oid = index_oid;
+    g_identity_rfn = index_relfilenode;
+    g_identity_heap = heap_relfilenode;
+}
+
 void
 cuvs_ipc_set_daemon_uid(int uid)
 {
@@ -94,7 +104,7 @@ cuvs_ipc_set_daemon_uid(int uid)
 static void forget_reply(void);
 
 static int
-uds_connect_wait(const char *socket_path, int recv_timeout_sec, int *canceled)
+uds_connect_wait_impl(const char *socket_path, int recv_timeout_sec, int *canceled)
 {
     int fd;
 
@@ -308,6 +318,21 @@ uds_connect_wait(const char *socket_path, int recv_timeout_sec, int *canceled)
     }
 #endif
 
+    return fd;
+}
+
+/* an IPC that returns before send_cmd (no daemon) would leave the identity set for a later frame of the same
+ * index; a failed connect drops it. */
+static int
+uds_connect_wait(const char *socket_path, int recv_timeout_sec, int *canceled)
+{
+    int fd = uds_connect_wait_impl(socket_path, recv_timeout_sec, canceled);
+    if (fd < 0)
+    {
+        g_identity_oid = 0;
+        g_identity_rfn = 0;
+        g_identity_heap = 0;
+    }
     return fd;
 }
 
@@ -525,6 +550,18 @@ recv_build_result(int fd, bool approval_protocol, uint64_t *graph_nonce_out)
     return recv_build_terminal(fd, graph_nonce_out, true);
 }
 
+/* the identity set for this index goes with this one frame only, so a path that does not set it sends 0 and is refused.
+ * send_cmd stamps every frame; a request that writes its frame itself (cuvs_ipc_search_extra) stamps it here. */
+static void
+stamp_identity(CuvsCmdFrame *cmd)
+{
+    cmd->index_relfilenode = (g_identity_oid != 0 && cmd->index_oid == g_identity_oid) ? g_identity_rfn : 0;
+    cmd->heap_relfilenode = (g_identity_oid != 0 && cmd->index_oid == g_identity_oid) ? g_identity_heap : 0;
+    g_identity_oid = 0;
+    g_identity_rfn = 0;
+    g_identity_heap = 0;
+}
+
 /*
  * #77: stamp the protocol identity, then send the command frame. Every
  * CuvsCmdFrame leaves the backend through here, so a newly added op cannot
@@ -535,6 +572,7 @@ send_cmd(int fd, CuvsCmdFrame *cmd)
 {
     cmd->proto_magic = CUVS_PROTO_MAGIC;
     cmd->proto_version = CUVS_PROTO_VERSION;
+    stamp_identity(cmd);
     if (cmd->op == CUVS_OP_SEARCH || cmd->op == CUVS_OP_SEARCH_BATCH)
     {
         cmd->itopk_size = g_cagra_itopk_size;
@@ -645,6 +683,7 @@ cuvs_ipc_search_extra(const char *socket_path, uint32_t db_oid,
     int status;
     int fd;
 
+    stamp_identity(&cmd);   /* before any return, so an early refusal does not leave the identity for a later frame */
     *count = 0;
     memset(details, 0, sizeof(*details));
     if (latency_us)
@@ -921,6 +960,8 @@ begin_build_request(const char *socket_path, CuvsCmdFrame *cmd, uint32_t legacy_
     if (*fd < 0)
         return g_wait_cb && g_wait_cb() ? CUVS_STATUS_CANCELED : CUVS_STATUS_UNAVAILABLE;
     cmd->op = legacy_op;
+    /* the first send_cmd consumed the identity; the resent frame names the same build. */
+    cuvs_ipc_set_index_identity(cmd->index_oid, cmd->index_relfilenode, cmd->heap_relfilenode);
     return send_cmd(*fd, cmd) == 0 ? CUVS_STATUS_OK : CUVS_STATUS_ERROR;
 }
 
