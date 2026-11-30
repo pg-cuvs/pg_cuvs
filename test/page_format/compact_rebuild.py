@@ -39,8 +39,10 @@ def vec(value):
     return f"array_fill({value}::real, ARRAY[{DIM}])::vector"
 
 
-def execute(cluster, label, sql, **kwargs):
-    cluster.sql(DB, label, "-qAt", "-c", sql, **kwargs)
+def execute(cluster, label, sql, *more, **kwargs):
+    """Run each SQL string as its own psql -c, in one session."""
+    commands = [arg for text in (sql, *more) for arg in ("-c", text)]
+    cluster.sql(DB, label, "-qAt", *commands, **kwargs)
     return (cluster.logs / f"{cluster.data.parent.name}-{label}.log").read_text()
 
 
@@ -63,12 +65,15 @@ def live_rows(cluster, label):
 
 
 def compact(cluster, label, setup=""):
-    return execute(cluster, label, f"{setup} SELECT pg_cuvs_compact('{INDEX}');")
+    # pg_cuvs_compact refuses to run inside a transaction block, which one
+    # -c string with several statements is.
+    return execute(cluster, label, *([setup] if setup else []), f"SELECT pg_cuvs_compact('{INDEX}')")
 
 
 def vacuum(cluster, label, *, rebuild=True):
-    setup = "" if rebuild else "SET cuvs.test_page_rebuild=off;"
-    return execute(cluster, label, f"{setup} VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) {TABLE};")
+    # VACUUM cannot share a -c (one implicit transaction block) with SET.
+    setup = () if rebuild else ("SET cuvs.test_page_rebuild=off",)
+    return execute(cluster, label, *setup, f"VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) {TABLE}")
 
 
 def knn_sql(probe, k):
@@ -188,7 +193,7 @@ def check_dead_slots(cluster):
         INSERT INTO {TABLE} SELECT i, {vec('i')} FROM generate_series(2301, 2320) i;
     """)
     assert_knn(cluster, "pending-after-rebuild", (2310.25, 2000.25), route=None)
-    compact(cluster, "fold-after-rebuild", "SET cuvs.test_page_rebuild=off;")
+    compact(cluster, "fold-after-rebuild", "SET cuvs.test_page_rebuild=off")
     folded = meta(cluster)
     if (folded["base_nonce"], folded["folded"], folded["n_slots"]) != (after["base_nonce"], 20, 1970):
         raise RuntimeError(f"a fold after the rebuild did not append to the new base: {folded | {'raw': None}}")
