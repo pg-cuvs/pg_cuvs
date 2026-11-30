@@ -1124,10 +1124,10 @@ an index does the same. Build such an index without `CONCURRENTLY` at a quiet ti
 > replaced graph that still serves an older snapshot after a fold keeps its
 > copies until the daemon releases it. The first `brute_force` request on the
 > new graph uses exact heap search. The daemon then builds a copy of the new
-> graph when it has capacity: it skips the copy while another GPU job, a build
-> or a fold holds the device, within one second of its previous attempt for
-> that graph, or when the GPU budget or free memory cannot hold it, and a later
-> request asks again. While the index has any pending row (inserted but not yet
+> graph when it has capacity: it skips the copy while any other GPU job runs on
+> any device, while a build or a fold holds this device, within one second of
+> its previous attempt for that graph, or when the GPU budget or free memory
+> cannot hold it, and a later request asks again. While the index has any pending row (inserted but not yet
 > folded), these functions run the whole search as an exact heap search, even
 > when the graph has a copy. So in `brute_force` mode they return the current
 > rows after an INSERT and, in a native fold build, after a fold or a

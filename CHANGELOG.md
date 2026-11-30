@@ -203,6 +203,7 @@ exists for 0.9.0.
   experimental page-format CAGRA graphs, including those of a replaced graph
   that still serves older snapshots. `vram_used_mb` already included them.
   Copies of a replaced graph that only waits for its last search are left out.
+
 - Experimental page-format CAGRA scans now raise the same errors as legacy
   storage: a parameterized NULL query vector fails with SQLSTATE 0A000 instead
   of returning rows from an exact scan, and a query of the wrong dimension
