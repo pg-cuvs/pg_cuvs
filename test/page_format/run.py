@@ -1930,7 +1930,8 @@ def run(work, logs, *, u12_only=False):
         cluster.start()
         try:
             for case in ("alpha1", "alpha2_basic", "truncate", "relcache", "beta1a", "page_bf",
-                         "beta1b_expression", "beta3a_fold_prepare", "plan_gates", "search_stats"):
+                         "page_bf_scan", "beta1b_expression", "beta3a_fold_prepare", "plan_gates",
+                         "search_stats"):
                 cluster.run("createdb", [case], f"createdb-{case}")
                 cluster.file(case, case)
                 print(f"{case}: PASS", flush=True)

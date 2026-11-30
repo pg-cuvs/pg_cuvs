@@ -18496,6 +18496,25 @@ page_overlay_search_status(const CuvsCmdFrame *cmd, const CuvsPageOverlayRequest
     return CUVS_STATUS_OK;
 }
 
+/* Caller holds the registry lock. A NO_VECTORS status for a missing copy
+ * claims it as SEARCH_PAGES does, but only for the selected registry graph.
+ * A FOLD_READY candidate (owned by its parent) and an ancestor kept for old
+ * snapshots do not start a copy. Neither does a graph SEARCH_PAGES would not
+ * serve: one with a recovery slot suffix or a placeholder guard. */
+static bool
+page_overlay_bf_missing_locked(const CuvsCmdFrame *cmd, const PageCagraGraph *graph,
+                               const PageCagraGraph *owner, uint32_t status)
+{
+    if (status != CUVS_STATUS_NO_VECTORS || cmd->search_mode != 1 ||
+        graph->bf[cmd->bf_precision] || graph != owner || graph->ancestor_until_xid)
+        return false;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (graph->placeholder_boot || graph->proxy_rows)
+        return false;
+#endif
+    return true;
+}
+
 /* A valid PostgreSQL horizon can release ancestors but cannot invalidate an
  * already approved query. Revisit the active prefix after readers unpin. */
 static PageCagraGraph *
@@ -18904,6 +18923,7 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
     CuvsPageOverlayChunk *supplement = NULL, *obsolete = NULL;
     CuvsPageOverlayChunk *snapshot = NULL, *clipped = NULL;
     PageGraphFoldRef search_ref = {0};
+    PageBfBuild bf_build = {0};
     CuvsSearchResult *raw = NULL;
     CuvsPageOverlayResult *results = NULL;
     void *query = MAP_FAILED;
@@ -18911,6 +18931,8 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
     bool batch = cmd->op == CUVS_OP_SEARCH_PAGE_OVERLAY_BATCH;
     bool resident = cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT;
     bool resident_sent = false;
+    bool report_missing_bf = false;
+    bool replied = false;
     bool normalize_hnsw_ip = false;
     uint32_t prefix = batch ? 2 * sizeof(uint32_t) : 0;
     uint64_t graph_rows;
@@ -18946,6 +18968,8 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
             if (reply.status == CUVS_STATUS_NO_VECTORS)
                 record_page_search_stat(graph, cmd, reply.status, 0, 0,
                                         "page brute-force vectors are not resident");
+            if (page_overlay_bf_missing_locked(cmd, graph, owner, reply.status))
+                report_missing_bf = page_bf_miss_locked(graph, cmd->bf_precision, &bf_build);
             if (resident && reply.status == CUVS_STATUS_OK)
             {
                 if (!page_graph_fold_pin_locked(graph, &search_ref))
@@ -19005,6 +19029,8 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
         if (reply.status == CUVS_STATUS_NO_VECTORS)
             record_page_search_stat(graph, cmd, reply.status, 0, 0,
                                     "page brute-force vectors are not resident");
+        if (page_overlay_bf_missing_locked(cmd, graph, owner, reply.status))
+            report_missing_bf = page_bf_miss_locked(graph, cmd->bf_precision, &bf_build);
         if (reply.status != CUVS_STATUS_OK)
             goto unlock;
         if (resident)
@@ -19168,10 +19194,19 @@ done:
     cuvs_page_overlay_release(supplement);
     cuvs_page_overlay_release(clipped);
     cuvs_page_overlay_release(snapshot);
-    if (!resident_sent && send_page_overlay_reply(client_fd, &reply, &progress) && reply.n_results)
-        (void) send_all(client_fd, results, reply.n_results * sizeof(*results));
+    if (report_missing_bf)
+        page_bf_log_miss(cmd);
+    if (!resident_sent)
+    {
+        if (reply.status == CUVS_STATUS_NO_VECTORS)
+            replied = send_all(client_fd, &reply, sizeof(reply)) == 0; /* no progress or rows */
+        else if (send_page_overlay_reply(client_fd, &reply, &progress) && reply.n_results)
+            (void) send_all(client_fd, results, reply.n_results * sizeof(*results));
+    }
     page_graph_fold_unpin(&search_ref);
     free(results);
+    /* As in SEARCH_PAGES, build a claimed copy after the client has its reply. */
+    page_bf_complete(&bf_build, replied);
 }
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
