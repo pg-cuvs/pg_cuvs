@@ -24,6 +24,7 @@ file     mode hnswlib_file imports the hnswlib file of a base built with
 """
 
 import argparse
+import os
 from pathlib import Path
 import re
 import struct
@@ -218,8 +219,7 @@ def convert(cluster, daemon_label, name, mode, rows, sample, state, keep=False):
         execute(cluster, f"drop-{name}", f"DROP INDEX {name}")
 
 
-def convert_function(cluster, daemon_label, rows, sample, state):
-    mode = "nsw"
+def convert_function(cluster, daemon_label, rows, sample, state, mode="nsw"):
     before = daemon_log(cluster, daemon_label)
     output = execute(cluster, f"function-convert-{mode}", f"""
         SET client_min_messages = notice;
@@ -382,10 +382,25 @@ def check_file(cluster, binary, logs_label):
 
     # The restored base reopens the file its build wrote next to the checkpoint.
     label = f"{logs_label}-restart"
-    with cluster.daemon(binary, label, overlay_host_bytes=4 * 1024**3):
+    with cluster.daemon(binary, label, overlay_host_bytes=4 * 1024**3) as daemon:
         wait_for(lambda: restored in daemon_log(cluster, label),
                  "the daemon did not restore the base head from its checkpoint", 150)
         convert(cluster, label, "src_file_restarted", "hnswlib_file", BASE_ROWS, sample, base)
+        convert_function(cluster, label, BASE_ROWS, sample, base, mode="hnswlib_file")
+
+        # Each rebuilt base records its file without keeping it open, so
+        # REINDEX and conversion cycles leave the daemon's descriptors flat.
+        def open_fds():
+            return len(os.listdir(f"/proc/{daemon.pid}/fd"))
+
+        fds = open_fds()
+        for cycle in range(5):
+            execute(cluster, f"fd-reindex-{cycle}",
+                    f"SET cuvs.cpu_hnsw_fallback = on; REINDEX INDEX {SOURCE};")
+            convert(cluster, label, f"src_fd_{cycle}", "hnswlib_file", BASE_ROWS, sample, head(cluster))
+        if open_fds() > fds + 2:
+            raise RuntimeError(f"daemon descriptors grew from {fds} to {open_fds()} over five REINDEX cycles")
+        base = head(cluster)
         convert(cluster, label, "src_file_kept", "hnswlib_file", BASE_ROWS, sample, base, keep=True)
 
         # A folded head is not the build's graph, so it has no such file.

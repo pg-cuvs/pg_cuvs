@@ -39,9 +39,24 @@ DROP INDEX hsc_file_dst;
 -- EXTEND. A count comparison between just those two files misses this case.
 INSERT INTO hsc_file VALUES (1000, '[500,500,500]');
 \if :page_source
-SELECT pg_stat_file(format('%s/%s_%s.delta', current_setting('cuvs.index_dir'),
-       (SELECT oid FROM pg_database WHERE datname = current_database()),
-       'hsc_file_src'::regclass::oid), true) IS NULL AS pending_in_pages;
+-- The row is a pending position: the pending tail is past the folded count.
+-- Read both from the metapage and the pending tail page.
+CREATE EXTENSION IF NOT EXISTS pageinspect;
+CREATE FUNCTION pg_temp.le(page bytea, at integer, width integer) RETURNS numeric
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT sum(get_byte(page, at + i)::numeric * 256::numeric ^ i) FROM generate_series(0, width - 1) i
+$$;
+CREATE FUNCTION pg_temp.page_pending(source regclass, OUT folded numeric, OUT tail numeric)
+LANGUAGE sql AS $$
+    WITH meta AS (SELECT get_raw_page(source::text, 0) AS page),
+         pending AS (SELECT get_raw_page(source::text, pg_temp.le(meta.page, 116, 4)::integer) AS page
+                     FROM meta)
+    SELECT pg_temp.le(meta.page, 80, 8),
+           pg_temp.le(pending.page, pg_temp.le(pending.page, 16, 2)::integer + 24, 8) +
+           pg_temp.le(pending.page, pg_temp.le(pending.page, 16, 2)::integer + 4, 4)
+    FROM meta, pending
+$$;
+SELECT tail = folded + 1 AS pending_in_pages FROM pg_temp.page_pending('hsc_file_src');
 \else
 SELECT extend_count = 1 FROM pg_stat_gpu_search WHERE index_oid = 'hsc_file_src'::regclass;
 \endif
@@ -108,6 +123,11 @@ SET LOCAL enable_seqscan = off;
 EXPLAIN (COSTS OFF) SELECT id FROM hsc_file ORDER BY v <-> '[500,500,500]' LIMIT 1;
 SELECT id FROM hsc_file ORDER BY v <-> '[500,500,500]' LIMIT 1;
 ROLLBACK;
+-- REINDEX TABLE rebuilt the target quietly. The same target rebuilt alone
+-- shows the decision: the rebuilt source has no file, so it is a heap build.
+SET client_min_messages = notice;
+REINDEX INDEX hsc_file_dst;
+SET client_min_messages = warning;
 DROP INDEX hsc_file_dst;
 
 INSERT INTO hsc_file VALUES (2000, '[700,700,700]');
