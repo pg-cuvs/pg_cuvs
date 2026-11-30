@@ -1216,6 +1216,10 @@ static void record_eviction_notice(uint32_t db, uint32_t idx, int64_t idle,
 #define CUVS_DEFAULT_VRAM_FRACTION 0.90
 static int    g_server_fd         = -1;
 static volatile int g_shutdown    = 0;
+#ifdef CUVS_PAGE_FORMAT
+/* Under g_index_mutex. A command owns deferred GPU frees until it returns. */
+static unsigned g_shutdown_commands;
+#endif
 static CuvsReclaimParams g_reclaim;  /* I3-B knobs; defined with the policy state */
 /* index_oid of the request now being admitted ([evict] requester_idx; 0 for
  * reclaim and manual unload). Set under g_index_mutex by each requester. */
@@ -1248,6 +1252,7 @@ static pthread_mutex_t g_warmup_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_warmup_cond  = PTHREAD_COND_INITIALIZER;
 static int             g_warmup_nthreads = 2;
 static pthread_t       g_warmup_tids[8];
+static int             g_warmup_started;
 
 /* ----------------------------------------------------------------
  * Phase 3L-9 / #160: single-query micro-batch worker (single consumer).
@@ -6407,7 +6412,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
                 req.status  = CUVS_STATUS_ERROR; req.done = 0;
 
                 pthread_mutex_lock(&g_batch_mtx);
-                if (g_batch_queue_n < CUVS_BATCH_MAX)
+                if (!g_shutdown && g_batch_queue_n < CUVS_BATCH_MAX)
                 {
                     g_batch_queue[g_batch_queue_n++] = &req;
                     enqueued = 1;
@@ -7277,7 +7282,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             req.delta_merged = 0; req.latency_us = 0; req.done = 0;
 
             pthread_mutex_lock(&g_batch_mtx);
-            if (g_batch_queue_n < CUVS_BATCH_MAX)
+            if (!g_shutdown && g_batch_queue_n < CUVS_BATCH_MAX)
             {
                 g_batch_queue[g_batch_queue_n++] = &req;
                 enqueued = 1;
@@ -18785,6 +18790,18 @@ connection_thread(void *arg)
         return NULL;
     }
 
+#ifdef CUVS_PAGE_FORMAT
+    pthread_mutex_lock(&g_index_mutex);
+    if (g_shutdown)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        close(client_fd);
+        return NULL;
+    }
+    ++g_shutdown_commands;
+    pthread_mutex_unlock(&g_index_mutex);
+#endif
+
     LOG_DEBUG("pg_cuvs_server: received cmd op=%u db=%u idx=%u dim=%u n_vecs=%lld shm=%s\n",
             cmd.op, cmd.db_oid, cmd.index_oid, cmd.dim, (long long)cmd.n_vecs, cmd.shm_key);
     fflush(stderr);
@@ -19021,9 +19038,18 @@ connection_thread(void *arg)
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     if (t_fold_request)
         page_fold_log_reply(NULL, false, admission_mono_us());
+#ifdef CUVS_TEST_HOOKS
+    if (cmd.op == CUVS_OP_DROP_PAGES_INDEX && g_retired_fold_graphs)
+        page_overlay_test_gate("CUVS_TEST_PAGE_DROP_FREE_FIFO");
+#endif
 #endif
     release_retired_fold_graphs();
     release_retired_page_overlays();
+#ifdef CUVS_PAGE_FORMAT
+    pthread_mutex_lock(&g_index_mutex);
+    --g_shutdown_commands;
+    pthread_mutex_unlock(&g_index_mutex);
+#endif
     close(client_fd);
     return NULL;
 }
@@ -19383,43 +19409,103 @@ sigterm_handler(int sig)
     g_shutdown = 1;
 }
 
-#ifdef CUVS_CAGRA_FOLD_ENABLED
 static void
-page_recovery_drain_shutdown_locked(void)
+shutdown_wait(uint64_t deadline, const char *label, unsigned owners)
 {
-    const uint64_t deadline = admission_mono_us() + UINT64_C(10000000);
-
-    while (g_page_recovery_owners)
+    if (cuvs_hnsw_monotonic_us() >= deadline)
     {
-        if (admission_mono_us() >= deadline)
+        if (owners)
+            LOG_ERROR("[%s] shutdown timed out with %u active owners\n", label, owners);
+        else
+            LOG_ERROR("pg_cuvs_server: shutdown timed out waiting for %s\n", label);
+        /* A live owner can still use CUDA resources. Skip their destructors. */
+        _Exit(EXIT_FAILURE);
+    }
+    (void) poll(NULL, 0, 10);
+}
+
+static void
+shutdown_lock(pthread_mutex_t *mutex, uint64_t deadline, const char *label)
+{
+    if (!deadline)
+    {
+        pthread_mutex_lock(mutex);
+        return;
+    }
+
+    int status;
+    while ((status = pthread_mutex_trylock(mutex)) == EBUSY)
+        shutdown_wait(deadline, label, 0);
+    if (status != 0)
+    {
+        LOG_ERROR("pg_cuvs_server: shutdown could not lock %s: %s\n", label, strerror(status));
+        _Exit(EXIT_FAILURE);
+    }
+}
+
+static void
+shutdown_join(pthread_t thread, uint64_t deadline, const char *label)
+{
+#ifdef __linux__
+    if (deadline)
+    {
+        int status;
+        while ((status = pthread_tryjoin_np(thread, NULL)) == EBUSY)
+            shutdown_wait(deadline, label, 0);
+        if (status != 0)
         {
-            LOG_ERROR("[page_recovery] shutdown timed out with %u active owners\n", g_page_recovery_owners);
+            LOG_ERROR("pg_cuvs_server: shutdown could not join %s: %s\n", label, strerror(status));
             _Exit(EXIT_FAILURE);
         }
+        return;
+    }
+#else
+    (void) deadline;
+    (void) label;
+#endif
+    pthread_join(thread, NULL);
+}
+
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
+/* Enter and return with g_index_mutex held. Each owner releases its count
+ * under the same lock, after returning its last GPU reference. */
+static void
+drain_shutdown_gpu_owners_locked(const unsigned *owners, const char *label, uint64_t deadline)
+{
+    if (*owners)
+        LOG_INFO("[%s] shutdown waiting for %u active owners\n", label, *owners);
+    while (*owners)
+    {
+        unsigned active = *owners;
         pthread_mutex_unlock(&g_index_mutex);
-        (void) poll(NULL, 0, 10);
-        pthread_mutex_lock(&g_index_mutex);
+        shutdown_wait(deadline, label, active);
+        shutdown_lock(&g_index_mutex, deadline, "index registry lock");
     }
 }
 #endif
 
-/* Main-thread shutdown: drain recovery GPU owners that can run outside
- * g_index_mutex before saving indexes and entering normal process teardown. */
+/* Use one deadline for worker joins, lock acquisition and GPU owner drains
+ * before the final index saves and normal process teardown. */
 static void
 graceful_shutdown(void)
 {
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
+    const uint64_t deadline = cuvs_hnsw_monotonic_us() + UINT64_C(10000000);
+#else
+    const uint64_t deadline = 0;
+#endif
     LOG_INFO("pg_cuvs_server: SIGTERM received, serializing indexes...\n");
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     for (int device = 0; device < CUVS_MAX_GPUS; ++device)
         if (g_fold_thread_started[device])
-            pthread_join(g_fold_threads[device], NULL);
+            shutdown_join(g_fold_threads[device], deadline, "page fold worker");
 #endif
     /* I3-B: stop the reclaim thread before the final saves so no tick
      * evicts concurrently with them (it checks g_shutdown every second). */
     if (g_reclaim_started)
     {
-        pthread_join(g_reclaim_tid, NULL);
+        shutdown_join(g_reclaim_tid, deadline, "reclaim worker");
         g_reclaim_started = 0;
     }
 
@@ -19427,28 +19513,31 @@ graceful_shutdown(void)
      * fails any queued requests and exits, then join it. Always spawned. */
     if (g_batch_worker_started)
     {
-        pthread_mutex_lock(&g_batch_mtx);
+        shutdown_lock(&g_batch_mtx, deadline, "batch queue lock");
         pthread_cond_broadcast(&g_batch_cond);
         pthread_mutex_unlock(&g_batch_mtx);
-        pthread_join(g_batch_worker_tid, NULL);
+        shutdown_join(g_batch_worker_tid, deadline, "batch worker");
         LOG_INFO("batch: worker thread joined\n");
     }
 
     /* Phase 3D: signal warmup workers to exit and wait for them. */
     if (g_snapshot_uri[0] != '\0')
     {
-        pthread_mutex_lock(&g_warmup_mutex);
+        shutdown_lock(&g_warmup_mutex, deadline, "warmup queue lock");
         pthread_cond_broadcast(&g_warmup_cond);
         pthread_mutex_unlock(&g_warmup_mutex);
 
-        for (int i = 0; i < g_warmup_nthreads; i++)
-            pthread_join(g_warmup_tids[i], NULL);
+        for (int i = 0; i < g_warmup_started; i++)
+            shutdown_join(g_warmup_tids[i], deadline, "warmup worker");
         LOG_INFO("warmup: all worker threads joined\n");
     }
 
-    pthread_mutex_lock(&g_index_mutex);
+    shutdown_lock(&g_index_mutex, deadline, "index registry lock");
 #ifdef CUVS_CAGRA_FOLD_ENABLED
-    page_recovery_drain_shutdown_locked();
+    drain_shutdown_gpu_owners_locked(&g_page_recovery_owners, "page_recovery", deadline);
+#endif
+#ifdef CUVS_PAGE_FORMAT
+    drain_shutdown_gpu_owners_locked(&g_shutdown_commands, "commands", deadline);
 #endif
     int saved = 0, failed = 0;
     for (int i = 0; i < g_n_indexes; i++)
@@ -20176,8 +20265,10 @@ main(int argc, char **argv)
     if (g_snapshot_uri[0] != '\0')
     {
         for (int i = 0; i < g_warmup_nthreads; i++)
-            pthread_create(&g_warmup_tids[i], NULL, warmup_worker_thread, NULL);
-        LOG_INFO("warmup: spawned %d worker threads\n", g_warmup_nthreads);
+            if (pthread_create(&g_warmup_tids[g_warmup_started], NULL,
+                               warmup_worker_thread, NULL) == 0)
+                ++g_warmup_started;
+        LOG_INFO("warmup: spawned %d worker threads\n", g_warmup_started);
     }
 
     /* Phase 3L-9: spawn the single BF micro-batch consumer. Always running but
@@ -20231,9 +20322,7 @@ main(int argc, char **argv)
         pthread_attr_destroy(&attr);
     }
 
-    /* Deferred graceful shutdown in the main thread (safe for mutex / CUDA
-     * serialize / file I/O). In-flight detached connection threads holding
-     * g_index_mutex are waited on by the lock inside graceful_shutdown. */
+    /* Run shutdown in the main thread, where locking, CUDA and I/O are safe. */
     graceful_shutdown();
 
 #ifdef CUVS_PAGE_OVERLAY_GPU

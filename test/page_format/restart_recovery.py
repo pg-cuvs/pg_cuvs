@@ -158,13 +158,17 @@ def shutdown_paused_install(cluster, daemon, gate, *, expect_timeout):
     wait_for(reached, "recovery did not reach the unpublished install gate", 35)
     log = cluster.logs / "daemon-recovery-restart.log"
     try:
+        started = time.monotonic()
         daemon.terminate()
-        wait_for(lambda: "batch: worker thread joined" in log.read_text(),
+        wait_for(lambda: "[page_recovery] shutdown waiting for 1 active owners" in log.read_text(),
                  "daemon did not reach its recovery drain", 10)
         if expect_timeout:
             exit_code = daemon.wait(timeout=13)
             output = log.read_text()
-            if (exit_code != 1 or "shutdown timed out with 1 active owners" not in output or
+            elapsed = time.monotonic() - started
+            print(f"held recovery install shutdown: exit={exit_code} elapsed={elapsed:.3f}s", flush=True)
+            if (exit_code != 1 or not 9.5 <= elapsed <= 13 or
+                    "[page_recovery] shutdown timed out with 1 active owners" not in output or
                     "shutdown complete" in output):
                 raise RuntimeError("daemon did not fail-stop on a held recovery owner")
             print("SIGTERM times out without recovery teardown: PASS", flush=True)
@@ -182,6 +186,80 @@ def shutdown_paused_install(cluster, daemon, gate, *, expect_timeout):
     if daemon.wait(timeout=15) != 0 or "shutdown complete" not in log.read_text():
         raise RuntimeError("daemon did not shut down cleanly after recovery released its GPU owner")
     print("SIGTERM waits for the recovery GPU owner: PASS", flush=True)
+
+
+def check_checkpoint_shutdown(cluster, binary):
+    gate = cluster.data.parent / "checkpoint-pin.fifo"
+    os.mkfifo(gate)
+    cluster.start()
+    try:
+        with recovery_daemon(cluster, binary, "checkpoint-shutdown-build"):
+            setup(cluster)
+            artifact = base_artifact_dir(cluster)
+        artifact.rename(cluster.data.parent / "before-checkpoint-shutdown")
+        execute(cluster, "checkpoint-shutdown-delete", "DELETE FROM recovery_rows WHERE id BETWEEN 2 AND 32;")
+        cluster.env["CUVS_TEST_PAGE_CHECKPOINT_PIN_FIFO"] = str(gate)
+        with recovery_daemon(cluster, binary, "checkpoint-shutdown") as daemon:
+            descriptor = None
+
+            def pinned():
+                nonlocal descriptor
+                descriptor = open_gate(gate)
+                return descriptor is not None
+
+            wait_for(pinned, "checkpoint worker did not reach its pin gate", 30)
+            log = cluster.logs / "daemon-checkpoint-shutdown.log"
+            try:
+                started = time.monotonic()
+                daemon.terminate()
+                try:
+                    status = daemon.wait(timeout=13)
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError("shutdown exceeded the deadline with a checkpoint pin held") from exc
+                elapsed = time.monotonic() - started
+                print(f"held checkpoint shutdown: exit={status} elapsed={elapsed:.3f}s", flush=True)
+                output = log.read_text()
+                if (status != 1 or elapsed < 9.5 or
+                        "shutdown timed out waiting for page fold worker" not in output or
+                        "shutdown complete" in output):
+                    raise RuntimeError("daemon did not fail-stop on a held checkpoint pin")
+            finally:
+                os.close(descriptor)
+    finally:
+        cluster.stop()
+
+
+def check_drop_shutdown(cluster, binary):
+    gate = cluster.data.parent / "drop-free.fifo"
+    os.mkfifo(gate)
+    cluster.env["CUVS_TEST_PAGE_DROP_FREE_FIFO"] = str(gate)
+    cluster.start()
+    try:
+        with recovery_daemon(cluster, binary, "drop-shutdown") as daemon:
+            setup(cluster)
+            execute(cluster, "drop-before-shutdown", "DROP INDEX recovery_cagra;")
+            descriptor = None
+
+            def ready_to_free():
+                nonlocal descriptor
+                descriptor = open_gate(gate)
+                return descriptor is not None
+
+            wait_for(ready_to_free, "DROP did not reach its deferred GPU free", 10)
+            log = cluster.logs / "daemon-drop-shutdown.log"
+            try:
+                daemon.terminate()
+                wait_for(lambda: "[commands] shutdown waiting for" in log.read_text(),
+                         "daemon did not wait for the DROP command", 5)
+                if daemon.poll() is not None or "shutdown complete" in log.read_text():
+                    raise RuntimeError("daemon exited before DROP freed its GPU graph")
+            finally:
+                os.close(descriptor)
+            if daemon.wait(timeout=10) != 0 or "shutdown complete" not in log.read_text():
+                raise RuntimeError("daemon did not shut down cleanly after DROP freed its GPU graph")
+            print("SIGTERM waits for the deferred DROP GPU free: PASS", flush=True)
+    finally:
+        cluster.stop()
 
 
 @contextmanager
@@ -890,6 +968,7 @@ if __name__ == "__main__":
     parser.add_argument("pg_bindir", type=Path)
     parser.add_argument("daemon", type=Path)
     parser.add_argument("--case", choices=("normal", "proxy", "shutdown-install", "shutdown-install-timeout",
+                                 "shutdown-checkpoint-timeout", "shutdown-drop",
                                  "corrupt", "manifest", "foreign", "absent", "off",
                                  "reconcile", "cancel-vacuum", "delete-visibility", "root-return",
                                  "saved-placeholders", "retire-pressure", "reconcile-move",
@@ -901,7 +980,11 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="pgcuvs-recovery-") as scratch:
         cluster = Cluster(Path(scratch) / "pg", args.pg_bindir.resolve(), args.logs.resolve())
         binary = args.daemon.resolve()
-        if args.case == "off":
+        if args.case == "shutdown-checkpoint-timeout":
+            check_checkpoint_shutdown(cluster, binary)
+        elif args.case == "shutdown-drop":
+            check_drop_shutdown(cluster, binary)
+        elif args.case == "off":
             check_off(cluster, binary)
         elif args.case == "cancel-vacuum":
             check_cancelled_vacuum(cluster, binary)

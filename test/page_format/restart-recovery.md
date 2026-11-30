@@ -54,7 +54,7 @@ make test-page-format PG_CONFIG="$PG16_BIN/pg_config"
 승인된 전용 시험 환경에 PG16, pgvector, cuVS 접기 SDK를 준비한다. 설치하는 확장과 데몬은 같은 소스에서 `CUVS_PAGE_FORMAT=1 PGCUVS_BETA3A_GPU_FOLD=1`로 빌드한다. FIFO·dry-run에는 `pg_cuvs_server_test`를 사용한다. 취소 VACUUM 셀은 `CUVS_TEST_HOOKS`를 켠 확장도 요구한다. `save-crash-*`는 자체 데몬을 ptrace할 수 있는 Linux `strace`(`-D -ff -yy` 지원)가 필요하다. 추적이 막히면 데몬 로그만으로 합격시키지 않는다. 각 명령에 고유한 로그 디렉터리를 준다. 셀마다 사설 PG 클러스터를 만든다.
 
 ```sh
-for cell in shutdown-install shutdown-install-timeout \
+for cell in shutdown-install shutdown-install-timeout shutdown-checkpoint-timeout shutdown-drop \
     normal proxy corrupt manifest foreign absent reconcile cancel-vacuum \
     delete-visibility root-return saved-placeholders retire-pressure reconcile-move \
     manifest-fields manifest-truncated manifest-v1 save-crash-before-staging \
@@ -69,6 +69,8 @@ python3 -B test/page_format/restart_recovery.py "$PG16_OFF_BIN" "$DAEMON_OFF" \
 | 셀 | 판정 |
 | --- | --- |
 | `shutdown-install`, `shutdown-install-timeout` | 복구 GPU 핸들을 게시 직전 FIFO에 붙든다. SIGTERM 뒤 FIFO를 풀면 정상 종료하고, 풀지 않으면 제한 시간 뒤 정상 CUDA 종료 경로를 거치지 않고 종료 코드 1로 끝난다. 두 경우 모두 PostgreSQL의 게시 head를 보존해야 한다. |
+| `shutdown-checkpoint-timeout` | 그래프를 pin한 체크포인트 워커를 FIFO에 붙든다. SIGTERM 뒤에도 FIFO를 열어 둔 채 약 10초에 워커 대기 사유와 종료 코드 1을 확인한다. |
+| `shutdown-drop` | DROP이 레지스트리에서 떼어낸 그래프의 GPU 해제를 FIFO로 붙든다. SIGTERM은 이 명령을 기다리고, FIFO를 놓으면 정상 종료한다. |
 | `normal` | 접기 두 번 뒤 현재 판을 저장한다. SIGTERM과 PG 정상 재시작 뒤 정확한 체크포인트 적재를 확인한다. |
 | `proxy` | 두 번 접은 뒤 SIGKILL한다. 최초 판만 돌려놓고, 게시 직전 FIFO에서 검색이 정확 경로인지 본다. FIFO 중 무관 legacy DROP의 응답을 확인하고, 재유도 뒤 슬롯 512~767의 검색과 그 위의 접기를 대조한다. |
 | `corrupt`, `manifest` | 아티팩트와 manifest를 각각 크기 유지 상태로 변이한다. 재수화로 돌아오고 결과가 유지되는지 확인한다. |
@@ -93,7 +95,7 @@ python3 -B test/page_format/restart_recovery.py "$PG16_OFF_BIN" "$DAEMON_OFF" \
 
 | 변이 | 실행과 기대 실패 |
 | --- | --- |
-| `graceful_shutdown`에서 `page_recovery_drain_shutdown_locked` 호출을 뺀다. | `shutdown-install`에서 FIFO를 놓기 전에 종료한다. |
+| `shutdown_wait`에서 단조 시계 시한 검사를 뺀다. | `shutdown-checkpoint-timeout`에서 SIGTERM 뒤 13초 안에 fail-stop하지 못한다. |
 | `finish_page_graph_dispose` 전에 퇴역 소유권을 반환한다. | `make test-page-recovery-lifetime`에서 후보 또는 마지막 pin의 GPU 해제 시점에 소유권이 없어서 실패한다. |
 | `cuvs_page_recovery_lineage`에서 `L-L_v = F-F_v` 검사를 뺀다. | `make test-page-recovery`의 `wrong_folded`가 실패한다. |
 | `cuvs_page_proxy_score`의 결과 번호를 `slot - graph_rows`로 바꾼다. | `make test-page-recovery`에서 칸 2와 3의 독립 단언이 실패한다. |
