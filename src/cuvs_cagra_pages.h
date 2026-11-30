@@ -97,6 +97,7 @@ typedef struct CuvsCagraMeta
      * existed ends at extents[] and reads them as zero. */
     uint64      pending_origin; /* pending page position of logical position 0 */
     uint64      compact_count;  /* published compaction rebuilds */
+    uint64      retire_xid;     /* full XID of the rebuild that last retired a base */
 } CuvsCagraMeta;
 
 /* The metapage prefix every page-format index has. */

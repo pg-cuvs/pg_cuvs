@@ -47,6 +47,7 @@ cuvs_cagra_require_legacy(Relation index)
 #include "storage/bufpage.h"
 #include "miscadmin.h"
 #include "storage/lmgr.h"
+#include "storage/procarray.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
@@ -61,6 +62,12 @@ static bool cuvs_test_pause_slot_extent;
 #ifdef CUVS_TEST_HOOKS
 #include "fmgr.h"
 #endif
+
+/* Page lock 1 serializes extent reservations. A rebuild holds it while it
+ * stages TID pages without the FCL (page lock 0), so no fold or rebuild can
+ * take the extents it reserved. A rebuild takes it before the FCL. A fold
+ * takes it conditionally while holding the FCL, so the order cannot deadlock. */
+#define CUVS_CAGRA_RESERVE_LOCK 1
 
 enum CuvsCagraPageKind
 {
@@ -769,8 +776,8 @@ fold_block_cmp(const void *a, const void *b)
  * Never use any part of an extent already in the metapage directory, even
  * where it has no slots yet. A TID page outside the directory was staged by
  * an aborted fold or rebuild, or belongs to a base a compaction rebuild
- * retired. Readers of a retired base check each page's base_nonce and
- * first_slot, so they reject a reused page instead of reading its TIDs. */
+ * retired. The caller searches only once no scan can still resolve slots
+ * of a retired base (retired_extents_reusable). */
 static BlockNumber
 fold_find_orphan_extent(Relation index, BlockNumber nblocks,
                         const BlockNumber *published, uint32 n_published,
@@ -874,10 +881,37 @@ fold_reserve_extent(Relation index, const CuvsCagraMeta *directory, BlockNumber 
     return first;
 }
 
+/*
+ * A scan resolves slots with the metadata it read at its start. One that
+ * read a base before a rebuild retired it took its snapshot while the
+ * rebuild's XID was running or not yet assigned, so its xmin is at most that
+ * XID. Once every xmin follows it, no scan can read a retired extent.
+ */
+static bool
+retired_extents_reusable(const CuvsCagraMeta *directory)
+{
+    uint64 next = U64FromFullTransactionId(ReadNextFullTransactionId());
+    TransactionId horizon;
+
+    if (!directory->retire_xid)
+        return true;
+    if (next <= directory->retire_xid)
+        return false;
+    if (next - directory->retire_xid >= (UINT64CONST(1) << 31))
+        return true;
+    /* NULL selects the horizon over snapshots in every database. */
+    horizon = GetOldestNonRemovableTransactionId(NULL);
+    return TransactionIdIsNormal(horizon) &&
+        TransactionIdPrecedes((TransactionId) directory->retire_xid, horizon);
+}
+
 /* Append extents to target until it covers end slots. Reuse orphaned
  * extents from the published directory's cursor onward, then extend the
  * relation. Nothing in the published directory is reused. Returns the
- * cursor to record with the transition. The caller holds the FCL. */
+ * cursor to record with the transition. The caller holds the reservation
+ * lock and, except while a rebuild stages, the FCL. Until a retired base is
+ * unreadable the search is skipped and the cursor kept, so a later
+ * reservation still reaches the retired extents. */
 static BlockNumber
 reserve_extents(Relation index, const CuvsCagraMeta *directory, CuvsCagraMeta *target,
                 BlockNumber nblocks, uint64 end)
@@ -889,7 +923,7 @@ reserve_extents(Relation index, const CuvsCagraMeta *directory, CuvsCagraMeta *t
     BlockNumber next = BlockNumberIsValid(directory->extent_reclaim_from) ?
         directory->extent_reclaim_from : directory->foldlog_head + 1;
     uint32 extent = 0;
-    bool search = true;
+    bool search = retired_extents_reusable(directory);
 
     if (directory->foldlog_head == 0 || directory->foldlog_head >= nblocks ||
         next <= directory->foldlog_head || next > nblocks)
@@ -1213,6 +1247,14 @@ publish_fold(Relation index, const CuvsCagraFoldCandidate *candidate, XLogRecPtr
         pfree(locations);
         return status;
     }
+    /* A rebuild staging its extents holds the reservation lock. */
+    if (directory.n_slots + candidate->positions > (uint64) directory.n_extents * extent_slots &&
+        !ConditionalLockPage(index, CUVS_CAGRA_RESERVE_LOCK, ExclusiveLock))
+    {
+        UnlockPage(index, 0, ExclusiveLock);
+        pfree(locations);
+        return CUVS_CAGRA_FOLD_DEFERRED;
+    }
 
     if (cuvs_page_resident_search)
     {
@@ -1220,6 +1262,9 @@ publish_fold(Relation index, const CuvsCagraFoldCandidate *candidate, XLogRecPtr
 
         if (!cuvs_cagra_history_reserve(index, &directory, candidate, transition))
         {
+            if (directory.n_slots + candidate->positions >
+                (uint64) directory.n_extents * extent_slots)
+                UnlockPage(index, CUVS_CAGRA_RESERVE_LOCK, ExclusiveLock);
             UnlockPage(index, 0, ExclusiveLock);
             pfree(locations);
             return CUVS_CAGRA_FOLD_DEFERRED;
@@ -1246,7 +1291,10 @@ publish_fold(Relation index, const CuvsCagraFoldCandidate *candidate, XLogRecPtr
     /* Advance the cursor only in the transition record. On an error or
      * crash the next fold still searches from the old boundary. */
     if (end > (uint64) directory.n_extents * extent_slots)
+    {
         directory.extent_reclaim_from = reserve_extents(index, &directory, &directory, nblocks, end);
+        UnlockPage(index, CUVS_CAGRA_RESERVE_LOCK, ExclusiveLock);
+    }
     nblocks = RelationGetNumberOfBlocks(index);
     dead = fold_stage_tid_pages(index, &directory, nblocks, directory.n_slots + partial,
                                end, locations + partial);
@@ -1381,9 +1429,9 @@ cuvs_cagra_prepare_rebuild(Relation index, CuvsCagraMeta *meta, uint32 **keep,
     *live_tids = NULL;
     *live = 0;
     /* The FCL excludes VACUUM, folds and publication while the directory is
-     * copied. No IPC runs under it. */
-    if (!ConditionalLockPage(index, 0, ShareLock))
-        return CUVS_CAGRA_FOLD_DEFERRED;
+     * copied. No IPC runs under it. Its holders do not wait on this worker,
+     * so wait for them rather than defer under load. */
+    LockPage(index, 0, ShareLock);
     if (!cuvs_cagra_read_meta(index, meta) || !meta->graph_nonce ||
         meta->dead_slots > meta->n_slots)
     {
@@ -1440,12 +1488,13 @@ rebuild_parent_matches(const CuvsCagraMeta *meta, const CuvsCagraMeta *parent)
 }
 
 /*
- * Publish a rebuilt graph as a new base. New TID extents are staged first
- * and are unreachable until the single transition record below, which
- * rewrites the fold log head page and the metapage. The pending list is not
- * rewritten: the pending origin moves to the first unfolded position, so
- * rows appended meanwhile stay pending at logical positions from zero.
- * Old TID extents become orphans that later reservations may reuse.
+ * Publish a rebuilt graph as a new base. Under the reservation lock, new TID
+ * extents are reserved under the FCL, staged without it, and reached only by
+ * the single transition record that rewrites the fold log head page and the
+ * metapage. The pending list is not rewritten: the pending origin moves to
+ * the first unfolded position, so rows appended meanwhile stay pending at
+ * logical positions from zero. Old TID extents become orphans that later
+ * reservations reuse once no scan can still read them.
  */
 CuvsCagraFoldStatus
 cuvs_cagra_publish_rebuild(Relation index, const CuvsCagraMeta *parent, uint64 graph_nonce,
@@ -1473,11 +1522,15 @@ cuvs_cagra_publish_rebuild(Relation index, const CuvsCagraMeta *parent, uint64 g
     if (!RelationNeedsWAL(index) || live < 2 || live > capacity || !graph_nonce ||
         graph_nonce == parent->graph_nonce || graph_nonce == parent->base_nonce)
         return CUVS_CAGRA_FOLD_DISCARD;
-    if (!ConditionalLockPage(index, 0, ExclusiveLock))
-        return CUVS_CAGRA_FOLD_DEFERRED;
+    /* Folds hold the reservation lock only while they reserve, and searches,
+     * folds and VACUUM hold the FCL briefly; none of them waits on this
+     * worker. Waiting keeps the daemon's rebuild; the checks below decide. */
+    LockPage(index, CUVS_CAGRA_RESERVE_LOCK, ExclusiveLock);
+    LockPage(index, 0, ExclusiveLock);
     if (!cuvs_cagra_read_meta(index, &current) || !rebuild_parent_matches(&current, parent))
     {
         UnlockPage(index, 0, ExclusiveLock);
+        UnlockPage(index, CUVS_CAGRA_RESERVE_LOCK, ExclusiveLock);
         return CUVS_CAGRA_FOLD_DISCARD;
     }
 
@@ -1495,13 +1548,23 @@ cuvs_cagra_publish_rebuild(Relation index, const CuvsCagraMeta *parent, uint64 g
     for (uint32 i = 0; i < current.n_extents; ++i)
         if (current.extents[i] > current.foldlog_head && current.extents[i] < reclaim)
             reclaim = current.extents[i];
+    UnlockPage(index, 0, ExclusiveLock);
 
+    /*
+     * Stage without the FCL. No published metapage names these extents, so
+     * no scan, fold or VACUUM reads or writes them, and the reservation lock
+     * keeps every other reservation off them. A fold or VACUUM that runs
+     * meanwhile changes the head or the delete generation, and the check
+     * below then discards the candidate. Staging validates any page it
+     * overwrites against the stamp this reservation wrote.
+     */
     nblocks = RelationGetNumberOfBlocks(index);
     locations = palloc0((Size) chunk * sizeof(*locations));
     for (uint64 slot = 0; slot < live; slot += chunk)
     {
         uint64 end = Min(live, slot + chunk);
 
+        CHECK_FOR_INTERRUPTS();
         for (uint64 i = slot; i < end; ++i)
             locations[i - slot].tid = live_tids[i];
         (void) fold_stage_tid_pages(index, &fresh, nblocks, slot, end, locations);
@@ -1513,6 +1576,14 @@ cuvs_cagra_publish_rebuild(Relation index, const CuvsCagraMeta *parent, uint64 g
         elog(ERROR, "stopped the rebuild after staging its TID pages");
 #endif
 
+    /* An unchanged head and directory also leave the cursor unchanged. */
+    LockPage(index, 0, ExclusiveLock);
+    if (!cuvs_cagra_read_meta(index, &current) || !rebuild_parent_matches(&current, parent))
+    {
+        UnlockPage(index, 0, ExclusiveLock);
+        UnlockPage(index, CUVS_CAGRA_RESERVE_LOCK, ExclusiveLock);
+        return CUVS_CAGRA_FOLD_DISCARD;
+    }
     xid = U64FromFullTransactionId(GetTopFullTransactionId());
     finished = GetCurrentTimestamp();
     CHECK_FOR_INTERRUPTS();
@@ -1557,6 +1628,8 @@ cuvs_cagra_publish_rebuild(Relation index, const CuvsCagraMeta *parent, uint64 g
     meta->last_fold_xid = xid;
     meta->last_fold_time = finished;
     ++meta->compact_count;
+    /* Scans that read the replaced base predate this XID. */
+    meta->retire_xid = xid;
     /* A metapage written before pending_origin existed ends at extents[]. */
     set_lower(page, sizeof(*meta));
 
@@ -1566,6 +1639,7 @@ cuvs_cagra_publish_rebuild(Relation index, const CuvsCagraMeta *parent, uint64 g
     UnlockReleaseBuffer(meta_buffer);
     UnlockReleaseBuffer(log_buffer);
     UnlockPage(index, 0, ExclusiveLock);
+    UnlockPage(index, CUVS_CAGRA_RESERVE_LOCK, ExclusiveLock);
     XLogFlush(lsn);
     *commit_lsn = lsn;
     return CUVS_CAGRA_FOLD_PUBLISHED;

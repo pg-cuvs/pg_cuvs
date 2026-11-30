@@ -768,17 +768,29 @@ VACUUM compact the index. VACUUM logs these at `DEBUG1`, as it ignores a
 failed legacy compaction.
 VACUUM compacts page-format indexes as it does legacy indexes:
 `amvacuumcleanup` rebuilds when the index has dead slots, and `ambulkdelete`
-rebuilds when the rows it removed reach `cuvs.compact_delete_ratio` of the
-graph's slots. VACUUM waits for the rebuild as it waits for a legacy
-compaction, and takes no lock it would have to wait for. A graph that recovery
+rebuilds when the graph rows it removed (not pending rows) reach
+`cuvs.compact_delete_ratio` of the graph's slots. VACUUM waits for the
+rebuild as it waits for a legacy compaction. The rebuild worker waits for
+the index's short page locks held by scans, folds and VACUUM instead of
+giving up, and writes the new TID pages without blocking them; only the
+final check and publication exclude them briefly. A graph that recovery
 rebuilt with placeholder rows, or that still has proxy rows, is not compacted
 until a later recovery replaces it. Scans whose snapshot predates the rebuild
-use exact heap results. The metapage counts published rebuilds in
-`compact_count` (`cuvs_cagra_compact_count()` in C), which a later change
-exposes in `pg_stat_gpu_search`. The old base's TID extents become free for
-later folds and rebuilds of the index, except those written by
-`CREATE INDEX`, which `REINDEX` reclaims. A rebuild reuses the pending list,
-so existing pending pages are not reclaimed either.
+use exact heap results. The rebuild runs in one background-worker
+transaction that holds a transaction ID, a snapshot and a `RowExclusiveLock`
+on the index while the daemon builds, for up to 600 seconds per attempt and
+at most two attempts. Like any long transaction, it holds back the cleanup
+horizon of VACUUM for the tables of its database, and `DROP INDEX`, `REINDEX` and other
+DDL that needs an `AccessExclusiveLock` on the index wait for it. The
+transaction ID marks the new base's checkpoint as in progress, so checkpoint
+reconciliation cannot remove it before PostgreSQL publishes the base. The
+metapage counts published rebuilds in `compact_count`
+(`cuvs_cagra_compact_count()` in C), which a later change exposes in
+`pg_stat_gpu_search`. The old base's TID extents become free for later
+folds and rebuilds of the index once every snapshot taken before the
+rebuild has ended, except those written by `CREATE INDEX`, which `REINDEX`
+reclaims. A rebuild reuses the pending list, so existing pending pages are
+not reclaimed either.
 On a preloaded primary, a background worker recovers WAL-logged page-format
 CAGRA indexes after a daemon or PostgreSQL restart. It checks a saved GPU graph
 against the committed page history and reads any missing rows from PostgreSQL.
