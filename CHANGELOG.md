@@ -292,6 +292,30 @@ exists for 0.9.0.
   still reads the sidecar on every search; and the first failing search after a daemon
   start or a reload after eviction still reads the whole file under the lock (moving the
   read out of the lock is not part of this change).
+- A row appended to `.delta` in the second in which the daemon built its delta cache was
+  missing from `cagra` searches with `cuvs.delta_search` `auto` (the default) or `gpu`
+  until a write in a later second or a REINDEX: the cache compared the file's mtime in
+  whole seconds. It now compares file identity, size and nanosecond timestamps for the
+  delta and its TID sidecar. It takes a shared file lock to read the latest complete
+  append and releases it before it waits for the index registry, so an INSERT does not
+  wait for another index's load or compaction. While a backend holds the file's lock
+  through an append and its fsync, a search does not wait: it reads the rows the
+  header already counts (that append's row is not committed yet); it reports a retryable error in GPU-only
+  mode if repeated file or cache changes prevent validation. After an append the daemon
+  reads the new rows and computes their CPU distances outside the shared index lock, after
+  it has recorded the search's statistics, so a search does not wait for that lock again;
+  the latency statistics leave out that CPU work. It rebuilds the GPU index of the delta
+  when more than 32 rows plus 1/128 of the indexed ones are waiting, when they have not
+  changed for a second, or when they would cost a micro-batch too much; while an index
+  covers part of the rows, it rebuilds it at most once a second and scores the rows read
+  since on the CPU, and a delta with no index is built at once. The new index is built
+  beside the old one, so a rebuild that fails keeps the old index serving. With no VRAM
+  for both, it keeps the index it has while no more than twice that many rows wait; past
+  that it frees the old index first, or drops the cache when there is no room for the new
+  one either. A rebuild after the old index was freed, or for a file that was replaced or
+  shrank, drops the cache when it fails, and the next search reads the file again. A
+  failed build is not tried again for a second.
+
 - A rebuild (`REINDEX`, or a `CREATE INDEX` that reuses an OID) left parts of the old build in
   the daemon. The unsharded CAGRA rebuild kept the old resident brute-force cache, and freed the
   old delta and IVF-PQ caches with the new GPU's device number; the sharded rebuild dropped the

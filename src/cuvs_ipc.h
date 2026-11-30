@@ -609,6 +609,7 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
 #define CUVS_EXTRA_SEARCH_BUDGET      23
 #define CUVS_EXTRA_SEARCH_DEADLINE    24
 #define CUVS_EXTRA_SEARCH_ANN_FAILED  25 /* initial ANN ran and failed */
+#define CUVS_STATUS_SEARCH_RETRY      26 /* index changed during CAGRA search */
 #define CUVS_STATUS_BUILD_READY       27 /* intermediate reply; approval byte follows from client */
 #define CUVS_STATUS_BUILD_ACCEPTED    28 /* approval-aware command accepted; payload may follow */
 #define CUVS_BUILD_APPROVE_BYTE       1u
