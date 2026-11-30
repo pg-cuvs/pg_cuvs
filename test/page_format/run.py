@@ -1874,7 +1874,8 @@ def run(work, logs, *, u12_only=False):
         copy_source(Path(legacy_source), source_base)
         build(source_base, 0, logs / "build-base.log")
     # The old-daemon check needs a daemon from before the page format; the mixed-build check (G14) needs one of the
-    # current IPC protocol, which has the page format. Without a separate checkout both use the legacy one.
+    # current IPC protocol, which has the page format. Without a separate checkout the old-daemon check uses the
+    # legacy one, and is skipped when that one has the page format.
     historical_source = os.environ.get("PAGE_TEST_HISTORICAL_SOURCE")
     source_historical = source_base if legacy_source else None
     if historical_source:
@@ -1936,13 +1937,29 @@ def run(work, logs, *, u12_only=False):
     check_fold_worker_wire(Cluster(work / "fold-worker", bindir, logs), source_on)
     check_fold_worker_ddl(Cluster(work / "fold-worker-ddl", bindir, logs))
 
-    if source_historical:
+    if source_historical and "CUVS_OP_BUILD_PAGES" in (source_historical / "src/cuvs_ipc.h").read_text():
+        print("Old daemon check skipped: the reference checkout has the page format; set "
+              "PAGE_TEST_HISTORICAL_SOURCE to a commit before it", flush=True)
+    elif source_historical:
         with cluster.daemon(source_historical / "pg_cuvs_server", "historical"):
             cluster.start("historical")
             try:
                 old_daemon_search(cluster)
             finally:
                 cluster.stop()
+        old, new = protocol_version(source_historical), protocol_version(source_off)
+        if old != new:
+            # Then the page-format build fails on the protocol check, before the page format is asked for: the
+            # extension reports every page-format build failure with the same upgrade hint.
+            if "IPC protocol mismatch" not in (logs / "daemon-historical.log").read_text():
+                raise RuntimeError("historical daemon of another protocol reported no protocol mismatch")
+            print(f"Old daemon (protocol {old}, before the page format): page-format builds fail with the upgrade "
+                  "hint on the protocol mismatch; empty builds and DROP proceed: PASS", flush=True)
+        else:
+            print("Old daemon (before the page format): page-format builds fail with the upgrade hint; empty builds "
+                  "and DROP proceed: PASS", flush=True)
+    else:
+        print("Old daemon check skipped: set PAGE_TEST_HISTORICAL_SOURCE or PAGE_TEST_LEGACY_SOURCE", flush=True)
 
     dead = Cluster(work / "dead", bindir, logs)
     with dead.daemon(source_on / "pg_cuvs_server", "seeded-filter", seed_bf=True):
