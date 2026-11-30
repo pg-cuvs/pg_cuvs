@@ -4119,8 +4119,9 @@ cuvs_check_untyped_index_dimension(Relation index, Relation heap, Datum value)
     if (TupleDescAttr(RelationGetDescr(index), 0)->atttypmod > 0)
         return;
     /* only the build of the catalog's index has the dimension the index is built with: after TRUNCATE, or a rebuild that
-     * found no rows, the files may still hold the previous build. */
-    if (!cuvs_build_current_ex(index, false))
+     * found no rows, the files may still hold the previous build. A build the daemon refused is still the catalog's. */
+    if (!cuvs_build_current_ex(index, false) &&
+        cuvs_index_amcache(index)->identity_reason != CUVS_ID_DAEMON_REFUSED)
         return;
     if (cuvs_read_tids_header(RelationGetRelid(index), cuvs_resolve_index_dir_rel(index), &hdr) && hdr.dim != 0)
         cuvs_require_vector_dimension(index, heap, NULL, (int) hdr.dim, DatumGetPgVector(value)->dim);

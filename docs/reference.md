@@ -31,11 +31,15 @@ non-NULL vector visited during the index build. For a partial index, only
 rows satisfying its predicate participate. A different dimension aborts
 `CREATE INDEX` or `REINDEX` with SQLSTATE 22000. The error names the table
 and index, both dimensions, and the index TID (which can be the root of a
-HOT update chain). Inserts into the index must match the dimension of its
-current build. After `TRUNCATE`, a build with no eligible vectors, or a
-rolled-back `REINDEX`, the index has no current build: inserts are not
-checked and searches use the heap until the next nonempty `REINDEX`. Use
-`vector(n)` to enforce a fixed dimension at the table boundary.
+HOT update chain). In an extension built with the experimental page format,
+page-format and expression `cagra` builds report a mixed dimension with
+their own error. Inserts into the index, and updates that insert a new index
+entry, must match the dimension of its current build. When the index has no
+current build (after `TRUNCATE`, a build with no eligible vectors, a
+rolled-back `REINDEX`, or any other state `pg_cuvs_build_identity_status()`
+reports as not current), inserts are not checked and searches use the heap
+until the next nonempty `REINDEX`. Use `vector(n)` to enforce a fixed
+dimension at the table boundary.
 
 Earlier releases could build an index over mixed dimensions and silently
 omit rows. Upgrading does not repair those indexes. For example, audit an

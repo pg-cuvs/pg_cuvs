@@ -225,12 +225,14 @@ exists for 0.9.0.
   dimension differed from the first indexed row, without an error, so searches missed
   those rows. The build now fails with SQLSTATE 22000 and names the table, the index, both
   dimensions and the index TID. Only an extension built with the experimental page format
-  (`CUVS_PAGE_FORMAT`) already failed, for page-format `cagra` indexes and expression
-  indexes. An insert into an untyped `vector` column must match the dimension of the
-  index's current build. Indexes built by earlier releases may have omitted rows:
-  audit the column with `vector_dims`, correct the data and rebuild the affected
-  indexes; see [Vector dimensions](docs/reference.md#1-index-access-methods) for the
-  audit query and recovery after a failed concurrent rebuild.
+  (`CUVS_PAGE_FORMAT`) already failed, for page-format and expression `cagra` indexes. An
+  insert into an untyped `vector` column must match the dimension of the index's current
+  build. Indexes built by earlier releases may have omitted rows. On such a table, after
+  upgrading, `REINDEX`, `VACUUM FULL` and `CLUSTER` fail with 22000, and so do an insert
+  and an update that adds an index entry for a row of the other dimension, until the data
+  is corrected: audit the column with `vector_dims`, correct the data and rebuild the
+  affected indexes; see [Vector dimensions](docs/reference.md#1-index-access-methods) for
+  the audit query and recovery after a failed concurrent rebuild.
 
 - `CREATE INDEX CONCURRENTLY ... USING pg_cuvs_hnsw` and `REINDEX INDEX CONCURRENTLY` of a `pg_cuvs_hnsw` index
   built from the heap (without `source`) no longer make the table's queries wait for a lock. The build opened the
