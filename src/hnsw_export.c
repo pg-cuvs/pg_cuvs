@@ -4417,6 +4417,12 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
     int       graph_degree, ipc_dim;
     uint32_t  src_metric;
 
+#ifdef CUVS_PAGE_FORMAT
+    /* fd.c may have closed and reopened the temporary file since the first
+     * request. Hand the daemon its current descriptor. */
+    if (page_export != NULL)
+        page_buffer.tids_fd = FileGetRawDesc(res->page_tids);
+#endif
     cuvs_identity_oid(cagra_oid);
     int rc = cuvs_ipc_export_adjacency(
         cuvs_socket_path,
@@ -4871,9 +4877,11 @@ create_empty_hnsw(Relation heap_rel, Relation cagra_rel)
  * The caller holds ShareLock on the heap (ShareUpdateExclusiveLock for a
  * concurrent build) and AccessShareLock on the source. VACUUM, the only
  * writer of slot TIDs, cannot run. Folding publishes only appended slots, and
- * without a pending position nothing can be folded; a concurrent build that
- * admits new inserts still exports this head, whose slots stay fixed.
- * hnsw_page_source_recheck() confirms that after the import.
+ * without a pending position nothing can be folded. A concurrent build admits
+ * new inserts, so a fold can publish a newer head; the slots of this head stay
+ * fixed, but the daemon may then no longer hold its graph and the export fails
+ * with "not resident". hnsw_page_source_recheck() confirms the slots after the
+ * import.
  *
  * Dead slots are refused: an element without a heap TID is not a valid
  * pgvector element (see hnsw_read_tid_window). Pending positions are refused
@@ -4922,10 +4930,11 @@ hnsw_page_source_problem(Relation source, HnswPageSource *page, char **hint)
     {
         pfree(tids);
 #ifdef CUVS_CAGRA_FOLD_ENABLED
-        *hint = psprintf("Fold them by repeating SELECT pg_cuvs_compact('%s') until none remain, "
+        *hint = psprintf("Fold them by repeating SELECT pg_cuvs_compact(%s) until none remain, "
                          "REINDEX the source CAGRA index, or build the HNSW index from the heap.",
-                         quote_qualified_identifier(get_namespace_name(RelationGetNamespace(source)),
-                                                    RelationGetRelationName(source)));
+                         quote_literal_cstr(quote_qualified_identifier(
+                             get_namespace_name(RelationGetNamespace(source)),
+                             RelationGetRelationName(source))));
 #endif
         return "has pending inserts";
     }

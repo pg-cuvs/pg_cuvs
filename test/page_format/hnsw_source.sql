@@ -27,6 +27,7 @@ BEGIN
         EXECUTE stmt INTO exact_id;
         PERFORM set_config('enable_seqscan', 'off', true);
         PERFORM set_config('enable_indexscan', 'on', true);
+        used := false;
         FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || stmt LOOP
             used := used OR position('Index Scan using ' || target::text || ' ' IN line) > 0;
         END LOOP;
@@ -80,7 +81,12 @@ SELECT pg_temp.refused(
     'has pending inserts');
 SELECT pg_temp.refused('SELECT pg_cuvs_build_hnsw(''hs_c'', ''nsw'')', 'has pending inserts');
 REINDEX INDEX hs_kept;
-SELECT elements = 201 AS pending_row_rebuilt FROM pg_cuvs_hnsw_layer_counts('hs_kept');
+DO $$
+BEGIN
+    IF (SELECT elements FROM pg_cuvs_hnsw_layer_counts('hs_kept')) <> 201 THEN
+        RAISE EXCEPTION 'REINDEX did not rebuild the target from the heap with the pending row';
+    END IF;
+END $$;
 DROP INDEX hs_kept;
 
 -- VACUUM leaves dead slots that only a REINDEX of the source removes.

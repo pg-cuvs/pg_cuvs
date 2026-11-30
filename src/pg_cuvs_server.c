@@ -13825,8 +13825,8 @@ page_export_read(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex)
         ex->request.n_slots > 0 && ex->request.n_slots <= INT32_MAX &&
         ex->request.tail == ex->request.folded && ex->request.dead_slots == 0 &&
         cmd->dim > 0 && cmd->dim <= 65535 && cmd->metric <= CUVS_METRIC_IP;
-    /* Read the file only for a valid head. The backend wrote it through its
-     * own description, so read from the start through a private one. */
+    /* Read the file only for a valid head. The duplicate shares the file
+     * offset with the backend's descriptor, so read from the start. */
     reader = valid ? dup(tids_fd) : -1;
     if (tids_fd >= 0)
         close(tids_fd);

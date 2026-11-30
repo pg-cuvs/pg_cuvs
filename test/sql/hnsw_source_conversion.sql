@@ -74,7 +74,9 @@ $$;
 -- VACUUM marks in its own pages, not in .delta, .tombstone or .stale files,
 -- and its daemon statistics are not in pg_stat_gpu_search. Each such check
 -- has a page-format counterpart that prints the same line. Error messages
--- that differ by format are in hnsw_source_conversion_1.out.
+-- that differ by format are in hnsw_source_conversion_1.out (page format with
+-- native folding) and hnsw_source_conversion_2.out (page format without it,
+-- whose pending-insert hint cannot name pg_cuvs_compact).
 CREATE FUNCTION pg_temp.no_sidecar(source regclass, suffix text) RETURNS boolean
 LANGUAGE sql AS $$
     SELECT pg_relation_size(source) > 0 AND
