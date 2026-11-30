@@ -30,6 +30,7 @@
 #include "storage/procarray.h"
 #include <unistd.h>
 #include "utils/memutils.h"
+#include "utils/timestamp.h"
 #include "utils/wait_event.h"
 #endif
 
@@ -42,6 +43,7 @@ typedef struct CuvsFoldWorkerScope
     Oid index_oid;
     uint64 index_nonce;
     dsm_handle report;
+    bool fold_now;
 } CuvsFoldWorkerScope;
 
 typedef enum CuvsFoldWorkerReport
@@ -56,15 +58,20 @@ typedef enum CuvsFoldWorkerReport
     FOLD_WORKER_UNAVAILABLE,
     FOLD_WORKER_NO_GRAPH,
     FOLD_WORKER_HOST_BUDGET,
+    FOLD_WORKER_SUPPLIED,
+    /* The launching backend reports these two. No worker started. */
+    FOLD_WORKER_NO_SHM,
+    FOLD_WORKER_NO_SLOT,
 } CuvsFoldWorkerReport;
 
 StaticAssertDecl(sizeof(CuvsFoldWorkerScope) <= BGW_EXTRALEN, "fold worker scope");
 
 /* Supply only a contiguous, committed prefix, using the same page and heap
- * readers as a search. An in-progress or invisible TID stops the prefix. */
+ * readers as a search. An in-progress or invisible TID stops the prefix.
+ * fold_now asks the daemon to fold the covered range without policy waits. */
 static CuvsFoldWorkerReport
 fold_supply_index(Relation index, uint64 system_identifier, uint64 boot_id,
-                   uint64 index_nonce)
+                   uint64 index_nonce, bool fold_now)
 {
     CuvsCagraMeta meta;
     CuvsPageOverlayRequest request = {.boot_id = boot_id};
@@ -107,8 +114,8 @@ fold_supply_index(Relation index, uint64 system_identifier, uint64 boot_id,
             break;
         }
     }
-    rc = cuvs_ipc_query_page_supply(cuvs_socket_path, MyDatabaseId, index_oid, &request,
-                                     meta.dim, meta.metric, &progress);
+    rc = cuvs_ipc_fold_supply_pages(cuvs_socket_path, MyDatabaseId, index_oid, &request,
+                                    meta.dim, meta.metric, NULL, fold_now, &progress);
     if (rc != CUVS_STATUS_OK || progress.covered_upto < meta.folded)
         return FOLD_WORKER_UNAVAILABLE;
 
@@ -130,12 +137,12 @@ fold_supply_index(Relation index, uint64 system_identifier, uint64 boot_id,
     {
         request.from = from;
         request.base.tail = from + supplement.positions;
-        rc = cuvs_ipc_supply_pages(cuvs_socket_path, MyDatabaseId, index_oid, &request,
-                                    meta.dim, meta.metric, &supplement, &progress);
+        rc = cuvs_ipc_fold_supply_pages(cuvs_socket_path, MyDatabaseId, index_oid, &request,
+                                        meta.dim, meta.metric, &supplement, fold_now, &progress);
         if (rc == CUVS_STATUS_PAGE_OVERLAY_HOST_FULL)
             result = FOLD_WORKER_HOST_BUDGET;
         else
-            result = rc == CUVS_STATUS_OK ? FOLD_WORKER_PENDING : FOLD_WORKER_DEFERRED;
+            result = rc == CUVS_STATUS_OK ? FOLD_WORKER_SUPPLIED : FOLD_WORKER_DEFERRED;
     }
     cuvs_cagra_free_supplement(&supplement);
     table_close(heap, AccessShareLock);
@@ -252,7 +259,8 @@ cuvs_cagra_fold_worker_main(Datum arg)
                 }
 #ifdef CUVS_CAGRA_FOLD_ENABLED
                 else
-                    outcome = fold_supply_index(index, system_identifier, boot_id, scope.index_nonce);
+                    outcome = fold_supply_index(index, system_identifier, boot_id, scope.index_nonce,
+                                                scope.fold_now);
 #endif
             }
             relation_close(index, NoLock);
@@ -802,10 +810,21 @@ cuvs_cagra_register_recovery_launcher(void)
     RegisterBackgroundWorker(&worker);
 }
 
-void
-cuvs_cagra_run_fold_worker(Relation index)
+/* The daemon's fold producer polls every 100 ms and backs off for 1 s after
+ * a deferral. A manual fold stops when no step has made progress for 30 s
+ * and a later call continues. statement_timeout and cancellation can end it
+ * sooner. */
+#define FOLD_COMPACT_POLL_MS 100L
+#define FOLD_COMPACT_STALL_MS 30000
+
+#ifdef CUVS_TEST_HOOKS
+bool cuvs_test_fold_single_step = false;
+#endif
+
+/* Launch one worker step for this index and return its outcome. */
+static CuvsFoldWorkerReport
+run_fold_step(Relation index, uint64 index_nonce, bool fold_now)
 {
-    CuvsCagraMeta meta;
     BackgroundWorker worker = fold_worker_config();
     BackgroundWorkerHandle *handle;
     dsm_segment *segment;
@@ -813,28 +832,20 @@ cuvs_cagra_run_fold_worker(Relation index)
     CuvsFoldWorkerScope scope;
     CuvsFoldWorkerReport outcome;
 
-    if (!cuvs_cagra_pg_boot_id() || RecoveryInProgress())
-        ereport(ERROR, (errmsg("CAGRA fold requires a preloaded primary")));
-    if (!cuvs_cagra_read_meta(index, &meta))
-        ereport(ERROR, (errmsg("could not read the CAGRA metapage")));
-
     segment = dsm_create(sizeof(*report), DSM_CREATE_NULL_IF_MAXSEGMENTS);
     if (!segment)
-    {
-        ereport(NOTICE, (errmsg("CAGRA fold deferred because shared memory is busy")));
-        return;
-    }
+        return FOLD_WORKER_NO_SHM;
     report = dsm_segment_address(segment);
     pg_atomic_init_u32(report, FOLD_WORKER_FAILED);
     scope = (CuvsFoldWorkerScope) {.index_oid = RelationGetRelid(index),
-                                 .index_nonce = meta.index_nonce,
-                                 .report = dsm_segment_handle(segment)};
+                                 .index_nonce = index_nonce,
+                                 .report = dsm_segment_handle(segment),
+                                 .fold_now = fold_now};
     memcpy(worker.bgw_extra, &scope, sizeof(scope));
     if (!RegisterDynamicBackgroundWorker(&worker, &handle))
     {
         dsm_detach(segment);
-        ereport(NOTICE, (errmsg("CAGRA fold deferred because no worker slot is available")));
-        return;
+        return FOLD_WORKER_NO_SLOT;
     }
     PG_TRY();
     {
@@ -850,26 +861,33 @@ cuvs_cagra_run_fold_worker(Relation index)
     outcome = pg_atomic_read_u32(report);
     dsm_detach(segment);
     pfree(handle);
+    return outcome;
+}
 
+/* Report routine step outcomes at the given level. Refusals stay NOTICEs. */
+static void
+report_fold_step(CuvsFoldWorkerReport outcome, int level)
+{
     switch (outcome)
     {
         case FOLD_WORKER_IDLE:
-            ereport(NOTICE, (errmsg("no eligible CAGRA pending rows to fold")));
+            ereport(level, (errmsg("no eligible CAGRA pending rows to fold")));
             break;
         case FOLD_WORKER_PENDING:
-            ereport(NOTICE, (errmsg("CAGRA pending rows supplied or already queued")));
+        case FOLD_WORKER_SUPPLIED:
+            ereport(level, (errmsg("CAGRA pending rows supplied or already queued")));
             break;
         case FOLD_WORKER_DEFERRED:
-            ereport(NOTICE, (errmsg("CAGRA fold deferred")));
+            ereport(level, (errmsg("CAGRA fold deferred")));
             break;
         case FOLD_WORKER_DISCARDED:
-            ereport(NOTICE, (errmsg("CAGRA fold candidate no longer matches the index")));
+            ereport(level, (errmsg("CAGRA fold candidate no longer matches the index")));
             break;
         case FOLD_WORKER_PUBLISHED:
-            ereport(NOTICE, (errmsg("CAGRA fold published")));
+            ereport(level, (errmsg("CAGRA fold published")));
             break;
         case FOLD_WORKER_ACK_PENDING:
-            ereport(NOTICE, (errmsg("CAGRA fold published with daemon acknowledgment pending")));
+            ereport(level, (errmsg("CAGRA fold published with daemon acknowledgment pending")));
             break;
         case FOLD_WORKER_UNAVAILABLE:
             ereport(NOTICE, (errmsg("CAGRA fold daemon or graph unavailable")));
@@ -880,9 +898,95 @@ cuvs_cagra_run_fold_worker(Relation index)
         case FOLD_WORKER_HOST_BUDGET:
             ereport(NOTICE, (errmsg("CAGRA fold supply deferred because the overlay host budget is full")));
             break;
+        case FOLD_WORKER_NO_SHM:
+            ereport(NOTICE, (errmsg("CAGRA fold deferred because shared memory is busy")));
+            break;
+        case FOLD_WORKER_NO_SLOT:
+            ereport(NOTICE, (errmsg("CAGRA fold deferred because no worker slot is available")));
+            break;
         default:
             ereport(ERROR, (errmsg("CAGRA fold worker exited before reporting an outcome")));
     }
+}
+
+/*
+ * Fold the pending rows present at the start of the call. Each step supplies
+ * one batch or publishes one ready candidate. A queued candidate, a deferral
+ * or a discarded candidate is polled until a step makes progress again.
+ * IDLE means no committed visible prefix remains to supply.
+ */
+void
+cuvs_cagra_run_fold_worker(Relation index)
+{
+    CuvsCagraMeta meta;
+    uint64 target;
+    TimestampTz progress_at;
+    bool ack_pending = false;
+
+    if (!cuvs_cagra_pg_boot_id() || RecoveryInProgress())
+        ereport(ERROR, (errmsg("CAGRA fold requires a preloaded primary")));
+    if (!cuvs_cagra_read_meta(index, &meta))
+        ereport(ERROR, (errmsg("could not read the CAGRA metapage")));
+#ifdef CUVS_TEST_HOOKS
+    if (cuvs_test_fold_single_step)
+    {
+        report_fold_step(run_fold_step(index, meta.index_nonce, false), NOTICE);
+        return;
+    }
+#endif
+    /* Rows appended during the call do not extend it. Without a readable
+     * tail, the worker's IDLE ends the call. */
+    if (!cuvs_cagra_read_tail(index, &meta, RelationGetNumberOfBlocks(index), &target))
+        target = PG_UINT64_MAX;
+
+    /* The first step also retries an unacknowledged publication. */
+    progress_at = GetCurrentTimestamp();
+    do
+    {
+        uint64 folded = meta.folded;
+        CuvsFoldWorkerReport outcome = run_fold_step(index, meta.index_nonce, true);
+
+        report_fold_step(outcome, DEBUG1);
+        switch (outcome)
+        {
+            case FOLD_WORKER_ACK_PENDING:
+                ack_pending = true;
+                break;
+            case FOLD_WORKER_PUBLISHED:
+                ack_pending = false;
+                break;
+            case FOLD_WORKER_PENDING:
+            case FOLD_WORKER_SUPPLIED:
+            case FOLD_WORKER_DEFERRED:
+            case FOLD_WORKER_DISCARDED:
+                break;
+            default:
+                return;
+        }
+        if (!cuvs_cagra_read_meta(index, &meta))
+            ereport(ERROR, (errmsg("could not read the CAGRA metapage")));
+        if (meta.folded > folded || outcome == FOLD_WORKER_SUPPLIED ||
+            outcome == FOLD_WORKER_PUBLISHED)
+            progress_at = GetCurrentTimestamp();
+        else if (TimestampDifferenceExceeds(progress_at, GetCurrentTimestamp(),
+                                            FOLD_COMPACT_STALL_MS))
+        {
+            if (ack_pending)
+                ereport(NOTICE, (errmsg("CAGRA fold published with daemon acknowledgment pending")));
+            else
+                ereport(NOTICE,
+                        (errmsg("CAGRA fold stopped with pending rows remaining"),
+                         errhint("Call pg_cuvs_compact again to continue folding.")));
+            return;
+        }
+        else
+        {
+            ResetLatch(MyLatch);
+            (void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+                             FOLD_COMPACT_POLL_MS, PG_WAIT_EXTENSION);
+        }
+        CHECK_FOR_INTERRUPTS();
+    } while (meta.folded < target || ack_pending);
 }
 #endif
 

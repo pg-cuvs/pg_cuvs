@@ -716,12 +716,30 @@ extension and daemon with this option and `CUVS_PAGE_FORMAT=1`, using the
 matching cuVS `cpp/src` tree as `CUVS_BETA3A_SDK_SOURCE`. The fold reads only
 unpatched v26.04.00 headers: `scripts/fetch-cuvs-fold-source.sh DIR` places them
 and prints the path, and `infra/brev/bootstrap.sh` and the GPU workflows set the
-variable this way. The fold option defaults to `0`. On a preloaded primary, `SELECT pg_cuvs_compact('index_name');` can
-supply committed pending rows or publish one ready fold for the specified
-page-format CAGRA index. The function uses the existing index-owner check and
-reports the outcome as a `NOTICE`. Repeat the call to publish a candidate that
-was still being prepared. Use a writable statement outside a transaction
-block or subtransaction. Folding requires an existing base GPU graph.
+variable this way. The fold option defaults to `0`. On a preloaded primary, `SELECT pg_cuvs_compact('index_name');` folds
+the pending rows of the specified page-format CAGRA index into its GPU graph.
+Each step either supplies up to 4,096 committed pending positions to the
+daemon or publishes one fold the daemon has prepared. The call repeats these
+steps until the graph includes every pending row present when the call
+started, polling every 100 ms while the daemon prepares a fold. A call that
+finishes is silent and logs each step at `DEBUG1`. Supply stops before the
+first pending row the step's snapshot cannot see, such as a row of an open
+transaction or a deleted row that VACUUM has not processed. Once the rows
+before it are folded, the call returns without a message. If no step makes
+progress for 30 seconds, the call returns with a `NOTICE` that pending rows
+remain. Call it again to continue. `statement_timeout` and query cancellation
+interrupt the call during or between steps. An unavailable daemon or graph, a
+missing base GPU graph, a full overlay host budget and a shortage of shared
+memory or worker slots end the call with a `NOTICE`. The call's supply
+requests make the rows they cover eligible for a fold at once, so the default
+`CUVS_PAGE_FOLD_BATCH_ROWS` policy's 100-position minimum and 300-second wait
+do not apply to them. Rows supplied later, for example by the background
+supplier, keep the normal policy. A daemon without this request support
+ignores it and applies the normal policy. The function uses the existing
+index-owner check. Use a writable statement outside a transaction block or
+subtransaction: each step publishes in its own background-worker
+transaction, which the caller cannot roll back. Folding requires an existing
+base GPU graph.
 On a preloaded primary, a background worker recovers WAL-logged page-format
 CAGRA indexes after a daemon or PostgreSQL restart. It checks a saved GPU graph
 against the committed page history and reads any missing rows from PostgreSQL.

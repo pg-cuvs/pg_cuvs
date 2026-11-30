@@ -563,7 +563,8 @@ def search_gate(path):
 
 
 def compact(writer):
-    writer.sql(f"SELECT pg_cuvs_compact('{INDEX}')")
+    # These cases observe supply, publication and ACK as separate steps.
+    writer.sql(f"SET cuvs.test_fold_single_step=on; SELECT pg_cuvs_compact('{INDEX}')")
 
 
 def mixed_fold_ready(cluster, trace):

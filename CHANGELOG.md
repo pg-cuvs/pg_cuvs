@@ -54,6 +54,16 @@ exists for 0.9.0.
 
 ### Changed
 
+- With experimental native page-format folding, `pg_cuvs_compact` folds every
+  pending row present when the call starts, instead of supplying one batch or
+  publishing one fold per call. Like the legacy format, a call that finishes
+  reports nothing; each step is logged at `DEBUG1`. A call that makes no
+  progress for 30 seconds returns with a `NOTICE` that pending rows remain.
+  Refusals such as an unavailable daemon are still reported as a `NOTICE`.
+  The call asks the daemon to fold the rows it supplies at once, without the
+  default policy's 100-position minimum and 300-second wait. Background
+  supply keeps the normal policy. An older daemon ignores the request.
+
 - With experimental page-format CAGRA indexes, `pg_cuvs_batch_search` and
   `cuvs_filtered_knn` return the row's `ctid` in the caller's snapshot,
   including after a HOT update. The daemon prepares per-precision GPU
