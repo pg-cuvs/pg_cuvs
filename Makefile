@@ -1563,7 +1563,7 @@ test-legacy-bf-sidecar:
 # the .delta file lock around g_index_mutex (pthread_mutex_lock is a fixture).
 DELTA_CACHE_CASES ?= quiet-rebuild-failure append-rebuild-failure mandatory-rebuild-failure \
 	batch-rebuild-failure file-lock-released append-after-read truncate-after-read \
-	batch-one-registry-lock
+	batch-one-registry-lock rebuild-once-a-second
 EXTRA_CLEAN += test-delta-cache-daemon
 .PHONY: test-delta-cache-daemon
 test-delta-cache-daemon:

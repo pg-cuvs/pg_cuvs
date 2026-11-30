@@ -246,6 +246,7 @@ typedef struct IndexEntry {
     uint64_t        delta_residency; /* identity of the resident base across registry compaction */
     uint64_t        delta_tail_since; /* monotonic us: when the cache last changed, or a rebuild was last tried */
     uint64_t        delta_build_failed; /* monotonic us of the last failed delta index build; 0 after a success */
+    uint64_t        delta_build_tried;  /* monotonic us of the last delta index build tried */
 
     /* Phase 3L: resident GPU brute-force index over the full base vector matrix
      * (the `.vectors` sidecar), used when a search request sets search_mode=BF.
@@ -346,6 +347,7 @@ reset_entry_stats(IndexEntry *e)
     e->delta_merged_count = 0;
     e->delta_residency    = 0;
     e->delta_build_failed = 0;
+    e->delta_build_tried  = 0;
     e->delta_cpu_last     = 0;
     e->bf_batch_count     = 0;
     e->cagra_batch_count  = 0;
@@ -2679,6 +2681,26 @@ delta_build_backoff(const IndexEntry *e)
     return e->delta_build_failed != 0 && admission_mono_us() - e->delta_build_failed < DELTA_TAIL_QUIET_US;
 }
 
+/* A rebuild that only moves the tail into the index (the index over the prefix serves meanwhile, the rest is scored
+ * on the CPU) is tried at most once per DELTA_TAIL_QUIET_US for an index, so a steady writer does not rebuild at
+ * every threshold crossing. A cache with no index yet is always built: none of its rows would be searched. */
+static bool
+delta_rebuild_recent(const IndexEntry *e)
+{
+    return e->delta_build_tried != 0 && admission_mono_us() - e->delta_build_tried < DELTA_TAIL_QUIET_US;
+}
+
+/* Is a rebuild due for n cached rows of which the first indexed are in the index? */
+static int
+delta_rebuild_due(const IndexEntry *e, int64_t n, int64_t indexed)
+{
+    if (n <= 0)
+        return 0;
+    if (indexed == 0)
+        return 1;
+    return n - indexed > delta_tail_max(indexed) && !delta_rebuild_recent(e);
+}
+
 /* Build delta_idx over all n_delta cached rows; the caller found room (delta_vram_fits with the same keep).
  * With keep, the current index is replaced only once the new one is built: a failed build leaves it serving its
  * prefix, with the rows past it scored on the CPU, so a rebuild that was only an optimization never loses a
@@ -2692,6 +2714,7 @@ delta_reindex(IndexEntry *e, uint32_t dg, bool keep)
     size_t  needed = (size_t) e->n_delta * ((size_t) e->dim * sizeof(float) + sizeof(uint64_t));
 
     keep = keep && e->delta_idx;
+    e->delta_build_tried = admission_mono_us();
     if (!keep && e->delta_idx)
     {
         cuvs_bf_free(e->delta_idx, dg);
@@ -3010,7 +3033,7 @@ refresh_delta_cache(IndexEntry **entry)
         int64_t from = e->delta_idx && file.size > e->delta_file.size
                        && delta_same_file(file, e->delta_file) ? e->n_delta : 0;
         int64_t indexed = from > 0 ? e->delta_n_indexed : 0;
-        int rebuild = n > 0 && (indexed == 0 || n - indexed > delta_tail_max(indexed));
+        int rebuild = delta_rebuild_due(e, n, indexed);
         int read_body = !rebuild || (indexed > 0 && n - indexed <= 2 * delta_tail_max(indexed))
                         || delta_vram_fits(e, dg, n, false);
 
@@ -3090,7 +3113,7 @@ refresh_delta_cache(IndexEntry **entry)
         n = read.n;
         from = read.from;
         indexed = from > 0 ? e->delta_n_indexed : 0;
-        rebuild = n > 0 && (indexed == 0 || n - indexed > delta_tail_max(indexed));
+        rebuild = delta_rebuild_due(e, n, indexed);
         if (n > 0 && (!read_body || n > max_rows))
         {
             if (!delta_vram_fits(e, dg, n, false))
@@ -20561,7 +20584,8 @@ cagra_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
     int               n_dc = 0;
     /* Bound the tail work of a coalesced group. Optional: a failed rebuild keeps the current index. */
     if (delta_ready && e->delta_idx && (e->n_delta - e->delta_n_indexed) * Q * dim > DELTA_TAIL_BATCH_OPS
-        && !delta_build_backoff(e) && delta_vram_fits(e, delta_gpu_of(e), e->n_delta, true))
+        && !delta_build_backoff(e) && !delta_rebuild_recent(e)
+        && delta_vram_fits(e, delta_gpu_of(e), e->n_delta, true))
         (void) delta_reindex(e, delta_gpu_of(e), true);
     if (delta_ready && e->delta_idx)
     {

@@ -304,7 +304,9 @@ exists for 0.9.0.
   it has recorded the search's statistics, so a search does not wait for that lock again;
   the latency statistics leave out that CPU work. It rebuilds the GPU index of the delta
   when more than 32 rows plus 1/128 of the indexed ones are waiting, when they have not
-  changed for a second, or when they would cost a micro-batch too much. With no VRAM to
+  changed for a second, or when they would cost a micro-batch too much; while an index
+  covers part of the rows, it rebuilds it at most once a second and scores the rows read
+  since on the CPU, and a delta with no index is built at once. With no VRAM to
   build the new index beside the old one it keeps the index it has while no more than
   twice that many rows wait, and drops the cache past that. The new index is built beside
   the old one, so a rebuild that fails keeps the old index while that many rows wait; past
