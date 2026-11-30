@@ -1422,6 +1422,14 @@ _PG_init(void)
                              "Run one page-format fold step per pg_cuvs_compact call.",
                              NULL, &cuvs_test_fold_single_step, false, PGC_SUSET,
                              GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+    DefineCustomBoolVariable("cuvs.test_page_rebuild",
+                             "Let pg_cuvs_compact and VACUUM rebuild page-format graphs.",
+                             NULL, &cuvs_test_page_rebuild, true, PGC_SUSET,
+                             GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+    DefineCustomIntVariable("cuvs.test_rebuild_race",
+                            "Pause this many page-format rebuild attempts before publication.",
+                            NULL, &cuvs_test_rebuild_race, 0, 0, 2, PGC_SUSET,
+                            GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 #endif
 #endif
 #endif
@@ -8181,6 +8189,36 @@ done:
     return ok;
 }
 
+/* One message per compaction and index, nothing when there was nothing to
+ * compact (width_after 0). A WARNING also reaches the server log from
+ * autovacuum. Legacy and page-format compaction share these texts. */
+static void
+cuvs_report_compact_width(Relation indexRel, bool keep_width, int graph_degree,
+                          int intermediate_graph_degree, uint32_t width_before, uint32_t width_after)
+{
+    if (width_after == 0)
+        return;
+    if (keep_width)
+        ereport(WARNING,
+                (errmsg("pg_cuvs: compaction of index \"%s\" kept graph width %u: "
+                        "intermediate_graph_degree (%d) is below graph_degree (%d)",
+                        RelationGetRelationName(indexRel), width_after,
+                        intermediate_graph_degree, graph_degree),
+                 errhint("Set intermediate_graph_degree to at least graph_degree with "
+                         "ALTER INDEX ... SET; the next compaction or REINDEX then "
+                         "builds the graph at graph_degree.")));
+    /* Only a move to the configured width (an ALTERed graph_degree, or
+     * a graph an earlier version compacted to 64): cuVS also narrows the
+     * graph below the row count, which is no setting change. */
+    else if (width_before > 0 && width_before != width_after &&
+             width_after == (uint32_t) graph_degree)
+        ereport(NOTICE,
+                (errmsg("pg_cuvs: compaction rebuilt index \"%s\" at graph width %u (was %u)",
+                        RelationGetRelationName(indexRel), width_after, width_before),
+                 errdetail("The index's graph_degree is %d. The graph's GPU memory "
+                           "changes with its width.", graph_degree)));
+}
+
 /* #261: COMPACT for a legacy index. cagra::merge rebuilds the kept rows, so a
  * CAGRA index sends its graph_degree and intermediate_graph_degree reloptions
  * for the rebuild; without them the merge used the cuVS defaults (64, 128).
@@ -8215,33 +8253,31 @@ cuvs_compact_rel(Relation indexRel, Oid index_oid)
                           keep_width ? 0 : (uint32_t) graph_degree,
                           keep_width ? 0 : (uint32_t) intermediate_graph_degree,
                           &width_before, &width_after);
-    /* A compaction ran when the daemon reports the width it built. One
-     * message per compaction and index; nothing when there was nothing to
-     * compact. A WARNING also reaches the server log from autovacuum. */
-    if (rc == CUVS_STATUS_OK && width_after > 0)
-    {
-        if (keep_width)
-            ereport(WARNING,
-                    (errmsg("pg_cuvs: compaction of index \"%s\" kept graph width %u: "
-                            "intermediate_graph_degree (%d) is below graph_degree (%d)",
-                            RelationGetRelationName(indexRel), width_after,
-                            intermediate_graph_degree, graph_degree),
-                     errhint("Set intermediate_graph_degree to at least graph_degree with "
-                             "ALTER INDEX ... SET; the next compaction or REINDEX then "
-                             "builds the graph at graph_degree.")));
-        /* Only a move to the configured width (an ALTERed graph_degree, or
-         * a graph an earlier version compacted to 64): cuVS also narrows the
-         * graph below the row count, which is no setting change. */
-        else if (width_before > 0 && width_before != width_after &&
-                 width_after == (uint32_t) graph_degree)
-            ereport(NOTICE,
-                    (errmsg("pg_cuvs: compaction rebuilt index \"%s\" at graph width %u (was %u)",
-                            RelationGetRelationName(indexRel), width_after, width_before),
-                     errdetail("The index's graph_degree is %d. The graph's GPU memory "
-                               "changes with its width.", graph_degree)));
-    }
+    /* A compaction ran when the daemon reports the width it built. */
+    if (rc == CUVS_STATUS_OK)
+        cuvs_report_compact_width(indexRel, keep_width, graph_degree,
+                                  intermediate_graph_degree, width_before, width_after);
     return rc;
 }
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+/* A page-format compaction rebuild takes the same widths as cuvs_compact_rel. */
+void
+cuvs_cagra_compact_width_params(Relation index, int *degree, int *intermediate, bool *keep_width)
+{
+    uint32_t build_algo;
+
+    cuvs_cagra_reloption_build_params(index, degree, intermediate, &build_algo);
+    *keep_width = *intermediate < *degree;
+}
+
+void
+cuvs_cagra_report_compact_width(Relation index, bool keep_width, int degree,
+                                int intermediate, uint32 width_before, uint32 width_after)
+{
+    cuvs_report_compact_width(index, keep_width, degree, intermediate, width_before, width_after);
+}
+#endif
 
 /* ambulkdelete: Phase 3A-4 records dead TIDs as tombstones instead of
  * unconditionally marking stale. Falls back to mark-stale if tombstone

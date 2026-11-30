@@ -93,6 +93,9 @@ typedef struct CuvsCagraPending
 #ifdef CUVS_TEST_HOOKS
 static bool cuvs_test_abort_staged_fold;
 #endif
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+extern double cuvs_compact_delete_ratio;
+#endif
 
 #define CAGRA_META_PREFIX_SIZE 12
 
@@ -202,7 +205,8 @@ page_meta(Page page)
     CuvsCagraMeta *meta = page_meta_prefix(page);
     PageHeader header = (PageHeader) page;
 
-    if (meta == NULL || header->pd_lower < MAXALIGN(SizeOfPageHeaderData) + sizeof(*meta))
+    /* A metapage written before pending_origin ends at extents[]. */
+    if (meta == NULL || header->pd_lower < MAXALIGN(SizeOfPageHeaderData) + CUVS_CAGRA_META_V0_SIZE)
         return NULL;
     /* This format accepts only PENDING_VECTOR. REINDEX_REQUIRED also makes
      * known layouts unusable. */
@@ -309,6 +313,15 @@ cuvs_cagra_reindex_required(Relation index)
     required = prefix != NULL && (prefix->flags & CUVS_CAGRA_REINDEX_REQUIRED) != 0;
     UnlockReleaseBuffer(buf);
     return required;
+}
+
+uint64
+cuvs_cagra_compact_count(Relation index)
+{
+    CuvsCagraMeta meta;
+
+    return cuvs_cagra_has_pages(index) && cuvs_cagra_read_meta(index, &meta) ?
+        meta.compact_count : 0;
 }
 
 static Buffer
@@ -539,9 +552,10 @@ cuvs_cagra_read_tail(Relation index, const CuvsCagraMeta *meta,
     tag = pending_tag(BufferGetPage(buf), meta->pending_tail, meta->index_nonce,
                       pending_vector_dim(meta));
     valid = tag && !BlockNumberIsValid(tag->next) &&
-        tag->first_pos <= UINT64_MAX - tag->count;
+        tag->first_pos <= UINT64_MAX - tag->count &&
+        tag->first_pos + tag->count >= meta->pending_origin;
     if (valid)
-        *tail = tag->first_pos + tag->count;
+        *tail = tag->first_pos + tag->count - meta->pending_origin;
     UnlockReleaseBuffer(buf);
     return valid;
 }
@@ -556,11 +570,16 @@ copy_pending_positions(Relation index, const CuvsCagraMeta *meta, BlockNumber nb
     bool first_page = true;
     uint32 vector_dim = pending_vector_dim(meta);
     Size stride = pending_stride(vector_dim);
-    uint64 position = from;
+    uint64 position;
     uint64 next_position = 0;
 
-    if (from > upto)
+    /* Callers pass logical positions. Pages carry the physical positions
+     * they were appended at, which a compaction rebuild does not renumber. */
+    if (from > upto || upto > UINT64_MAX - meta->pending_origin)
         return false;
+    from += meta->pending_origin;
+    upto += meta->pending_origin;
+    position = from;
     while (position < upto)
     {
         Buffer buf;
@@ -748,9 +767,12 @@ fold_block_cmp(const void *a, const void *b)
  * with the new buffer exclusively locked until initialized, so a shared
  * buffer lock sees either a pending page or a page left by an aborted append.
  * Never use any part of an extent already in the metapage directory, even
- * where it has no slots yet. */
+ * where it has no slots yet. A TID page outside the directory was staged by
+ * an aborted fold or rebuild, or belongs to a base a compaction rebuild
+ * retired. Readers of a retired base check each page's base_nonce and
+ * first_slot, so they reject a reused page instead of reading its TIDs. */
 static BlockNumber
-fold_find_orphan_extent(Relation index, uint64 base_nonce, BlockNumber nblocks,
+fold_find_orphan_extent(Relation index, BlockNumber nblocks,
                         const BlockNumber *published, uint32 n_published,
                         BlockNumber *next, uint32 *extent, BufferAccessStrategy strategy)
 {
@@ -782,8 +804,7 @@ fold_find_orphan_extent(Relation index, uint64 base_nonce, BlockNumber nblocks,
         {
             const CuvsCagraTidPage *tag = (const CuvsCagraTidPage *) PageGetSpecialPointer(page);
 
-            reusable = tag->kind == CUVS_PAGE_TIDS && tag->flags == 0 &&
-                tag->base_nonce == base_nonce;
+            reusable = tag->kind == CUVS_PAGE_TIDS && tag->flags == 0;
         }
         UnlockReleaseBuffer(buffer);
         run = reusable ? run + 1 : 0;
@@ -851,6 +872,52 @@ fold_reserve_extent(Relation index, const CuvsCagraMeta *directory, BlockNumber 
         finish_page(state, buffer, MAIN_FORKNUM);
     }
     return first;
+}
+
+/* Append extents to target until it covers end slots. Reuse orphaned
+ * extents from the published directory's cursor onward, then extend the
+ * relation. Nothing in the published directory is reused. Returns the
+ * cursor to record with the transition. The caller holds the FCL. */
+static BlockNumber
+reserve_extents(Relation index, const CuvsCagraMeta *directory, CuvsCagraMeta *target,
+                BlockNumber nblocks, uint64 end)
+{
+    const uint64 extent_slots = (uint64) CUVS_CAGRA_PAGE_EXTENT * CUVS_CAGRA_TIDS_PER_PAGE;
+    const uint32 old_extents = directory->n_extents;
+    BufferAccessStrategy strategy = GetAccessStrategy(BAS_BULKREAD);
+    BlockNumber *published = palloc(Max(old_extents, 1) * sizeof(*published));
+    BlockNumber next = BlockNumberIsValid(directory->extent_reclaim_from) ?
+        directory->extent_reclaim_from : directory->foldlog_head + 1;
+    uint32 extent = 0;
+    bool search = true;
+
+    if (directory->foldlog_head == 0 || directory->foldlog_head >= nblocks ||
+        next <= directory->foldlog_head || next > nblocks)
+        bad_page(index, 0);
+    memcpy(published, directory->extents, old_extents * sizeof(*published));
+    qsort(published, old_extents, sizeof(*published), fold_block_cmp);
+    for (uint32 i = 0; i < old_extents; ++i)
+        if (published[i] == 0 || published[i] >= nblocks ||
+            nblocks - published[i] < CUVS_CAGRA_PAGE_EXTENT ||
+            (i && published[i] - published[i - 1] < CUVS_CAGRA_PAGE_EXTENT))
+            bad_page(index, 0);
+    do
+    {
+        BlockNumber first = InvalidBlockNumber;
+
+        CHECK_FOR_INTERRUPTS();
+        if (search)
+        {
+            first = fold_find_orphan_extent(index, nblocks,
+                published, old_extents, &next, &extent, strategy);
+            search = BlockNumberIsValid(first);
+        }
+        target->extents[target->n_extents] = fold_reserve_extent(index, target, first);
+        ++target->n_extents;
+    } while (end > (uint64) target->n_extents * extent_slots);
+    FreeAccessStrategy(strategy);
+    pfree(published);
+    return next;
 }
 
 static uint32
@@ -1176,45 +1243,10 @@ publish_fold(Relation index, const CuvsCagraFoldCandidate *candidate, XLogRecPtr
     rollover = tag->count == CUVS_CAGRA_FOLD_RECORDS_PER_PAGE;
     LockBuffer(log_buffer, BUFFER_LOCK_UNLOCK);
 
+    /* Advance the cursor only in the transition record. On an error or
+     * crash the next fold still searches from the old boundary. */
     if (end > (uint64) directory.n_extents * extent_slots)
-    {
-        BufferAccessStrategy strategy = GetAccessStrategy(BAS_BULKREAD);
-        BlockNumber *published = palloc(Max(old_extents, 1) * sizeof(*published));
-        BlockNumber next = BlockNumberIsValid(directory.extent_reclaim_from) ?
-            directory.extent_reclaim_from : directory.foldlog_head + 1;
-        uint32 extent = 0;
-        bool search = true;
-
-        if (directory.foldlog_head == 0 || directory.foldlog_head >= nblocks ||
-            next <= directory.foldlog_head || next > nblocks)
-            bad_page(index, 0);
-        memcpy(published, directory.extents, old_extents * sizeof(*published));
-        qsort(published, old_extents, sizeof(*published), fold_block_cmp);
-        for (uint32 i = 0; i < old_extents; ++i)
-            if (published[i] == 0 || published[i] >= nblocks ||
-                nblocks - published[i] < CUVS_CAGRA_PAGE_EXTENT ||
-                (i && published[i] - published[i - 1] < CUVS_CAGRA_PAGE_EXTENT))
-                bad_page(index, 0);
-        do
-        {
-            BlockNumber first = InvalidBlockNumber;
-
-            CHECK_FOR_INTERRUPTS();
-            if (search)
-            {
-                first = fold_find_orphan_extent(index, directory.base_nonce, nblocks,
-                    published, old_extents, &next, &extent, strategy);
-                search = BlockNumberIsValid(first);
-            }
-            directory.extents[directory.n_extents] = fold_reserve_extent(index, &directory, first);
-            ++directory.n_extents;
-        } while (end > (uint64) directory.n_extents * extent_slots);
-        /* Advance only in the transition record. On an error or crash the
-         * next fold still searches from the old boundary. */
-        directory.extent_reclaim_from = next;
-        FreeAccessStrategy(strategy);
-        pfree(published);
-    }
+        directory.extent_reclaim_from = reserve_extents(index, &directory, &directory, nblocks, end);
     nblocks = RelationGetNumberOfBlocks(index);
     dead = fold_stage_tid_pages(index, &directory, nblocks, directory.n_slots + partial,
                                end, locations + partial);
@@ -1332,6 +1364,213 @@ cuvs_cagra_publish_fold(Relation index, const CuvsCagraFoldCandidate *candidate,
         return fold_retry_ack(index, candidate, commit_lsn);
     return status;
 }
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+CuvsCagraFoldStatus
+cuvs_cagra_prepare_rebuild(Relation index, CuvsCagraMeta *meta, uint32 **keep,
+                           ItemPointerData **live_tids, uint64 *live)
+{
+    ItemPointerData segment[CUVS_CAGRA_TIDS_PER_PAGE];
+    BlockNumber nblocks;
+    uint32 *bits;
+    ItemPointerData *tids;
+    uint64 count = 0;
+    bool valid = true;
+
+    *keep = NULL;
+    *live_tids = NULL;
+    *live = 0;
+    /* The FCL excludes VACUUM, folds and publication while the directory is
+     * copied. No IPC runs under it. */
+    if (!ConditionalLockPage(index, 0, ShareLock))
+        return CUVS_CAGRA_FOLD_DEFERRED;
+    if (!cuvs_cagra_read_meta(index, meta) || !meta->graph_nonce ||
+        meta->dead_slots > meta->n_slots)
+    {
+        UnlockPage(index, 0, ShareLock);
+        return CUVS_CAGRA_FOLD_DISCARD;
+    }
+    nblocks = RelationGetNumberOfBlocks(index);
+    bits = palloc_extended(Max((meta->n_slots + 31) / 32, 1) * sizeof(*bits),
+                           MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+    tids = palloc_extended(Max(meta->n_slots, 1) * sizeof(*tids), MCXT_ALLOC_HUGE);
+    for (uint64 slot = 0; slot < meta->n_slots; slot += CUVS_CAGRA_TIDS_PER_PAGE)
+    {
+        uint32 n = Min((uint64) CUVS_CAGRA_TIDS_PER_PAGE, meta->n_slots - slot);
+
+        CHECK_FOR_INTERRUPTS();
+        if (!read_slots(index, meta, nblocks, slot, n, segment))
+        {
+            valid = false;
+            break;
+        }
+        for (uint32 i = 0; i < n; ++i)
+            if (ItemPointerIsValid(&segment[i]))
+            {
+                bits[(slot + i) / 32] |= (uint32) 1 << ((slot + i) % 32);
+                tids[count++] = segment[i];
+            }
+    }
+    UnlockPage(index, 0, ShareLock);
+    if (!valid)
+    {
+        pfree(bits);
+        pfree(tids);
+        return CUVS_CAGRA_FOLD_DISCARD;
+    }
+    *keep = bits;
+    *live_tids = tids;
+    *live = count;
+    return CUVS_CAGRA_FOLD_PREPARED;
+}
+
+/* A VACUUM between the copy and publication advances delete_generation. A
+ * fold or another rebuild changes the graph head. Either invalidates the
+ * kept set or the slot numbering, so the candidate is discarded. */
+static bool
+rebuild_parent_matches(const CuvsCagraMeta *meta, const CuvsCagraMeta *parent)
+{
+    return meta->index_nonce == parent->index_nonce && meta->base_nonce == parent->base_nonce &&
+        meta->graph_nonce == parent->graph_nonce && meta->n_slots == parent->n_slots &&
+        meta->folded == parent->folded && meta->pending_origin == parent->pending_origin &&
+        meta->delete_generation == parent->delete_generation &&
+        meta->dead_slots == parent->dead_slots && meta->n_extents == parent->n_extents &&
+        meta->foldlog_head == parent->foldlog_head &&
+        memcmp(meta->extents, parent->extents, parent->n_extents * sizeof(BlockNumber)) == 0;
+}
+
+/*
+ * Publish a rebuilt graph as a new base. New TID extents are staged first
+ * and are unreachable until the single transition record below, which
+ * rewrites the fold log head page and the metapage. The pending list is not
+ * rewritten: the pending origin moves to the first unfolded position, so
+ * rows appended meanwhile stay pending at logical positions from zero.
+ * Old TID extents become orphans that later reservations may reuse.
+ */
+CuvsCagraFoldStatus
+cuvs_cagra_publish_rebuild(Relation index, const CuvsCagraMeta *parent, uint64 graph_nonce,
+                           const ItemPointerData *live_tids, uint64 live, XLogRecPtr *commit_lsn)
+{
+    const uint64 capacity = (uint64) CUVS_CAGRA_PAGE_DIR *
+        CUVS_CAGRA_PAGE_EXTENT * CUVS_CAGRA_TIDS_PER_PAGE;
+    const uint32 chunk = MAX_GENERIC_XLOG_PAGES * CUVS_CAGRA_TIDS_PER_PAGE;
+    CuvsCagraPendingLocation *locations;
+    CuvsCagraMeta current, fresh, *meta;
+    BlockNumber nblocks, reclaim;
+    TimestampTz finished;
+    uint64 xid;
+    Buffer log_buffer, meta_buffer;
+    GenericXLogState *state;
+    Page page;
+    CuvsCagraFoldPage *tag;
+    CuvsCagraFoldRecord *record;
+    XLogRecPtr lsn;
+
+    *commit_lsn = InvalidXLogRecPtr;
+    if (!IsBackgroundWorker || !IsTransactionState() || IsTransactionBlock() ||
+        IsSubTransaction() || IsInParallelMode() || XactReadOnly || RecoveryInProgress())
+        ereport(ERROR, (errmsg("CAGRA rebuild publication requires a standalone background worker operation")));
+    if (!RelationNeedsWAL(index) || live < 2 || live > capacity || !graph_nonce ||
+        graph_nonce == parent->graph_nonce || graph_nonce == parent->base_nonce)
+        return CUVS_CAGRA_FOLD_DISCARD;
+    if (!ConditionalLockPage(index, 0, ExclusiveLock))
+        return CUVS_CAGRA_FOLD_DEFERRED;
+    if (!cuvs_cagra_read_meta(index, &current) || !rebuild_parent_matches(&current, parent))
+    {
+        UnlockPage(index, 0, ExclusiveLock);
+        return CUVS_CAGRA_FOLD_DISCARD;
+    }
+
+    /* The new directory starts empty under the new base nonce. Folds of
+     * this base then append to it as they do after CREATE INDEX. */
+    memset(&fresh, 0, sizeof(fresh));
+    fresh.base_nonce = graph_nonce;
+    nblocks = RelationGetNumberOfBlocks(index);
+    if (!BlockNumberIsValid(current.foldlog_head) || current.foldlog_head == 0 ||
+        current.foldlog_head >= nblocks)
+        bad_page(index, 0);
+    reclaim = reserve_extents(index, &current, &fresh, nblocks, live);
+    /* The retired directory can be reclaimed by a later search. Blocks below
+     * the fold log head belong to CREATE INDEX and stay until REINDEX. */
+    for (uint32 i = 0; i < current.n_extents; ++i)
+        if (current.extents[i] > current.foldlog_head && current.extents[i] < reclaim)
+            reclaim = current.extents[i];
+
+    nblocks = RelationGetNumberOfBlocks(index);
+    locations = palloc0((Size) chunk * sizeof(*locations));
+    for (uint64 slot = 0; slot < live; slot += chunk)
+    {
+        uint64 end = Min(live, slot + chunk);
+
+        for (uint64 i = slot; i < end; ++i)
+            locations[i - slot].tid = live_tids[i];
+        (void) fold_stage_tid_pages(index, &fresh, nblocks, slot, end, locations);
+    }
+    pfree(locations);
+
+#ifdef CUVS_TEST_HOOKS
+    if (cuvs_test_abort_staged_fold)
+        elog(ERROR, "stopped the rebuild after staging its TID pages");
+#endif
+
+    xid = U64FromFullTransactionId(GetTopFullTransactionId());
+    finished = GetCurrentTimestamp();
+    CHECK_FOR_INTERRUPTS();
+    state = GenericXLogStart(index);
+
+    /* Restart the lineage at the new base. Fold log readers hold the FCL. */
+    log_buffer = ReadBuffer(index, current.foldlog_head);
+    LockBuffer(log_buffer, BUFFER_LOCK_EXCLUSIVE);
+    page = BufferGetPage(log_buffer);
+    if (PageIsNew(page) || PageGetSpecialSize(page) != MAXALIGN(sizeof(*tag)) ||
+        ((CuvsCagraFoldPage *) PageGetSpecialPointer(page))->kind != CUVS_PAGE_FOLDLOG)
+        bad_page(index, current.foldlog_head);
+    page = new_page(state, log_buffer, sizeof(*tag));
+    tag = (CuvsCagraFoldPage *) PageGetSpecialPointer(page);
+    tag->kind = CUVS_PAGE_FOLDLOG;
+    tag->next = InvalidBlockNumber;
+    tag->count = 1;
+    record = (CuvsCagraFoldRecord *) PageGetContents(page);
+    *record = (CuvsCagraFoldRecord) {.graph_nonce = graph_nonce, .n_slots = live, .folded = 0};
+    set_lower(page, sizeof(*record));
+
+    /* Lock the metapage last and preserve any concurrent append's tail. */
+    meta_buffer = ReadBuffer(index, 0);
+    LockBuffer(meta_buffer, BUFFER_LOCK_EXCLUSIVE);
+    meta = page_meta(BufferGetPage(meta_buffer));
+    if (!meta || !rebuild_parent_matches(meta, parent))
+        bad_page(index, 0);
+    page = GenericXLogRegisterBuffer(state, meta_buffer, 0);
+    meta = (CuvsCagraMeta *) PageGetContents(page);
+    meta->base_nonce = graph_nonce;
+    meta->graph_nonce = graph_nonce;
+    meta->pending_origin += meta->folded;
+    meta->n_slots = live;
+    meta->base_slots = live;
+    meta->folded = 0;
+    meta->dead_slots = 0;
+    memset(meta->extents, 0, sizeof(meta->extents));
+    memcpy(meta->extents, fresh.extents, fresh.n_extents * sizeof(BlockNumber));
+    meta->n_extents = fresh.n_extents;
+    meta->extent_reclaim_from = reclaim;
+    meta->foldlog_tail = meta->foldlog_head;
+    meta->last_fold_xid = xid;
+    meta->last_fold_time = finished;
+    ++meta->compact_count;
+    /* A metapage written before pending_origin existed ends at extents[]. */
+    set_lower(page, sizeof(*meta));
+
+    /* The irreversible publication point. Searches whose snapshot predates
+     * last_fold_xid use the exact path rather than the new base. */
+    lsn = GenericXLogFinish(state);
+    UnlockReleaseBuffer(meta_buffer);
+    UnlockReleaseBuffer(log_buffer);
+    UnlockPage(index, 0, ExclusiveLock);
+    XLogFlush(lsn);
+    *commit_lsn = lsn;
+    return CUVS_CAGRA_FOLD_PUBLISHED;
+}
+#endif
 
 #ifdef CUVS_TEST_HOOKS
 static CuvsCagraFoldCandidate
@@ -1488,8 +1727,10 @@ cuvs_cagra_pending_tid(Relation index, const CuvsCagraMeta *meta, BlockNumber nb
     CuvsCagraSlotResult result = CUVS_CAGRA_SLOT_BAD;
     uint32 vector_dim = pending_vector_dim(meta);
 
-    if (block == 0 || block >= nblocks || position < meta->folded)
+    if (block == 0 || block >= nblocks || position < meta->folded ||
+        position > UINT64_MAX - meta->pending_origin)
         return result;
+    position += meta->pending_origin;
     buf = ReadBuffer(index, block);
     LockBuffer(buf, BUFFER_LOCK_SHARE);
     page = BufferGetPage(buf);
@@ -2108,8 +2349,10 @@ vacuum_pending(CagraVacuum *vac, const CuvsCagraMeta *meta)
             (!BlockNumberIsValid(next) || tag->count != pending_capacity(vector_dim)))
             return false;
         expected = tag->first_pos + tag->count;
-        if (meta->folded > tag->first_pos)
-            start = Min(meta->folded - tag->first_pos, (uint64) tag->count);
+        /* Pages carry physical positions. Logical position 0 is at the
+         * pending origin, which a compaction rebuild advances. */
+        if (meta->pending_origin + meta->folded > tag->first_pos)
+            start = Min(meta->pending_origin + meta->folded - tag->first_pos, (uint64) tag->count);
         if (!vacuum_tids(vac, buf, start, tag->count, pending_stride(vector_dim), NULL))
             return false;
         if (vac->validate_only)
@@ -2251,6 +2494,14 @@ cuvs_cagra_page_bulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
     UnlockReleaseBuffer(mb);
     UnlockPage(index, 0, ExclusiveLock);
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    /* Like a legacy index's tombstones, enough removals this pass compact
+     * the graph now. amvacuumcleanup compacts any remaining dead slots. */
+    if (vac.dead_slots && meta.n_slots && cuvs_compact_delete_ratio > 0 &&
+        (double) vac.removed / (double) meta.n_slots >= cuvs_compact_delete_ratio)
+        cuvs_cagra_run_rebuild_worker(index);
+#endif
+
     if (stats == NULL)
         stats = palloc0(sizeof(*stats));
     stats->num_pages = RelationGetNumberOfBlocks(index);
@@ -2274,9 +2525,14 @@ cuvs_cagra_page_vacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stat
     if (!read_cagra_meta(info->index, info->strategy, &meta, &prefix_readable) ||
         (stats == NULL && !vacuum_validate(&vac, &meta)))
         return vacuum_skip(info, vac.block, prefix_readable);
+    UnlockPage(info->index, 0, ExclusiveLock);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    /* A legacy index compacts here whenever it has tombstones. */
+    if (meta.dead_slots)
+        cuvs_cagra_run_rebuild_worker(info->index);
+#endif
     if (stats != NULL)
         stats->num_pages = RelationGetNumberOfBlocks(info->index);
-    UnlockPage(info->index, 0, ExclusiveLock);
     return stats;
 }
 

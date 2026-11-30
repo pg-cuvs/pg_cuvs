@@ -992,6 +992,10 @@ if __name__ == "__main__":
     args.logs.mkdir()
     with tempfile.TemporaryDirectory(prefix="pgcuvs-recovery-") as scratch:
         cluster = Cluster(Path(scratch) / "pg", args.pg_bindir.resolve(), args.logs.resolve())
+        # These cases inspect dead slots and fold heads, which a compaction
+        # rebuild replaces. compact_rebuild.py covers the rebuild.
+        with (cluster.data / "postgresql.conf").open("a") as config:
+            config.write("cuvs.test_page_rebuild = off\n")
         binary = args.daemon.resolve()
         if args.case == "shutdown-checkpoint-timeout":
             check_checkpoint_shutdown(cluster, binary)

@@ -12,6 +12,14 @@ exists for 0.9.0.
 
 ### Added
 
+- Experimental page-format CAGRA builds with native folding compact like
+  legacy indexes. After folding, `pg_cuvs_compact` rebuilds the graph from its
+  live slots when VACUUM has marked slots dead or `graph_degree` changed, and
+  publishes it as a new base with no dead slots. VACUUM triggers the same
+  rebuild under the legacy rules, the legacy width `NOTICE` and `WARNING`
+  apply, and the metapage counts rebuilds in `compact_count`. Recovery
+  restores the rebuilt base from its own checkpoint and never from one of the
+  replaced base.
 - Native experimental page-format CAGRA folding accepts
   `CUVS_PAGE_FOLD_BATCH_ROWS` to cap each fold and allow small pending
   prefixes. A positive limit enables the optimized fold implementation

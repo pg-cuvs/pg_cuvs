@@ -93,7 +93,14 @@ typedef struct CuvsCagraMeta
     uint64      last_fold_xid;
     int64       last_fold_time;
     BlockNumber extents[CUVS_CAGRA_PAGE_DIR];
+    /* Fields below follow the directory. A metapage written before they
+     * existed ends at extents[] and reads them as zero. */
+    uint64      pending_origin; /* pending page position of logical position 0 */
+    uint64      compact_count;  /* published compaction rebuilds */
 } CuvsCagraMeta;
+
+/* The metapage prefix every page-format index has. */
+#define CUVS_CAGRA_META_V0_SIZE offsetof(CuvsCagraMeta, pending_origin)
 
 uint64 cuvs_cagra_nonce(void);
 uint64 cuvs_cagra_pg_boot_id(void);
@@ -164,11 +171,36 @@ struct CuvsPageRecoveryHead *cuvs_cagra_read_lineage(Relation index,
 void cuvs_cagra_run_fold_worker(Relation index);
 #ifdef CUVS_TEST_HOOKS
 extern bool cuvs_test_fold_single_step;
+extern bool cuvs_test_page_rebuild;
+extern int cuvs_test_rebuild_race;
 #endif
 void cuvs_cagra_register_recovery_launcher(void);
 const char *cuvs_cagra_recovery_options(Relation index, int *degree,
                                       int *intermediate, uint32 *algo);
+
+/* Compaction rebuild: copy the live slots of the current graph under a
+ * shared FCL. On PREPARED, live_tids holds *live TIDs in slot order and keep
+ * one bit per slot of meta->n_slots. Both are palloc'd. No lock is retained. */
+CuvsCagraFoldStatus cuvs_cagra_prepare_rebuild(Relation index, CuvsCagraMeta *meta,
+                        uint32 **keep, ItemPointerData **live_tids, uint64 *live);
+/* Standalone background worker operation. parent is the prepared snapshot.
+ * The new base graph_nonce names a daemon graph built from exactly the live
+ * slots, in slot order. PUBLISHED returns a flushed LSN. DISCARD means the
+ * index changed since the snapshot. Nothing is published unless PUBLISHED. */
+CuvsCagraFoldStatus cuvs_cagra_publish_rebuild(Relation index, const CuvsCagraMeta *parent,
+                        uint64 graph_nonce, const ItemPointerData *live_tids, uint64 live,
+                        XLogRecPtr *commit_lsn);
+/* Launch the rebuild step from VACUUM. Silent unless a rebuild ran or failed. */
+void cuvs_cagra_run_rebuild_worker(Relation index);
+/* The index's compaction width reloptions, without the build validation. */
+void cuvs_cagra_compact_width_params(Relation index, int *degree, int *intermediate,
+                                     bool *keep_width);
+/* The legacy compaction width NOTICE or WARNING for one rebuild. */
+void cuvs_cagra_report_compact_width(Relation index, bool keep_width, int degree,
+                                     int intermediate, uint32 width_before, uint32 width_after);
 #endif
+/* Published page-format compaction rebuilds, 0 for an unreadable metapage. */
+uint64 cuvs_cagra_compact_count(Relation index);
 CuvsCagraSlotResult cuvs_cagra_pending_tid(Relation index, const CuvsCagraMeta *meta,
                                          BlockNumber nblocks, BlockNumber block,
                                          uint64 position, ItemPointer tid);
