@@ -168,6 +168,18 @@ The planner decides between a GPU index (`cagra`/`flat`) and a CPU seqscan by **
   probe bits are never satisfied), the planner uses the legacy heuristic constants (`CUVS_STARTUP_COST=1000`, `CUVS_FLAT_STARTUP_COST=50`,
   k-dominant). Routing is unchanged from prior versions in this regime.
 
+Before either regime, plan-time gates cost an index at 1e15, above PostgreSQL's `disable_cost`, so
+the planner uses another index on the column or Seq Scan even under `enable_seqscan = off`. A
+legacy `cagra` or `flat` index has nine: `enable_cuvs = off`, an open circuit breaker, the
+`.stale` sidecar, delete drift, a missing daemon socket, a missing `.tids` artifact, a build
+record that is not for the index's current relfilenode, and an unusable `.delta` or
+`.tombstone`. `pg_stat_gpu_fallback` (§6) records which one closed. An
+experimental page-format `cagra` index (`CUVS_PAGE_FORMAT=1`) has two, `enable_cuvs = off` and a
+missing daemon socket, because with either one its scan reads every heap row for an exact
+answer. The other seven read sidecar files, the build record or circuit breaker state that
+page-format scans do not use. With the gates open, a page-format index is costed by the same
+regimes as a legacy one.
+
 Inspect the active profile with `pg_cuvs_hw_profile()` (§5): `source = measured` confirms the
 physical regime; `probe_status` shows which coefficients were measured; `matches_running_daemon`
 flags a stale profile after a GPU swap / migration. The transient-BF (`auto`) path is **not** yet
@@ -211,7 +223,7 @@ Defaults and ranges are from source. "Set by" is the minimum role/scope: `USERSE
 
 | GUC | Type | Default | Range | Set by | Purpose |
 |-----|------|---------|-------|--------|---------|
-| `enable_cuvs` | bool | `on` | — | USERSET | Master switch for the GPU path; off routes everything to CPU |
+| `enable_cuvs` | bool | `on` | — | USERSET | Master switch for the GPU path; off routes everything to CPU. The planner costs `cagra` indexes (legacy and page-format) and `flat` indexes at 1e15, so it uses another index on the column (for example pgvector `hnsw` or `pg_cuvs_hnsw`) or Seq Scan + Sort. See § Cost model & hardware profile |
 | `cuvs.enable_phys_cost` | bool | `on` | — | USERSET | Use the ADR-075 physical (hardware-anchored) cost model for `cagra`/`flat` when the profile is fully probed. Off (or unprobed/Tier-1) → legacy heuristic constants, byte-identical routing. See § Cost model & hardware profile |
 | `cuvs.debug` | bool | `off` | — | USERSET | Emit a per-search NOTICE with daemon latency + metric (for EXPLAIN VERBOSE) |
 | `cuvs.socket_path` | string | `/tmp/.s.pg_cuvs` | — | SUSET | UDS path to the daemon |
