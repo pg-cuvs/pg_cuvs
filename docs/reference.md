@@ -1136,8 +1136,8 @@ GPU?), `error_count`, p50/p95/p99 latency, `stale`, `delta_rows`.
 An experimental page-format CAGRA index (`CUVS_PAGE_FORMAT=1`) has one row for its resident page
 graph, and the view leaves out any legacy daemon entry under the same OID. Its search counters and
 latency describe the logical index: they continue when a fold replaces the graph and start again
-after a `REINDEX`, a daemon restart or a recovery rebuild. `n_vecs` is the graph slots minus the
-metapage's dead slots, `extend_count` the slots folded since the base graph, and `vram_bytes` the
+after a `REINDEX`, a daemon restart, a recovery rebuild, or an eviction after which the daemon
+loads the graph again. `n_vecs` is the metapage's slot count minus its dead slots, `extend_count` the slots folded since the base graph, and `vram_bytes` the
 graph plus its brute-force copies. `compact_count` and the numeric `delta_*` columns are 0,
 `delta_search_mode` is `none`, `stale` is false and `warmup_state` is `hot`. A daemon older than this extension reports no page-format rows.
 
