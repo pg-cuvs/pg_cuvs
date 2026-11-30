@@ -11,7 +11,10 @@ BEGIN
        NOT EXISTS (SELECT FROM pg_cuvs_index_status()
                    WHERE index_oid='page_dirty_idx'::regclass AND kind='page_cagra'
                          AND vram_bytes > 0 AND warmup_state LIKE 'incarnation:%') OR
-       EXISTS (SELECT FROM pg_cuvs_gpu_search_stats() WHERE index_oid='page_dirty_idx'::regclass) THEN
+       (SELECT count(*) FROM pg_cuvs_gpu_search_stats()
+         WHERE index_oid='page_dirty_idx'::regclass AND resident AND extend_count = 0) <> 1 OR
+       EXISTS (SELECT FROM pg_cuvs_gpu_search_stats()
+               WHERE index_oid='page_dirty_idx'::regclass AND extend_count <> 0) THEN
         RAISE EXCEPTION 'page-format status did not identify the resident page graph';
     END IF;
     BEGIN

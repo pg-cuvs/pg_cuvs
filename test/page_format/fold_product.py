@@ -443,6 +443,44 @@ def check_batch_policy(cluster, daemon, log_path, limit):
     print(f"PASS native fold batch policy ({limit=}, publications={expected_sizes})")
 
 
+def search_fold_batch(cluster, label, count):
+    cluster.sql("postgres", label, "-qAt", "-c", "SET enable_seqscan=off;" + "".join(
+        f"SELECT id FROM fold_batch ORDER BY v <-> array_fill({i}::real, ARRAY[32])::vector LIMIT 1;"
+        for i in range(1, count + 1)))
+
+
+def batch_search_stats(cluster, label):
+    row = fold_query(cluster, "postgres", label, f"""
+        SELECT count(*), coalesce(bool_and(resident), false), coalesce(max(search_count), -1),
+               coalesce(max(n_vecs), -1), coalesce(max(extend_count), -1)
+        FROM pg_stat_gpu_search WHERE index_oid = '{BATCH_INDEX}'::regclass
+    """).split("|")
+    return int(row[0]), row[1], int(row[2]), int(row[3]), int(row[4])
+
+
+def check_search_stats(cluster, daemon, log_path):
+    oid, initial = batch_fixture(cluster)
+    search_fold_batch(cluster, "stats-search-base", 3)
+    rows, resident, before, n_vecs, extended = batch_search_stats(cluster, "stats-base")
+    if (rows, resident, n_vecs, extended) != (1, "t", BASE_ROWS, 0) or before < 3:
+        raise RuntimeError(f"unexpected base page search stats: {(rows, resident, before, n_vecs, extended)}")
+
+    batch_insert(cluster, 0, BATCH_ROWS)
+    batch_compact(cluster, "stats-supply", "CAGRA pending rows supplied or already queued")
+    wait_for_offer(daemon, log_path, oid, 1, BATCH_ROWS)
+    publish_batch(cluster, log_path, oid, initial, BATCH_ROWS)
+    rows, resident, folded, n_vecs, extended = batch_search_stats(cluster, "stats-folded")
+    if (rows, resident, n_vecs, extended) != (1, "t", BASE_ROWS + BATCH_ROWS, BATCH_ROWS) or folded < before:
+        raise RuntimeError(f"fold publication reset or misreported page search stats: "
+                           f"{(rows, resident, folded, n_vecs, extended)}, before {before}")
+
+    search_fold_batch(cluster, "stats-search-folded", 2)
+    rows, _, after, _, extended = batch_search_stats(cluster, "stats-after")
+    if rows != 1 or after <= folded or extended != BATCH_ROWS:
+        raise RuntimeError(f"folded graph did not count searches: {(rows, after, extended)}, folded {folded}")
+    print(f"PASS page search stats across a fold (searches {before} -> {folded} -> {after})")
+
+
 def build_original_graph_probe(cluster):
     work = cluster.data.parent
     probe = work / "original-graph.c"
@@ -659,7 +697,7 @@ def main():
     parser.add_argument("logs", type=Path)
     batch_limits = {"batch-unset": None, "batch-zero": 0, "batch-64": BATCH_ROWS,
                     "original-graph": BATCH_ROWS, "batch-dead-head": 1,
-                    "cache-pressure": CACHE_BATCH_ROWS}
+                    "cache-pressure": CACHE_BATCH_ROWS, "search-stats": BATCH_ROWS}
     parser.add_argument("--case", choices=("existing", *batch_limits), default="existing")
     args = parser.parse_args()
     args.logs.mkdir(parents=True, exist_ok=True)
@@ -689,6 +727,8 @@ def main():
                         check_dead_head_batch(cluster, daemon, log_path)
                     elif args.case == "cache-pressure":
                         check_idle_cache_pressure(cluster, daemon, log_path)
+                    elif args.case == "search-stats":
+                        check_search_stats(cluster, daemon, log_path)
                     else:
                         check_batch_policy(cluster, daemon, log_path, limit)
             finally:

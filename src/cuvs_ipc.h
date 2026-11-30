@@ -912,6 +912,11 @@ typedef struct CuvsIndexStats {
     uint32_t shard_count;
     /* Phase 3I-1/3L: 0=gpu_cagra, 1=cpu_hnsw, 2=cpu_fallback, 3=gpu_bf */
     uint32_t search_mode;
+    /* 1 for a page-format CAGRA graph row, 0 for a legacy registry row. This
+     * field fills the alignment hole before bf_batch_count, so the struct size
+     * and every other offset are unchanged (asserted below). An older daemon
+     * memsets each row, so its rows read 0; an older extension ignores it. */
+    uint32_t page_format;
     /* Phase 3L-9: coalesced brute_force micro-batch dispatches for this index */
     uint64_t bf_batch_count;
     /* Phase 4C: streaming update and compaction counters */
@@ -932,6 +937,19 @@ typedef struct CuvsIndexStats {
      * many requests). Appended at the struct TAIL per the convention above. */
     uint64_t cagra_batch_count;
 } CuvsIndexStats;
+
+/* page_format occupies the 4 bytes that alignment left before bf_batch_count. */
+#if defined(__cplusplus)
+static_assert(offsetof(CuvsIndexStats, page_format) % 8 == 4 &&
+              offsetof(CuvsIndexStats, bf_batch_count) ==
+                  offsetof(CuvsIndexStats, page_format) + sizeof(uint32_t),
+              "CuvsIndexStats.page_format must not move later fields");
+#else
+_Static_assert(offsetof(CuvsIndexStats, page_format) % 8 == 4 &&
+               offsetof(CuvsIndexStats, bf_batch_count) ==
+                   offsetof(CuvsIndexStats, page_format) + sizeof(uint32_t),
+               "CuvsIndexStats.page_format must not move later fields");
+#endif
 
 /* ----------------------------------------------------------------
  * Client API (used by pg_cuvs.c)

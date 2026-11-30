@@ -187,6 +187,17 @@ exists for 0.9.0.
   lose to Seq Scan + Sort on tables where it used to be chosen, as a legacy index
   does. The circuit breaker and the sidecar gates still do not apply to page storage.
 
+- Experimental page-format CAGRA indexes now have a row in `pg_stat_gpu_search`;
+  the view used to omit them. The daemon counts searches of the page graph and
+  keeps the counts when a fold replaces the graph. `n_vecs` is the graph's live
+  slots, `extend_count` the slots folded since the base graph, and
+  `compact_count` 0. A legacy daemon entry under the same OID (deferred legacy
+  files, the old graph of a rolled-back `REINDEX`) is not shown. The
+  `CuvsIndexStats` reply keeps its size: the new page marker uses an alignment
+  gap, so older daemons and extensions still read it. With an older daemon a
+  page-format index still has no row. The auto-compaction worker now also sees
+  page-format indexes.
+
 - Documentation: `docs/reference.md` now says that CAGRA compaction rebuilds the graph
   with cuVS's automatic builder choice whatever the index's `build_algo` is, why (it runs
   inside VACUUM and falls back to another builder when memory is short), the recall@10
