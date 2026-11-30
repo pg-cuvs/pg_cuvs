@@ -177,7 +177,7 @@ typedef struct ShardEntry {
 } ShardEntry;
 
 typedef struct DeltaRows {
-    unsigned refs;                 /* protected by g_index_mutex once published */
+    unsigned refs;                 /* atomic: a search releases its tail without g_index_mutex */
     int64_t capacity;
     uint64_t *tids;
     float *vectors;
@@ -2565,11 +2565,17 @@ delta_rows_alloc(int64_t capacity, uint32_t dim)
     return rows;
 }
 
-/* The registry lock protects the references of published buffers. */
+static void
+delta_rows_pin(DeltaRows *rows)
+{
+    __atomic_add_fetch(&rows->refs, 1, __ATOMIC_RELAXED);
+}
+
+/* Callable without g_index_mutex: a search drops its tail after scoring it. */
 static void
 delta_rows_release(DeltaRows *rows)
 {
-    if (rows && --rows->refs == 0)
+    if (rows && __atomic_sub_fetch(&rows->refs, 1, __ATOMIC_ACQ_REL) == 0)
     {
         free(rows->tids);
         free(rows->vectors);
@@ -3011,7 +3017,7 @@ refresh_delta_cache(IndexEntry **entry)
             from = e->n_delta;
         DeltaRows *prefix = from > 0 ? e->delta_rows : NULL;
         if (prefix)
-            prefix->refs++;
+            delta_rows_pin(prefix);
         DeltaRead read = {0};
 
         pthread_mutex_unlock(&g_index_mutex);
@@ -6855,7 +6861,7 @@ delta_tail_pin(const IndexEntry *e)
     if (tail.end > tail.first)
     {
         tail.rows = e->delta_rows;
-        tail.rows->refs++;
+        delta_rows_pin(tail.rows);
     }
     return tail;
 }
@@ -6915,27 +6921,29 @@ cagra_collect_candidates(const IndexEntry *e, const CuvsSearchResult *base, int 
     return n;
 }
 
-/* For a nonempty tail, drop the lock for scoring and re-find the entry for
- * stats. The detached result remains valid if the resident copy is lost. */
+/* The number of results delta_finish_candidates keeps, known before the tail
+ * is scored: a search records its statistics, releases g_index_mutex and only
+ * then scores, so it does not wait for the registry lock a second time. */
 static int
-delta_finish_one(IndexEntry **entry, DeltaTail *tail, const float *query,
-                 CuvsResult *cand, int n, int k, CuvsResult *out)
+delta_finish_count(const DeltaTail *tail, int n, int k)
 {
-    if (!tail->rows)
-        return delta_finish_candidates(tail, query, cand, n, k, out);
-    IndexEntry *e = *entry;
-    uint32_t db_oid = e->db_oid, index_oid = e->index_oid;
-    uint64_t resident = delta_residency(e);
+    int64_t total = (int64_t) n + (tail->end - tail->first);
+    return total < k ? (int) total : k;
+}
 
-    pthread_mutex_unlock(&g_index_mutex);
+/* Score the tail and merge without g_index_mutex, then drop the pin. The
+ * result stays valid if the resident copy is lost meanwhile. */
+static int
+delta_finish_unlocked(DeltaTail *tail, const float *query,
+                      CuvsResult *cand, int n, int k, CuvsResult *out)
+{
 #ifdef CUVS_TEST_HOOKS
-    delta_test_pause("score");
+    if (tail->rows)
+        delta_test_pause("score");
 #endif
     int kept = delta_finish_candidates(tail, query, cand, n, k, out);
-    pthread_mutex_lock(&g_index_mutex);
     delta_rows_release(tail->rows);
-    e = find_index(db_oid, index_oid);
-    *entry = e && e->delta_residency == resident ? e : NULL;
+    tail->rows = NULL;
     return kept;
 }
 
@@ -7901,25 +7909,23 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             }
             free(draw);
         }
-        int n_valid = delta_finish_one(&e, &tail, query, cand, n_total, k, out);
-        munmap(query, vec_bytes);
-        free(cand);
-
+        /* The statistics go in before the merge, which runs without the lock. */
+        int n_valid = delta_finish_count(&tail, n_total, k);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         uint32_t latency_us = (uint32_t)(
             (t1.tv_sec - t0.tv_sec) * 1000000 +
             (t1.tv_nsec - t0.tv_nsec) / 1000);
-        if (e)
-        {
-            if (!use_bf)
-                e->delta_cpu_last = cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU;
-            e->delta_merged_count += delta_merged;
-            record_search_stat(e, CUVS_STATUS_OK, latency_us, NULL);
-            e->last_requested_k = cmd->k;
-            e->last_returned_k  = (uint32_t) n_valid;
-            e->last_search_mode = use_bf ? 3 : 0;   /* Phase 3L: 3=gpu_bf, 0=gpu_cagra */
-        }
+        if (!use_bf)
+            e->delta_cpu_last = cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU;
+        e->delta_merged_count += delta_merged;
+        record_search_stat(e, CUVS_STATUS_OK, latency_us, NULL);
+        e->last_requested_k = cmd->k;
+        e->last_returned_k  = (uint32_t) n_valid;
+        e->last_search_mode = use_bf ? 3 : 0;   /* Phase 3L: 3=gpu_bf, 0=gpu_cagra */
         pthread_mutex_unlock(&g_index_mutex);
+        n_valid = delta_finish_unlocked(&tail, query, cand, n_total, k, out);
+        munmap(query, vec_bytes);
+        free(cand);
 
         CuvsReplyHeader hdr = {0};
         hdr.status       = CUVS_STATUS_OK;
@@ -8182,34 +8188,32 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         }
     }
     CuvsResult *cand;
-    int n_valid = cagra_collect_candidates(e, raw, k, draw, n_dc, results, &cand);
+    int n_cand = cagra_collect_candidates(e, raw, k, draw, n_dc, results, &cand);
     int delta_merged = cand != NULL;
+    DeltaTail tail = cand ? delta_tail_pin(e) : (DeltaTail) {0};
+    int n_valid = cand ? delta_finish_count(&tail, n_cand, k) : n_cand;
+
+    /* The statistics go in before the merge, which runs without the lock. */
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    uint32_t latency_us = (uint32_t)(
+        (t1.tv_sec - t0.tv_sec) * 1000000 +
+        (t1.tv_nsec - t0.tv_nsec) / 1000);
+    e->delta_cpu_last = cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU;
+    e->delta_merged_count += delta_merged;
+    record_search_stat(e, CUVS_STATUS_OK, latency_us, NULL);
+    e->last_requested_k = cmd->k;
+    e->last_returned_k  = (uint32_t)n_valid;
+    e->last_search_mode = 0; /* gpu_cagra */
+
+    pthread_mutex_unlock(&g_index_mutex);
     if (cand)
     {
-        DeltaTail tail = delta_tail_pin(e);
-        n_valid = delta_finish_one(&e, &tail, query, cand, n_valid, k, results);
+        n_valid = delta_finish_unlocked(&tail, query, cand, n_cand, k, results);
         free(cand);
     }
     munmap(query, vec_bytes);
     free(draw);
     free(raw);
-
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    uint32_t latency_us = (uint32_t)(
-        (t1.tv_sec - t0.tv_sec) * 1000000 +
-        (t1.tv_nsec - t0.tv_nsec) / 1000);
-
-    if (e)
-    {
-        e->delta_cpu_last = cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU;
-        e->delta_merged_count += delta_merged;
-        record_search_stat(e, CUVS_STATUS_OK, latency_us, NULL);
-        e->last_requested_k = cmd->k;
-        e->last_returned_k  = (uint32_t)n_valid;
-        e->last_search_mode = 0; /* gpu_cagra */
-    }
-
-    pthread_mutex_unlock(&g_index_mutex);
 
     CuvsReplyHeader hdr = {0};
     hdr.status       = CUVS_STATUS_OK;
@@ -20560,16 +20564,26 @@ cagra_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
                                             r->out, &merge[i]);
     }
 
+    /* The statistics go in before the merges, which run without the lock. */
     DeltaTail tail = draw ? delta_tail_pin(e) : (DeltaTail) {0};
-    uint64_t resident = tail.rows ? delta_residency(e) : 0;
-    if (tail.rows)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
+    int merged = 0;
+    for (int i = 0; i < Q; i++)
+        merged += merge[i] != NULL;
+    e->delta_cpu_last = r0->key.delta_search_mode == CUVS_DELTA_SEARCH_CPU;
+    for (int i = 0; i < Q; i++)
+        record_search_stat(e, CUVS_STATUS_OK, latency_us, NULL);
+    e->delta_merged_count += merged;
+    e->cagra_batch_count++;
+    e->last_search_mode = 0;
+    e->last_requested_k = (uint32_t) r0->k;
+    e->last_returned_k  = (uint32_t) (merge[0] ? delta_finish_count(&tail, r0->n_out, r0->k)
+                                               : r0->n_out);
+    pthread_mutex_unlock(&g_index_mutex);
+
 #ifdef CUVS_TEST_HOOKS
+    if (tail.rows)
         delta_test_pause("score");
 #endif
-    }
-    int merged = 0;
     for (int i = 0; i < Q; i++)
     {
         CuvsBatchRequest *r = batch[idx[i]];
@@ -20579,31 +20593,11 @@ cagra_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
             r->n_out = delta_finish_candidates(&tail, queries + (size_t) i * dim,
                                                merge[i], r->n_out, r->k, r->out);
             free(merge[i]);
-            merged++;
         }
         r->latency_us   = latency_us;
         r->status       = CUVS_STATUS_OK;
     }
-    if (tail.rows)
-    {
-        pthread_mutex_lock(&g_index_mutex);
-        delta_rows_release(tail.rows);
-        e = find_index(r0->key.db_oid, r0->key.index_oid);
-        if (e && e->delta_residency != resident)
-            e = NULL;
-    }
-    if (e)
-    {
-        e->delta_cpu_last = r0->key.delta_search_mode == CUVS_DELTA_SEARCH_CPU;
-        for (int i = 0; i < Q; i++)
-            record_search_stat(e, CUVS_STATUS_OK, latency_us, NULL);
-        e->delta_merged_count += merged;
-        e->cagra_batch_count++;
-        e->last_search_mode = 0;
-        e->last_requested_k = (uint32_t) r0->k;
-        e->last_returned_k  = (uint32_t) batch[idx[0]]->n_out;
-    }
-    pthread_mutex_unlock(&g_index_mutex);
+    delta_rows_release(tail.rows);
     free(queries);
     free(raw);
     free(draw);

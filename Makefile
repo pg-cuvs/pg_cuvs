@@ -1562,7 +1562,8 @@ test-legacy-bf-sidecar:
 # rebuilds of the GPU delta index (cuvs_bf_build is a fixture that can fail) and
 # the .delta file lock around g_index_mutex (pthread_mutex_lock is a fixture).
 DELTA_CACHE_CASES ?= quiet-rebuild-failure append-rebuild-failure mandatory-rebuild-failure \
-	batch-rebuild-failure file-lock-released append-after-read truncate-after-read
+	batch-rebuild-failure file-lock-released append-after-read truncate-after-read \
+	batch-one-registry-lock
 EXTRA_CLEAN += test-delta-cache-daemon
 .PHONY: test-delta-cache-daemon
 test-delta-cache-daemon:

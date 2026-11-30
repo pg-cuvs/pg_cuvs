@@ -388,6 +388,51 @@ truncate_after_read(void)
     release_entry(e);
 }
 
+/* A micro-batch with a CPU tail takes g_index_mutex once: its statistics go in
+ * before the tail is scored without the lock. */
+static void
+batch_one_registry_lock(void)
+{
+    write_files(2);
+    pthread_mutex_lock(&g_index_mutex);
+    IndexEntry *e = register_entry();
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY);
+    pthread_mutex_unlock(&g_index_mutex);
+    append_rows(1);
+    pthread_mutex_lock(&g_index_mutex);
+    assert(refresh_delta_cache(&e) == DELTA_CACHE_READY);
+    assert(e->n_delta == 3 && e->delta_n_indexed == 2);
+    e->delta_tail_since = admission_mono_us();   /* no quiet rebuild in the group */
+    pthread_mutex_unlock(&g_index_mutex);
+
+    float query[] = {1002.0f, 0.0f};   /* appended row 2, in the tail */
+    CuvsResult out[2];
+    CuvsBatchRequest requests[2], *batch[2];
+    int gid[2] = {0, 0};
+    for (int i = 0; i < 2; i++)
+    {
+        requests[i] = (CuvsBatchRequest) {
+            .key = {.db_oid = db, .index_oid = idx, .dim = dim,
+                    .delta_search_mode = CUVS_DELTA_SEARCH_GPU},
+            .query = query, .k = 1, .out = &out[i]};
+        batch[i] = &requests[i];
+    }
+    probe = PROBE_LOCK;
+    probe_locks = probe_conflicts = 0;
+    cagra_batch_run_group(batch, gid, 2, 0);
+    probe = PROBE_OFF;
+    assert(probe_locks == 1);
+    for (int i = 0; i < 2; i++)
+        assert(requests[i].status == CUVS_STATUS_OK && requests[i].delta_merged &&
+               requests[i].n_out == 1 && out[i].tid == 902 && out[i].distance == 0);
+
+    pthread_mutex_lock(&g_index_mutex);
+    e = find_index(db, idx);
+    assert(e && e->search_count == 2 && e->delta_merged_count == 2);
+    assert(e->cagra_batch_count == 1 && e->last_returned_k == 1);
+    release_entry(e);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -414,6 +459,8 @@ main(int argc, char **argv)
         append_after_read();
     else if (strcmp(argv[1], "truncate-after-read") == 0)
         truncate_after_read();
+    else if (strcmp(argv[1], "batch-one-registry-lock") == 0)
+        batch_one_registry_lock();
     else
         return 2;
 
