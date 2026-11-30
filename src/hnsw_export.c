@@ -1711,6 +1711,12 @@ hnsw_report_page_export(Oid cagra_oid, int rc)
                  errmsg("pg_cuvs: the GPU graph of source CAGRA index \"%s\" is not resident in pg_cuvs_server",
                         name),
                  errhint("Retry after pg_cuvs_server has loaded the index again, REINDEX the source CAGRA index, or build the HNSW index from the heap.")));
+    if (rc == CUVS_STATUS_PAGE_HNSW_FILE_IO)
+        ereport(ERROR,
+                (errcode(ERRCODE_IO_ERROR),
+                 errmsg("pg_cuvs: pg_cuvs_server could not read the hnswlib file of source CAGRA index \"%s\"",
+                        name),
+                 errhint("Check the daemon log. Mode hnswlib serializes the graph again without that file.")));
     if (rc == CUVS_STATUS_PAGE_GRAPH_PARTIAL)
         ereport(ERROR,
                 (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),

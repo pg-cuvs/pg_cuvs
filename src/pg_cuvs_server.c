@@ -76,6 +76,7 @@
 #include <poll.h>
 #include <sys/statvfs.h>
 #include <sys/file.h>
+#include <sys/sendfile.h>
 
 /* CSPRNG fill for reply-shm key suffixes (#87). getrandom(2) is Linux-only;
  * fall back to arc4random_buf() on macOS/BSD (never fails) so this file still
@@ -428,6 +429,33 @@ typedef struct PageCagraRetiredBoot
     uint64_t boot_id;
 } PageCagraRetiredBoot;
 
+/* The hnswlib file a page-format base build serialized next to its
+ * checkpoint (cuvs.cpu_hnsw_fallback), for mode hnswlib_file. The graph keeps
+ * no descriptor: an export opens the path and requires the recorded file
+ * identity and content. An empty path means the head has no such file. */
+typedef struct PageHnswFile
+{
+    char path[512];
+    uint64_t device;
+    uint64_t inode;
+    uint64_t bytes;
+    uint32_t crc;
+} PageHnswFile;
+
+/* index.hnsw.crc: the size and CRC-32 of index.hnsw, written and synced
+ * with the file before the BUILD reply so recovery can trust it. */
+#define PAGE_HNSW_FILE_MAGIC   0x43534e48u /* 'HNSC' LE */
+#define PAGE_HNSW_FILE_VERSION 1u
+typedef struct PageHnswFileRecord
+{
+    uint32_t magic;
+    uint32_t version;
+    uint64_t bytes;
+    uint32_t crc;
+    uint32_t record_crc;  /* of the fields above */
+} PageHnswFileRecord;
+_Static_assert(sizeof(PageHnswFileRecord) == 24, "page hnswlib file record layout");
+
 /* Page-format graphs never participate in the OID-only legacy registry. */
 typedef struct PageCagraGraph
 {
@@ -446,10 +474,8 @@ typedef struct PageCagraGraph
     int gpu;
     CuvsCagraIndex handle;
     CuvsHnswIndex cpu_hnsw;
-    /* The hnswlib file serialized from this graph at its build, for mode
-     * hnswlib_file. Only a base head (no folded rows) has one. */
-    int hnsw_file_fd;
-    bool hnsw_file_open;
+    /* Only a base head (no folded rows) built with the CPU HNSW has one. */
+    PageHnswFile hnsw_file;
     CuvsBfIndex bf[2];
     size_t bf_bytes[2];
     uint32_t bf_miss_reported;
@@ -683,9 +709,6 @@ release_page_graph_resources(PageCagraGraph *entry)
         if (entry->bf[precision])
             cuvs_bf_free(entry->bf[precision], entry->gpu);
     if (entry->cpu_hnsw) cuvs_hnsw_free(entry->cpu_hnsw);
-    if (entry->hnsw_file_open)
-        close(entry->hnsw_file_fd);
-    entry->hnsw_file_open = false;
     cuvs_cagra_free(entry->handle, entry->gpu);
 }
 
@@ -9977,32 +10000,6 @@ read_page_manifest(const char *root, const CuvsCmdFrame *cmd,
     return valid;
 }
 
-/* The hnswlib file that a base build wrote next to its checkpoint, or -1. */
-static int
-open_page_hnsw_file(const char *root, const CuvsCmdFrame *cmd, uint64_t index_nonce,
-                    uint64_t graph_nonce)
-{
-    char name[17];
-    struct stat st;
-    int dir = open_page_incarnation(root, cmd, index_nonce);
-    int fd;
-
-    if (dir < 0)
-        return -1;
-    snprintf(name, sizeof(name), "%016llx", (unsigned long long) graph_nonce);
-    dir = open_page_child_dir(dir, name);
-    if (dir < 0)
-        return -1;
-    fd = openat(dir, "index.hnsw", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    close(dir);
-    if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0))
-    {
-        close(fd);
-        fd = -1;
-    }
-    return fd;
-}
-
 #define PAGE_CHECKPOINT_CRC_BLOCK_BYTES ((size_t) 64 << 20)
 
 /* Keep checkpoint reads bounded and pinned to the caller's /proc/self/fd
@@ -10185,11 +10182,123 @@ done:
 }
 #endif
 
+static int write_all_fd(int fd, const void *buf, size_t len);
+
+static bool
+page_hnsw_file_paths(const char *graph, char path[512], char record[512])
+{
+    return snprintf(path, 512, "%s/index.hnsw", graph) < 512 &&
+        snprintf(record, 512, "%s/index.hnsw.crc", graph) < 512;
+}
+
+/* Sync the build's hnswlib file, record its size and CRC-32 beside it and
+ * sync the graph directory. Records the file's identity on success. */
+static bool
+page_hnsw_file_seal(const char *graph, PageHnswFile *out)
+{
+    char path[512], record_path[512], temporary[528];
+    PageHnswFileRecord record = {.magic = PAGE_HNSW_FILE_MAGIC, .version = PAGE_HNSW_FILE_VERSION};
+    unsigned char buffer[65536];
+    uint32_t crc = cuvs_crc32_stream_begin();
+    struct stat st;
+    off_t offset = 0;
+    bool ok;
+    int fd;
+
+    memset(out, 0, sizeof(*out));
+    if (!page_hnsw_file_paths(graph, path, record_path) ||
+        snprintf(temporary, sizeof(temporary), "%s.tmp", record_path) >= (int) sizeof(temporary))
+        return false;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    ok = fsync(fd) == 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    while (ok && offset < st.st_size)
+    {
+        size_t want = (size_t) (st.st_size - offset) < sizeof(buffer) ?
+            (size_t) (st.st_size - offset) : sizeof(buffer);
+        ssize_t n = pread(fd, buffer, want, offset);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            ok = false;
+        else
+        {
+            crc = cuvs_crc32_stream_update(crc, buffer, (size_t) n);
+            offset += n;
+        }
+    }
+    close(fd);
+    if (!ok)
+        return false;
+    record.bytes = (uint64_t) st.st_size;
+    record.crc = cuvs_crc32_stream_end(crc);
+    record.record_crc = cuvs_crc32(&record, offsetof(PageHnswFileRecord, record_crc));
+    fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    ok = fd >= 0 && write_all_fd(fd, &record, sizeof(record)) == 0 && fsync(fd) == 0;
+    if (fd >= 0 && close(fd) != 0)
+        ok = false;
+    if (!ok || rename(temporary, record_path) != 0 || sync_build_path(graph, O_DIRECTORY) != 0)
+    {
+        unlink(temporary);
+        return false;
+    }
+    memcpy(out->path, path, sizeof(out->path));
+    out->device = (uint64_t) st.st_dev;
+    out->inode = (uint64_t) st.st_ino;
+    out->bytes = record.bytes;
+    out->crc = record.crc;
+    return true;
+}
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+/* Recovery: accept the restored base's hnswlib file only with a valid
+ * record of the same size. Its content is checked when it is exported. */
+static bool
+page_hnsw_file_load(const char *graph, PageHnswFile *out)
+{
+    char path[512], record_path[512];
+    PageHnswFileRecord record;
+    struct stat st;
+    bool ok;
+    int fd;
+
+    memset(out, 0, sizeof(*out));
+    if (!page_hnsw_file_paths(graph, path, record_path))
+        return false;
+    fd = open(record_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    ok = pread(fd, &record, sizeof(record), 0) == (ssize_t) sizeof(record) &&
+        fstat(fd, &st) == 0 && st.st_size == (off_t) sizeof(record) &&
+        record.magic == PAGE_HNSW_FILE_MAGIC && record.version == PAGE_HNSW_FILE_VERSION &&
+        record.bytes > 0 &&
+        record.record_crc == cuvs_crc32(&record, offsetof(PageHnswFileRecord, record_crc));
+    close(fd);
+    if (!ok)
+        return false;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t) st.st_size == record.bytes;
+    close(fd);
+    if (!ok)
+        return false;
+    memcpy(out->path, path, sizeof(out->path));
+    out->device = (uint64_t) st.st_dev;
+    out->inode = (uint64_t) st.st_ino;
+    out->bytes = record.bytes;
+    out->crc = record.crc;
+    return true;
+}
+#endif
+
 /* An unregistered page-format graph is identified by both nonces. */
 static int
 persist_page_build(const CuvsCmdFrame *cmd, const CuvsPageBuildRequest *request,
                    const char *root, CuvsCagraIndex handle, int gpu, uint64_t *graph_nonce,
-                   CuvsHnswIndex *cpu_hnsw, int *hnsw_fd)
+                   CuvsHnswIndex *cpu_hnsw, PageHnswFile *hnsw_file)
 {
     char index_path[512], incarnation[512], graph[512], filename[512];
 #ifndef CUVS_CAGRA_FOLD_ENABLED
@@ -10242,15 +10351,17 @@ persist_page_build(const CuvsCmdFrame *cmd, const CuvsPageBuildRequest *request,
         sync_page_incarnation(root, index_path, incarnation) != 0)
         goto failed;
 #endif
-    *hnsw_fd = -1;
+    memset(hnsw_file, 0, sizeof(*hnsw_file));
     if (cmd->use_cpu_hnsw &&
         snprintf(filename, sizeof(filename), "%s/index.hnsw", graph) < (int) sizeof(filename) &&
         cuvs_hnsw_serialize(handle, filename, gpu) == CUVS_HNSW_SERIALIZE_OK)
     {
         *cpu_hnsw = cuvs_hnsw_deserialize(filename, (int) cmd->dim, cmd->metric, gpu);
-        /* Keep the build's file for mode hnswlib_file. The descriptor pins
-         * these bytes even after the directory is reclaimed. */
-        *hnsw_fd = open(filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        /* Offer the file to mode hnswlib_file only when it loaded, and only
+         * once it and its record are durable. */
+        if (*cpu_hnsw && !page_hnsw_file_seal(graph, hnsw_file))
+            LOG_WARN("pg_cuvs_server: cannot record the page-format hnswlib file of %u/%u; "
+                     "mode hnswlib_file is unavailable for it\n", cmd->db_oid, cmd->index_oid);
     }
     if (cmd->use_cpu_hnsw && !*cpu_hnsw)
         LOG_WARN("pg_cuvs_server: page-format CPU HNSW unavailable for %u/%u; using CAGRA\n",
@@ -10685,12 +10796,12 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
         (force_no_dataset || cuvs_last_build_attach_failed());
     uint64_t page_graph_nonce = 0;
     CuvsHnswIndex page_cpu_hnsw = NULL;
-    int page_hnsw_fd = -1;
+    PageHnswFile page_hnsw_file = {{0}};
     bool page_denied = page_build && (new_handle || build_att) &&
         !build_publish_allowed(client_fd);
     int page_status = page_build && new_handle && !page_denied ?
         persist_page_build(cmd, page_build, page_root, new_handle, target_gpu,
-                           &page_graph_nonce, &page_cpu_hnsw, &page_hnsw_fd) : 0;
+                           &page_graph_nonce, &page_cpu_hnsw, &page_hnsw_file) : 0;
     if (page_build && build_att && !page_denied)
         page_status = persist_empty_page_build(cmd, page_build, page_root);
 #ifdef CUVS_TEST_HOOKS
@@ -10806,9 +10917,7 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
             entry->loaded_at = time(NULL);
             entry->registered_order = ++g_page_access;
             entry->cpu_hnsw = page_cpu_hnsw;
-            entry->hnsw_file_fd = page_hnsw_fd;
-            entry->hnsw_file_open = page_hnsw_fd >= 0;
-            page_hnsw_fd = -1;
+            entry->hnsw_file = page_hnsw_file;
             entry->bytes = final;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
             entry->boundary.graph_rows = entry->n_slots;
@@ -10839,8 +10948,6 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
 #endif
             if (page_cpu_hnsw)
                 cuvs_hnsw_free(page_cpu_hnsw);
-            if (page_hnsw_fd >= 0)
-                close(page_hnsw_fd);
             cuvs_cagra_free(new_handle, target_gpu);
         }
         if (page_status == 0 && (page_build->flags & CUVS_PAGE_BUILD_DEFER_LEGACY))
@@ -12971,9 +13078,10 @@ export_hnsw_shm_send(int client_fd, uint32_t db, uint32_t idx, int mfd, int hrc,
     /*
      * #165: hand the serialized sidecar over as an SCM_RIGHTS fd. There is no
      * path to unlink and no reopen to fail — the memfd created above *is* what
-     * gets passed. The serializer wrote through its own file description, so
-     * this descriptor's offset is untouched; the consumer dup()s it and
-     * rewind()s the dup anyway (hnsw_open_stream).
+     * gets passed. The serializers write through their own file description,
+     * but the page hnswlib_file copy writes through this one and leaves its
+     * offset at the end. The consumer dup()s it and rewind()s the dup
+     * (hnsw_open_stream), and the preflight reads with pread.
      */
     CuvsReplyHeader reply = {0};
     reply.status = CUVS_STATUS_OK;
@@ -13842,7 +13950,7 @@ typedef struct PageExport
     PageGraphFoldRef ref;
     CuvsCagraIndex handle;
     int gpu;
-    int hnsw_file_fd;   /* owned by the pinned graph */
+    PageHnswFile hnsw_file;  /* EXPORT_PAGE_HNSW_FILE: copied under the registry lock */
     bool gpu_job;
 } PageExport;
 
@@ -13919,7 +14027,7 @@ page_export_pin(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex)
 #endif
     else if (cmd->op == CUVS_OP_EXPORT_PAGE_HNSW_FILE &&
              (graph->folded != 0 || graph->graph_nonce != graph->base_nonce ||
-              !graph->hnsw_file_open))
+              !graph->hnsw_file.path[0]))
     {
         status = CUVS_STATUS_PAGE_HNSW_FILE_ABSENT;
         why = "the page graph of this head has no hnswlib file from its build";
@@ -13927,9 +14035,12 @@ page_export_pin(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex)
     else if ((ex->handle = page_graph_fold_pin_locked(graph, &ex->ref)) != NULL)
     {
         ex->gpu = graph->gpu;
-        ex->hnsw_file_fd = graph->hnsw_file_open ? graph->hnsw_file_fd : -1;
-        ex->gpu_job = true;
-        ++g_unlocked_gpu_jobs;
+        ex->hnsw_file = graph->hnsw_file;
+        /* A file copy uses no GPU. Counting it would hold admission, folds
+         * and BF allocation on every device for the duration of the copy. */
+        ex->gpu_job = cmd->op != CUVS_OP_EXPORT_PAGE_HNSW_FILE;
+        if (ex->gpu_job)
+            ++g_unlocked_gpu_jobs;
         status = CUVS_STATUS_OK;
     }
     pthread_mutex_unlock(&g_index_mutex);
@@ -14044,26 +14155,80 @@ handle_export_page_hnsw_shm(int client_fd, const CuvsCmdFrame *cmd)
     export_hnsw_shm_send(client_fd, cmd->db_oid, cmd->index_oid, mfd, hrc, true, tids_fd);
 }
 
-/* Copy the pinned graph's build-time hnswlib file into a memfd that
- * export_hnsw_shm_send can seal. pread leaves the shared offset alone. */
-static bool
-page_export_copy_hnsw_file(int source, int target)
+/* Copy the recorded hnswlib file into a memfd that export_hnsw_shm_send
+ * seals, and verify the copy against the build's CRC-32. Returns OK, FILE_ABSENT
+ * when the file is gone or is not the recorded one, or FILE_IO with *error_number. */
+static uint32_t
+page_export_copy_hnsw_file(const PageHnswFile *file, int target, int *error_number)
 {
-    char buffer[1 << 16];
+    struct stat st;
     off_t offset = 0;
+    void *map;
+    uint32_t crc;
+    int source;
 
-    for (;;)
+    *error_number = 0;
+    source = open(file->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (source < 0)
     {
-        ssize_t n = pread(source, buffer, sizeof(buffer), offset);
+        *error_number = errno;
+        return errno == ENOENT ? CUVS_STATUS_PAGE_HNSW_FILE_ABSENT : CUVS_STATUS_PAGE_HNSW_FILE_IO;
+    }
+    if (fstat(source, &st) != 0)
+    {
+        *error_number = errno;
+        close(source);
+        return CUVS_STATUS_PAGE_HNSW_FILE_IO;
+    }
+    if (!S_ISREG(st.st_mode) || (uint64_t) st.st_dev != file->device ||
+        (uint64_t) st.st_ino != file->inode || (uint64_t) st.st_size != file->bytes)
+    {
+        close(source);
+        return CUVS_STATUS_PAGE_HNSW_FILE_ABSENT;
+    }
+    while ((uint64_t) offset < file->bytes)
+    {
+        ssize_t n = sendfile(target, source, &offset, (size_t) (file->bytes - (uint64_t) offset));
 
         if (n < 0 && errno == EINTR)
             continue;
-        if (n <= 0)
-            return n == 0 && offset > 0;
-        if (write_all_fd(target, buffer, (size_t) n) != 0)
-            return false;
-        offset += n;
+        if (n > 0)
+            continue;
+        if (n < 0 && (errno == EINVAL || errno == ENOSYS))
+        {
+            /* No in-kernel copy for this pair: read and write. */
+            char buffer[1 << 16];
+            ssize_t got = pread(source, buffer, sizeof(buffer), offset);
+
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got > 0)
+            {
+                if (write_all_fd(target, buffer, (size_t) got) == 0)
+                {
+                    offset += got;
+                    continue;
+                }
+                n = -1;
+            }
+            else
+                n = got;
+        }
+        /* A short source (n == 0) changed after its identity was checked. */
+        *error_number = n < 0 ? errno : EIO;
+        close(source);
+        return CUVS_STATUS_PAGE_HNSW_FILE_IO;
     }
+    close(source);
+    map = mmap(NULL, (size_t) file->bytes, PROT_READ, MAP_SHARED, target, 0);
+    if (map == MAP_FAILED)
+    {
+        *error_number = errno;
+        return CUVS_STATUS_PAGE_HNSW_FILE_IO;
+    }
+    crc = cuvs_crc32(map, (size_t) file->bytes);
+    munmap(map, (size_t) file->bytes);
+    return crc == file->crc ? CUVS_STATUS_OK : CUVS_STATUS_PAGE_HNSW_FILE_ABSENT;
 }
 
 /* Mode hnswlib_file: the reply of handle_export_page_hnsw_shm, with the file
@@ -14072,8 +14237,8 @@ static void
 handle_export_page_hnsw_file(int client_fd, const CuvsCmdFrame *cmd)
 {
     PageExport ex;
-    int mfd, tids_fd = -1;
-    bool copied;
+    int mfd, tids_fd = -1, error_number;
+    uint32_t status;
 
     if (cmd->k != CUVS_HNSW_EXPORT_PAIRED)
     {
@@ -14095,15 +14260,21 @@ handle_export_page_hnsw_file(int client_fd, const CuvsCmdFrame *cmd)
         close(mfd);
         return;
     }
-    copied = page_export_copy_hnsw_file(ex.hnsw_file_fd, mfd);
+    status = page_export_copy_hnsw_file(&ex.hnsw_file, mfd, &error_number);
     page_export_unpin(&ex);
-    if (!copied)
+    if (status != CUVS_STATUS_OK)
     {
-        LOG_ERROR("[page_hnsw_export] cannot copy the build's hnswlib file for %u/%u errno=%d\n",
-                  cmd->db_oid, cmd->index_oid, errno);
+        LOG_ERROR("[page_hnsw_export] %u/%u hnswlib file %s: %s errno=%d\n",
+                  cmd->db_oid, cmd->index_oid, ex.hnsw_file.path,
+                  status == CUVS_STATUS_PAGE_HNSW_FILE_ABSENT ? "does not match its build record"
+                                                               : "cannot be copied",
+                  error_number);
         close(mfd);
         free(ex.tids);
-        send_error(client_fd, "cannot copy the build's hnswlib file");
+        send_error_code(client_fd, (int) status,
+                        status == CUVS_STATUS_PAGE_HNSW_FILE_ABSENT
+                        ? "the build's hnswlib file does not match its record"
+                        : "cannot copy the build's hnswlib file");
         return;
     }
     tids_fd = hnsw_export_tids_fd((int64_t) ex.request.n_slots, cmd->dim, cmd->metric, ex.tids);
@@ -19797,7 +19968,9 @@ page_checkpoint_in_use_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryReq
     return false;
 }
 
-static const char *const page_checkpoint_files[] = {"index.cagra", "index.hnsw", "build.xid", "manifest"};
+/* index.hnsw.crc.tmp: a build that stopped while recording index.hnsw. */
+static const char *const page_checkpoint_files[] = {"index.cagra", "index.hnsw", "index.hnsw.crc",
+                                                    "index.hnsw.crc.tmp", "build.xid", "manifest"};
 
 static bool
 page_checkpoint_has_only_owned_files(int dir)
@@ -20369,7 +20542,8 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
     CuvsCagraIndex handle = NULL;
     PageCagraGraph *entry = NULL;
     void *rows = MAP_FAILED;
-    int device, artifact_fd = -1, hnsw_fd = -1;
+    int device, artifact_fd = -1;
+    PageHnswFile hnsw_file = {{0}};
     uint64_t authority_epoch;
     uint32_t status = CUVS_STATUS_ERROR;
     bool registered = false, owns_gpu = false;
@@ -20415,8 +20589,14 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
         /* A restored base head keeps the hnswlib file its build wrote. */
         if (!input_rows && request->source.folded == 0 &&
             request->source.graph_nonce == request->base_nonce)
-            hnsw_fd = open_page_hnsw_file(root, cmd, request->index_nonce,
-                                          request->source.graph_nonce);
+        {
+            char graph[512], unused_artifact[512], unused_manifest[512];
+
+            if (page_checkpoint_paths(root, cmd->db_oid, cmd->index_oid, request->index_nonce,
+                                      request->source.graph_nonce, graph, unused_artifact,
+                                      unused_manifest))
+                (void) page_hnsw_file_load(graph, &hnsw_file);
+        }
         if (input_rows)
         {
             status = cuvs_page_overlay_alloc(&g_page_overlay_budget, &(CuvsPageOverlayRequest) {0},
@@ -20512,9 +20692,7 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
                 .next = g_page_graphs,
             };
             strcpy(entry->storage_root, root);
-            entry->hnsw_file_fd = hnsw_fd;
-            entry->hnsw_file_open = hnsw_fd >= 0;
-            hnsw_fd = -1;
+            entry->hnsw_file = hnsw_file;
             (void) cuvs_page_overlay_start_boot(&entry->overlay, request->boot_id, entry->folded);
             g_page_graphs = entry;
             ++g_n_page_graphs;
@@ -20547,8 +20725,6 @@ done:
                  (restore && (manifest.flags & CUVS_PAGE_MANIFEST_RECOVERY_PLACEHOLDERS)) ? 1U : 0U);
     if (artifact_fd >= 0)
         close(artifact_fd);
-    if (hnsw_fd >= 0)
-        close(hnsw_fd);
     if (scope)
     {
         pthread_mutex_unlock(&scope->gate);

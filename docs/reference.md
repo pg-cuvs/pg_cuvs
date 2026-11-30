@@ -984,12 +984,20 @@ and `.stale` files. Without a running daemon the conversion fails with
 the new opcodes with `unknown op`; the error reports status 1 and the hint
 asks to restart `pg_cuvs_server` after installing the extension.
 For `mode = 'hnswlib_file'` the daemon passes the hnswlib file that a build
-with `cuvs.cpu_hnsw_fallback = on` wrote into the index's storage directory,
-including after a daemon restart restores that build's graph. Only the head
-that build published has that file. A head with folded rows, or a build
-without the setting, fails as a legacy source without a binding does
-(`hnswlib_file sidecar has no matching CAGRA generation binding`, SQLSTATE
-`55000`); `REINDEX` the source with the setting on to write a new file.
+with `cuvs.cpu_hnsw_fallback = on` wrote into the index's storage directory.
+The build syncs the file and records its size and CRC-32 in
+`index.hnsw.crc` before it returns, and each export checks the file's
+identity and the CRC-32 of the copy it sends. On builds with native folding
+the file is also used after a daemon restart, when recovery restores that
+build's graph from its checkpoint. Only the head that build published has
+that file. A head with folded rows, a build without the setting, a build of
+fewer than 16 rows (which serializes no hnswlib file even with the setting)
+or a file that no longer matches its record fails as a legacy source without
+a binding does (`hnswlib_file sidecar has no matching CAGRA generation
+binding`, SQLSTATE `55000`). `REINDEX` the source with the setting on to write
+a new file, except below 16 rows, where only modes `nsw`, `hnsw` and
+`hnswlib` or a heap build apply. A failure to read the file reports
+`could not read the hnswlib file` (SQLSTATE `58030`).
 During a regular `REINDEX` or table
 maintenance of an existing target, these conditions rebuild the target from
 the heap as for a legacy source. `VACUUM FULL` and `CLUSTER` also rebuild it
@@ -1001,8 +1009,8 @@ or use an ordinary rebuild of the existing HNSW index. A heap tablespace move
 changes the heap generation and requires a new source build for explicit
 conversion.
 
-The `hnswlib_file` mode opens files in the source index directory and
-requires a build-time binding between the HNSW graph and the source CAGRA's
+For a legacy source, the `hnswlib_file` mode opens files in the source index
+directory and requires a build-time binding between the HNSW graph and the source CAGRA's
 TID file. The binding records each file's device, inode, size and SHA-256.
 Verification reads both files to compute their digests.
 A failed CAGRA rebuild preserves the binding when it restores the same files

@@ -43,9 +43,11 @@ exists for 0.9.0.
   of that head (`is not resident in pg_cuvs_server`, `was restored without all
   of its rows`). These messages differ from the legacy `.delta`, `.tombstone`
   and `.stale` messages. `mode = 'hnswlib_file'` imports the hnswlib file
-  that a build with `cuvs.cpu_hnsw_fallback = on` wrote, also after a daemon
-  restart; a head with folded rows or a build without the setting fails with
-  the legacy `hnswlib_file sidecar has no matching CAGRA generation binding`.
+  that a build with `cuvs.cpu_hnsw_fallback = on` wrote and recorded with its
+  CRC-32, also after a daemon restart on builds with native folding; a head
+  with folded rows, a build without the setting or of fewer than 16 rows, or
+  a file that no longer matches its record fails with the legacy
+  `hnswlib_file sidecar has no matching CAGRA generation binding`.
   REINDEX and table maintenance of an existing target rebuild it from the
   heap in these cases, as for a legacy source.
 - Experimental page-format CAGRA scans can reuse the daemon's pending rows
