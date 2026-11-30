@@ -751,13 +751,15 @@ index's `graph_degree` differs from the graph's width (for example after
 from the live slots of its resident copy at the index's `graph_degree` and
 `intermediate_graph_degree`, with the same builder and fp16 rule as legacy
 compaction. PostgreSQL then writes new TID pages and publishes the rebuilt
-graph as a new base in one WAL record: the slot count becomes the live row
-count, the dead-slot count becomes 0, and rows that arrived during the call
-stay pending. The messages are the legacy ones: a `NOTICE`
+graph as a new base; one WAL record switches the metapage and the fold log
+to it: the slot count becomes the live row count, the dead-slot count
+becomes 0, and rows that arrived during the call stay pending. The messages are the legacy ones: a `NOTICE`
 `pg_cuvs: compaction rebuilt index "..." at graph width N (was M)` when the
 width moved to `graph_degree`, a `WARNING` `... kept graph width N: ...` when
 `intermediate_graph_degree` is below `graph_degree`, and nothing when there is
-nothing to compact or the width is unchanged. A rebuild uses the fold
+nothing to compact or the width is unchanged. The daemon decides that only
+with the index's graph resident; without it, the call reports an unavailable
+graph as below even when there is nothing to compact. A rebuild uses the fold
 admission rule: it never evicts another index, and it needs VRAM for the new
 graph while the old graph stays resident. If VACUUM, a fold or another
 rebuild changes the index while the daemon builds, the result is discarded
