@@ -1251,8 +1251,11 @@ def mismatched_search(cluster, daemon, label):
             """, expect=["IPC protocol mismatch"])
             if set(cluster.indexdir.glob("*.cagra")) - graphs:
                 raise RuntimeError(f"{label}: a mismatched daemon wrote a legacy graph")
-            # The daemon is still up and answers the next connection with the same error.
+            # The daemon is still up and answers the next connection with the same error. The failed
+            # statement above rolled back its whole -c batch, the extensions included.
             cluster.sql(label, f"{label}-mismatch-again", "-c", """
+                CREATE EXTENSION vector;
+                CREATE EXTENSION pg_cuvs;
                 CREATE TABLE again (id int, v vector);
                 INSERT INTO again VALUES (1, '[0,0,0]');
                 CREATE INDEX again_idx ON again USING cagra (v vector_l2_ops);
