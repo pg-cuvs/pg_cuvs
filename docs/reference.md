@@ -1442,7 +1442,10 @@ be reached to write the marker, the row is kept in the delta like any other inse
 A record of an earlier version knows only the table's relfilenode, so after
 an `ALTER TABLE ... SET TABLESPACE` such an index answers from the heap until `REINDEX
 INDEX`; a session that judged it before the move gets one 55000 on its next statement,
-and then the heap. Known limit (not run): an expression or a partial-index predicate
+and then the heap. A rebuild with no rows in this version rewrites such a record as an
+emptied build, so the old build is not used again until `REINDEX INDEX` even when its
+reclaim at commit does not reach the daemon (daemon down, `PREPARE TRANSACTION`) or the
+rebuild is rolled back. Known limit (not run): an expression or a partial-index predicate
 that queries the same table while a rewrite rebuilds the indexes (a function that breaks
 IMMUTABLE) may use an index not rebuilt yet. An `ivfpq` index of an earlier version has
 no record, and an `UNLOGGED` index's earlier record is not accepted, so those answer

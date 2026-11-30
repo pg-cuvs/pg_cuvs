@@ -1239,6 +1239,8 @@ def mismatched_search(cluster, daemon, label):
     with cluster.daemon(daemon, label):
         cluster.start(label)
         try:
+            # Earlier steps on the same cluster can leave their own graphs; look only for new ones.
+            graphs = set(cluster.indexdir.glob("*.cagra"))
             cluster.run("createdb", [label], f"createdb-{label}")
             cluster.sql(label, f"{label}-mismatch", "-c", """
                 CREATE EXTENSION vector;
@@ -1247,7 +1249,7 @@ def mismatched_search(cluster, daemon, label):
                 INSERT INTO legacy_cagra VALUES (1, '[0,0,0]'), (2, '[1,1,1]');
                 CREATE INDEX legacy_cagra_idx ON legacy_cagra USING cagra (v vector_l2_ops);
             """, expect=["IPC protocol mismatch"])
-            if any(cluster.indexdir.glob("*.cagra")):
+            if set(cluster.indexdir.glob("*.cagra")) - graphs:
                 raise RuntimeError(f"{label}: a mismatched daemon wrote a legacy graph")
             # The daemon is still up and answers the next connection with the same error.
             cluster.sql(label, f"{label}-mismatch-again", "-c", """

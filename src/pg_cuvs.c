@@ -2735,10 +2735,11 @@ cuvs_build_identity_refused(Oid index_oid)
 /* a rebuild with no rows under the SAME index relfilenode (PostgreSQL empties a table in place when it was created, or got a
  * new relfilenode, in the current (sub)transaction: TRUNCATE through heap_truncate_one_rel, and ON COMMIT DELETE ROWS through
  * heap_truncate; both rebuild every index with zero rows under its relfilenode). The record would still call the old build current,
- * so it is rewritten as an empty build (index relfilenode 0), and this backend's cached result is forgotten. Only when the record
+ * so it is rewritten as an empty build (index relfilenode 0), and this backend's cached result is forgotten. When the record
  * names the current relfilenode: in place means a rollback throws that physical file away, so nothing that survives the rollback
- * depended on the record; a rebuild that got a new relfilenode leaves the record alone (it no longer matches, and after a rollback
- * it matches the old relfilenode again). */
+ * depended on the record; a rebuild that got a new relfilenode leaves such a record alone (it no longer matches, and after a
+ * rollback it matches the old relfilenode again). A record of an earlier version (heap and table only) is rewritten in either
+ * case, because it would still match: after a rollback the old build is then not used until REINDEX. */
 static void
 cuvs_record_empty_in_place(Relation heapRel, Relation indexRel)
 {
@@ -2753,8 +2754,12 @@ cuvs_record_empty_in_place(Relation heapRel, Relation indexRel)
     f = fopen(path, "r");
     if (f)
     {
-        in_place = fscanf(f, "%u %u %u %lld", &heap_rfn, &table_oid, &index_rfn, &pm_start) >= 3
-                   && index_rfn != 0 && index_rfn == (uint32_t) indexRel->rd_rel->relfilenode;
+        int fields = fscanf(f, "%u %u %u %lld", &heap_rfn, &table_oid, &index_rfn, &pm_start);
+
+        /* A record of an earlier version (heap and table only) still matches after a rebuild that keeps the heap, so
+         * the emptied build must be named here too, or the old build answers again if its DROP is never delivered. */
+        in_place = fields == 2 ||
+                   (fields >= 3 && index_rfn != 0 && index_rfn == (uint32_t) indexRel->rd_rel->relfilenode);
         fclose(f);
     }
     if (in_place)
