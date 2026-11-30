@@ -612,8 +612,10 @@ to the resident cursor's visibility checks.
 
 **Experimental page-format fold (`PGCUVS_BETA3A_GPU_FOLD=1`).** Build both the
 extension and daemon with this option and `CUVS_PAGE_FORMAT=1`, using the
-matching cuVS `cpp/src` tree as `CUVS_BETA3A_SDK_SOURCE`. The fold option defaults
-to `0`. On a preloaded primary, `SELECT pg_cuvs_compact('index_name');` can
+matching cuVS `cpp/src` tree as `CUVS_BETA3A_SDK_SOURCE`. The fold reads only
+unpatched v26.04.00 headers: `scripts/fetch-cuvs-fold-source.sh DIR` places them
+and prints the path, and `infra/brev/bootstrap.sh` and the GPU workflows set the
+variable this way. The fold option defaults to `0`. On a preloaded primary, `SELECT pg_cuvs_compact('index_name');` can
 supply committed pending rows or publish one ready fold for the specified
 page-format CAGRA index. The function uses the existing index-owner check and
 reports the outcome as a `NOTICE`. Repeat the call to publish a candidate that
