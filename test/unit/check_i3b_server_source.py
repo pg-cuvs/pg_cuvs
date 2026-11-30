@@ -8,7 +8,8 @@ CK-37 (a): every function that assigns an IndexEntry's handle, tids, n_vecs
 or n_extended also sets file_current (or gets a fresh 0 through
 registry_new_slot / reset_entry_stats); handle_extend clears it after its
 memory-only change; save_index sets it; the save skip is decided in exactly
-one place and the SIGTERM save path never reads it.
+one place. SIGTERM can select dirty entries for an early save, then runs
+an unconditional save pass after draining owners.
 
     python3 test/unit/check_i3b_server_source.py [path/to/pg_cuvs_server.c]
 """
@@ -197,6 +198,9 @@ binding_snapshot = re.compile(r"\bif\s*\(\s*e->file_current\s*\)\s*\{\s*"
                               r"hnsw_file_path\([^;{}]*\);\s*"
                               r"preserve_binding\s*=\s*read_hnsw_source\([^;{}]*\);\s*"
                               r"\}(?!\s*else\b)")
+early_save_guard = re.compile(
+    r"\bif\s*\(\s*!e->valid\s*\|\|\s*"
+    r"\(dirty_only\s*&&\s*e->file_current\s*&&\s*!e->compact_save_pending\)\s*\)\s*continue;")
 for name, body in funcs.items():
     if name not in ("save_index", "graceful_shutdown") and not save_call.search(body):
         continue
@@ -205,10 +209,13 @@ for name, body in funcs.items():
         body = body[:start] + body[end:]
     if name == "save_index":
         body = binding_snapshot.sub("", body, count=1)
+    if name == "save_shutdown_indexes_locked":
+        body = early_save_guard.sub("", body, count=1)
     if file_current_read.search(body):
         fail(f"CK-37 (a): {name} reads file_current outside the eviction save guard")
-if not save_call.search(funcs.get("graceful_shutdown", "")):
-    fail("CK-37 (a): SIGTERM path must call save_index")
+if ("save_shutdown_indexes_locked(false);" not in funcs.get("graceful_shutdown", "") or
+        not save_call.search(funcs.get("save_shutdown_indexes_locked", ""))):
+    fail("CK-37 (a): SIGTERM must save indexes unconditionally after the drain")
 
 # r5: the RMM adaptor raises the peak only after the upstream allocation
 # succeeded (a failed allocation must not leave a peak).
