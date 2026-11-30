@@ -974,15 +974,33 @@ a hint when it
 - has no GPU graph (`has no GPU graph`), which a build of fewer than two rows
   leaves.
 - is not resident in the daemon with that head (`is not resident in
-  pg_cuvs_server`), for example while the daemon restores it after a restart,
-  or was restored from an older checkpoint without all of its rows as graph
-  rows (`was restored without all of its rows`).
+  pg_cuvs_server`), for example while the daemon restores it after a restart.
+
+When recovery restored the head's graph from an older checkpoint, the graph
+holds only the slots that checkpoint had, and the daemon keeps the slots
+folded after it as proxy rows. The conversion imports the graph rows and
+inserts the other slots from the heap with pgvector's insert, as rows
+inserted after a conversion are, and a NOTICE reports how many
+(`inserted N rows from the heap after the M graph rows`). As a heap build
+does, it inserts every row that some transaction can still see and skips
+rows that no transaction can see any longer; the NOTICE detail counts them.
+
+Without a usable checkpoint, recovery rebuilds the graph from the heap and
+gives each row it finds deleted a copy of another row's vector. Graph rows
+with such placeholders, in that graph or in a graph restored or folded from
+it, are refused with `was rebuilt with placeholder rows` (SQLSTATE `55000`).
+The daemon reports this refusal, so a `REINDEX` of an existing target fails
+with it too (see below). `REINDEX` the source first. Placeholders among proxy
+rows do not matter, because the conversion reads those slots from the heap.
 
 These messages differ from the legacy messages about `.delta`, `.tombstone`
 and `.stale` files. Without a running daemon the conversion fails with
 `pg_cuvs_server is unavailable`. A daemon older than the extension answers
 the new opcodes with `unknown op`; the error reports status 1 and the hint
-asks to restart `pg_cuvs_server` after installing the extension.
+asks to restart `pg_cuvs_server` after installing the extension. A daemon
+that has the opcodes but predates the conversion of a graph restored from an
+older checkpoint refuses that graph with `was restored without all of its
+rows`, and the hint also asks to restart it.
 For `mode = 'hnswlib_file'` the daemon passes the hnswlib file that a build
 with `cuvs.cpu_hnsw_fallback = on` wrote into the index's storage directory.
 The build syncs the file and records its size and CRC-32 in
@@ -1006,9 +1024,9 @@ heap generation, an unreadable index page) rebuild the target from the heap
 as for a legacy source, and so does a `hnswlib_file` head without its file.
 `VACUUM FULL` and `CLUSTER` also rebuild it from the heap while the source
 still waits for its own rebuild. Errors that the daemon reports (`is not
-resident in pg_cuvs_server`, `was restored without all of its rows`,
-`pg_cuvs_server is unavailable`, `unknown op`, `could not read the hnswlib
-file`) fail the `REINDEX` or maintenance command, as a legacy source fails
+resident in pg_cuvs_server`, `was rebuilt with placeholder rows`, `was
+restored without all of its rows` from an older daemon, `pg_cuvs_server is
+unavailable`, `unknown op`, `could not read the hnswlib file`) fail the `REINDEX` or maintenance command, as a legacy source fails
 when its daemon cannot export it. Retry once the daemon holds the head,
 `REINDEX` the source first, or drop and recreate the target without a
 source.

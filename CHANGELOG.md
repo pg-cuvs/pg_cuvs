@@ -52,9 +52,22 @@ exists for 0.9.0.
   heap, as for a legacy source, when PostgreSQL finds the problem before the
   export (pending inserts, removed slots, no GPU graph, a new heap
   generation) or the head has no hnswlib file. Errors that the daemon
-  reports (`is not resident in pg_cuvs_server`, `was restored without all of
-  its rows`, an unavailable or older daemon, an unreadable hnswlib file)
-  fail that command, as for a legacy source whose daemon cannot export it.
+  reports (`is not resident in pg_cuvs_server`, `was rebuilt with placeholder
+  rows`, an unavailable or older daemon, an unreadable hnswlib file) fail
+  that command, as for a legacy source whose daemon cannot export it.
+- A page-format source whose GPU graph the daemon restored from a checkpoint
+  older than its published head converts: the daemon exports the graph rows that
+  checkpoint had, and PostgreSQL inserts the slots folded after it from the
+  heap with pgvector's insert (a NOTICE reports `inserted N rows from the heap
+  after the M graph rows`). Such a source was refused with
+  `was restored without all of its rows`, which a daemon older than the
+  extension still answers; restart it after installing. A graph whose rows
+  recovery rebuilt from the heap with placeholders for deleted rows is now
+  refused with `was rebuilt with placeholder rows` (SQLSTATE `55000`). That
+  refusal is a daemon error, so a REINDEX or table maintenance of an existing
+  target fails with it too. The daemon answers it with new status 31 when the
+  extension sets the new export flag in the command's `n_vecs`, and with
+  status 26 to an older extension.
 - Experimental page-format CAGRA scans can reuse the daemon's pending rows
   with `cuvs.page_resident_search=on`. `cuvs.resident_supply=on` enables
   background supply on builds with native page-format folding. Both settings
