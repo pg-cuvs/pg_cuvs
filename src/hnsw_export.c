@@ -1607,7 +1607,8 @@ typedef enum HnswSourceTidResult
 {
     HNSW_SOURCE_TIDS_UNIQUE,
     HNSW_SOURCE_TIDS_REDUNDANT,
-    HNSW_SOURCE_TIDS_CONFLICTING
+    HNSW_SOURCE_TIDS_CONFLICTING,
+    HNSW_SOURCE_FILE_ABSENT         /* page format: the head has no build-time hnswlib file */
 } HnswSourceTidResult;
 
 /* A page-format HNSW source: the exact published head that the daemon exports
@@ -1684,6 +1685,7 @@ hnsw_page_export_source(const HnswPageSource *page, HnswFillRes *res,
     out->tids_fd = FileGetRawDesc(file);
     out->dim = page->dim;
     out->metric = page->metric;
+    out->flags = 0;
     return out;
 }
 
@@ -2403,13 +2405,9 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
 #ifdef CUVS_PAGE_FORMAT
     CuvsPageExportSource page_buffer;
 #endif
-
-    /* A page-format index keeps no sidecar files for hnswlib_file to read. */
-    if (page != NULL && !use_shm)
-        ereport(ERROR,
-                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                 errmsg("pg_cuvs_hnsw: mode \"hnswlib_file\" needs a legacy CAGRA source"),
-                 errhint("Use mode nsw, hnsw or hnswlib with a page-format source.")));
+    /* A page-format index keeps its files in the daemon's private storage,
+     * so hnswlib_file receives the build's file from the daemon too. */
+    bool from_daemon = use_shm || page != NULL;
 
     /* ---- 0. pgvector compatibility check ---- */
     /* pg_cuvs_import_hnsw is pinned to pgvector HNSW_VERSION=1 (stable since
@@ -2531,13 +2529,16 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
     char hnsw_path[1024];
     char tids_path[1024];
 
-    if (use_shm)
+    if (from_daemon)
     {
-        /* Request daemon to run from_cagra() → /dev/shm (no disk I/O) */
+        /* Request daemon to run from_cagra() → /dev/shm (no disk I/O), or
+         * for a page-format hnswlib_file, to pass the build's file. */
         if (!cuvs_socket_path || cuvs_socket_path[0] == '\0')
             ereport(ERROR, (errmsg("pg_cuvs: daemon socket not set")));
 #ifdef CUVS_PAGE_FORMAT
         page_export = hnsw_page_export_source(page, res, &page_buffer);
+        if (page_export != NULL && !use_shm)
+            page_buffer.flags |= CUVS_PAGE_EXPORT_HNSW_FILE;
 #endif
         cuvs_identity_oid(cagra_oid);
         int shm_rc = cuvs_ipc_export_hnsw_shm(
@@ -2546,6 +2547,13 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
         if (shm_rc != CUVS_STATUS_OK)
         {
 #ifdef CUVS_PAGE_FORMAT
+            /* As a legacy file without a binding: the caller refuses it, or
+             * rebuilds an existing target from the heap. */
+            if (page_export != NULL && shm_rc == CUVS_STATUS_PAGE_HNSW_FILE_ABSENT)
+            {
+                res->tid_result = HNSW_SOURCE_FILE_ABSENT;
+                return;
+            }
             if (page_export != NULL)
                 hnsw_report_page_export(cagra_oid, shm_rc);
 #endif
@@ -2571,8 +2579,8 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
     res->hf = hf;
 
     /* Read the matching TID file before parsing the graph. */
-    FILE *tf = use_shm ? hnsw_open_stream(tids_path, res->tids_fd)
-                      : AllocateFile(tids_path, PG_BINARY_R);
+    FILE *tf = from_daemon ? hnsw_open_stream(tids_path, res->tids_fd)
+                          : AllocateFile(tids_path, PG_BINARY_R);
     if (!tf)
     {
         ereport(ERROR,
@@ -2580,7 +2588,7 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
                         tids_path)));
     }
 
-    if (!use_shm && !hnsw_source_binding_matches(hnsw_path, hf, tf))
+    if (!from_daemon && !hnsw_source_binding_matches(hnsw_path, hf, tf))
     {
         FreeFile(tf);
         hnsw_reject_missing_file_binding();
@@ -2601,7 +2609,7 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
     }
     PG_FINALLY();
     {
-        if (use_shm)
+        if (from_daemon)
             fclose(tf);
         else
             FreeFile(tf);
@@ -5250,6 +5258,8 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
                             page.active ? &page : NULL);
     hnsw_page_source_recheck(cagra_rel, &page);
     hnsw_page_source_free(&page);
+    if (tid_result == HNSW_SOURCE_FILE_ABSENT)
+        hnsw_reject_missing_file_binding();
     if (tid_result == HNSW_SOURCE_TIDS_CONFLICTING)
         hnsw_reject_conflicting_source_tids();
     if (tid_result == HNSW_SOURCE_TIDS_REDUNDANT)
@@ -5789,7 +5799,9 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     {
         if (!predicate_matches || !key_matches)
             problem = "does not match the target definition";
-        else if (strcmp(mode, "hnswlib_file") == 0 &&
+        /* A page-format source's file is the daemon's; the import below
+         * reports whether the head has one. */
+        else if (strcmp(mode, "hnswlib_file") == 0 && !page.active &&
                  !hnsw_file_source_available(cagra_rel))
             problem = "has no matching HNSW file binding";
     }
@@ -5831,6 +5843,17 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     hnsw_page_source_recheck(cagra_rel, &page);
     hnsw_page_source_free(&page);
 
+    if (tid_result == HNSW_SOURCE_FILE_ABSENT)
+    {
+        char *reason = psprintf("source CAGRA index \"%s\" has no matching HNSW file binding",
+                                RelationGetRelationName(cagra_rel));
+
+        if (!rebuilding)
+            hnsw_reject_missing_file_binding();
+        index_close(cagra_rel, AccessShareLock);
+        pfree(result);
+        return hnsw_cpu_build(heapRel, indexRel, indexInfo, reason);
+    }
     if (tid_result == HNSW_SOURCE_TIDS_CONFLICTING && !rebuilding)
         hnsw_reject_conflicting_source_tids();
     if (tid_result != HNSW_SOURCE_TIDS_UNIQUE)

@@ -3108,7 +3108,8 @@ cuvs_ipc_export_hnsw_shm(
         .index_oid = index_oid,
         .k         = CUVS_HNSW_EXPORT_PAIRED,
     };
-    if (send_export_cmd(sock, &cmd, CUVS_OP_EXPORT_PAGE_HNSW_SHM, page) < 0)
+    if (send_export_cmd(sock, &cmd, page && (page->flags & CUVS_PAGE_EXPORT_HNSW_FILE) ?
+                        CUVS_OP_EXPORT_PAGE_HNSW_FILE : CUVS_OP_EXPORT_PAGE_HNSW_SHM, page) < 0)
         goto cleanup;
 
     /* #165: the sidecar arrives as an SCM_RIGHTS fd, already unlinked daemon-side. */

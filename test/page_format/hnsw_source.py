@@ -17,6 +17,10 @@ dead     VACUUM dead slots refuse a conversion; after REINDEX of the source the
          deleted rows are gone from the converted index
 restart  a folded head converts after a daemon restart restores its checkpoint;
          with no daemon the conversion fails with its own message
+file     mode hnswlib_file imports the hnswlib file of a base built with
+         cuvs.cpu_hnsw_fallback, also after a daemon restart; a folded head
+         and a base built without the file refuse it, and REINDEX of an
+         existing target rebuilds from the heap
 """
 
 import argparse
@@ -38,6 +42,8 @@ MIN_RECALL = 0.95
 MIN_SELF_HITS = 0.98
 DB = "postgres"
 SOURCE = "src_cagra"
+EXPORT_OPS = {"nsw": "upper", "hnsw": "upper", "hnswlib": "hnswlib", "hnswlib_file": "hnswlib_file"}
+NO_FILE = "hnswlib_file sidecar has no matching CAGRA generation binding"
 
 
 def vector_sql(seed):
@@ -71,14 +77,16 @@ def wait_for(check, label, timeout=90):
     raise RuntimeError(label)
 
 
-def setup(cluster):
+def setup(cluster, cpu_hnsw=False):
     execute(cluster, "setup", f"""
         CREATE EXTENSION vector;
         CREATE EXTENSION pg_cuvs;
         CREATE EXTENSION pageinspect;
         CREATE TABLE src (id integer PRIMARY KEY, v vector({DIM})) WITH (autovacuum_enabled = off);
         INSERT INTO src SELECT i, {vector_sql('i')} FROM generate_series(1, {BASE_ROWS}) i;
+        SET cuvs.cpu_hnsw_fallback = {'on' if cpu_hnsw else 'off'};
         CREATE INDEX {SOURCE} ON src USING cagra (v vector_l2_ops);
+        RESET cuvs.cpu_hnsw_fallback;
         CREATE TABLE probes AS SELECT j, {vector_sql("'probe' || j")} AS v
             FROM generate_series(1, {PROBES}) j;
         -- Recall of the target's own scan against the exact heap answer, and
@@ -184,8 +192,7 @@ def convert(cluster, daemon_label, name, mode, rows, sample, state, keep=False):
                 else f"imported {rows} elements")
     if imported not in output or "rebuilt from the heap" in output:
         raise RuntimeError(f"{name}: the target was not imported from the source graph:\n{output}")
-    check_exported_head(cluster, daemon_label, "upper" if mode in ("nsw", "hnsw") else "hnswlib",
-                        state, before)
+    check_exported_head(cluster, daemon_label, EXPORT_OPS[mode], state, before)
     check_target(cluster, name, rows, sample, name)
     if not keep:
         execute(cluster, f"drop-{name}", f"DROP INDEX {name}")
@@ -234,10 +241,10 @@ def check_base(cluster, daemon_label):
     convert(cluster, daemon_label, "src_nsw", "nsw", BASE_ROWS, sample, state)
     convert(cluster, daemon_label, "src_hnswlib", "hnswlib", BASE_ROWS, sample, state)
     convert_function(cluster, daemon_label, BASE_ROWS, sample, state)
+    # Built without cuvs.cpu_hnsw_fallback, the base has no hnswlib file.
     refuse(cluster, "hnswlib-file",
            f"CREATE INDEX src_file ON src USING pg_cuvs_hnsw (v vector_l2_ops) "
-           f"WITH (source = {SOURCE}, mode = 'hnswlib_file')",
-           'mode "hnswlib_file" needs a legacy CAGRA source')
+           f"WITH (source = {SOURCE}, mode = 'hnswlib_file')", NO_FILE)
     print("PASS page-format HNSW source: nsw, hnswlib, function", flush=True)
 
 
@@ -327,11 +334,64 @@ def check_restart(cluster, binary, logs_label):
     print("PASS page-format HNSW source: folded head converted after a daemon restart", flush=True)
 
 
+def check_file(cluster, binary, logs_label):
+    sample = "id % 30 = 0"
+    build = f"{logs_label}-build"
+    with cluster.daemon(binary, build, overlay_host_bytes=4 * 1024**3):
+        setup(cluster, cpu_hnsw=True)
+        base = head(cluster)
+        convert(cluster, build, "src_file", "hnswlib_file", BASE_ROWS, sample, base)
+        db, oid = ids(cluster)
+        # The build writes the base checkpoint and the hnswlib file together.
+        graph = cluster.indexdir / f"{db}_{oid}" / f"{base[0]:016x}" / f"{base[2]:016x}"
+        if not (graph / "manifest").is_file() or not (graph / "index.hnsw").is_file():
+            raise RuntimeError(f"the base build left no checkpoint or hnswlib file in {graph}")
+        restored = (f"[page_recovery] db={db} index={oid} nonce={base[2]:016x} mode=checkpoint "
+                    f"graph_rows={base[3]} slots={base[3]}")
+
+    # The restored base reopens the file its build wrote next to the checkpoint.
+    label = f"{logs_label}-restart"
+    with cluster.daemon(binary, label, overlay_host_bytes=4 * 1024**3):
+        wait_for(lambda: restored in daemon_log(cluster, label),
+                 "the daemon did not restore the base head from its checkpoint", 150)
+        convert(cluster, label, "src_file_restarted", "hnswlib_file", BASE_ROWS, sample, base)
+        convert(cluster, label, "src_file_kept", "hnswlib_file", BASE_ROWS, sample, base, keep=True)
+
+        # A folded head is not the build's graph, so it has no such file.
+        insert_pending(cluster)
+        folded = fold_all(cluster)
+        refuse(cluster, "folded-file",
+               f"CREATE INDEX src_folded_file ON src USING pg_cuvs_hnsw (v vector_l2_ops) "
+               f"WITH (source = {SOURCE}, mode = 'hnswlib_file')", NO_FILE)
+        refuse(cluster, "folded-file-function",
+               f"SELECT pg_cuvs_build_hnsw('{SOURCE}', 'hnswlib_file')", NO_FILE)
+        output = execute(cluster, "folded-file-reindex",
+                         "SET client_min_messages = notice; REINDEX INDEX src_file_kept;")
+        reason = f'source CAGRA index "{SOURCE}" has no matching HNSW file binding'
+        if f"rebuilt from the heap because {reason}" not in output:
+            raise RuntimeError(f"REINDEX without a source file did not rebuild from the heap:\n{output}")
+        check_target(cluster, "src_file_kept", BASE_ROWS + FOLD_ROWS, f"id > {BASE_ROWS}",
+                     "folded-file-reindex")
+        execute(cluster, "drop-file-kept", "DROP INDEX src_file_kept")
+
+        # REINDEX with the fallback writes a new base and its file.
+        execute(cluster, "reindex-with-file",
+                f"SET cuvs.cpu_hnsw_fallback = on; REINDEX INDEX {SOURCE};")
+        rebuilt = head(cluster)
+        if rebuilt[3:] != (BASE_ROWS + FOLD_ROWS, 0, 0) or rebuilt[2] in (base[2], folded[2]):
+            raise RuntimeError(f"REINDEX did not publish a new base: {rebuilt}")
+        convert(cluster, label, "src_file_reindexed", "hnswlib_file", BASE_ROWS + FOLD_ROWS,
+                f"id % 30 = 0 OR id > {BASE_ROWS}", rebuilt)
+    print("PASS page-format HNSW source: hnswlib_file from the build's file, after a restart, "
+          "refused for a folded head", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("pg_bindir", type=Path)
     parser.add_argument("daemon", type=Path)
-    parser.add_argument("--case", choices=("base", "pending", "fold", "dead", "restart"), required=True)
+    parser.add_argument("--case", choices=("base", "pending", "fold", "dead", "restart", "file"),
+                        required=True)
     parser.add_argument("--logs", type=Path, required=True)
     args = parser.parse_args()
     args.logs.mkdir(parents=True)
@@ -342,6 +402,9 @@ def main():
         try:
             if args.case == "restart":
                 check_restart(cluster, binary, args.case)
+                return
+            if args.case == "file":
+                check_file(cluster, binary, args.case)
                 return
             with cluster.daemon(binary, args.case, overlay_host_bytes=4 * 1024**3):
                 setup(cluster)

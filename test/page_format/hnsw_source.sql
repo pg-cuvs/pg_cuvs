@@ -69,6 +69,17 @@ END $$;
 CREATE INDEX hs_nsw ON hs USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = hs_c);
 SELECT pg_temp.check_target('hs_nsw', 200);
 DROP INDEX hs_nsw;
+-- Built without cuvs.cpu_hnsw_fallback, the base has no hnswlib file.
+DO $$
+BEGIN
+    CREATE INDEX hs_file ON hs USING pg_cuvs_hnsw (v vector_l2_ops)
+        WITH (source = hs_c, mode = 'hnswlib_file');
+    RAISE EXCEPTION 'accepted hnswlib_file from a base without its build-time file';
+EXCEPTION WHEN object_not_in_prerequisite_state THEN
+    IF SQLERRM NOT LIKE '%hnswlib_file sidecar has no matching CAGRA generation binding%' THEN
+        RAISE;
+    END IF;
+END $$;
 SELECT pg_cuvs_build_hnsw('hs_c', 'hnsw')::text AS function_target \gset
 SELECT pg_temp.check_target(:'function_target', 200);
 DROP INDEX :function_target;

@@ -1,0 +1,30 @@
+\set ECHO none
+53
+t
+ERROR:  pg_cuvs: source CAGRA index "hsc_file_src" has pending inserts
+HINT:  REINDEX the source CAGRA index before converting it, or build the HNSW index from the heap.
+t
+ERROR:  pg_cuvs: source CAGRA index "hsc_file_src" has pending inserts
+HINT:  REINDEX the source CAGRA index before converting it, or build the HNSW index from the heap.
+55000
+t
+t
+Limit
+  ->  Index Scan using hsc_file_shm on hsc_file
+        Order By: (v <-> '[500,500,500]'::vector)
+1000
+Limit
+  ->  Index Scan using hsc_file_nsw on hsc_file
+        Order By: (v <-> '[500,500,500]'::vector)
+1000
+1000
+Limit
+  ->  Index Scan using hsc_file_dst on hsc_file
+        Order By: (v <-> '[500,500,500]'::vector)
+1000
+t
+Limit
+  ->  Index Scan using hsc_file_shm on hsc_file
+        Order By: (v <-> '[700,700,700]'::vector)
+3000
+3000

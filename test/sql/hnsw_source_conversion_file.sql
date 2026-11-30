@@ -15,6 +15,14 @@ CREATE TABLE hsc_file (id int PRIMARY KEY, v vector(3)) WITH (autovacuum_enabled
 INSERT INTO hsc_file
 SELECT g, ARRAY[g,g % 7,g % 11]::real[]::vector FROM generate_series(1,100) g;
 CREATE INDEX hsc_file_src ON hsc_file USING cagra (v vector_l2_ops);
+-- A page-format source (CUVS_PAGE_FORMAT=1 builds) keeps its build's hnswlib
+-- file in the daemon's storage, and its inserts stay pending in the index
+-- until a fold or REINDEX. Each check below that reads legacy state has a
+-- page-format counterpart that prints the same line; a page source REINDEXes
+-- away its pending rows where the legacy source carries them in memory.
+-- Messages that differ by format are in hnsw_source_conversion_file_1.out
+-- (native folding) and _2.out (without it).
+SELECT pg_relation_size('hsc_file_src') > 0 AS page_source \gset
 CREATE INDEX hsc_file_dst ON hsc_file USING pg_cuvs_hnsw (v vector_l2_ops)
     WITH (source = hsc_file_src, mode = 'hnswlib_file');
 SET enable_seqscan = off;
@@ -25,7 +33,13 @@ RESET enable_seqscan;
 -- The on-disk .tids and .hnsw still have the same count after an in-memory
 -- EXTEND. A count comparison between just those two files misses this case.
 INSERT INTO hsc_file VALUES (1000, '[500,500,500]');
+\if :page_source
+SELECT pg_stat_file(format('%s/%s_%s.delta', current_setting('cuvs.index_dir'),
+       (SELECT oid FROM pg_database WHERE datname = current_database()),
+       'hsc_file_src'::regclass::oid), true) IS NULL AS pending_in_pages;
+\else
 SELECT extend_count = 1 FROM pg_stat_gpu_search WHERE index_oid = 'hsc_file_src'::regclass;
+\endif
 \set ON_ERROR_STOP off
 CREATE INDEX hsc_file_dst ON hsc_file USING pg_cuvs_hnsw (v vector_l2_ops)
     WITH (source = hsc_file_src, mode = 'hnswlib_file');
@@ -43,6 +57,10 @@ SELECT NOT indisvalid AND NOT indisready
 FROM pg_index WHERE indexrelid = 'hsc_file_cic_dst'::regclass;
 DROP INDEX hsc_file_cic_dst;
 SELECT to_regclass('hsc_file_cic_dst') IS NULL;
+\if :page_source
+-- The pending row refuses every page-format export. Fold it into a new base.
+REINDEX INDEX hsc_file_src;
+\endif
 
 -- The in-memory hnswlib export has the EXTENDed row and must carry the same
 -- generation's TIDs. The original disk TID file still has only 100 rows.
@@ -87,6 +105,10 @@ DELETE FROM hsc_file WHERE id=2000;
 VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) hsc_file;
 INSERT INTO hsc_file VALUES (3000, '[700,700,700]');
 SELECT r.ctid=o.old_tid FROM hsc_file r, hsc_file_old o WHERE r.id=3000;
+\if :page_source
+-- VACUUM invalidated the deleted pending row; REINDEX takes in the new one.
+REINDEX INDEX hsc_file_src;
+\endif
 CREATE INDEX hsc_file_shm ON hsc_file USING pg_cuvs_hnsw (v vector_l2_ops)
     WITH (source = hsc_file_src, mode = 'hnswlib');
 SET enable_seqscan = off;

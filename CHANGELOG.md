@@ -29,9 +29,9 @@ exists for 0.9.0.
   checkpoints and recover committed indexes after daemon or PostgreSQL restart.
   Searches can use exact heap results while the GPU graph is unavailable.
 - An experimental page-format CAGRA index can be the source of a `pg_cuvs_hnsw`
-  index (`WITH (source = ...)`, modes `nsw`, `hnsw` and `hnswlib`) and of
-  `pg_cuvs_build_hnsw()`. The daemon exports the GPU graph of the index's
-  published head with new IPC opcodes 76–78, and PostgreSQL supplies the heap
+  index (`WITH (source = ...)`, every mode) and of `pg_cuvs_build_hnsw()`.
+  The daemon exports the GPU graph of the index's
+  published head with new IPC opcodes 76–79, and PostgreSQL supplies the heap
   TIDs of its slots. Install the daemon with the extension: an older daemon
   answers `unknown op`, and the conversion fails with
   `pg_cuvs_server could not export source CAGRA index "..." (status 1)` and a
@@ -42,9 +42,12 @@ exists for 0.9.0.
   no GPU graph (`has no GPU graph`), or when the daemon does not hold the graph
   of that head (`is not resident in pg_cuvs_server`, `was restored without all
   of its rows`). These messages differ from the legacy `.delta`, `.tombstone`
-  and `.stale` messages. `mode = 'hnswlib_file'` needs a legacy source
-  (SQLSTATE `0A000`). REINDEX and table maintenance of an existing target
-  rebuild it from the heap in these cases, as for a legacy source.
+  and `.stale` messages. `mode = 'hnswlib_file'` imports the hnswlib file
+  that a build with `cuvs.cpu_hnsw_fallback = on` wrote, also after a daemon
+  restart; a head with folded rows or a build without the setting fails with
+  the legacy `hnswlib_file sidecar has no matching CAGRA generation binding`.
+  REINDEX and table maintenance of an existing target rebuild it from the
+  heap in these cases, as for a legacy source.
 - Experimental page-format CAGRA scans can reuse the daemon's pending rows
   with `cuvs.page_resident_search=on`. `cuvs.resident_supply=on` enables
   background supply on builds with native page-format folding. Both settings

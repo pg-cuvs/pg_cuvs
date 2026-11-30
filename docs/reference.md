@@ -960,10 +960,10 @@ may differ from the source graph. It uses the stored `m` and raises
 that value, the build runs serially and leaves the catalog options unchanged.
 
 **Experimental page-format sources (`CUVS_PAGE_FORMAT=1`).** A page-format
-CAGRA index can be a source in modes `nsw`, `hnsw` and `hnswlib` and for
-`pg_cuvs_build_hnsw()`. The conversion reads the index's published head and
-the heap TIDs of its slots, and the daemon exports the GPU graph of exactly
-that head (IPC opcodes 76–78). A source is refused with SQLSTATE `55000` and
+CAGRA index can be a source in every mode and for `pg_cuvs_build_hnsw()`.
+The conversion reads the index's published head and the heap TIDs of its
+slots, and the daemon exports the GPU graph of exactly that head (IPC opcodes
+76–79). A source is refused with SQLSTATE `55000` and
 a hint when it
 
 - has pending inserts (`has pending inserts`). With native page-format
@@ -983,8 +983,14 @@ and `.stale` files. Without a running daemon the conversion fails with
 `pg_cuvs_server is unavailable`. A daemon older than the extension answers
 the new opcodes with `unknown op`; the error reports status 1 and the hint
 asks to restart `pg_cuvs_server` after installing the extension.
-`mode = 'hnswlib_file'` reads sidecar files that a page-format index does not
-have and fails with SQLSTATE `0A000`. During a regular `REINDEX` or table
+For `mode = 'hnswlib_file'` the daemon passes the hnswlib file that a build
+with `cuvs.cpu_hnsw_fallback = on` wrote into the index's storage directory,
+including after a daemon restart restores that build's graph. Only the head
+that build published has that file. A head with folded rows, or a build
+without the setting, fails as a legacy source without a binding does
+(`hnswlib_file sidecar has no matching CAGRA generation binding`, SQLSTATE
+`55000`); `REINDEX` the source with the setting on to write a new file.
+During a regular `REINDEX` or table
 maintenance of an existing target, these conditions rebuild the target from
 the heap as for a legacy source. `VACUUM FULL` and `CLUSTER` also rebuild it
 from the heap while the source still waits for its own rebuild.

@@ -203,6 +203,10 @@ int cuvs_ipc_build_hnsw_file_idle(const char *socket_path, int vectors_fd,
 #define CUVS_OP_EXPORT_PAGE_ADJACENCY    76
 #define CUVS_OP_EXPORT_PAGE_HNSW_SHM     77
 #define CUVS_OP_EXPORT_PAGE_HNSW_UPPER   78
+/* Mode hnswlib_file: the reply of EXPORT_HNSW_SHM, carrying the hnswlib file
+ * the head's build serialized (cuvs.cpu_hnsw_fallback) instead of a new one.
+ * Only a base head (graph_nonce == base_nonce, folded == 0) has that file. */
+#define CUVS_OP_EXPORT_PAGE_HNSW_FILE    79
 
 #define CUVS_EXTRA_SEARCH_VERSION         1u
 #define CUVS_EXTRA_SEARCH_MAX_K         512u
@@ -692,6 +696,8 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
 /* Page-format HNSW export: the registered graph of that head does not hold
  * every slot as a graph row (recovery proxy or placeholder rows). */
 #define CUVS_STATUS_PAGE_GRAPH_PARTIAL 26
+/* EXPORT_PAGE_HNSW_FILE: the head has no build-time hnswlib file. */
+#define CUVS_STATUS_PAGE_HNSW_FILE_ABSENT 27
 
 /* ----------------------------------------------------------------
  * Command frame (sent over UDS, fixed size)
@@ -1454,12 +1460,15 @@ int cuvs_ipc_build_multi(
 
 /* A page-format source for the three HNSW exports below (NULL: legacy). The
  * caller keeps tids_fd open until the call returns and closes it. */
+#define CUVS_PAGE_EXPORT_HNSW_FILE 1u  /* cuvs_ipc_export_hnsw_shm: send op 73 */
+
 typedef struct CuvsPageExportSource
 {
     CuvsPageSearchRequest head;
     int      tids_fd;
     uint32_t dim;
     uint32_t metric;
+    uint32_t flags;    /* CUVS_PAGE_EXPORT_* */
 } CuvsPageExportSource;
 
 int cuvs_ipc_export_hnsw_shm(
