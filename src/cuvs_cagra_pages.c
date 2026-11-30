@@ -2097,6 +2097,7 @@ typedef struct CagraVacuum
     BufferAccessStrategy    strategy;
     bool                    validate_only;
     uint64                  removed;
+    uint64                  removed_slots;
     uint64                  live;
     uint64                  dead_slots;
 } CagraVacuum;
@@ -2317,6 +2318,7 @@ vacuum_tids(CagraVacuum *vac, Buffer buf, uint32 start, uint32 count,
             if (image)
                 ((CuvsCagraTidPage *) PageGetSpecialPointer(image))->dead = old_dead + removed;
             vac->dead_slots += old_dead + removed;
+            vac->removed_slots += removed;
         }
     }
     return true;
@@ -2495,10 +2497,11 @@ cuvs_cagra_page_bulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
     UnlockPage(index, 0, ExclusiveLock);
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
-    /* Like a legacy index's tombstones, enough removals this pass compact
-     * the graph now. amvacuumcleanup compacts any remaining dead slots. */
-    if (vac.dead_slots && meta.n_slots && cuvs_compact_delete_ratio > 0 &&
-        (double) vac.removed / (double) meta.n_slots >= cuvs_compact_delete_ratio)
+    /* Like a legacy index's tombstones, enough graph rows removed this pass
+     * compact the graph now. Pending rows are not graph rows. amvacuumcleanup
+     * compacts any remaining dead slots. */
+    if (vac.removed_slots && meta.n_slots && cuvs_compact_delete_ratio > 0 &&
+        (double) vac.removed_slots / (double) meta.n_slots >= cuvs_compact_delete_ratio)
         cuvs_cagra_run_rebuild_worker(index);
 #endif
 
