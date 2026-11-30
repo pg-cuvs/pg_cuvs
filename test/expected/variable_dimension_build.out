@@ -171,5 +171,16 @@ t
 REINDEX INDEX vdim_ivfpq_i;
 SELECT n_vecs = 32 FROM pg_stat_gpu_search WHERE index_oid = 'vdim_ivfpq_i'::regclass;
 t
+-- A rolled-back REINDEX leaves the files of a 6-dimension build that is not the index's current build. An insert that
+-- matches the table (4 dimensions) is not checked against it.
+BEGIN;
+TRUNCATE vdim_ivfpq_valid;
+SELECT pg_temp.vdim_reload('vdim_ivfpq_valid', '[1,2,3,4,5,6]');
+t
+REINDEX INDEX vdim_ivfpq_i;
+ROLLBACK;
+INSERT INTO vdim_ivfpq_valid VALUES (36, '[0,0,0,1]');
+SELECT count(*) = 33 FROM vdim_ivfpq_valid;
+t
 DROP TABLE vdim_ivfpq_mixed, vdim_ivfpq_valid;
 DROP TABLE vdim_seed;
