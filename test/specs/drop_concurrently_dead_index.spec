@@ -9,7 +9,8 @@
 #
 # s1 and s4 hold a lock on the table in open transactions; s2 runs DROP INDEX CONCURRENTLY, which waits for s1 (first wait), then,
 # after s1 commits, for s4 (second wait, indislive is false); s3 looks at the daemon's entry, the index's files and indislive, and
-# calls the readers. s3_cancel waits until s2 has left its lock wait, so s2's completion is reported right after it. Permutations:
+# calls the readers. The files are legacy <db>_<oid>.* files or a page-format index's <db>_<oid> directory. s3_cancel waits
+# until s2 has left its lock wait, so s2's completion is reported right after it. Permutations:
 #   dead_wait     the second wait: the entry and files are still there; a row inserted now is not in the index, and
 #                 cuvs_filtered_knn refuses; after s4 commits, the entry and files are gone.
 #   dead_cancel   DIC canceled in the second wait: the entry and files stay (also after s2 commits another transaction), the
@@ -51,7 +52,7 @@ step s2_drop   { DROP INDEX dic_d_i; }
 
 session s3
 setup          { SET cuvs.index_dir = '/tmp/cuvs_indexes'; }
-step s3_look   { SELECT (SELECT count(*) FROM pg_cuvs_index_status() WHERE index_oid = o.oid) AS status_rows, (SELECT count(*) FROM pg_ls_dir(current_setting('cuvs.index_dir')) f WHERE starts_with(f, format('%s_%s.', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid))) > 0 AS has_files, (SELECT indislive FROM pg_index WHERE indexrelid = o.oid) AS live FROM dic_d_oid o; }
+step s3_look   { SELECT (SELECT count(*) FROM pg_cuvs_index_status() WHERE index_oid = o.oid) AS status_rows, (SELECT count(*) FROM pg_ls_dir(current_setting('cuvs.index_dir')) f WHERE starts_with(f, format('%s_%s.', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) OR f = format('%s_%s', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) > 0 AS has_files, (SELECT indislive FROM pg_index WHERE indexrelid = o.oid) AS live FROM dic_d_oid o; }
 step s3_insert { INSERT INTO dic_d VALUES (999, '[0,0,0,0]'); }
 step s3_knn    { SELECT count(*) AS knn_rows FROM cuvs_filtered_knn('dic_d_i'::regclass, '[0,0,0,0]'::vector, NULL::bigint[], 1); }
 step s3_source { CREATE INDEX dic_d_h ON dic_d USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = 'dic_d_i'); }
