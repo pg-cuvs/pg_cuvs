@@ -106,6 +106,16 @@ exists for 0.9.0.
 
 ### Fixed
 
+- With experimental page-format CAGRA builds with native folding, the recovery
+  worker, which checks each CAGRA index with the daemon and which the launcher
+  starts again in each database as soon as the previous sweep ends, held a
+  snapshot for the whole check. A VACUUM that overlapped it could not remove rows
+  deleted just before, in any table of that database, and a page-format index kept
+  such rows as live graph slots, so a scan whose top `cuvs.k` candidates were those
+  rows could return fewer rows than its `LIMIT`. The check no longer holds a
+  snapshot during the daemon round trip, and recovery takes one only while it
+  reads the heap. Listing and opening the indexes still take a catalog snapshot
+  for a moment, so this happens less often but can still happen.
 - An index scan, `pg_cuvs_batch_search` or `cuvs_filtered_knn` on a `cagra`, `flat` or
   `ivfpq` index could return wrong rows without an error after the index was rebuilt
   under the same OID while the daemon kept another build: after `TRUNCATE` (and after

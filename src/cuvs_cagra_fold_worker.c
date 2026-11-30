@@ -575,12 +575,17 @@ recover_index(Relation index)
 
             if (!ConditionalLockRelationOid(heap_oid, ShareUpdateExclusiveLock))
                 break;
+            /* Only reading the heap needs a snapshot. Release it, and the
+             * catalog snapshot table_open took, before the daemon round trips. */
+            PushActiveSnapshot(GetTransactionSnapshot());
             heap = table_open(heap_oid, NoLock);
             corpus = OpenTemporaryFile(false);
             read = recovery_head_matches(index, &meta) &&
                 cuvs_cagra_spool_recovery(index, heap, &meta, from, corpus, &request.placeholder_rows,
                                           &physical_dead_slots);
             table_close(heap, ShareUpdateExclusiveLock);
+            PopActiveSnapshot();
+            InvalidateCatalogSnapshot();
             if (!read)
                 break;
         }
@@ -653,18 +658,21 @@ cuvs_cagra_recovery_worker_main(Datum arg)
         {
             SetCurrentStatementStartTimestamp();
             StartTransactionCommand();
-            PushActiveSnapshot(GetTransactionSnapshot());
+            /* No MVCC snapshot: checking an index reads only its pages and
+             * talks to the daemon. Opening it builds the relcache entry under
+             * the catalog snapshot, whose xmin would hold back VACUUM in this
+             * database during the daemon round trip, so drop it once open. */
             if (ConditionalLockRelationOid(oid, AccessShareLock))
             {
                 Relation index = try_relation_open(oid, NoLock);
 
+                InvalidateCatalogSnapshot();
                 if (index && index->rd_rel->relkind == RELKIND_INDEX && index->rd_rel->relam == am &&
                     index->rd_index->indisvalid && index->rd_index->indisready && index->rd_index->indislive)
                     recover_index(index);
                 if (index)
                     relation_close(index, NoLock);
             }
-            PopActiveSnapshot();
             CommitTransactionCommand();
         }
         PG_CATCH();
