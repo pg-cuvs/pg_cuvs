@@ -457,6 +457,11 @@ typedef struct PageGraphFoldRef
 static PageCagraGraph *g_page_graphs;
 static PageCagraGraph *g_page_ancestors;
 static int g_n_page_graphs;
+
+/* Under g_index_mutex. A feature without producers leaves its counter at zero. */
+static unsigned g_page_recovery_owners;
+static unsigned g_page_bf_owners;
+static unsigned g_shutdown_commands;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 /* A gate protects one (db, index) namespace. File operations within it
  * always select an exact incarnation. A page DROP covers that namespace. */
@@ -540,8 +545,6 @@ page_storage_invalidate(uint32_t db, uint32_t index)
 }
 
 static bool g_page_recovery_active[CUVS_MAX_GPUS];
-/* Protected by L0. Includes retired handles until their GPU free completes. */
-static unsigned g_page_recovery_owners;
 #endif
 static uint64_t g_page_access;
 static uint64_t g_page_fold_offer_order;
@@ -1216,9 +1219,8 @@ static void record_eviction_notice(uint32_t db, uint32_t idx, int64_t idle,
 #define CUVS_DEFAULT_VRAM_FRACTION 0.90
 static int    g_server_fd         = -1;
 static volatile int g_shutdown    = 0;
-#ifdef CUVS_PAGE_FORMAT
-/* Under g_index_mutex. A command owns deferred GPU frees until it returns. */
-static unsigned g_shutdown_commands;
+#ifdef CUVS_TEST_HOOKS
+static void page_overlay_test_gate(const char *name);
 #endif
 static CuvsReclaimParams g_reclaim;  /* I3-B knobs; defined with the policy state */
 /* index_oid of the request now being admitted ([evict] requester_idx; 0 for
@@ -9023,8 +9025,6 @@ validate_page_checkpoint(int fd, const CuvsPageManifest *manifest, char path[64]
 }
 
 #ifdef CUVS_TEST_HOOKS
-static void page_overlay_test_gate(const char *name);
-
 static void
 page_checkpoint_test_point(const CuvsPageManifest *manifest, const char *phase)
 {
@@ -9624,6 +9624,8 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
     al.build_finished_us = admission_mono_us();
     bool force_no_dataset = false;
 #ifdef CUVS_TEST_HOOKS
+    if (new_handle)
+        page_overlay_test_gate("CUVS_TEST_SHUTDOWN_BUILD_FIFO");
     if (page_build && new_handle && cuvs_fault("CUVS_FAULT_PAGE_ATTACH"))
     {
         cuvs_cagra_free(new_handle, target_gpu);
@@ -17217,18 +17219,46 @@ page_resident_base_results(const PageCagraGraph *graph, const CuvsSearchResult *
     return count;
 }
 
+/* An idle resident cursor must yield its graph when shutdown begins, even
+ * if its client still holds the socket after a keepalive. */
 static bool
-page_resident_recv_advance(int fd, CuvsPageResidentAdvance *advance)
+page_resident_recv(int fd, void *data, size_t bytes, unsigned timeout_seconds)
 {
-    const struct timeval work_timeout = {.tv_sec = 30};
+    const uint64_t deadline = admission_mono_us() + timeout_seconds * UINT64_C(1000000);
+    char *next = data;
 
-    while (recv_all(fd, advance, sizeof(*advance)) == 0)
+    while (bytes && !g_shutdown && admission_mono_us() < deadline)
+    {
+        ssize_t got = recv(fd, next, bytes, MSG_DONTWAIT);
+
+        if (got > 0)
+        {
+            next += got;
+            bytes -= (size_t) got;
+        }
+        else if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        {
+            struct pollfd ready = {.fd = fd, .events = POLLIN};
+
+            if (poll(&ready, 1, 100) < 0 && errno != EINTR)
+                return false;
+        }
+        else if (!got || errno != EINTR)
+            return false;
+    }
+    return bytes == 0 && !g_shutdown;
+}
+
+static bool
+page_resident_recv_advance(int fd, CuvsPageResidentAdvance *advance, unsigned *timeout_seconds)
+{
+    while (page_resident_recv(fd, advance, sizeof(*advance), *timeout_seconds))
     {
         if (advance->reserved != CUVS_PAGE_RESIDENT_KEEPALIVE)
             return true;
-        if (advance->base_k || advance->pending_limit || advance->filter_words ||
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &work_timeout, sizeof(work_timeout)) < 0)
+        if (advance->base_k || advance->pending_limit || advance->filter_words)
             return false;
+        *timeout_seconds = 30;
     }
     return false;
 }
@@ -17312,6 +17342,7 @@ serve_page_resident_search(int fd, const CuvsCmdFrame *cmd, const CuvsPageOverla
     CuvsPageResidentAdvance advance = {.base_k = cmd->k, .pending_limit = cmd->k};
     uint32_t base_k = cmd->k;
     bool filtered = false;
+    unsigned read_timeout_seconds = 5;
     const struct timeval timeout = {.tv_sec = 5};
 
     if (!cuvs_page_overlay_reserve(&g_page_overlay_budget, charge))
@@ -17321,8 +17352,7 @@ serve_page_resident_search(int fd, const CuvsCmdFrame *cmd, const CuvsPageOverla
     }
     if (charge && !(pending = malloc(charge)))
         goto fail;
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0)
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0)
     {
         reply.status = CUVS_STATUS_ERROR;
         goto fail;
@@ -17370,7 +17400,7 @@ serve_page_resident_search(int fd, const CuvsCmdFrame *cmd, const CuvsPageOverla
         bool valid;
 
         pthread_mutex_lock(&g_index_mutex);
-        valid = !graph->search_invalidated &&
+        valid = !g_shutdown && !graph->search_invalidated &&
             (graph->fold_retired || !graph->overlay.boot_id ||
              graph->overlay.boot_id == request->boot_id);
         pthread_mutex_unlock(&g_index_mutex);
@@ -17400,7 +17430,7 @@ serve_page_resident_search(int fd, const CuvsCmdFrame *cmd, const CuvsPageOverla
             break;
         pending_read += window.pending_count;
         if ((!window.pending_left && !filtered && base_k >= graph->n_slots) ||
-            !page_resident_recv_advance(fd, &advance))
+            !page_resident_recv_advance(fd, &advance, &read_timeout_seconds))
             break;
         if (advance.reserved || advance.base_k > CUVS_PAGE_RESIDENT_BASE_MAX_K ||
             (advance.filter_words && ((!filtered && base_k != CUVS_PAGE_RESIDENT_BASE_MAX_K) ||
@@ -17415,6 +17445,8 @@ serve_page_resident_search(int fd, const CuvsCmdFrame *cmd, const CuvsPageOverla
 #ifdef CUVS_TEST_HOOKS
         page_overlay_test_gate("CUVS_TEST_PAGE_OVERLAY_NEXT_FIFO");
 #endif
+        if (g_shutdown)
+            break;
         if (advance.base_k)
         {
             uint32_t search_k = graph->n_slots < advance.base_k ? (uint32_t) graph->n_slots : advance.base_k;
@@ -17430,7 +17462,7 @@ serve_page_resident_search(int fd, const CuvsCmdFrame *cmd, const CuvsPageOverla
                     goto fail;
                 }
                 excluded = malloc(filter_bytes);
-                if (!excluded || recv_all(fd, excluded, filter_bytes) < 0)
+                if (!excluded || !page_resident_recv(fd, excluded, filter_bytes, read_timeout_seconds))
                 {
                     free(excluded);
                     cuvs_page_overlay_unreserve(&g_page_overlay_budget, filter_bytes);
@@ -17793,6 +17825,8 @@ page_checkpoint_ref_cmp(const void *a, const void *b)
 
 /* readdir order is filesystem-dependent. Keep the next lowest nonces
  * above the cursor so a removed entry cannot shift later pages. */
+static bool reap_page_checkpoint_staging(int incarnation, const char *name);
+
 static uint32_t
 list_page_checkpoints(int incarnation, const CuvsCmdFrame *cmd,
                       const CuvsPageRecoveryRequest *request, CuvsPageCheckpointRef *refs,
@@ -17823,6 +17857,17 @@ list_page_checkpoints(int incarnation, const CuvsCmdFrame *cmd,
             if (errno)
                 status = CUVS_STATUS_ERROR;
             break;
+        }
+        if (!strncmp(entry->d_name, ".save-", 6))
+        {
+#ifdef CUVS_TEST_HOOKS
+            if (cuvs_fault("CUVS_TEST_PAGE_RECONCILE_DRY_RUN"))
+                continue;
+#endif
+            if (reap_page_checkpoint_staging(incarnation, entry->d_name))
+                LOG_INFO("[page_checkpoint_reconcile] db=%u index=%u reclaimed staging %s\n",
+                         cmd->db_oid, cmd->index_oid, entry->d_name);
+            continue;
         }
         nonce = cuvs_page_checkpoint_name_nonce(entry->d_name);
         if (!nonce || nonce <= request->source.graph_nonce ||
@@ -17900,6 +17945,40 @@ page_checkpoint_has_only_owned_files(int dir)
     }
     closedir(scan);
     return valid;
+}
+
+/* LIST holds the same per-index storage gate as every checkpoint writer.
+ * Within the authorized incarnation, only remove private mkdtemp directories
+ * containing names and inode types the writer itself could have produced. */
+static bool
+reap_page_checkpoint_staging(int incarnation, const char *name)
+{
+    const char *suffix = name + 6;
+    const char *alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    struct stat opened, named;
+    bool removed = false;
+    int dir;
+
+    if (strlen(suffix) != 6 || strspn(suffix, alphabet) != 6)
+        return false;
+    dir = openat(incarnation, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dir < 0)
+        return false;
+    if (fstat(dir, &opened) != 0 || opened.st_uid != geteuid() || (opened.st_mode & 0777) != 0700 ||
+        !page_checkpoint_has_only_owned_files(dir) ||
+        fstatat(incarnation, name, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
+        opened.st_dev != named.st_dev || opened.st_ino != named.st_ino ||
+        opened.st_ctim.tv_sec != named.st_ctim.tv_sec || opened.st_ctim.tv_nsec != named.st_ctim.tv_nsec)
+        goto done;
+    for (size_t i = 0; i < sizeof(page_checkpoint_files) / sizeof(page_checkpoint_files[0]); ++i)
+        if (unlinkat(dir, page_checkpoint_files[i], 0) != 0 && errno != ENOENT)
+            goto done;
+    removed = fstatat(incarnation, name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+        opened.st_dev == named.st_dev && opened.st_ino == named.st_ino &&
+        unlinkat(incarnation, name, AT_REMOVEDIR) == 0 && fsync(incarnation) == 0;
+done:
+    close(dir);
+    return removed;
 }
 
 /* L1 (the storage mutex) spans candidate revalidation and unlink. The
@@ -19466,7 +19545,6 @@ shutdown_join(pthread_t thread, uint64_t deadline, const char *label)
     pthread_join(thread, NULL);
 }
 
-#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
 /* Enter and return with g_index_mutex held. Each owner releases its count
  * under the same lock, after returning its last GPU reference. */
 static void
@@ -19482,19 +19560,69 @@ drain_shutdown_gpu_owners_locked(const unsigned *owners, const char *label, uint
         shutdown_lock(&g_index_mutex, deadline, "index registry lock");
     }
 }
-#endif
 
-/* Use one deadline for worker joins, lock acquisition and GPU owner drains
- * before the final index saves and normal process teardown. */
+static uint64_t
+shutdown_deadline(void)
+{
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
+    return cuvs_hnsw_monotonic_us() + UINT64_C(10000000);
+#else
+    return 0;
+#endif
+}
+
+static void
+save_shutdown_indexes_locked(bool dirty_only)
+{
+    int saved = 0, failed = 0;
+    for (int i = 0; i < g_n_indexes; i++)
+    {
+        IndexEntry *e = &g_indexes[i];
+        if (!e->valid || (dirty_only && e->file_current && !e->compact_save_pending))
+            continue;
+        int rc = 0;
+        if (e->compact_save_pending && e->compact_tombstones_unapplied &&
+            mark_unapplied_compact_stale(e) != 0)
+        {
+            LOG_ERROR("sigterm: could not persist stale marker for %u/%u\n",
+                      e->db_oid, e->index_oid);
+            rc = -1;
+        }
+        /* The registry lock excludes legacy writers. Let existing unlocked
+         * readers finish before serializing an entry they still own. */
+        if (dirty_only && e->inflight > 0)
+            continue;
+        if (rc == 0)
+            rc = e->compact_save_pending ? save_pending_compact(e) : save_index(e);
+        if (rc == 0) {
+            saved++;
+        } else {
+            failed++;
+            LOG_ERROR("sigterm: save_index FAILED for %u/%u "
+                      "(operator must REINDEX after restart)\n",
+                      e->db_oid, e->index_oid);
+        }
+    }
+    LOG_INFO("sigterm%s: %d indexes saved, %d failed\n",
+             dirty_only ? " before drain" : "", saved, failed);
+}
+
 static void
 graceful_shutdown(void)
 {
-#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
-    const uint64_t deadline = cuvs_hnsw_monotonic_us() + UINT64_C(10000000);
-#else
-    const uint64_t deadline = 0;
-#endif
+    uint64_t deadline = shutdown_deadline();
+
     LOG_INFO("pg_cuvs_server: SIGTERM received, serializing indexes...\n");
+    /* Persist dirty legacy indexes before a blocked GPU owner can force
+     * process exit. The normal pass below also covers work that finishes
+     * during the drain. */
+    if (deadline)
+    {
+        shutdown_lock(&g_index_mutex, deadline, "index registry before save");
+        save_shutdown_indexes_locked(true);
+        pthread_mutex_unlock(&g_index_mutex);
+        deadline = shutdown_deadline();
+    }
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     for (int device = 0; device < CUVS_MAX_GPUS; ++device)
@@ -19532,40 +19660,17 @@ graceful_shutdown(void)
         LOG_INFO("warmup: all worker threads joined\n");
     }
 
+    /* A slow join does not consume the GPU owners' drain window. */
+    deadline = shutdown_deadline();
     shutdown_lock(&g_index_mutex, deadline, "index registry lock");
-#ifdef CUVS_CAGRA_FOLD_ENABLED
-    drain_shutdown_gpu_owners_locked(&g_page_recovery_owners, "page_recovery", deadline);
-#endif
-#ifdef CUVS_PAGE_FORMAT
-    drain_shutdown_gpu_owners_locked(&g_shutdown_commands, "commands", deadline);
-#endif
-    int saved = 0, failed = 0;
-    for (int i = 0; i < g_n_indexes; i++)
+    if (deadline)
     {
-        IndexEntry *e = &g_indexes[i];
-        if (!e->valid)
-            continue;
-        int rc = 0;
-        if (e->compact_save_pending && e->compact_tombstones_unapplied &&
-            mark_unapplied_compact_stale(e) != 0)
-        {
-            LOG_ERROR("sigterm: could not persist stale marker for %u/%u\n",
-                      e->db_oid, e->index_oid);
-            rc = -1;
-        }
-        if (rc == 0)
-            rc = e->compact_save_pending ? save_pending_compact(e) : save_index(e);
-        if (rc == 0) {
-            saved++;
-        } else {
-            failed++;
-            LOG_ERROR("sigterm: save_index FAILED for %u/%u "
-                      "(operator must REINDEX after restart)\n",
-                      e->db_oid, e->index_oid);
-        }
+        drain_shutdown_gpu_owners_locked(&g_page_recovery_owners, "page_recovery", deadline);
+        drain_shutdown_gpu_owners_locked(&g_page_bf_owners, "page-bf", deadline);
+        drain_shutdown_gpu_owners_locked(&g_shutdown_commands, "commands", deadline);
     }
+    save_shutdown_indexes_locked(false);
     pthread_mutex_unlock(&g_index_mutex);
-    LOG_INFO("sigterm: %d indexes saved, %d failed\n", saved, failed);
 
     if (g_server_fd >= 0)
     {

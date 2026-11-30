@@ -671,6 +671,14 @@ def check_checkpoint_crash(cluster, binary, case):
             published = False
         cluster.env.pop("CUVS_TEST_PAGE_CHECKPOINT_PHASE")
         cluster.env.pop("CUVS_TEST_PAGE_CHECKPOINT_PHASE_FIFO")
+        if staging:
+            if not staging.is_dir():
+                raise RuntimeError("the killed writer did not leave its staging directory")
+            unrelated = directory.parent / ".save-Keep00"
+            unrelated.mkdir(mode=0o700)
+            (unrelated / "unknown").write_text("preserve this file")
+            link = directory.parent / ".save-Link00"
+            link.symlink_to(old, target_is_directory=True)
         assertion(cluster, 760, False, "checkpoint-crash-daemon-absent")
         with recovery_daemon(cluster, binary, "checkpoint-crash-restart"):
             log = cluster.logs / "daemon-checkpoint-crash-restart.log"
@@ -679,6 +687,11 @@ def check_checkpoint_crash(cluster, binary, case):
             assertion(cluster, 760, True, "checkpoint-crash-latest-row")
             if head(cluster) != current:
                 raise RuntimeError("the cache crash changed the WAL head")
+            if staging:
+                wait_for(lambda: not staging.exists() and f"reclaimed staging {staging.name}" in log.read_text(),
+                         "restart did not reclaim the abandoned checkpoint staging directory", 30)
+                if (unrelated / "unknown").read_text() != "preserve this file" or not link.is_symlink():
+                    raise RuntimeError("reconcile touched an unowned staging entry")
     finally:
         cluster.stop()
 

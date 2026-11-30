@@ -435,6 +435,7 @@ test-circuit-source: test/unit/check_circuit_source.py src/pg_cuvs.c
 # no git history, PostgreSQL, CUDA or daemon.
 .PHONY: test-source-checks
 test-source-checks: test-hnsw-auto-overflow test-hnsw-explicit-route
+	python3 -I test/unit/check_shutdown_drains.py src/pg_cuvs_server.c
 	set -e; out=$$(mktemp -d "$${TMPDIR:-/tmp}/pgcuvs-source-checks.XXXXXX"); \
 	trap 'rm -rf "$$out"' EXIT; rc=0; \
 	for c in check_hnsw_auto_overflow_source check_hnsw_explicit_source \
