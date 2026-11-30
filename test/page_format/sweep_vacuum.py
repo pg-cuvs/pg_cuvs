@@ -11,10 +11,12 @@ This repeats delta_recall's steps (delete the 10 rows nearest the probe,
 VACUUM, search with cuvs.k = 10) in a database with many other CAGRA indexes,
 so sweeps are long enough to overlap VACUUM. No other session holds a
 snapshot. Every VACUUM must remove all 10 rows and every search must return
-5 rows. Once the first sweeps have found nothing to recover, no sweep may
-start while the iterations run: none of them leaves an index without its GPU
-graph. Run it with a native page-format build and the production daemon; a
-build without the native fold has no sweep and also passes.
+5 rows. Once the first sweeps have found nothing to recover, none of the
+iterations leaves an index without its GPU graph, so a database is swept only
+once per quiet interval: at most one sweep per database per started interval
+may start while the iterations run. Run it with a native page-format build
+and the production daemon; a build without the native fold has no sweep and
+also passes.
 """
 
 import argparse
@@ -42,6 +44,8 @@ DROP TABLE dr;
 # The postmaster logs each worker start at DEBUG1; the launcher's own name
 # continues past this quote.
 SWEEP_STARTED = 'starting background worker process "pg_cuvs CAGRA recovery"'
+
+QUIET_INTERVAL = 60  # PAGE_SWEEP_QUIET_US in the daemon
 
 
 def wait_until_quiet(cluster, seconds=5, timeout=60):
@@ -94,11 +98,15 @@ def main():
                     SELECT count(*) FROM pg_stat_activity
                      WHERE backend_type = 'pg_cuvs CAGRA recovery launcher'
                 """)
+                databases = int(fold_query(cluster, "sweep", "databases",
+                                           "SELECT count(*) FROM pg_database WHERE datallowconn"))
                 quiet = wait_until_quiet(cluster)
                 before = cluster.log.read_text().count(SWEEP_STARTED)
                 script = Path(work) / "iterations.sql"
                 script.write_text("SET cuvs.k = 10;\nSET enable_seqscan = off;\n" + ITERATION * args.iterations)
+                started = time.monotonic()
                 cluster.sql("sweep", "iterations", "-qAt", "-f", script)
+                elapsed = time.monotonic() - started
                 sweeps = cluster.log.read_text().count(SWEEP_STARTED) - before
             finally:
                 cluster.stop()
@@ -112,15 +120,18 @@ def main():
                            f"{len(remaining)} and {len(live)}")
     held = sum(1 for n in remaining if n)
     short = sum(1 for n in live if n != 5)
+    # Each quiet interval the iterations reach may start one sweep in each database.
+    allowed = databases * (int(elapsed // QUIET_INTERVAL) + 1) if launcher != "0" else 0
     print(f"recovery launcher running: {launcher}; indexes: {args.indexes}; iterations: {args.iterations}; "
-          f"quiet before the iterations: {quiet}; sweeps started during them: {sweeps}; "
+          f"quiet before the iterations: {quiet}; iterations took {elapsed:.1f} s; "
+          f"sweeps started during them: {sweeps} (at most {allowed}); "
           f"VACUUMs that left deleted rows: {held}; searches short of 5 rows: {short}", flush=True)
-    if held or short or sweeps:
+    if held or short or sweeps > allowed:
         raise SystemExit(f"FAIL: {held} VACUUMs could not remove the deleted rows, "
                          f"{short} searches returned fewer than 5 rows, "
-                         f"{sweeps} recovery sweeps started with nothing to recover")
-    print("PASS: no sweep started, every VACUUM removed the deleted rows and every search returned 5 rows",
-          flush=True)
+                         f"{sweeps} recovery sweeps started where at most {allowed} may")
+    print(f"PASS: {sweeps} sweeps started (at most {allowed}), every VACUUM removed the deleted rows "
+          f"and every search returned 5 rows", flush=True)
 
 
 if __name__ == "__main__":

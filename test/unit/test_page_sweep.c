@@ -213,6 +213,16 @@ search_index(bool overlay, uint32_t index, uint64_t nonce, uint32_t n_slots)
     return reply.status;
 }
 
+/* T passed since every quiet database was last settled. */
+static void
+expire_quiet(void)
+{
+    pthread_mutex_lock(&g_index_mutex);
+    for (PageSweepState *state = g_page_sweeps; state; state = state->next)
+        state->quiet_until_us = 0;
+    pthread_mutex_unlock(&g_index_mutex);
+}
+
 static bool
 missing_record(uint32_t index, uint64_t nonce)
 {
@@ -242,6 +252,34 @@ test_quiet_after_a_sweep(void)
     CHECK(!work(DB, BOOT), "a database stayed busy after a sweep found nothing to do");
     CHECK(work(DB + 1, BOOT), "a sweep of one database quieted another");
     puts("PASS a database is quiet only after its own sweep");
+}
+
+static void
+test_quiet_is_bounded(void)
+{
+    /* Quiet postpones the next sweep; it never stops sweeps. A trigger the
+     * daemon could not see costs at most one interval. */
+    settle(DB, BOOT);
+    CHECK(!work(DB, BOOT), "a settled database asked for a sweep at once");
+    expire_quiet();
+    CHECK(work(DB, BOOT), "a quiet database was not swept after the interval");
+    settle(DB, BOOT);
+    CHECK(!work(DB, BOOT), "a sweep after the interval did not settle the database again");
+    puts("PASS a quiet database is swept again after the interval");
+}
+
+static void
+test_grant_of_another_daemon(void)
+{
+    /* A worker that a launcher started against an earlier daemon reports
+     * DONE with that daemon's generation. A new daemon's first state must
+     * not take it. */
+    SweepAnswer query = sweep(CUVS_PAGE_SWEEP_QUERY, DB + 1, BOOT, 0);
+
+    CHECK(query.status == CUVS_STATUS_OK && query.work, "a new database was not swept");
+    CHECK(sweep(CUVS_PAGE_SWEEP_DONE, DB + 1, BOOT, 1).status != CUVS_STATUS_OK,
+          "a new daemon accepted the first generation of another daemon");
+    puts("PASS a daemon does not accept a sweep granted by another daemon");
 }
 
 static void
@@ -278,7 +316,6 @@ static void
 test_evicted_until_checked(void)
 {
     PageCagraGraph *graph;
-    uint64_t first;
 
     add_graph(42, BOOT);
     settle(DB, BOOT);
@@ -286,16 +323,14 @@ test_evicted_until_checked(void)
     free_page_graph(&g_page_graphs);
     pthread_mutex_unlock(&g_index_mutex);
     /* A sweep that cannot see the index yet (its build has not committed)
-     * settles the database, but the evicted index asks again later, each
-     * time after a longer wait. */
+     * settles the database, but the evicted index asks again after the
+     * interval. */
     settle(DB, BOOT);
     CHECK(!work(DB, BOOT), "an unseen evicted index did not wait after a settled sweep");
-    first = g_page_sweep_missing->backoff_us;
     expire_missing();
     CHECK(work(DB, BOOT), "an evicted index was forgotten before a check saw it");
     settle(DB, BOOT);
-    CHECK(first == PAGE_SWEEP_QUIET_US && g_page_sweep_missing->backoff_us == 2 * first,
-          "an index no sweep could see did not wait longer each time");
+    CHECK(missing_record(42, 42) && !work(DB, BOOT), "an unseen evicted index did not wait again");
     expire_missing();
     /* REINDEX keeps the OID: a check of another incarnation leaves it due. */
     CHECK(check_index(42, 43) == CUVS_STATUS_NOT_FOUND, "CHECK of an absent graph");
@@ -320,7 +355,7 @@ test_evicted_until_checked(void)
     expire_missing();
     CHECK(!missing_record(42, 42), "a settled sweep brought back the recovered index");
     remove_graphs();
-    puts("PASS an evicted incarnation stays due, with a growing wait, until a check finds it resident");
+    puts("PASS an evicted incarnation stays due, once per interval, until a check finds it resident");
 }
 
 static void
@@ -338,6 +373,15 @@ test_search_of_an_unknown_incarnation(void)
     settle(DB, BOOT);
     CHECK(search_index(true, 46, 46, 64) == CUVS_STATUS_NOT_FOUND, "overlay search of an unknown graph");
     CHECK(work(DB, BOOT), "an overlay search of a graph the daemon lacks left the database quiet");
+    /* Repeated misses within the interval do not restart sweeps each time:
+     * a sweep that settles after the first one still counts. */
+    {
+        SweepAnswer first = sweep(CUVS_PAGE_SWEEP_QUERY, DB, BOOT, 0);
+
+        CHECK(search_index(false, 46, 46, 64) == CUVS_STATUS_NOT_FOUND, "repeated search of an unknown graph");
+        CHECK(sweep(CUVS_PAGE_SWEEP_QUERY, DB, BOOT, 0).generation == first.generation,
+              "every search miss advanced the generation");
+    }
     remove_graphs();
 
     /* A search of another head of an incarnation the daemon holds asks for nothing. */
@@ -374,45 +418,22 @@ test_graph_states(void)
     PageCagraGraph *graph = add_graph(44, BOOT);
     PageCagraGraph candidate = {0};
 
+    /* Routine work on resident graphs (a due checkpoint reconciliation, a
+     * fold offered to PostgreSQL, a build no check adopted yet) waits for the
+     * next periodic sweep, so a quiet database is swept once per interval
+     * however the graphs' timers fall. */
     settle(DB, BOOT);
-    CHECK(!work(DB, BOOT), "an adopted graph with no reconciliation due kept the database busy");
-
+    CHECK(!work(DB, BOOT), "an adopted graph kept the database busy");
     graph->fold_candidate = &candidate;
-    CHECK(!work(DB, BOOT), "a fold never offered to PostgreSQL asked for a sweep");
     candidate.fold_protected_us = 1;
-    CHECK(work(DB, BOOT), "a fold PostgreSQL may have committed left the database quiet");
-    settle(DB, BOOT);
-    CHECK(!work(DB, BOOT), "an offered fold no sweep saw committed asked again at once");
-    graph->sweep_quiet_us = 0;
-    CHECK(work(DB, BOOT), "an offered fold was forgotten after the wait");
-    candidate.fold_seen_by_pg = true;
-    CHECK(!work(DB, BOOT), "a fold PostgreSQL committed kept the database busy");
-    graph->fold_candidate = NULL;
-
-    graph->sweep_quiet_us = 0;
     graph->reconcile_after_us = 0;
-    CHECK(work(DB, BOOT), "a due reconciliation left the database quiet");
-    settle(DB, BOOT);
-    CHECK(!work(DB, BOOT), "a reconciliation the sweep did not reach asked again at once");
-    graph->sweep_quiet_us = 0;
-    CHECK(work(DB, BOOT), "a due reconciliation was forgotten after the quiet interval");
-    graph->reconcile_after_us = admission_mono_us() + PAGE_SWEEP_QUIET_US;
-
-    graph->overlay.boot_id = BOOT - 1;
-    CHECK(work(DB, BOOT), "a graph from an earlier PostgreSQL life left the database quiet");
     graph->overlay.boot_id = 0;
-    graph->sweep_quiet_us = admission_mono_us() + PAGE_SWEEP_QUIET_US;
-    CHECK(!work(DB, BOOT), "a new build asked for a sweep before its first reconciliation");
-    graph->sweep_quiet_us = 0;
-    CHECK(work(DB, BOOT), "a build no check adopted was never swept");
-    graph->overlay.boot_id = BOOT;
-
-    graph->system_identifier = SYSTEM + 1;
-    graph->reconcile_after_us = 0;
-    CHECK(!work(DB, BOOT), "another cluster's graph kept this database busy");
-    graph->system_identifier = SYSTEM;
+    CHECK(!work(DB, BOOT), "routine graph work asked for a sweep before the interval");
+    expire_quiet();
+    CHECK(work(DB, BOOT), "routine graph work was not swept after the interval");
+    graph->fold_candidate = NULL;
     remove_graphs();
-    puts("PASS graph states that need a sweep");
+    puts("PASS routine graph work waits for the periodic sweep");
 }
 
 static void
@@ -469,6 +490,8 @@ main(void)
 {
     alarm(10);
     test_quiet_after_a_sweep();
+    test_quiet_is_bounded();
+    test_grant_of_another_daemon();
     test_new_postgres_life();
     test_stale_sweep();
     test_evicted_until_checked();

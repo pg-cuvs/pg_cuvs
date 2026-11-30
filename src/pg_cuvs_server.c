@@ -520,8 +520,6 @@ typedef struct PageCagraGraph
     uint64_t saved_at_us;
     uint64_t save_retry_us;
     uint64_t reconcile_after_us;
-    uint64_t sweep_quiet_us; /* the sweep query passes over this graph until then */
-    uint64_t sweep_backoff_us; /* the last wait a sweep that could not settle it gave */
     char storage_root[CUVS_PAGE_INDEX_DIR_SIZE];
     uint64_t fold_pending_since;
     uint64_t fold_urgent_upto; /* a manual fold asked for this covered prefix */
@@ -548,33 +546,29 @@ static unsigned g_page_recovery_owners;
 static unsigned g_page_bf_owners;
 static unsigned g_shutdown_commands;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
-/* How long a recovery sweep that found nothing to do leaves a graph, or an
- * index without one, out of the sweep query: also the delay before a new
- * build's first reconciliation when no sweep checks it earlier. Each further
- * sweep that still cannot settle it doubles the wait, up to the maximum. */
+/* How long a database stays quiet after a sweep found nothing to do: the
+ * longest a committed index the daemon has no record of waits for a sweep,
+ * and the interval of routine reconciliation sweeps. A lost graph that a
+ * sweep could not settle asks again after the same wait. */
 #define PAGE_SWEEP_QUIET_US (UINT64_C(60) * 1000000)
-#define PAGE_SWEEP_QUIET_MAX_US (UINT64_C(600) * 1000000)
-
-static uint64_t
-page_sweep_backoff(uint64_t *backoff)
-{
-    *backoff = !*backoff ? PAGE_SWEEP_QUIET_US :
-        *backoff >= PAGE_SWEEP_QUIET_MAX_US / 2 ? PAGE_SWEEP_QUIET_MAX_US : *backoff * 2;
-    return *backoff;
-}
 
 /* Recovery sweeps of one database, under g_index_mutex. A database is quiet
- * once a sweep checked every CAGRA index and found nothing to recover. It
- * stays quiet until a change that can leave a PostgreSQL head without its
- * resident graph advances the generation, so a sweep that started before the
- * change cannot report it quiet. An unknown database, a new PostgreSQL life
- * and a daemon restart start not quiet. */
+ * once a sweep checked every CAGRA index it could see and found nothing to
+ * recover. Quiet only postpones the next sweep, for PAGE_SWEEP_QUIET_US: a
+ * sweep cannot see an index whose build has not committed or that CREATE
+ * INDEX CONCURRENTLY has not validated, and such an index may lack its graph
+ * without any later event the daemon observes. A change that can leave a
+ * PostgreSQL head without its resident graph advances the generation and
+ * asks for a sweep at once, and a sweep that started before the change
+ * cannot report the database quiet. An unknown database, a new PostgreSQL
+ * life and a daemon restart start not quiet. */
 typedef struct PageSweepState
 {
     struct PageSweepState *next;
     uint64_t system_identifier;
     uint64_t boot_id;
     uint64_t generation;
+    uint64_t quiet_until_us;
     uint32_t db_oid;
     bool quiet;
 } PageSweepState;
@@ -589,7 +583,7 @@ typedef struct PageSweepMissing
     uint64_t system_identifier;
     uint64_t index_nonce;
     uint64_t quiet_until_us;
-    uint64_t backoff_us;
+    uint64_t absent_at_us;   /* last scan miss that asked for a sweep */
     uint32_t db_oid;
     uint32_t index_oid;
 } PageSweepMissing;
@@ -623,10 +617,7 @@ page_sweep_lost_locked(uint64_t system, uint32_t db, uint32_t index, uint64_t no
         g_page_sweep_missing = missing;
     }
     if (missing)
-    {
         missing->quiet_until_us = 0;
-        missing->backoff_us = 0;
-    }
     else
         g_page_sweep_untracked = true;
 }
@@ -654,17 +645,32 @@ page_sweep_found_locked(uint64_t system, uint32_t db, uint32_t index, uint64_t n
     }
 }
 
+static uint64_t admission_mono_us(void);
+
 /* PostgreSQL searched an incarnation the daemon holds no graph of. A sweep
  * may have settled the database while the index was not visible to it, such
- * as a build that committed after a daemon restart, so ask for one. */
+ * as a build that committed after a daemon restart, so ask for one, at most
+ * once per PAGE_SWEEP_QUIET_US for each incarnation: scans keep missing until
+ * a sweep recovers the graph, and some indexes (unlogged ones) never get one. */
 static void
 page_sweep_absent_locked(uint32_t db, uint32_t index, const CuvsPageSearchRequest *head)
 {
+    uint64_t now = admission_mono_us();
+
     for (const PageCagraGraph *entry = g_page_graphs; entry; entry = entry->next)
         if (entry->system_identifier == head->system_identifier && entry->db_oid == db &&
             entry->index_oid == index && entry->index_nonce == head->index_nonce)
             return;
+    for (const PageSweepMissing *missing = g_page_sweep_missing; missing; missing = missing->next)
+        if (missing->system_identifier == head->system_identifier && missing->db_oid == db &&
+            missing->index_oid == index && missing->index_nonce == head->index_nonce &&
+            missing->absent_at_us && now - missing->absent_at_us < PAGE_SWEEP_QUIET_US)
+            return;
     page_sweep_lost_locked(head->system_identifier, db, index, head->index_nonce);
+    for (PageSweepMissing *missing = g_page_sweep_missing; missing; missing = missing->next)
+        if (missing->system_identifier == head->system_identifier && missing->db_oid == db &&
+            missing->index_oid == index && missing->index_nonce == head->index_nonce)
+            missing->absent_at_us = now;
 }
 #endif
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -11105,7 +11111,6 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
                 .graph_nonce = entry->graph_nonce, .n_slots = entry->n_slots,
             };
             entry->saved_at_us = admission_mono_us();
-            entry->sweep_quiet_us = entry->saved_at_us + PAGE_SWEEP_QUIET_US;
             memcpy(entry->storage_root, page_root, sizeof(entry->storage_root));
 #endif
             entry->next = g_page_graphs;
@@ -21192,23 +21197,6 @@ done:
     return status;
 }
 
-/* Whether a sweep should visit the graph: a fold offered to PostgreSQL that
- * no recovery check has seen it commit, a graph no recovery check of this
- * PostgreSQL life has adopted (a new build, or one from an earlier life), or
- * a due reconciliation. A fold never offered cannot have been committed.
- * After a sweep that could not settle the graph, it waits until
- * sweep_quiet_us; PostgreSQL retries an unacknowledged fold itself. */
-static bool
-page_sweep_graph_due(const PageCagraGraph *entry, uint64_t boot_id, uint64_t now)
-{
-    const PageCagraGraph *candidate = entry->fold_candidate;
-
-    if (now < entry->sweep_quiet_us)
-        return false;
-    return (candidate && candidate->fold_protected_us && !candidate->fold_seen_by_pg) ||
-        entry->overlay.boot_id != boot_id || now >= entry->reconcile_after_us;
-}
-
 static void
 handle_page_sweep(int client_fd, const CuvsCmdFrame *cmd)
 {
@@ -21234,6 +21222,10 @@ handle_page_sweep(int client_fd, const CuvsCmdFrame *cmd)
 
         if (!state && (state = calloc(1, sizeof(*state))) != NULL)
         {
+            /* Start from this daemon's random ID, so a worker granted a
+             * generation by an earlier daemon cannot report this one quiet. */
+            (void) pthread_once(&g_page_daemon_once, initialize_page_daemon_id);
+            state->generation = g_page_daemon_id;
             state->system_identifier = request.system_identifier;
             state->db_oid = cmd->db_oid;
             state->next = g_page_sweeps;
@@ -21245,10 +21237,11 @@ handle_page_sweep(int client_fd, const CuvsCmdFrame *cmd)
             ++state->generation;
             state->quiet = false;
         }
-        work = !state || !state->quiet || g_page_sweep_untracked;
-        for (const PageCagraGraph *entry = g_page_graphs; entry && !work; entry = entry->next)
-            work = entry->system_identifier == request.system_identifier &&
-                entry->db_oid == cmd->db_oid && page_sweep_graph_due(entry, request.boot_id, now);
+        /* Routine work on resident graphs (a due reconciliation, a fold
+         * PostgreSQL may have committed, a build no check adopted yet) waits
+         * for the periodic sweep, so graphs whose timers fall apart do not
+         * add sweeps. */
+        work = !state || !state->quiet || now >= state->quiet_until_us || g_page_sweep_untracked;
         for (const PageSweepMissing *missing = g_page_sweep_missing; missing && !work; missing = missing->next)
             work = missing->system_identifier == request.system_identifier &&
                 missing->db_oid == cmd->db_oid && now >= missing->quiet_until_us;
@@ -21261,18 +21254,15 @@ handle_page_sweep(int client_fd, const CuvsCmdFrame *cmd)
         /* The sweep checked every index PostgreSQL could see. What it could
          * not settle (an old incarnation, an index not committed yet, already
          * dropped or unlogged) waits before it asks for another sweep. */
-        for (PageCagraGraph *entry = g_page_graphs; entry; entry = entry->next)
-            if (entry->system_identifier == request.system_identifier && entry->db_oid == cmd->db_oid &&
-                page_sweep_graph_due(entry, request.boot_id, now))
-                entry->sweep_quiet_us = now + page_sweep_backoff(&entry->sweep_backoff_us);
         for (PageSweepMissing *missing = g_page_sweep_missing; missing; missing = missing->next)
             if (missing->system_identifier == request.system_identifier &&
                 missing->db_oid == cmd->db_oid && now >= missing->quiet_until_us)
-                missing->quiet_until_us = now + page_sweep_backoff(&missing->backoff_us);
+                missing->quiet_until_us = now + PAGE_SWEEP_QUIET_US;
         if (!state->quiet)
             LOG_INFO("[page_sweep] db=%u quiet generation=%llu mono_us=%llu\n", cmd->db_oid,
                      (unsigned long long) state->generation, (unsigned long long) now);
         state->quiet = true;
+        state->quiet_until_us = now + PAGE_SWEEP_QUIET_US;
         reply.status = CUVS_STATUS_OK;
     }
     else
@@ -21335,8 +21325,6 @@ handle_page_recovery(int client_fd, const CuvsCmdFrame *cmd)
             PageCagraGraph *entry = page_reconcile_current_locked(cmd, &request);
             uint64_t now = admission_mono_us();
 
-            if (entry)
-                entry->sweep_backoff_us = 0;
             if (entry && now >= entry->reconcile_after_us)
             {
                 entry->reconcile_after_us = now + PAGE_CHECKPOINT_INTERVAL_US;
