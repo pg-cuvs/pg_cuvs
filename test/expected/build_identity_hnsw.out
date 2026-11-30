@@ -5,11 +5,13 @@
 -- with only h on the table and asserts that the plan uses h and that h answers like the heap.
 --   (a) TRUNCATE of a table with a cagra index c and a pg_cuvs_hnsw index h (source c): h is rebuilt empty; after new rows and
 --       REINDEX of both, h answers like the heap. Does not tell trees apart: the same with and without the fix (a regression check).
---   (b) a rolled-back REINDEX of c on a refilled table, then CREATE INDEX h (source c): c's daemon build is the rolled-back one, so h
---       is built from the table instead and answers like the heap. Without the fix h is built from the
---       rolled-back source build and answers differently from the heap (seen once the helpers set every scan setting, below).
+--   (b) a rolled-back REINDEX of c on a refilled table, then CREATE INDEX h (source c): c's daemon build is the rolled-back one, so
+--       the explicit conversion fails with 55000; after REINDEX of c it succeeds and h answers like the heap. Without the fix h is
+--       built from the rolled-back source build and answers differently from the heap (seen once the helpers set every scan
+--       setting, below).
 --   (c) c dropped and created again after h (c's OID is now larger than h's), rows deleted, VACUUM FULL: the table's indexes are
---       rebuilt in OID order, h before c, while c still names the old heap; h is built from the table and answers like the heap.
+--       rebuilt in OID order, h before c, while c still names the old heap; h is built from the table with pgvector (NOTICE)
+--       and answers like the heap.
 --   (d) a table whose v is NULL in every row: REINDEX TABLE rebuilds c with no vectors and h succeeds. Not run on a tree
 --       without the fix yet. (b) and (c) tell the trees apart (they fail without the fix; so does (e)).
 -- bh_answer and bh_uses set every scan setting: SET LOCAL lasts to the end of the transaction, and before they did, the 'heap' side
@@ -17,7 +19,8 @@
 -- h with itself (earlier runs of this file).
 --   (e) as (c), with a search on the table in the same session before VACUUM FULL: the search leaves c judged
 --       current in the relcache; the export of c for h's rebuild must judge c again (the heap has a new relfilenode by then) and
---       build h from the table, not ask the daemon to export c (refused, status 14, and VACUUM FULL failed without the fix).
+--       build h from the table with pgvector, not ask the daemon to export c (refused, status 14, and VACUUM FULL failed without
+--       the fix).
 \set ON_ERROR_STOP on
 SET client_min_messages = WARNING;
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -75,10 +78,13 @@ TRUNCATE bh2;
 INSERT INTO bh2 SELECT 1000+g, ARRAY[201-g,0,0,0]::real[]::vector FROM generate_series(1,200) g;
 REINDEX INDEX bh2_c;
 ROLLBACK;
+\set ON_ERROR_STOP off
 CREATE INDEX bh2_h ON bh2 USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = 'bh2_c');
-WARNING:  pg_cuvs_hnsw: the build of source "bh2_c" is not the one for its index now; index "bh2_h" is built from the table
-DETAIL:  It is a heap-mode build: its graph degree is the heap mode's, not the source's.
-HINT:  REINDEX INDEX bh2_c and then REINDEX INDEX bh2_h to build it from the source again.
+ERROR:  pg_cuvs: source CAGRA index "bh2_c" does not match the current heap generation
+HINT:  REINDEX the source CAGRA index before converting it, or build the HNSW index from the heap.
+\set ON_ERROR_STOP on
+REINDEX INDEX bh2_c;
+CREATE INDEX bh2_h ON bh2 USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = 'bh2_c');
 DROP INDEX bh2_c;
 SELECT bh_uses('bh2', 'bh2_h') AS h_used, bh_answer('bh2', true) = bh_answer('bh2', false) AS h_like_heap;
  h_used | h_like_heap 
@@ -102,9 +108,6 @@ SELECT 'bh3_c'::regclass::oid > 'bh3_h'::regclass::oid AS c_after_h;
 
 DELETE FROM bh3 WHERE id <= 100;   -- VACUUM FULL moves the remaining rows: their TIDs change
 VACUUM FULL bh3;
-WARNING:  pg_cuvs_hnsw: the build of source "bh3_c" is not the one for its index now; index "bh3_h" is built from the table
-DETAIL:  It is a heap-mode build: its graph degree is the heap mode's, not the source's.
-HINT:  REINDEX INDEX bh3_c and then REINDEX INDEX bh3_h to build it from the source again.
 DROP INDEX bh3_c;
 -- the query is far from the first rows: the old build's TIDs of rows 101..200 name positions that now hold nothing or other rows
 SELECT bh_uses('bh3', 'bh3_h') AS h_used, bh_answer('bh3', true, '[150,0,0,0]') = bh_answer('bh3', false, '[150,0,0,0]') AS h_like_heap;
@@ -121,9 +124,6 @@ CREATE INDEX bh4_c ON bh4 USING cagra (v vector_l2_ops);
 CREATE INDEX bh4_h ON bh4 USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = 'bh4_c');
 UPDATE bh4 SET v = NULL;
 REINDEX TABLE bh4;
-WARNING:  pg_cuvs_hnsw: the build of source "bh4_c" is not the one for its index now; index "bh4_h" is built from the table
-DETAIL:  It is a heap-mode build: its graph degree is the heap mode's, not the source's.
-HINT:  REINDEX INDEX bh4_c and then REINDEX INDEX bh4_h to build it from the source again.
 SELECT count(*) AS indexes_after_reindex FROM pg_index WHERE indrelid = 'bh4'::regclass;
  indexes_after_reindex 
 -----------------------
@@ -152,9 +152,6 @@ SELECT bh_answer('bh5', true) IS NOT NULL AS searched_before;   -- plans with c 
 
 DELETE FROM bh5 WHERE id <= 100;
 VACUUM FULL bh5;
-WARNING:  pg_cuvs_hnsw: the build of source "bh5_c" is not the one for its index now; index "bh5_h" is built from the table
-DETAIL:  It is a heap-mode build: its graph degree is the heap mode's, not the source's.
-HINT:  REINDEX INDEX bh5_c and then REINDEX INDEX bh5_h to build it from the source again.
 DROP INDEX bh5_c;
 SELECT bh_uses('bh5', 'bh5_h') AS h_used, bh_answer('bh5', true, '[150,0,0,0]') = bh_answer('bh5', false, '[150,0,0,0]') AS h_like_heap;
  h_used | h_like_heap 
