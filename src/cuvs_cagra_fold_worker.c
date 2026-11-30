@@ -237,7 +237,19 @@ rebuild_index(Relation index, uint64 system_identifier, uint64 boot_id, uint64 i
                                    keep_width ? 0 : (uint32) degree,
                                    keep_width ? 0 : (uint32) intermediate, &request, keep, &reply);
         pfree(keep);
-        if (rc != CUVS_STATUS_OK || (reply.graph_nonce && reply.n_slots != live))
+        /* Every exit below with a registered graph reports it, so the daemon
+         * frees an unpublished graph now rather than at eviction. */
+        result = (CuvsPageRebuildResult) {
+            .length = sizeof(result), .system_identifier = system_identifier,
+            .index_nonce = meta.index_nonce, .parent_base_nonce = meta.base_nonce,
+            .graph_nonce = reply.graph_nonce,
+        };
+        if (rc == CUVS_STATUS_OK && reply.graph_nonce && reply.n_slots != live)
+        {
+            (void) cuvs_ipc_page_rebuild_result(cuvs_socket_path, MyDatabaseId, index_oid, &result);
+            rc = CUVS_STATUS_ERROR;
+        }
+        if (rc != CUVS_STATUS_OK)
         {
             pfree(tids);
             return rc == CUVS_STATUS_OOM_FALLBACK ? FOLD_WORKER_REBUILD_NO_VRAM : FOLD_WORKER_UNAVAILABLE;
@@ -249,18 +261,25 @@ rebuild_index(Relation index, uint64 system_identifier, uint64 boot_id, uint64 i
             pfree(tids);
             return FOLD_WORKER_IDLE;
         }
+        PG_TRY();
+        {
 #ifdef CUVS_TEST_HOOKS
-        if (attempt < race_pauses)
-            rebuild_test_race(index, &meta);
+            if (attempt < race_pauses)
+                rebuild_test_race(index, &meta);
 #endif
-        status = cuvs_cagra_publish_rebuild(index, &meta, reply.graph_nonce, tids, live, &lsn);
+            status = cuvs_cagra_publish_rebuild(index, &meta, reply.graph_nonce, tids, live, &lsn);
+        }
+        PG_CATCH();
+        {
+            /* An error inside publication precedes its transition record,
+             * which ends with only unlocks and a flush. */
+            (void) cuvs_ipc_page_rebuild_result(cuvs_socket_path, MyDatabaseId, index_oid, &result);
+            PG_RE_THROW();
+        }
+        PG_END_TRY();
         pfree(tids);
-        result = (CuvsPageRebuildResult) {
-            .length = sizeof(result), .system_identifier = system_identifier,
-            .index_nonce = meta.index_nonce, .parent_base_nonce = meta.base_nonce,
-            .graph_nonce = reply.graph_nonce,
-            .transition_lsn = status == CUVS_CAGRA_FOLD_PUBLISHED ? lsn : 0,
-        };
+        if (status == CUVS_CAGRA_FOLD_PUBLISHED)
+            result.transition_lsn = lsn;
         /* A lost result leaves only VRAM until eviction or the next PG
          * lifetime's recovery. No PG request names the replaced base. */
         rc = cuvs_ipc_page_rebuild_result(cuvs_socket_path, MyDatabaseId, index_oid, &result);
