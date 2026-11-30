@@ -173,6 +173,46 @@ commit_unknown_fold(uint32_t index, uint64_t nonce)
     return reply.status;
 }
 
+/* A page scan of one incarnation's head through the daemon's search
+ * handlers; the daemon holds no matching graph, so it answers NOT_FOUND. */
+static uint32_t
+search_index(bool overlay, uint32_t index, uint64_t nonce, uint32_t n_slots)
+{
+    CuvsCmdFrame cmd = {.op = overlay ? CUVS_OP_SEARCH_PAGE_OVERLAY : CUVS_OP_SEARCH_PAGES,
+                        .db_oid = DB, .index_oid = index, .n_vecs = 1, .dim = 8, .k = 3};
+    CuvsPageOverlayRequest request = {
+        .base = {.system_identifier = SYSTEM, .index_nonce = nonce, .base_nonce = 1,
+                 .graph_nonce = 1, .n_slots = n_slots},
+        .boot_id = BOOT,
+    };
+    CuvsReplyHeader reply;
+    float query[8] = {0};
+    void *mapping;
+    int peers[2], fd;
+
+    snprintf(cmd.shm_key, sizeof(cmd.shm_key), "/cuvs-sweep-%ld", (long) getpid());
+    fd = shm_open(cmd.shm_key, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0 && ftruncate(fd, sizeof(query)) == 0, "create search query");
+    mapping = mmap(NULL, sizeof(query), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(mapping != MAP_FAILED, "map search query");
+    memcpy(mapping, query, sizeof(query));
+    CHECK(munmap(mapping, sizeof(query)) == 0, "unmap search query");
+    close(fd);
+    g_peer_uid = getuid();
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, peers) == 0, "create search peers");
+    request.base.length = overlay ? sizeof(request) : sizeof(request.base);
+    CHECK(send_all(peers[0], &request, request.base.length) == 0, "send search");
+    if (overlay)
+        handle_page_overlay_search(peers[1], &cmd);
+    else
+        handle_page_search(peers[1], &cmd);
+    close(peers[1]);
+    CHECK(shm_unlink(cmd.shm_key) == 0, "unlink search query");
+    CHECK(recv_all(peers[0], &reply, sizeof(reply)) == 0, "receive search reply");
+    close(peers[0]);
+    return reply.status;
+}
+
 static bool
 missing_record(uint32_t index, uint64_t nonce)
 {
@@ -281,6 +321,34 @@ test_evicted_until_checked(void)
     CHECK(!missing_record(42, 42), "a settled sweep brought back the recovered index");
     remove_graphs();
     puts("PASS an evicted incarnation stays due, with a growing wait, until a check finds it resident");
+}
+
+static void
+test_search_of_an_unknown_incarnation(void)
+{
+    PageCagraGraph *graph;
+
+    /* A daemon restarted while an index's build had not committed: the sweep
+     * could not see the index and settled the database without it. */
+    settle(DB, BOOT);
+    CHECK(!work(DB, BOOT), "a settled database without graphs asked for a sweep");
+    CHECK(search_index(false, 46, 46, 64) == CUVS_STATUS_NOT_FOUND, "search of an unknown graph");
+    CHECK(work(DB, BOOT), "a search of a graph the daemon lacks left the database quiet");
+    remove_graphs();
+    settle(DB, BOOT);
+    CHECK(search_index(true, 46, 46, 64) == CUVS_STATUS_NOT_FOUND, "overlay search of an unknown graph");
+    CHECK(work(DB, BOOT), "an overlay search of a graph the daemon lacks left the database quiet");
+    remove_graphs();
+
+    /* A search of another head of an incarnation the daemon holds asks for nothing. */
+    graph = add_graph(47, BOOT);
+    graph->base_nonce = 1;
+    graph->dim = 8;
+    settle(DB, BOOT);
+    CHECK(search_index(false, 47, 47, 65) == CUVS_STATUS_NOT_FOUND, "search of another head");
+    CHECK(!work(DB, BOOT), "a search of another head of a held graph asked for a sweep");
+    remove_graphs();
+    puts("PASS a search of an incarnation the daemon does not hold asks for a sweep");
 }
 
 static void
@@ -404,6 +472,7 @@ main(void)
     test_new_postgres_life();
     test_stale_sweep();
     test_evicted_until_checked();
+    test_search_of_an_unknown_incarnation();
     test_drop_clears_evicted();
     test_graph_states();
     test_discard_and_missing_build();

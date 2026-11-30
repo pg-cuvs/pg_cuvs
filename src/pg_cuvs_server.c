@@ -653,6 +653,19 @@ page_sweep_found_locked(uint64_t system, uint32_t db, uint32_t index, uint64_t n
             link = &missing->next;
     }
 }
+
+/* PostgreSQL searched an incarnation the daemon holds no graph of. A sweep
+ * may have settled the database while the index was not visible to it, such
+ * as a build that committed after a daemon restart, so ask for one. */
+static void
+page_sweep_absent_locked(uint32_t db, uint32_t index, const CuvsPageSearchRequest *head)
+{
+    for (const PageCagraGraph *entry = g_page_graphs; entry; entry = entry->next)
+        if (entry->system_identifier == head->system_identifier && entry->db_oid == db &&
+            entry->index_oid == index && entry->index_nonce == head->index_nonce)
+            return;
+    page_sweep_lost_locked(head->system_identifier, db, index, head->index_nonce);
+}
 #endif
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 /* A gate protects one (db, index) namespace. File operations within it
@@ -17785,6 +17798,10 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
     clock_gettime(CLOCK_MONOTONIC, &start);
     pthread_mutex_lock(&g_index_mutex);
     PageCagraGraph *graph = find_page_graph(cmd, &request);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (!graph)
+        page_sweep_absent_locked(cmd->db_oid, cmd->index_oid, &request);
+#endif
     if (!graph || graph->dim != cmd->dim || graph->metric != cmd->metric)
         reply.status = CUVS_STATUS_NOT_FOUND;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -19354,6 +19371,10 @@ find_resident_search_graph_locked(const CuvsCmdFrame *cmd, const CuvsPageOverlay
                                     request->base.index_nonce, request->base.base_nonce, request->boot_id,
                                     request->base.reserved);
     graph = find_page_overlay_graph(cmd, request, owner, observe);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (!graph)
+        page_sweep_absent_locked(cmd->db_oid, cmd->index_oid, &request->base);
+#endif
     if (cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT && graph &&
         !(*owner)->ancestor_until_xid && (*owner)->overlay.boot_id == request->boot_id)
         defer_page_overlay_release(
