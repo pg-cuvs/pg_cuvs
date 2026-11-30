@@ -1873,6 +1873,14 @@ def run(work, logs, *, u12_only=False):
         source_base = work / "base"
         copy_source(Path(legacy_source), source_base)
         build(source_base, 0, logs / "build-base.log")
+    # The old-daemon check needs a daemon from before the page format; the mixed-build check (G14) needs one of the
+    # current IPC protocol, which has the page format. Without a separate checkout both use the legacy one.
+    historical_source = os.environ.get("PAGE_TEST_HISTORICAL_SOURCE")
+    source_historical = source_base if legacy_source else None
+    if historical_source:
+        source_historical = work / "historical"
+        copy_source(Path(historical_source), source_historical)
+        build(source_historical, 0, logs / "build-historical.log")
 
     cluster = Cluster(work / "main", bindir, logs)
     daemon_alias = cluster.data.parent / "daemon-root"
@@ -1928,8 +1936,8 @@ def run(work, logs, *, u12_only=False):
     check_fold_worker_wire(Cluster(work / "fold-worker", bindir, logs), source_on)
     check_fold_worker_ddl(Cluster(work / "fold-worker-ddl", bindir, logs))
 
-    if legacy_source:
-        with cluster.daemon(source_base / "pg_cuvs_server", "historical"):
+    if source_historical:
+        with cluster.daemon(source_historical / "pg_cuvs_server", "historical"):
             cluster.start("historical")
             try:
                 old_daemon_search(cluster)
@@ -1997,7 +2005,8 @@ def run(work, logs, *, u12_only=False):
             build(source_base, 0, logs / "install-base.log", install=stage)
             old_cluster = Cluster(work / "old", bindir, logs)
             legacy_search(old_cluster, original_daemon, "old_extension")
-            for log in logs.glob("daemon-*.log"):
+            # Only the mixed pairs: the historical daemon of the old-daemon check may speak an older protocol.
+            for log in (logs / "daemon-candidate_off.log", logs / "daemon-old_extension.log"):
                 if "IPC protocol mismatch" in log.read_text():
                     raise RuntimeError(f"protocol mismatch reported in {log.name}")
             print("G14: old daemon and new extension in both modes; old extension and new daemon: PASS",
