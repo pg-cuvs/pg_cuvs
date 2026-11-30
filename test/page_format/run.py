@@ -1211,6 +1211,30 @@ def check_sql_overlay_budget(cluster, source):
     print("SQL heap fallback on host-budget exhaustion and continued writes: PASS", flush=True)
 
 
+def check_admission_fallback(cluster, source):
+    try:
+        with cluster.daemon(source / "pg_cuvs_server", "admission-fallback"):
+            cluster.start()
+            cluster.file("postgres", "admission_fallback")
+        cluster.sql("postgres", "fallback-daemon-down", "-c", """
+            SET enable_seqscan=off;
+            SET cuvs.k=5;
+            DO $$
+            BEGIN
+                IF (SELECT id FROM admission_pages ORDER BY v <-> '[1,1,1,1,1,1,1,1]' LIMIT 1)
+                       IS DISTINCT FROM 1
+                   OR (SELECT last_reason FROM pg_stat_gpu_fallback
+                       WHERE index_oid = 'admission_pages_idx'::regclass)
+                       IS DISTINCT FROM 'daemon_down' THEN
+                    RAISE EXCEPTION 'a missing daemon socket did not record the daemon_down fallback';
+                END IF;
+            END $$;
+        """)
+    finally:
+        cluster.stop()
+    print("Page BUILD admission report and plan-time fallback reasons: PASS", flush=True)
+
+
 def old_daemon_search(cluster):
     cluster.sql("beta1a", "old-daemon-search", "-c", """
         SET enable_seqscan=off;
@@ -1935,6 +1959,7 @@ def run(work, logs, *, u12_only=False):
                            source_on / "pg_cuvs_server", expect_timeout=True)
     check_overlay_budget(Cluster(work / "budget", bindir, logs), source_on)
     check_sql_overlay_budget(Cluster(work / "sql-budget", bindir, logs), source_on)
+    check_admission_fallback(Cluster(work / "admission-fallback", bindir, logs), source_on)
     check_fold_worker_wire(Cluster(work / "fold-worker", bindir, logs), source_on)
     check_fold_worker_ddl(Cluster(work / "fold-worker-ddl", bindir, logs))
 

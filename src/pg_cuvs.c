@@ -3254,6 +3254,15 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
                     check_enable_rls(planner_rt_fetch(path->indexinfo->rel->relid, root)->relid,
                                      InvalidOid, true) != RLS_NONE;
 
+                /* Record the legacy gates that also send a page scan to the
+                 * exact heap search (page_search_request / daemon IPC). The
+                 * sidecar gates do not apply to page storage; the plan choice
+                 * stays as below. */
+                if (!enable_cuvs)
+                    cuvs_fb_record(index_oid, CUVS_FB_DISABLED);
+                else if (!cuvs_daemon_socket_ready())
+                    cuvs_fb_record(index_oid, CUVS_FB_DAEMON_DOWN);
+
                 *indexStartupCost = protected ? 1e15 : 100.0;
                 *indexTotalCost = *indexStartupCost + path->indexinfo->rel->tuples;
                 *indexSelectivity = 1.0;
@@ -4552,8 +4561,9 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
     /* I3-C (C4 (iii), CK-17 (14)): reltuples-based AR0 before the scan. Only a
      * certain, permanent refusal is raised here; without statistics, without
      * a configured limit, when the daemon is unreachable or when the build
-     * could be auto-sharded across GPUs, the current post-scan path decides. */
-    if (!page_format && typmod > 0 && reltuples_est >= 1)
+     * could be auto-sharded across GPUs, the current post-scan path decides.
+     * Page-format builds take the same check: they are one shard on one GPU. */
+    if (typmod > 0 && reltuples_est >= 1)
     {
         CuvsCagraPreflightReply limits;
         uint64_t estimate;
@@ -4704,12 +4714,18 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
             if (rc != CUVS_STATUS_OK)
             {
                 if (page_format)
+                {
+                    /* Same admission report as the legacy path below; a reply
+                     * without an admission payload keeps the page error. */
+                    if (rc == CUVS_STATUS_OOM_FALLBACK)
+                        cuvs_report_admission(CUVS_ADMISSION_OBJ_CAGRA, build_index_oid, NULL);
                     ereport(ERROR,
                             (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                              errmsg("page-format CAGRA build failed (status %d)", rc),
                              errhint("%s", rc == CUVS_STATUS_OOM_FALLBACK
                                      ? "Check the daemon log. A legacy graph is kept resident until the replacement commits."
                                      : "Use a daemon that supports the page format and check its log.")));
+                }
                 /* DDL durability contract: fail the transaction so the catalog
                  * entry rolls back and the user knows to retry. */
                 const char *hint;
