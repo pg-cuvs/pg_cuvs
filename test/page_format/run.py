@@ -1,6 +1,7 @@
 """Run the CAGRA page-format CPU matrix in disposable PG16 clusters."""
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -115,8 +116,11 @@ checkpoint_timeout = '30min'
 
     @contextmanager
     def daemon(self, binary, label, *, seed_bf=False, fault=None, vram_mib=None, max_indexes=None,
-               overlay_host_bytes=None, overlay_gate_dir=None, syscall_trace=None):
+               overlay_host_bytes=None, overlay_gate_dir=None, syscall_trace=None, bf_unpin_fifo=None):
         env = self.env.copy()
+        env.pop("CUVS_TEST_PAGE_BF_UNPIN_FIFO", None)
+        if bf_unpin_fifo is not None:
+            env["CUVS_TEST_PAGE_BF_UNPIN_FIFO"] = str(bf_unpin_fifo)
         for gate in ("score", "receive"):
             key = f"CUVS_TEST_PAGE_OVERLAY_{gate.upper()}_FIFO"
             env.pop(key, None)
@@ -1341,6 +1345,78 @@ def check_page_eviction(cluster, daemon, library, enabled, disabled):
     print("Legacy slot pressure leaves separately registered page graphs resident: PASS", flush=True)
 
 
+def check_page_bf_shutdown(cluster, binary, *, expect_timeout=False):
+    fifo = cluster.data.parent / "bf-unpin.fifo"
+    os.mkfifo(fifo)
+    label = "bf-shutdown-timeout" if expect_timeout else "bf-shutdown"
+    log = cluster.logs / f"daemon-{label}.log"
+    with cluster.daemon(binary, label, bf_unpin_fifo=fifo) as daemon:
+        cluster.start()
+        try:
+            cluster.sql("postgres", "bf-shutdown-setup", "-c", """
+                CREATE EXTENSION vector;
+                CREATE EXTENSION pg_cuvs;
+                CREATE TABLE bf_shutdown_rows(v vector(4));
+                INSERT INTO bf_shutdown_rows
+                    SELECT ARRAY[i::real,0,0,0]::vector FROM generate_series(1,256) i;
+                CREATE INDEX bf_shutdown_idx ON bf_shutdown_rows USING cagra (v vector_l2_ops);
+            """)
+            cluster.sql("postgres", "bf-shutdown-prime", "-c", """
+                SET cuvs.search_mode = 'brute_force';
+                DO $$
+                BEGIN
+                    IF (SELECT count(*) FROM cuvs_filtered_knn(
+                        'bf_shutdown_idx', '[0,0,0,0]', NULL::tid[], 1)) <> 1 THEN
+                        RAISE EXCEPTION 'page BF miss failed to return its heap answer';
+                    END IF;
+                END $$;
+            """)
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.ENXIO:
+                        raise
+                    if daemon.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("page BF copy did not reach its final unpin") from exc
+                    time.sleep(0.05)
+            try:
+                started = time.monotonic()
+                daemon.terminate()
+                deadline = started + 5
+                while "[page-bf] shutdown waiting for 1 active owners" not in log.read_text():
+                    if daemon.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("shutdown lost the BF owner before the last graph unpin")
+                    time.sleep(0.05)
+                if expect_timeout:
+                    status = daemon.wait(timeout=13)
+                    elapsed = time.monotonic() - started
+                    output = log.read_text()
+                    print(f"held page BF shutdown: exit={status} elapsed={elapsed:.3f}s", flush=True)
+                    if (status != 1 or not 9.5 <= elapsed <= 13 or
+                            "[page-bf] shutdown timed out with 1 active owners" not in output or
+                            "shutdown complete" in output):
+                        raise RuntimeError("daemon did not fail-stop on a held page BF owner")
+                    return
+                try:
+                    daemon.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    raise RuntimeError("daemon shut down before the last page BF unpin")
+                if "shutdown complete" in log.read_text():
+                    raise RuntimeError("daemon completed shutdown before the last page BF unpin")
+            finally:
+                os.close(writer)
+            if daemon.wait(timeout=15) != 0 or "shutdown complete" not in log.read_text():
+                raise RuntimeError("daemon did not shut down cleanly after the page BF unpin")
+        finally:
+            cluster.stop()
+    print("SIGTERM waits for the last page BF unpin: PASS", flush=True)
+
+
 def run(work, logs):
     paths = {key: Path(subprocess.check_output([PG_CONFIG, "--" + key], text=True).strip())
              for key in ("bindir", "pkglibdir", "sharedir")}
@@ -1412,6 +1488,9 @@ def run(work, logs):
         finally:
             cluster.stop()
 
+    check_page_bf_shutdown(Cluster(work / "bf-shutdown", bindir, logs), source_on / "pg_cuvs_server")
+    check_page_bf_shutdown(Cluster(work / "bf-shutdown-timeout", bindir, logs),
+                           source_on / "pg_cuvs_server", expect_timeout=True)
     check_overlay_budget(Cluster(work / "budget", bindir, logs), source_on)
     check_sql_overlay_budget(Cluster(work / "sql-budget", bindir, logs), source_on)
     check_fold_worker_wire(Cluster(work / "fold-worker", bindir, logs), source_on)

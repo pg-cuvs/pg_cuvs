@@ -226,7 +226,7 @@ reused_tid_after_reload(void)
     pthread_mutex_lock(&g_index_mutex);
     (void) evict_entry(e, 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, &persist_failed, true);
     assert(!persist_failed && find_index(db, idx) == NULL);
-    assert(load_index(db, idx, CUVS_RQ_LOAD, -1) == 0);
+    assert(load_index(db, idx, CUVS_RQ_LOAD) == 0);
     pthread_mutex_unlock(&g_index_mutex);
     e = find_index(db, idx);
     assert(e && e->handle && e->n_vecs == 4);
@@ -291,7 +291,7 @@ reload_from_disk(void)
     (void) evict_entry(find_index(db, idx), 0, CUVS_EVICT_MANUAL_UNLOAD, 0,
                        CUVS_RQ_MANUAL, NULL, false);
     assert(find_index(db, idx) == NULL);
-    assert(load_index(db, idx, CUVS_RQ_LOAD, -1) == 0);
+    assert(load_index(db, idx, CUVS_RQ_LOAD) == 0);
     pthread_mutex_unlock(&g_index_mutex);
     return find_index(db, idx);
 }
@@ -631,6 +631,52 @@ binding_after_other_dir_rollback(void)
     assert(rmdir(other_dir) == 0);
 }
 
+/* A sharded reload whose second shard targets a device held by page BF must
+ * refuse before its first shard evicts a resident index (ADR-086). */
+static void
+sharded_reload_with_bf_claim(void)
+{
+    const uint32_t sharded = idx + 1;
+    const uint32_t crc = cuvs_crc32(base_tids, sizeof(base_tids));
+    CuvsShardRecord recs[2] = {
+        {.shard_id = 0, .tid_offset = 0, .n_vecs = 2, .dim = dim, .metric = CUVS_METRIC_L2},
+        {.shard_id = 1, .gpu_device_id = 1, .tid_offset = 2, .n_vecs = 2, .dim = dim,
+         .metric = CUVS_METRIC_L2},
+    };
+    char tids[512], manifest[512];
+
+    assert(build(g_index_dir, base_vecs, base_tids) == CUVS_STATUS_OK);
+    IndexEntry *victim = find_index(db, idx);
+    assert(victim && victim->handle && victim->gpu_device_id == 0 && victim->vram_bytes);
+    victim->last_search = time(NULL) - 3600;
+
+    tids_file_path(tids, sizeof(tids), g_index_dir, db, sharded);
+    FILE *file = fopen(tids, "wb");
+    assert(file && cuvs_tids_write(file, 4, dim, CUVS_METRIC_L2, base_tids) == 0 && fclose(file) == 0);
+    shards_manifest_path(manifest, sizeof(manifest), g_index_dir, db, sharded);
+    file = fopen(manifest, "wb");
+    assert(file && cuvs_shards_write(file, 2, 4, dim, CUVS_METRIC_L2, crc, recs) == 0 &&
+           fclose(file) == 0);
+
+    size_t shard_bytes = estimate_vram_bytes(2, dim, 64);
+    g_n_gpus = 2;
+    /* Device 0 fits the first shard only after evicting the victim. */
+    g_max_vram_per_gpu[0] = victim->vram_bytes + shard_bytes - 1;
+    g_max_vram_per_gpu[1] = shard_bytes - 1;
+    g_page_bf_claim[1] = 1;
+
+    pthread_mutex_lock(&g_index_mutex);
+    int rc = load_index(db, sharded, CUVS_RQ_LOAD);
+    pthread_mutex_unlock(&g_index_mutex);
+    assert(find_index(db, idx) == victim && victim->handle);
+    assert(rc == -2 && g_last_admit_reason == CUVS_ADMISSION_AR2 && !find_index(db, sharded));
+
+    g_page_bf_claim[1] = 0;
+    g_max_vram_per_gpu[0] = g_max_vram_per_gpu[1] = 0;
+    g_n_gpus = 1;
+    assert(unlink(tids) == 0 && unlink(manifest) == 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -677,6 +723,8 @@ main(int argc, char **argv)
         compact_pending_missing_tombstone(true);
     else if (strcmp(argv[1], "binding-other-dir") == 0)
         binding_after_other_dir_rollback();
+    else if (strcmp(argv[1], "sharded-bf-reload") == 0)
+        sharded_reload_with_bf_claim();
     else
         return 2;
 

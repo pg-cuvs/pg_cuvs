@@ -1365,7 +1365,7 @@ warmup_dequeue(WarmupJob *out)
 }
 
 /* Forward declarations for warmup worker. */
-static int  load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq, int client_fd);
+static int  load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq);
 static void build_rev_tid_map(IndexEntry *e);  /* 3O: TID→item_id reverse map */
 /* Release in one place: every path that lets go of what an entry holds goes through these (defined after free_index_shards). */
 static void entry_release(IndexEntry *e);
@@ -1469,7 +1469,7 @@ warmup_worker_thread(void *arg)
             continue;
         }
 
-        if (load_index(job.db_oid, job.index_oid, CUVS_RQ_LOAD_WARMUP, -1) != 0)
+        if (load_index(job.db_oid, job.index_oid, CUVS_RQ_LOAD_WARMUP) != 0)
         {
             LOG_WARN("warmup: VRAM load failed for %u/%u\n",
                      job.db_oid, job.index_oid);
@@ -2977,9 +2977,7 @@ static size_t evict_lru(int device_id, CuvsRequester rq);
 static int make_slot(int device_id, CuvsRequester rq);
 static IndexEntry *registry_new_slot(void);
 static size_t entry_bytes_on(const IndexEntry *e, int device_id);
-static uint32_t page_bf_usable_devices(void);
-static bool page_bf_busy_locked(uint32_t devices);
-static bool page_bf_wait_locked(uint32_t devices, int client_fd);
+static bool page_bf_reload_short_locked(int device_id, size_t needed);
 
 /* save_index: persist a registry entry to disk.
  * Same contract as handle_build's persistence path: tmp + rename + fsync.
@@ -3170,6 +3168,25 @@ load_index_sharded(uint32_t db_oid, uint32_t index_oid,
                   db_oid, index_oid);
         free(recs);
         return -1;
+    }
+
+    /* A later shard on a device held by page BF would be refused after
+     * earlier shards evicted. Check every target before any eviction. */
+    {
+        size_t wanted[CUVS_MAX_GPUS] = {0};
+        int n_targets = n_usable_gpus();
+
+        for (uint32_t s = 0; s < shdr.shard_count; s++)
+            wanted[usable_gpu((int) s % n_targets)] +=
+                estimate_vram_bytes(recs[s].n_vecs, (int) recs[s].dim, 64);
+        for (int device = 0; device < CUVS_MAX_GPUS; ++device)
+            if (wanted[device] && page_bf_reload_short_locked(device, wanted[device]))
+            {
+                g_last_admit_reason = CUVS_ADMISSION_AR2;
+                admission_fill(&t_reload_rej, CUVS_ADMISSION_AR2, wanted[device], device);
+                free(recs);
+                return -2;
+            }
     }
 
     /* Soft cap: evict the LRU to free a slot so a sharded reload succeeds. */
@@ -3391,7 +3408,7 @@ extra_search_pin_load(uint32_t db_oid, uint32_t index_oid, ExtraSearchLoad *load
 }
 
 static int
-load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq, int client_fd)
+load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
 {
     ExtraSearchLoad load;
     char idx_path[512], tids_path[512];
@@ -3401,23 +3418,6 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq, int client_fd)
 
     memset(&t_reload_rej, 0, sizeof(t_reload_rej));
     t_reload_rej.reason = CUVS_ADMISSION_NONE;
-    if (rq == CUVS_RQ_LOAD && g_unlocked_gpu_jobs)
-    {
-        uint32_t devices = page_bf_usable_devices();
-
-        if (page_bf_busy_locked(devices))
-        {
-            /* Check for a concurrent LOAD before opening sidecars after
-             * releasing the lock. Keep the foreground reload contract. */
-            bool ready = page_bf_wait_locked(devices, client_fd);
-
-            g_last_admit_reason = CUVS_ADMISSION_NONE;
-            if (!ready)
-                return -1;
-            if (find_index(db_oid, index_oid))
-                return 0;
-        }
-    }
     g_cur_requester_idx = index_oid;
     g_last_admit_reason = CUVS_ADMISSION_NONE;   /* never report a stale reason */
     root = extra_search_pin_load(db_oid, index_oid, &load, idx_path, tids_path) ? &load.root : NULL;
@@ -3457,23 +3457,6 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq, int client_fd)
         LOG_ERROR("pg_cuvs_server: .tids header dim=0 for %u/%u, skip\n",
                 db_oid, index_oid);
         free(tids);
-        goto done;
-    }
-
-    /* A reload can place a shard on any usable GPU and may evict even
-     * before allocating its first shard. Defer before that work if a page
-     * BF reservation can change physical capacity outside this lock. */
-    for (int i = 0; i < n_usable_gpus(); ++i)
-    {
-        int device = usable_gpu(i);
-
-        if (!g_page_bf_claim[device])
-            continue;
-        size_t needed = estimate_vram_bytes(n_vecs, (int) dim, 64);
-        g_last_admit_reason = CUVS_ADMISSION_AR2;
-        admission_fill(&t_reload_rej, CUVS_ADMISSION_AR2, needed, device);
-        free(tids);
-        rc = -2;
         goto done;
     }
 
@@ -3797,7 +3780,7 @@ startup_load_ordered(CuvsLoadKey *keys, int n, const CuvsUsageStat *st,
         if (find_index(k->db_oid, k->index_oid) ||
             page_legacy_deferred(k->db_oid, k->index_oid))
             continue;
-        if (load_index(k->db_oid, k->index_oid, CUVS_RQ_LOAD_STARTUP, -1) == 0)
+        if (load_index(k->db_oid, k->index_oid, CUVS_RQ_LOAD_STARTUP) == 0)
             (*loaded)++;
         else
         {
@@ -4862,14 +4845,35 @@ admission_pool_used_now(int device_id)
 static int
 pool_allocators_quiet(int device_id)
 {
+    unsigned bf_allocators = 0;
+
     if (g_pending_rmm_build_vram[device_id] != 0 || g_lw_pending[device_id] != 0 ||
-        g_unlocked_gpu_jobs != 0)
+        g_page_bf_claim[device_id] != 0)
+        return 0;
+    /* BF reservations identify their CUDA device; unrelated unlocked jobs
+     * still prevent using an optimistic allocator snapshot. */
+    for (int dev = 0; dev < CUVS_MAX_GPUS; ++dev)
+        bf_allocators += g_page_bf_claim[dev] != 0;
+    if (g_unlocked_gpu_jobs != bf_allocators)
         return 0;
     for (int i = 0; i < g_n_indexes; i++)
         if (g_indexes[i].valid && g_indexes[i].inflight > 0 &&
             entry_on_device(&g_indexes[i], device_id))
             return 0;
     return 1;
+}
+
+/* True when a page BF copy holds capacity on a device that cannot also
+ * take this reload without evicting. */
+static bool
+page_bf_reload_short_locked(int device_id, size_t needed)
+{
+    size_t budget = g_max_vram_per_gpu[device_id];
+    size_t used = total_vram_used(device_id);
+
+    if (!g_page_bf_claim[device_id])
+        return false;
+    return (budget > 0 && used + needed > budget) || needed > gpu_free_vram_bytes(device_id);
 }
 
 /* Ensure there is enough VRAM on `device_id` for `needed` bytes, evicting
@@ -4920,6 +4924,15 @@ retry_fold_reclaim:
     uint64_t budget_short = (budget > 0 && used + needed > budget) ? used + needed - budget : 0;
     size_t fr = gpu_free_vram_bytes(device_id);
     uint64_t phys_short = needed > fr ? needed - fr : 0;
+    /* Optional BF must not make a reload evict an entry. A reload can use
+     * the selected device if its headroom covers both allocations. */
+    if ((rq == CUVS_RQ_LOAD || rq == CUVS_RQ_LOAD_SHARD ||
+         rq == CUVS_RQ_LOAD_WARMUP || rq == CUVS_RQ_LOAD_STARTUP) &&
+        page_bf_reload_short_locked(device_id, needed))
+    {
+        g_last_admit_reason = CUVS_ADMISSION_AR2;
+        goto admission_rejected;
+    }
     /* An unlocked builder can allocate between observations: do not evict on
      * that transient pressure, except for a soft reload (UC-1 6b, r18 B-9). */
     if (phys_short > 0 && pending > 0 && !soft_load)
@@ -5995,7 +6008,7 @@ handle_search_stream_bf(int client_fd, const CuvsCmdFrame *cmd)
     pthread_mutex_lock(&g_index_mutex);
 
     IndexEntry *e = find_index(cmd->db_oid, cmd->index_oid);
-    if (!e && load_index(cmd->db_oid, cmd->index_oid, CUVS_RQ_LOAD, client_fd) == 0)
+    if (!e && load_index(cmd->db_oid, cmd->index_oid, CUVS_RQ_LOAD) == 0)
         e = find_index(cmd->db_oid, cmd->index_oid);
     if (!e)
     {
@@ -6399,7 +6412,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
     }
     else
     {
-        int load_rc = load_index(cmd->db_oid, cmd->index_oid, CUVS_RQ_LOAD, client_fd);
+        int load_rc = load_index(cmd->db_oid, cmd->index_oid, CUVS_RQ_LOAD);
         if (load_rc == 0)
         {
             e = find_index(cmd->db_oid, cmd->index_oid);
@@ -7648,7 +7661,7 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
     }
     else
     {
-        int load_rc = load_index(cmd->db_oid, cmd->index_oid, CUVS_RQ_LOAD, client_fd);
+        int load_rc = load_index(cmd->db_oid, cmd->index_oid, CUVS_RQ_LOAD);
         if (load_rc == 0)
             e = find_index(cmd->db_oid, cmd->index_oid);
         if (!e)
@@ -13412,7 +13425,7 @@ handle_search_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
     IndexEntry *e = find_index(cmd->db_oid, cmd->index_oid);
     if (!e)
     {
-        int load_rc = load_index(cmd->db_oid, cmd->index_oid, CUVS_RQ_LOAD, client_fd);
+        int load_rc = load_index(cmd->db_oid, cmd->index_oid, CUVS_RQ_LOAD);
         if (load_rc == 0)
             e = find_index(cmd->db_oid, cmd->index_oid);
     }
@@ -15017,7 +15030,7 @@ handle_manual(int client_fd, const CuvsCmdFrame *cmd)
             if (!e)
             {
                 t_manual_loading = 1;
-                int load_rc = load_index(db, idx, CUVS_RQ_LOAD, client_fd);
+                int load_rc = load_index(db, idx, CUVS_RQ_LOAD);
                 t_manual_loading = 0;
                 if (load_rc != 0)
                 {
@@ -15698,6 +15711,7 @@ page_bf_claim_locked(PageCagraGraph *graph, uint32_t precision, PageBfBuild *bui
     build->precision = precision;
     reserve_build_vram(peak, gpu);
     g_page_bf_claim[gpu] = peak;
+    ++g_page_bf_owners;
     ++g_unlocked_gpu_jobs;
 }
 
@@ -15714,8 +15728,13 @@ page_bf_complete(PageBfBuild *build, bool replied)
     if (!graph)
         return;
     if (replied && !g_shutdown)
+    {
+#ifdef CUVS_TEST_HOOKS
+        page_overlay_test_gate("CUVS_TEST_PAGE_BF_ALLOC_FIFO");
+#endif
         status = cuvs_bf_build_from_cagra(build->source, graph->n_slots, graph->dim,
                                          graph->metric, precision, graph->gpu, &bf);
+    }
     if (status == CUVS_BF_BUILD_CUDA_UNCONFIRMED)
     {
         /* Preserve the borrowed graph and its charge until context teardown. */
@@ -15744,7 +15763,16 @@ page_bf_complete(PageBfBuild *build, bool replied)
     --g_unlocked_gpu_jobs;
     pthread_cond_broadcast(&g_page_bf_finished);
     pthread_mutex_unlock(&g_index_mutex);
+
+#ifdef CUVS_TEST_HOOKS
+    if (status == CUVS_BF_BUILD_OK)
+        page_overlay_test_gate("CUVS_TEST_PAGE_BF_UNPIN_FIFO");
+#endif
+    /* Unpin can destroy a retired graph. Keep ownership through that free. */
     page_graph_fold_unpin(&build->graph_ref);
+    pthread_mutex_lock(&g_index_mutex);
+    --g_page_bf_owners;
+    pthread_mutex_unlock(&g_index_mutex);
 }
 
 static int
@@ -19424,7 +19452,7 @@ bf_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
 
     pthread_mutex_lock(&g_index_mutex);
     IndexEntry *e = find_index(r0->key.db_oid, r0->key.index_oid);
-    if (!e && load_index(r0->key.db_oid, r0->key.index_oid, CUVS_RQ_LOAD, -1) == 0)
+    if (!e && load_index(r0->key.db_oid, r0->key.index_oid, CUVS_RQ_LOAD) == 0)
         e = find_index(r0->key.db_oid, r0->key.index_oid);
 
     int status = CUVS_STATUS_OK;
@@ -19538,7 +19566,7 @@ cagra_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
 
     pthread_mutex_lock(&g_index_mutex);
     IndexEntry *e = find_index(r0->key.db_oid, r0->key.index_oid);
-    if (!e && load_index(r0->key.db_oid, r0->key.index_oid, CUVS_RQ_LOAD, -1) == 0)
+    if (!e && load_index(r0->key.db_oid, r0->key.index_oid, CUVS_RQ_LOAD) == 0)
         e = find_index(r0->key.db_oid, r0->key.index_oid);
 
     int status = CUVS_STATUS_OK;
