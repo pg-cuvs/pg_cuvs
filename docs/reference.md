@@ -1383,15 +1383,17 @@ A refusal by the build identity check below is a separate daemon status
 truncated or rolled back since this statement was planned" when this session also
 finds the build not current, or "the GPU daemon could not match the build of index
 ..." when only the daemon does (it cannot read the build record). Either way the
-statement fails with SQLSTATE `55000` and the next plan answers from the table.
+statement fails with SQLSTATE `55000` and the next plan answers from the table: the
+plans cached on the table, generic plans included, are invalidated at once.
 
 A `cagra`, `flat` or `ivfpq` build is used only for the index it was built for. Each
 build with rows writes a record `<db>_<index>.relfilenode` beside its files with the
 index's relfilenode and its table's, and the daemon keeps the same values with the
 build. (An experimental page-format `cagra` index keeps its build in its own pages and
 has no such record; this rule applies to the other storage only.) The planner takes the index only while the record names its current relfilenode,
-and the daemon answers a search, `EXTEND` or `COMPACT` only when the request carries the
-value its build was made for. The table's relfilenode is compared only when a build is
+and the daemon answers a search (the `cuvs.search_more` requests included), `EXTEND` or
+`COMPACT` only when the request carries the value its build was made for. The table's
+relfilenode is compared only when a build is
 exported as the source of a `pg_cuvs_hnsw` index: while a table is rewritten its indexes
 are rebuilt one at a time, and an index not rebuilt yet still has its own relfilenode
 with the new heap; such a rebuild of a `pg_cuvs_hnsw` index builds it from the table
@@ -1429,8 +1431,15 @@ loaded with such a record for the same heap. The backend makes such a record rea
 (mode 0644) for a daemon running as another user; where that cannot be done and the
 daemon cannot read the record, the first statement on the index fails with SQLSTATE
 55000 and the next ones in that session answer from the heap, prepared statements and
-generic plans included (their plans are invalidated at once), until the index gets a new
-relfilenode. A record of an earlier version knows only the table's relfilenode, so after
+generic plans included (their plans are invalidated at once). The refusal is that
+session's only: other sessions ask the daemon themselves. That session asks the daemon
+again once the index gets a new relfilenode or the record changes (its mode, owner, group
+or modification time, as after an operator's `chmod` or `chown`; it looks at the record
+at most every 60 seconds). A row that session inserts while the refusal holds marks the
+index stale, so every session answers from the heap until `REINDEX INDEX` and no answer
+comes from a build without that row once the refusal is released (if the daemon cannot
+be reached to write the marker, the row is kept in the delta like any other insert).
+A record of an earlier version knows only the table's relfilenode, so after
 an `ALTER TABLE ... SET TABLESPACE` such an index answers from the heap until `REINDEX
 INDEX`; a session that judged it before the move gets one 55000 on its next statement,
 and then the heap. Known limit (not run): an expression or a partial-index predicate

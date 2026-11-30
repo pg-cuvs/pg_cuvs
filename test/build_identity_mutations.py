@@ -1,5 +1,5 @@
 """each planted defect of the build identity rule must turn build_identity (pg_regress), build_identity_cross (isolation),
-test_build_identity_daemon or build_identity_refused.py RED. Run as root in the CPU CI container from the repository root, after the tree's own run of both is green:
+test_build_identity_daemon, build_identity_refused.py or test_extra_search_ipc RED. Run as root in the CPU CI container from the repository root, after the tree's own run of both is green:
 
     python3 -I test/build_identity_mutations.py
 
@@ -38,6 +38,16 @@ MUTANTS={
  # the daemon does not compare the heap relfilenode on an export: a build of a rewritten heap is exported (unit test)
  'daemon_heap_not_compared':('src/pg_cuvs_server.c',
      '    if (strict && (cmd->heap_relfilenode == 0 || e->heap_rfn != cmd->heap_relfilenode))\n        return 0;','    if (0)\n        return 0;'),
+ # the daemon answers the cuvs.search_more requests from any build (unit test)
+ 'extra_search_identity_skipped':('src/pg_cuvs_server.c',
+     '    if (e && !entry_current(e, cmd))\n','    if (0)\n'),
+ # the cuvs.search_more frame carries no identity: the daemon refuses every such search (test_extra_search_ipc)
+ 'extra_search_sends_no_identity':('src/cuvs_ipc.c',
+     '    stamp_identity(&cmd);','    ;'),
+ # a row inserted while the daemon refuses a build this backend judges current is dropped: once the daemon can read the record, a
+ # session answers from the build without that row (build_identity_refused.py)
+ 'refused_insert_dropped':('src/pg_cuvs.c',
+     '        if (cuvs_index_amcache(indexRel)->identity_reason != CUVS_ID_DAEMON_REFUSED)\n            return false;','        return false;'),
 }
 PG='/usr/lib/postgresql/16/bin'
 def sh(cmd,cwd,timeout=1800,env=None):
@@ -60,8 +70,9 @@ def run_tree(tree):
         r2=sh('make PGCUVS_CPU_SHIM=1 installcheck-isolation ISOLATION=build_identity_cross',tree,env=env)
         r3=sh('make -B test-build-identity-daemon',tree,env=env)   # -B: the copied tree holds the original's binary
         r4=sh('python3 -I test/build_identity_refused.py /tmp/cuvs_indexes /tmp/bim-daemon.log',tree,env=env,timeout=600)
-        return (r1.returncode==0 and r2.returncode==0 and r3.returncode==0 and r4.returncode==0,
-                f'regress={r1.returncode} isolation={r2.returncode} daemon_unit={r3.returncode} refused={r4.returncode}')
+        r5=sh('make -B test-extra-search-ipc',tree,env=env)
+        return (r1.returncode==0 and r2.returncode==0 and r3.returncode==0 and r4.returncode==0 and r5.returncode==0,
+                f'regress={r1.returncode} isolation={r2.returncode} daemon_unit={r3.returncode} refused={r4.returncode} extra_ipc={r5.returncode}')
     finally:
         d.terminate();d.wait(timeout=60)
         sh(f'runuser -u postgres -- {PG}/pg_ctl -D /tmp/bim/data -m fast stop',tree)

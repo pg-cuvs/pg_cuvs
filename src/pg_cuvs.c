@@ -2682,6 +2682,25 @@ cuvs_build_refused(Relation indexRel)
     return false;
 }
 
+/* tell every cached plan on the index's table at once, this backend's too: a nontransactional relcache invalidation of the table
+ * (the statement is about to fail, and a transactional one is not sent on abort), so a generic plan is planned again. */
+static void
+cuvs_replan_table_of(Oid index_oid)
+{
+    Relation r = RelationIdGetRelation(index_oid);
+    if (RelationIsValid(r))
+    {
+        SharedInvalidationMessage msg;
+
+        memset(&msg, 0, sizeof(msg));
+        msg.rc.id = SHAREDINVALRELCACHE_ID;
+        msg.rc.dbId = MyDatabaseId;
+        msg.rc.relId = r->rd_index->indrelid;
+        RelationClose(r);
+        SendSharedInvalidMessages(&msg, 1);
+    }
+}
+
 static void
 cuvs_build_identity_refused(Oid index_oid)
 {
@@ -2689,7 +2708,6 @@ cuvs_build_identity_refused(Oid index_oid)
     if (RelationIsValid(r))
     {
         CuvsIndexAmCache *c = cuvs_index_amcache(r);
-        SharedInvalidationMessage msg;
 
         if (!cuvs_build_refused(r) && cuvs_n_refused < (int) lengthof(cuvs_refused))
         {
@@ -2709,12 +2727,8 @@ cuvs_build_identity_refused(Oid index_oid)
         c->identity_reason = CUVS_ID_DAEMON_REFUSED;
         c->identity_current = false;
         c->identity_checked = true;
-        memset(&msg, 0, sizeof(msg));
-        msg.rc.id = SHAREDINVALRELCACHE_ID;
-        msg.rc.dbId = MyDatabaseId;
-        msg.rc.relId = r->rd_index->indrelid;
         RelationClose(r);
-        SendSharedInvalidMessages(&msg, 1);
+        cuvs_replan_table_of(index_oid);
     }
 }
 
@@ -7198,6 +7212,8 @@ cuvs_report_daemon_not_current(Oid index_oid)
     refused = cuvs_build_current_oid(index_oid);
     if (refused)
         cuvs_build_identity_refused(index_oid);
+    else
+        cuvs_replan_table_of(index_oid);   /* a rollback in another session invalidated nothing here: a generic plan would keep the index */
     ereport(ERROR,
             (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
              refused
@@ -7941,9 +7957,23 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
         return false;
 
     /* the build is not the catalog's index (rebuilt, truncated or rolled back since, or no record): nothing to add to it. The
-     * planner takes the heap for this index until REINDEX, which builds from the heap. */
+     * planner takes the heap for this index until REINDEX, which builds from the heap.
+     * A build this backend judges current but the daemon refused (DAEMON_REFUSED) is another case: the refusal is this backend's
+     * only, other backends add their rows to the build, and it is released without REINDEX once the record changes
+     * (cuvs_build_refused). A row dropped here would then be missing from the answers. So the index is marked stale, and every
+     * backend and the daemon answer from the heap until REINDEX; if the marker could not be written (the daemon is down), the row
+     * goes to the delta like any other insert. */
     if (!cuvs_build_current_ex(indexRel, false))
-        return false;
+    {
+        Oid oid = RelationGetRelid(indexRel);
+
+        if (cuvs_index_amcache(indexRel)->identity_reason != CUVS_ID_DAEMON_REFUSED)
+            return false;
+        if (!cuvs_index_is_stale(oid))
+            cuvs_mark_index_stale(indexRel);
+        if (cuvs_index_is_stale(oid))
+            return false;
+    }
 
     /* Delta disabled (GUC 0): fall back to Phase 2 behavior — mark stale once
      * per relcache life and route to CPU. */
@@ -12246,10 +12276,14 @@ cuvs_more_build(CuvsMoreState *state)
     CHECK_FOR_INTERRUPTS();
     state->first_attempts++;
     state->first_requested = k;
+    cuvs_identity_for(oid, index);   /* the daemon answers only from the build of this relfilenode (entry_current) */
     rc = cuvs_ipc_search_extra(cuvs_socket_path, MyDatabaseId, oid, query->x, query->dim,
                                k, 0, 0, dir_dev, dir_ino, deadline, candidates, &count,
                                &details, &initial_latency);
     cuvs_more_check_cancel(rc);
+    /* as an ordinary index scan of this index would: the child scan would be refused the same way */
+    if (rc == CUVS_STATUS_NOT_CURRENT)
+        cuvs_report_daemon_not_current(oid);
     /* IPC reserves UNSUPPORTED for pre-dispatch refusals and UNAVAILABLE
      * for connection failure. A failure after dispatch cannot authorize v6. */
     if (rc == CUVS_EXTRA_SEARCH_UNSUPPORTED || rc == CUVS_STATUS_UNAVAILABLE)
@@ -12308,10 +12342,14 @@ cuvs_more_build(CuvsMoreState *state)
         CHECK_FOR_INTERRUPTS();
         state->extra_attempts++;
         state->extra_requested = extra_k;
+        cuvs_identity_for(oid, index);
         rc = cuvs_ipc_search_extra(cuvs_socket_path, MyDatabaseId, oid, query->x, query->dim,
                                    extra_k, generation, state->extra_budget, dir_dev, dir_ino,
                                    deadline, candidates, &count, &details, NULL);
         cuvs_more_check_cancel(rc);
+        /* the build changed since it answered the initial request: its initial list is not kept either */
+        if (rc == CUVS_STATUS_NOT_CURRENT)
+            cuvs_report_daemon_not_current(oid);
         if (rc != CUVS_STATUS_OK)
             state->reason = cuvs_more_status_reason(rc);
         else if (details.generation != generation)

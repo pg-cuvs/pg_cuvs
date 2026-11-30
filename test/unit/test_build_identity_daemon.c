@@ -1,4 +1,4 @@
-/* the daemon answers a request only with a build made for the index relfilenode the request carries, and an export only with
+/* the daemon answers a request (a search, the cuvs.search_more requests included) only with a build made for the index relfilenode the request carries, and an export only with
  * one made for the heap relfilenode too (entry_current_as). The planner's record check normally keeps such requests from reaching the daemon, and no SQL sequence was found
  * that gets past it (build_identity_cross.spec), so the daemon's own check is proven here, on the real handlers with the CPU shim: a
  * request with the entry's values gets past the check (the metric check that follows it answers METRIC_MISMATCH), one with another
@@ -51,6 +51,24 @@ static uint32_t reply_isolated(void (*handler)(int, const CuvsCmdFrame *), const
     return out;
 }
 
+/* SEARCH_EXTRA (cuvs.search_more) reads its request and query from the socket after the frame; they are queued before the handler
+ * runs. generation 0 is the initial request, any other the supplemental one (max_components must then be nonzero). */
+static uint32_t reply_extra(const CuvsCmdFrame *cmd, uint64_t generation, uint32_t max_components)
+{
+    int sv[2];
+    CuvsReplyHeader hdr;
+    CuvsExtraSearchRequest request = {.version = CUVS_EXTRA_SEARCH_VERSION, .max_components = max_components,
+                                      .generation = generation, .dir_ino = 1, .deadline_ms = INT64_MAX};
+    float query[4] = {1, 0, 0, 0};
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    assert(send(sv[0], &request, sizeof(request), 0) == (ssize_t) sizeof(request));
+    assert(send(sv[0], query, sizeof(query), 0) == (ssize_t) sizeof(query));
+    handle_search_extra(sv[1], cmd);
+    assert(recv(sv[0], &hdr, sizeof(hdr), MSG_WAITALL) == (ssize_t) sizeof(hdr));
+    close(sv[0]); close(sv[1]);
+    return hdr.status;
+}
+
 int main(void)
 {
     char dir[] = "/tmp/m16-identity-XXXXXX";
@@ -90,6 +108,26 @@ int main(void)
         CHECK("an upper-layer export without a heap identity is refused NOT_CURRENT", reply_isolated(handle_export_hnsw_upper, &x) == CUVS_STATUS_NOT_CURRENT);
         x.heap_relfilenode = 16384; x.index_relfilenode = 5009;
         CHECK("an upper-layer export of the build for another index relfilenode is refused NOT_CURRENT", reply_isolated(handle_export_hnsw_upper, &x) == CUVS_STATUS_NOT_CURRENT);
+    }
+
+    {
+        /* cuvs.search_more: the initial and the supplemental request are searches too. With the build's identity they get past the
+         * check and stop at the next one (the test entry has no TIDs: UNSUPPORTED); with another identity or none they are refused. */
+        CuvsCmdFrame x = {.op = CUVS_OP_SEARCH_EXTRA, .db_oid = 1, .index_oid = 2, .dim = 4, .k = 1, .metric = CUVS_METRIC_L2};
+        x.index_relfilenode = 5002; x.heap_relfilenode = 16384;
+        CHECK("initial extra search with the build's identity gets past the check", reply_extra(&x, 0, 0) == CUVS_EXTRA_SEARCH_UNSUPPORTED);
+        x.index_relfilenode = 5009;
+        CHECK("initial extra search with another identity is refused NOT_CURRENT", reply_extra(&x, 0, 0) == CUVS_STATUS_NOT_CURRENT);
+        x.index_relfilenode = 0; x.heap_relfilenode = 0;
+        CHECK("initial extra search with no identity is refused NOT_CURRENT", reply_extra(&x, 0, 0) == CUVS_STATUS_NOT_CURRENT);
+        c->extra_search_generation = 77;   /* the generation an initial reply handed out */
+        x.index_relfilenode = 5002; x.heap_relfilenode = 16384;
+        CHECK("supplemental extra search with the build's identity gets past the check", reply_extra(&x, 77, 16) == CUVS_EXTRA_SEARCH_UNSUPPORTED);
+        x.index_relfilenode = 5009;
+        CHECK("supplemental extra search with another identity is refused NOT_CURRENT", reply_extra(&x, 77, 16) == CUVS_STATUS_NOT_CURRENT);
+        x.index_relfilenode = 0; x.heap_relfilenode = 0;
+        CHECK("supplemental extra search with no identity is refused NOT_CURRENT", reply_extra(&x, 77, 16) == CUVS_STATUS_NOT_CURRENT);
+        c->extra_search_generation = 0;
     }
 
     CuvsCmdFrame v = {.op = CUVS_OP_SEARCH_IVFPQ, .db_oid = 1, .index_oid = 3, .dim = 4, .k = 1, .metric = CUVS_METRIC_IP};

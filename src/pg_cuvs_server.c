@@ -12482,6 +12482,13 @@ extra_search_source(IndexEntry *e, const CuvsCmdFrame *cmd,
         *error = "resident CAGRA generation changed";
         return CUVS_EXTRA_SEARCH_GENERATION;
     }
+    /* the build answers only for the index relfilenode the request carries, as an ordinary SEARCH (entry_current). Checked
+     * here, so the initial request (before and after its ANN) and every chunk of a supplemental one are checked. */
+    if (e && !entry_current(e, cmd))
+    {
+        *error = ENTRY_NOT_CURRENT_TEXT;
+        return CUVS_STATUS_NOT_CURRENT;
+    }
     if (!e || !entry_is_cagra_single(e) || !e->tids ||
         e->metric != CUVS_METRIC_L2 || e->dim != cmd->dim ||
         !cuvs_cagra_extra_search_supported(e->handle, e->n_vecs, (int) cmd->dim))

@@ -550,6 +550,18 @@ recv_build_result(int fd, bool approval_protocol, uint64_t *graph_nonce_out)
     return recv_build_terminal(fd, graph_nonce_out, true);
 }
 
+/* the identity set for this index goes with this one frame only, so a path that does not set it sends 0 and is refused.
+ * send_cmd stamps every frame; a request that writes its frame itself (cuvs_ipc_search_extra) stamps it here. */
+static void
+stamp_identity(CuvsCmdFrame *cmd)
+{
+    cmd->index_relfilenode = (g_identity_oid != 0 && cmd->index_oid == g_identity_oid) ? g_identity_rfn : 0;
+    cmd->heap_relfilenode = (g_identity_oid != 0 && cmd->index_oid == g_identity_oid) ? g_identity_heap : 0;
+    g_identity_oid = 0;
+    g_identity_rfn = 0;
+    g_identity_heap = 0;
+}
+
 /*
  * #77: stamp the protocol identity, then send the command frame. Every
  * CuvsCmdFrame leaves the backend through here, so a newly added op cannot
@@ -560,12 +572,7 @@ send_cmd(int fd, CuvsCmdFrame *cmd)
 {
     cmd->proto_magic = CUVS_PROTO_MAGIC;
     cmd->proto_version = CUVS_PROTO_VERSION;
-    /* the identity set for this index goes with this one frame only, so a path that does not set it sends 0 and is refused. */
-    cmd->index_relfilenode = (g_identity_oid != 0 && cmd->index_oid == g_identity_oid) ? g_identity_rfn : 0;
-    cmd->heap_relfilenode = (g_identity_oid != 0 && cmd->index_oid == g_identity_oid) ? g_identity_heap : 0;
-    g_identity_oid = 0;
-    g_identity_rfn = 0;
-    g_identity_heap = 0;
+    stamp_identity(cmd);
     if (cmd->op == CUVS_OP_SEARCH || cmd->op == CUVS_OP_SEARCH_BATCH)
     {
         cmd->itopk_size = g_cagra_itopk_size;
@@ -676,6 +683,7 @@ cuvs_ipc_search_extra(const char *socket_path, uint32_t db_oid,
     int status;
     int fd;
 
+    stamp_identity(&cmd);   /* before any return, so an early refusal does not leave the identity for a later frame */
     *count = 0;
     memset(details, 0, sizeof(*details));
     if (latency_us)

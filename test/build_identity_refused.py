@@ -7,7 +7,9 @@ earlier version that the backend can read but not make readable, and that the da
     and still after ANALYZE (the refusal outlives the relcache entry);
   - after an operator makes the record readable (0644), within CUVS_REFUSED_RECHECK_S (60 s) the refusal is forgotten and the index
     answers through the daemon again;
-  - after REINDEX the index is used and answers like the heap.
+  - after REINDEX the index is used and answers like the heap;
+  - refused again (the same record and unload), a row the refusing session inserts marks the index stale: once the daemon can read the
+    record, a new session (no refusal of its own) answers like the heap, with that row, and does not take the index until REINDEX.
 Needs a disposable cluster, the daemon at the default socket running as nobody, and root. Slow (about 65 s). Run as root in the CPU CI
 container:
 
@@ -47,17 +49,20 @@ oid=A.last("SELECT 'br_i'::regclass::oid;")
 heap_rfn=A.last("SELECT relfilenode FROM pg_class WHERE relname='br';")
 table_oid=A.last("SELECT 'br'::regclass::oid;")
 rec=f"{IDX}/{db}_{oid}.relfilenode"
-with open(rec,'w') as f:f.write(f"{heap_rfn} {table_oid}\n")
-os.chown(rec,0,grp.getgrnam('postgres').gr_gid);os.chmod(rec,0o640)   # postgres may read it but not chmod it; nobody cannot read it
-u=''
-for _ in range(20):                             # the daemon loads it again from disk, with the record unreadable to it
-    u=A.q("SELECT pg_cuvs_unload('br_i');")
-    if 'ERROR' not in u:break
-    time.sleep(.5)
-st=A.q("SELECT state FROM pg_cuvs_index_status() WHERE index_oid='br_i'::regclass;")
-last=st.strip().splitlines()[-1] if st.strip() else ''
-unreadable=subprocess.run(['runuser','-u','nobody','--','cat',rec],capture_output=True).returncode!=0
-check('ERROR' not in u and last!='resident' and unreadable,f'precondition: unloaded ({u[:60]!r}, state {last!r}) and the record unreadable to nobody ({unreadable})')
+def refuse(S_):
+    """an earlier version's record that the daemon cannot read, and the build unloaded so that the daemon loads it again with it"""
+    with open(rec,'w') as f:f.write(f"{heap_rfn} {table_oid}\n")
+    os.chown(rec,0,grp.getgrnam('postgres').gr_gid);os.chmod(rec,0o640)   # postgres may read it but not chmod it; nobody cannot read it
+    u=''
+    for _ in range(20):                             # the daemon loads it again from disk, with the record unreadable to it
+        u=S_.q("SELECT pg_cuvs_unload('br_i');")
+        if 'ERROR' not in u:break
+        time.sleep(.5)
+    st=S_.q("SELECT state FROM pg_cuvs_index_status() WHERE index_oid='br_i'::regclass;")
+    last=st.strip().splitlines()[-1] if st.strip() else ''
+    unreadable=subprocess.run(['runuser','-u','nobody','--','cat',rec],capture_output=True).returncode!=0
+    check('ERROR' not in u and last!='resident' and unreadable,f'precondition: unloaded ({u[:60]!r}, state {last!r}) and the record unreadable to nobody ({unreadable})')
+refuse(A)
 A.close()
 def searches(S_):return S_.last("SELECT coalesce(sum(search_count),0) FROM pg_stat_gpu_search WHERE index_oid='br_i'::regclass;")
 B=S()                                           # a new session judges the record afresh
@@ -89,6 +94,26 @@ B.q("REINDEX INDEX br_i;DEALLOCATE q;")
 r6=B.last("SET enable_seqscan=off;"+Q+";")
 plan=B.q("SET enable_seqscan=off;EXPLAIN (COSTS OFF) "+Q+";")
 check(r6==heap and 'Index Scan' in plan,f'after REINDEX the index is used again and answers like the heap ({r6!r})')
-B.q("DROP TABLE br;");B.close()
+refuse(B)
+B.close()
+C=S()                                           # a new session, refused on its first statement
+r7=C.q("SET enable_seqscan=off;"+Q+";")
+check('55000' in r7,f'precondition: refused again ({r7[:200]!r})')
+ins=C.q("INSERT INTO br VALUES (0,'[1,0,0,0]');")  # nearest to the query: the heap's answer starts with it
+stale=os.path.exists(f"{IDX}/{db}_{oid}.stale")
+check('ERROR' not in ins and stale,f'a row inserted under the refusal marks the index stale ({ins[:120]!r}; .stale {stale})')
+C.close()
+os.chmod(rec,0o644)                              # the daemon can read the record now: without the stale mark the build would answer
+D=S()                                           # a session that never had the refusal
+heap2=D.last("SET enable_indexscan=off;SET enable_bitmapscan=off;"+Q+";")
+r8=D.last("RESET enable_indexscan;RESET enable_bitmapscan;SET enable_seqscan=off;"+Q+";")
+plan=D.q("EXPLAIN (COSTS OFF) "+Q+";")
+check(heap2.startswith('0,') and r8==heap2 and 'Index Scan' not in plan,
+      f'another session answers like the heap with the inserted row and does not take the index ({r8!r} vs {heap2!r}; index planned: {"Index Scan" in plan})')
+D.q("REINDEX INDEX br_i;")
+r9=D.last(Q+";")
+plan=D.q("EXPLAIN (COSTS OFF) "+Q+";")
+check(r9==heap2 and 'Index Scan' in plan,f'after REINDEX the index is used again and answers like the heap ({r9!r})')
+D.q("DROP TABLE br;");D.close()
 if failures:sys.exit('FAIL '+'; '.join(failures))
-print('PASS a build the daemon refuses answers from the heap after one error, prepared statements and ANALYZE included, until the record changes',flush=True)
+print('PASS a build the daemon refuses answers from the heap after one error, prepared statements and ANALYZE included, until the record changes; a row inserted meanwhile keeps every session on the heap until REINDEX',flush=True)

@@ -676,8 +676,8 @@ typedef struct CuvsCmdFrame {
     uint32_t delta_search_mode; /* SEARCH: CUVS_DELTA_SEARCH_*; CPU = the daemon neither refreshes nor
                                  * merges its GPU delta cache, the backend merges .delta alone */
     /* 7: the index relfilenode the backend's catalog has now. BUILD*: the build is for it; SEARCH*, EXTEND, COMPACT: the
-     * daemon answers only if its build was made for the same value (0 never matches). Stamped by send_cmd from
-     * cuvs_ipc_set_index_identity, for the one next frame of that index. */
+     * daemon answers only if its build was made for the same value (0 never matches). Stamped by send_cmd (and by
+     * cuvs_ipc_search_extra, which writes its own frame) from cuvs_ipc_set_index_identity, for the one next frame of that index. */
     uint32_t index_relfilenode;
     /* 7: the heap relfilenode of the index's table now. BUILD*: the build is of that heap; requests: a build made
      * for another heap (the table rewritten by VACUUM FULL, CLUSTER, ALTER TABLE) does not answer, and a build loaded with a record of

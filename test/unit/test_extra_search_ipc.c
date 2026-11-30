@@ -26,7 +26,8 @@ enum ReplyKind {
     GENERIC_FAST_CLOSE,
     SILENT_FAST_CLOSE,
     NO_BODY,
-    CANCEL_BODY
+    CANCEL_BODY,
+    REPLIED_NOT_CURRENT
 };
 
 typedef struct Mock {
@@ -38,6 +39,9 @@ typedef struct Mock {
 } Mock;
 
 static atomic_int canceled;
+/* the index whose build identity is set before each request (cuvs_ipc_set_index_identity; 0: none is set); the request is for
+ * index 2 */
+static uint32_t identity_oid = 2;
 
 /* For the fast-close cases, wait after the real command-frame write until
  * the peer has buffered its reply and closed. The payload send then fails
@@ -135,6 +139,11 @@ reply_once(void *ptr)
         header.status = CUVS_STATUS_UNAVAILABLE;
         header.n_results = 0;
     }
+    if (mock->kind == REPLIED_NOT_CURRENT)
+    {
+        header.status = CUVS_STATUS_NOT_CURRENT;
+        header.n_results = 0;
+    }
     assert(write(fd, &header, sizeof(header)) == (ssize_t) sizeof(header));
     if (header.status == CUVS_STATUS_OK && mock->kind != TOO_MANY_RESULTS)
         assert(write(fd, &details, sizeof(details)) == (ssize_t) sizeof(details));
@@ -175,6 +184,8 @@ check_reply(const char *socket_path, enum ReplyKind kind, int expected)
     int64_t deadline = cuvs_ipc_extra_search_deadline_ms();
     if (kind == NO_BODY)
         deadline -= CUVS_EXTRA_SEARCH_TIMEOUT_MS - 1250;
+    if (identity_oid)
+        cuvs_ipc_set_index_identity(identity_oid, 5002, 16384);
     int status = cuvs_ipc_search_extra(socket_path, 1, 2, query, 4, 2, 92, 16,
                                        3, 42, deadline, results, &count, &details, &latency_us);
     assert(pthread_join(thread, NULL) == 0);
@@ -185,6 +196,11 @@ check_reply(const char *socket_path, enum ReplyKind kind, int expected)
     assert(mock.command.op == CUVS_OP_SEARCH_EXTRA);
     assert(mock.command.db_oid == 1 && mock.command.index_oid == 2);
     assert(mock.command.k == 2 && mock.command.dim == 4);
+    /* the frame carries the identity set for this index, and none set for another one */
+    if (identity_oid == 2)
+        assert(mock.command.index_relfilenode == 5002 && mock.command.heap_relfilenode == 16384);
+    else
+        assert(mock.command.index_relfilenode == 0 && mock.command.heap_relfilenode == 0);
     if (closes_before_payload(kind))
         assert(payload_broken_pipe);
     else
@@ -231,7 +247,24 @@ main(void)
     check_reply(socket_path, REPLIED_UNAVAILABLE, CUVS_STATUS_ERROR);
     check_reply(socket_path, NO_BODY, CUVS_EXTRA_SEARCH_DEADLINE);
     check_reply(socket_path, CANCEL_BODY, CUVS_STATUS_CANCELED);
+    check_reply(socket_path, REPLIED_NOT_CURRENT, CUVS_STATUS_NOT_CURRENT);
+    identity_oid = 9;
+    check_reply(socket_path, NORMAL, CUVS_STATUS_OK);
+    /* an early refusal (no daemon contacted) does not leave the identity for a later frame of the index */
+    {
+        float query[4] = {1, 2, 3, 4};
+        CuvsResult results[2];
+        CuvsExtraSearchReply details;
+        int count;
+
+        cuvs_ipc_set_index_identity(2, 5002, 16384);
+        assert(cuvs_ipc_search_extra(socket_path, 1, 2, query, 0, 2, 0, 0, 3, 42,
+                                     cuvs_ipc_extra_search_deadline_ms(), results, &count,
+                                     &details, NULL) == CUVS_STATUS_ERROR);
+        identity_oid = 0;   /* nothing set: the next frame must carry none */
+        check_reply(socket_path, NORMAL, CUVS_STATUS_OK);
+    }
     assert(rmdir(dir) == 0);
-    puts("opt-in search IPC: fast-close fallback, latency, caps and cancellation passed");
+    puts("opt-in search IPC: build identity, fast-close fallback, latency, caps and cancellation passed");
     return 0;
 }
