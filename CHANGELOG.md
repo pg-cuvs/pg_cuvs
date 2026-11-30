@@ -147,8 +147,9 @@ exists for 0.9.0.
   needed and used exact heap search for every query. Only
   `pg_cuvs_batch_search` or `cuvs_filtered_knn` prepared the copy, and they
   cannot while the index has pending rows. These scans now prepare the copy
-  themselves: the first scan per precision still uses the heap, and later
-  scans use the GPU copy once it is ready.
+  themselves. The first scan per precision on each graph still uses the heap
+  (a fold registers a new graph without a copy), as do scans while the daemon
+  cannot reserve the copy; later scans use the GPU copy once it is ready.
 
 - `DROP INDEX CONCURRENTLY` on a `cagra`, `flat` or `ivfpq` index notified the daemon at
   its first internal commit, while it still waited for older transactions that could be
