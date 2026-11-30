@@ -142,14 +142,23 @@ BEGIN
 END;
 $$;
 
--- With native fold, pg_cuvs_compact folds the pending row into a new graph.
--- The daemon answers from the heap, then from a copy of the folded 257-row
--- graph: the pre-EXTEND 256-row copy lacks the row.
+-- With native fold, pg_cuvs_compact folds the pending row into a new graph
+-- when the daemon has an overlay host budget (--page-overlay-host-bytes).
+-- With the default of 0 it defers the supply with a NOTICE and the graph stays.
+-- A fold shows as a page graph that no search has used yet (hits = 0); the
+-- warmed graph has hits. Folded: the daemon answers from the heap, then from
+-- a copy of the 257-row graph, which the pre-EXTEND 256-row copy is not.
+-- Not folded: the row is still pending and the heap still answers.
 DO $$
 BEGIN
     IF (SELECT mode FROM bf_format) = 'page_fold' THEN
         PERFORM pg_cuvs_compact('bf_extend_idx');
-        PERFORM pg_temp.bf_page_copy('bf_extend', 'bf_extend_idx', '[0,0,0,0,0,0,0,0]', 0, 257);
+        IF (SELECT hits FROM pg_temp.bf_page_row('bf_extend_idx')) = 0 THEN
+            PERFORM pg_temp.bf_page_copy('bf_extend', 'bf_extend_idx', '[0,0,0,0,0,0,0,0]', 0, 257);
+        ELSE
+            PERFORM pg_temp.bf_page_answer('bf_extend', 'bf_extend_idx', '[0,0,0,0,0,0,0,0]', 0, false,
+                                           'search with the row still pending after pg_cuvs_compact');
+        END IF;
     END IF;
 END
 $$;
