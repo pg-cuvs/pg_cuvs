@@ -115,7 +115,9 @@ exists for 0.9.0.
   rows could return fewer rows than its `LIMIT`. The check no longer holds a
   snapshot during the daemon round trip, and recovery takes one only while it
   reads the heap. Listing and opening the indexes still take a catalog snapshot
-  for a moment, so this happens less often but can still happen.
+  for a moment, so this happens less often but can still happen. A recovery that
+  rebuilds a graph from the heap also holds a transaction ID, which holds back
+  VACUUM the same way, until the daemon has installed the graph.
 - An index scan, `pg_cuvs_batch_search` or `cuvs_filtered_knn` on a `cagra`, `flat` or
   `ivfpq` index could return wrong rows without an error after the index was rebuilt
   under the same OID while the daemon kept another build: after `TRUNCATE` (and after
