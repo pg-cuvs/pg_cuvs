@@ -2348,6 +2348,9 @@ hnsw_check_exported_tids(HnswFillRes *res, int bytes_per_dim)
     res->tids = NULL;
 }
 
+static void hnsw_reject_missing_file_binding(void) pg_attribute_noreturn();
+static void hnsw_reject_conflicting_source_tids(void) pg_attribute_noreturn();
+
 static void
 hnsw_reject_conflicting_source_tids(void)
 {
