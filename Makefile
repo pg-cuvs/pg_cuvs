@@ -1500,6 +1500,7 @@ EXTRA_CLEAN += test-physical-build-guard
 ifeq ($(shell uname -s),Linux)
 test-unit: test-physical-build-guard
 test-unit: test-legacy-bf-sidecar
+test-unit: test-delta-cache-daemon
 
 # the host upper-layer builder: levels and file size fixed by the input whatever the thread count,
 # every element above level 0 linked on level 1, level 0 without self links or duplicates, the cancel stop.
@@ -1556,6 +1557,20 @@ test-legacy-bf-sidecar:
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
 	@set -e; for scenario in $(LEGACY_BF_CASES); do ./$@ "$$scenario"; done
+
+# The .delta cache through the actual daemon source with the CPU wrapper: failed
+# rebuilds of the GPU delta index (cuvs_bf_build is a fixture that can fail).
+DELTA_CACHE_CASES ?= quiet-rebuild-failure append-rebuild-failure mandatory-rebuild-failure \
+	batch-rebuild-failure
+EXTRA_CLEAN += test-delta-cache-daemon
+.PHONY: test-delta-cache-daemon
+test-delta-cache-daemon:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
+		test/unit/test_delta_cache_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
+	@set -e; for scenario in $(DELTA_CACHE_CASES); do ./$@ "$$scenario"; done
 
 # I3-E / C8: rejection counters, memory_status I3-E columns, build_status rows
 # for in-flight unlocked CAGRA builds, through the actual daemon source (CPU

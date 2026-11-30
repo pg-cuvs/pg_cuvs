@@ -2650,41 +2650,55 @@ delta_tail_distance(uint32_t metric, const float *q, const float *v, int dim)
     return (float) a;
 }
 
-/* Is there room for a delta index of n rows in place of the one e holds? Best-effort, NON-evicting (never evict
- * a base index for the delta). What e's delta holds now is free again before the new one is built. */
+/* Is there room for a delta index of n rows? Best-effort, NON-evicting (never evict a base index for the delta).
+ * With keep, the index e holds stays allocated while the new one is built; otherwise it is freed first. */
 static int
-delta_vram_fits(const IndexEntry *e, uint32_t dg, int64_t n)
+delta_vram_fits(const IndexEntry *e, uint32_t dg, int64_t n, bool keep)
 {
     size_t needed = (size_t) n * ((size_t) e->dim * sizeof(float) + sizeof(uint64_t));
-    size_t held   = e->delta_vram_bytes;
+    size_t held   = keep ? 0 : e->delta_vram_bytes;
 
     if (g_max_vram_per_gpu[dg] > 0 && total_vram_used(dg) + needed > g_max_vram_per_gpu[dg] + held)
         return 0;
     return needed <= gpu_free_vram_bytes(dg) + held;
 }
 
-/* Build delta_idx over all n_delta cached rows; the caller found room. A failed build leaves no cache (the
- * backend CPU-merges) and keeps what is remembered of the file. */
+/* Build delta_idx over all n_delta cached rows; the caller found room (delta_vram_fits with the same keep).
+ * With keep, the current index is replaced only once the new one is built: a failed build leaves it serving its
+ * prefix, with the rows past it scored on the CPU, so a rebuild that was only an optimization never loses a
+ * working cache. Without keep, the current index is freed first, and a failed build drops the cache and forgets
+ * the file, so the next search reads it again: a remembered file with no index would make every later search
+ * miss these rows, and cuvs.delta_search = gpu does not merge them in PostgreSQL. */
 static int
-delta_reindex(IndexEntry *e, uint32_t dg)
+delta_reindex(IndexEntry *e, uint32_t dg, bool keep)
 {
     int64_t from = e->delta_n_indexed;
     size_t  needed = (size_t) e->n_delta * ((size_t) e->dim * sizeof(float) + sizeof(uint64_t));
 
-    if (e->delta_idx) { cuvs_bf_free(e->delta_idx, dg); e->delta_idx = NULL; }
-    e->delta_vram_bytes = 0;
-    e->delta_idx = cuvs_bf_build(e->delta_rows->vectors, e->n_delta, (int) e->dim, e->metric,
-                                 0 /* float32: CPU-exact equivalence */, dg);
-    if (!e->delta_idx)
+    keep = keep && e->delta_idx;
+    if (!keep && e->delta_idx)
     {
-        DeltaFileStamp file = e->delta_file;
-        DeltaFileStamp tids_file = e->delta_tids_file;
-
+        cuvs_bf_free(e->delta_idx, dg);
+        e->delta_idx = NULL;
+        e->delta_n_indexed = 0;
+        e->delta_vram_bytes = 0;
+    }
+    CuvsBfIndex built = cuvs_bf_build(e->delta_rows->vectors, e->n_delta, (int) e->dim, e->metric,
+                                      0 /* float32: CPU-exact equivalence */, dg);
+    if (!built)
+    {
+        if (keep)
+        {
+            LOG_WARN("pg_cuvs_server: delta cache %u/%u rebuild failed; %lld rows stay indexed, %lld on the CPU\n",
+                     e->db_oid, e->index_oid, (long long) from, (long long) (e->n_delta - from));
+            return -1;
+        }
         free_delta_cache(e);
-        e->delta_file = file;
-        e->delta_tids_file = tids_file;
         return -1;
     }
+    if (e->delta_idx)
+        cuvs_bf_free(e->delta_idx, dg);
+    e->delta_idx        = built;
     e->delta_n_indexed  = e->n_delta;
     e->delta_vram_bytes = needed;
     if (from > 0)
@@ -2939,9 +2953,10 @@ refresh_delta_cache(IndexEntry **entry)
                     uint64_t now = admission_mono_us();
                     if (now - e->delta_tail_since >= DELTA_TAIL_QUIET_US)
                     {
+                        /* Optional: a failed rebuild keeps the current index, tried again a second later. */
                         e->delta_tail_since = now;
-                        if (delta_vram_fits(e, dg, e->n_delta))
-                            (void) delta_reindex(e, dg);
+                        if (delta_vram_fits(e, dg, e->n_delta, true))
+                            (void) delta_reindex(e, dg, true);
                     }
                 }
                 return e->delta_idx ? DELTA_CACHE_READY : DELTA_CACHE_MISS;
@@ -2963,7 +2978,7 @@ refresh_delta_cache(IndexEntry **entry)
         int64_t indexed = from > 0 ? e->delta_n_indexed : 0;
         int rebuild = n > 0 && (indexed == 0 || n - indexed > delta_tail_max(indexed));
         int read_body = !rebuild || (indexed > 0 && n - indexed <= 2 * delta_tail_max(indexed))
-                        || delta_vram_fits(e, dg, n);
+                        || delta_vram_fits(e, dg, n, false);
 
         uint64_t resident = delta_residency(e), revision = e->delta_revision;
         uint32_t generation = e->delta_generation;
@@ -3043,7 +3058,7 @@ refresh_delta_cache(IndexEntry **entry)
         rebuild = n > 0 && (indexed == 0 || n - indexed > delta_tail_max(indexed));
         if (n > 0 && (!read_body || n > max_rows))
         {
-            if (!delta_vram_fits(e, dg, n))
+            if (!delta_vram_fits(e, dg, n, false))
             {
                 free_delta_cache(e);
                 e->delta_file = read.file;
@@ -3052,9 +3067,12 @@ refresh_delta_cache(IndexEntry **entry)
             }
             continue;
         }
-        if (rebuild && !delta_vram_fits(e, dg, n))
+        /* While no more than twice the threshold waits, the index over the prefix stays usable with the rest
+         * on the CPU: build its replacement beside it, or keep it when there is no room for both. */
+        bool keep = indexed > 0 && n - indexed <= 2 * delta_tail_max(indexed);
+        if (rebuild && !delta_vram_fits(e, dg, n, keep))
         {
-            if (indexed == 0 || n - indexed > 2 * delta_tail_max(indexed))
+            if (!keep)
             {
                 free_delta_cache(e);
                 e->delta_file = read.file;
@@ -3086,7 +3104,7 @@ refresh_delta_cache(IndexEntry **entry)
         e->delta_revision++;
         e->delta_tail_since = admission_mono_us();
         if (rebuild)
-            (void) delta_reindex(e, dg);
+            (void) delta_reindex(e, dg, keep);
         return e->delta_idx ? DELTA_CACHE_READY : DELTA_CACHE_MISS;
     }
     return DELTA_CACHE_RETRY;
@@ -20496,10 +20514,10 @@ cagra_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
      * results with delta_merged=0, the same fail-open the immediate path has. */
     CuvsSearchResult *draw = NULL;
     int               n_dc = 0;
-    /* Bound the tail work of a coalesced group. */
+    /* Bound the tail work of a coalesced group. Optional: a failed rebuild keeps the current index. */
     if (delta_ready && e->delta_idx && (e->n_delta - e->delta_n_indexed) * Q * dim > DELTA_TAIL_BATCH_OPS
-        && delta_vram_fits(e, delta_gpu_of(e), e->n_delta))
-        (void) delta_reindex(e, delta_gpu_of(e));
+        && delta_vram_fits(e, delta_gpu_of(e), e->n_delta, true))
+        (void) delta_reindex(e, delta_gpu_of(e), true);
     if (delta_ready && e->delta_idx)
     {
         n_dc = (int) ((int64_t) maxk < e->delta_n_indexed ? (int64_t) maxk : e->delta_n_indexed);
