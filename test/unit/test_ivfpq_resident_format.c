@@ -80,16 +80,30 @@ write_array32(int fd, const uint32_t *values, uint64_t n)
 }
 
 static int
-write_fixture(const char *path, int conservative, uint32_t layout)
+write_zero_payload(int fd, size_t bytes)
+{
+    const char zeros[4096] = {0};
+    while (bytes > 0)
+    {
+        size_t chunk = bytes < sizeof(zeros) ? bytes : sizeof(zeros);
+        if (write_full(fd, zeros, chunk) != 0)
+            return -1;
+        bytes -= chunk;
+    }
+    return 0;
+}
+
+static int
+write_fixture(const char *path, int conservative, uint32_t layout, off_t *list_start)
 {
     uint32_t zero[2] = {0, 0};
-    uint32_t sizes[2] = {1, 1025};
+    uint32_t sizes[] = {1, 0, 1025};
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0)
         return -1;
     int bad =
         write_scalar(fd, "<u4", 4, 4) ||
-        write_scalar(fd, "<u8", 1030, 8) ||
+        write_scalar(fd, "<u8", 1026, 8) ||
         write_scalar(fd, "<u8", 128, 8) ||
         write_scalar(fd, "<u4", 8, 4) ||
         write_scalar(fd, "<u4", 16, 4) ||
@@ -97,15 +111,38 @@ write_fixture(const char *path, int conservative, uint32_t layout)
         write_scalar(fd, "<u4", 0, 4) ||
         write_scalar(fd, "<u4", 0, 4) ||
         write_scalar(fd, "<u4", layout, 4) ||
-        write_scalar(fd, "<u4", 2, 4) ||
+        write_scalar(fd, "<u4", 3, 4) ||
         write_array32(fd, zero, 1) ||
         write_array32(fd, zero, 1) ||
         write_array32(fd, zero, 1) ||
         write_array32(fd, zero, 1) ||
-        write_array32(fd, sizes, 2);
+        write_array32(fd, sizes, 3);
+    *list_start = lseek(fd, 0, SEEK_CUR);
+    for (size_t i = 0; !bad && i < sizeof(sizes) / sizeof(sizes[0]); i++)
+    {
+        uint32_t size = sizes[i];
+        char code_shape[64], id_shape[32];
+        uint32_t code_rows = size;
+        bad = write_scalar(fd, "<u4", size, 4);
+        if (bad || size == 0)
+            continue;
+        if (layout == 0)
+            snprintf(code_shape, sizeof(code_shape), "(%u, 16)", size);
+        else
+        {
+            uint32_t groups = (size + 31) / 32;
+            snprintf(code_shape, sizeof(code_shape), "(%u, 1, 32, 16)", groups);
+            code_rows = groups * 32;
+        }
+        snprintf(id_shape, sizeof(id_shape), "(%u,)", size);
+        bad = write_npy_header(fd, "|u1", code_shape) ||
+              write_zero_payload(fd, (size_t) code_rows * 16) ||
+              write_npy_header(fd, "<i8", id_shape) ||
+              write_zero_payload(fd, (size_t) size * 8);
+    }
     if (close(fd) != 0)
         bad = 1;
-    return bad ? -1 : 0;
+    return bad || *list_start < 0 ? -1 : 0;
 }
 
 static uint64_t
@@ -120,7 +157,9 @@ run_case(const char *path, int conservative, uint32_t layout, uint64_t delta)
 {
     CuvsIvfPqResidentEstimate estimate;
     int fd;
-    if (write_fixture(path, conservative, layout) != 0 || (fd = open(path, O_RDONLY)) < 0)
+    off_t list_start;
+    if (write_fixture(path, conservative, layout, &list_start) != 0 ||
+        (fd = open(path, O_RDWR)) < 0)
     {
         fprintf(stderr, "FAIL fixture creation\n");
         failures++;
@@ -130,8 +169,13 @@ run_case(const char *path, int conservative, uint32_t layout, uint64_t delta)
     check("parse", cuvs_ivfpq_estimate_resident_fd(fd, file_size(path), &estimate), 0);
     check("padding", (long)estimate.padded_bytes, (long)delta);
     check("resident", (long)estimate.bytes, (long)(file_size(path) + delta));
-    check("lists", estimate.n_lists, 2);
+    check("lists", estimate.n_lists, 3);
     check("fd offset unchanged", (long)lseek(fd, 0, SEEK_CUR), 0);
+    uint64_t bytes = file_size(path);
+    check("truncate last ID", ftruncate(fd, (off_t)(bytes - 1)), 0);
+    check("reject partial list payload", cuvs_ivfpq_estimate_resident_fd(fd, bytes - 1, &estimate), -1);
+    check("truncate after list_sizes", ftruncate(fd, list_start), 0);
+    check("reject missing list data", cuvs_ivfpq_estimate_resident_fd(fd, (uint64_t) list_start, &estimate), -1);
     close(fd);
 }
 

@@ -146,6 +146,23 @@ for fixture in missing empty directory unreadable corrupt; do
     grep -F 'not loaded: no usable index files' "$tmp/file-error.log"
 done
 
+if [[ ${1:-} != --shim ]]; then
+    # Retain the complete metadata and cut the last list payload short.
+    head -c "$((artifact_bytes - 1))" "$artifact.saved" >"$artifact"
+    log_lines=$(wc -l <"$log")
+    if sql "SELECT pg_cuvs_load('pq_idx')" >"$tmp/file-error.log" 2>&1; then
+        echo "IVF-PQ loaded with a truncated artifact" >&2
+        exit 1
+    fi
+    grep -F 'not loaded: no usable index files' "$tmp/file-error.log"
+    tail -n "+$((log_lines + 1))" "$log" >"$tmp/truncated-reload.log"
+    grep -F "could not parse IVF-PQ metadata for $db_oid/$pq_oid; refusing load" "$tmp/truncated-reload.log"
+    if grep -E "op=LOAD path=load .*idx=$pq_oid " "$tmp/truncated-reload.log"; then
+        echo "Truncated IVF-PQ artifact reached GPU admission" >&2
+        exit 1
+    fi
+fi
+
 mv -f "$artifact.saved" "$artifact"
 [[ $(sql "SELECT pg_cuvs_load('pq_idx')") == loaded ]]
 
