@@ -105,6 +105,12 @@ exists for 0.9.0.
 
 ### Fixed
 
+- Experimental page-format CAGRA scans now raise the same errors as legacy
+  storage: a parameterized NULL query vector fails with SQLSTATE 0A000 instead
+  of returning rows from an exact scan, and a query of the wrong dimension
+  reports `pg_cuvs: query vector dimension N does not match the cagra index
+  dimension`. Page-format builds also emit the TOAST storage NOTICE and the
+  `index_dir` inside the data directory WARNING.
 - Documentation: `docs/reference.md` now says that CAGRA compaction rebuilds the graph
   with cuVS's automatic builder choice whatever the index's `build_algo` is, why (it runs
   inside VACUUM and falls back to another builder when memory is short), the recall@10
