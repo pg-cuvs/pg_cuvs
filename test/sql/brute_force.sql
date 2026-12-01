@@ -26,6 +26,9 @@ CREATE EXTENSION IF NOT EXISTS pg_cuvs;
 RESET client_min_messages;
 
 SET cuvs.index_dir = '/tmp/cuvs_indexes';
+-- A page-format build (CUVS_PAGE_FORMAT=1) defines cuvs.page_resident_search and refuses
+-- cuvs.shard_count > 1 ("the experimental CAGRA page format is not sharded").
+SELECT current_setting('cuvs.page_resident_search', true) IS NOT NULL AS page_build \gset
 
 -- Deterministic 200-vector, 8-dim corpus. Mixed linear/periodic terms keep the
 -- per-query distances distinct (no exact ties) while staying reproducible.
@@ -143,8 +146,13 @@ FROM (
 ) s;
 
 -- ── sharded brute_force ──────────────────────────────────────────
+-- A page-format build is not sharded: there the same recall check runs on an
+-- unsharded index.
 SET client_min_messages = 'warning';
+\if :page_build
+\else
 SET cuvs.shard_count = 2;
+\endif
 CREATE INDEX bf_sh ON bf_test USING cagra (embedding vector_l2_ops);
 RESET cuvs.shard_count;
 SET client_min_messages = 'notice';

@@ -40,6 +40,7 @@ typedef struct ShimIndex {
     int64_t  n;
     int      dim;
     uint32_t metric;
+    int      degree;  /* nominal graph_degree (the shim keeps no graph); 0 = unknown */
 } ShimIndex;
 
 static ShimIndex *
@@ -170,8 +171,29 @@ shim_write(const ShimIndex *ix, const char *path)
     if (ok && ix->n > 0)
         ok = (fwrite(ix->vecs, sizeof(float), (size_t)ix->n * ix->dim, f)
               == (size_t)ix->n * ix->dim);
+    /* Optional trailer: the nominal graph degree (files without it read as 0). */
+    if (ok) ok = fwrite(&ix->degree, sizeof(ix->degree), 1, f) == 1;
     if (fclose(f) != 0) ok = 0;
     return ok ? 0 : -1;
+}
+
+static ShimIndex *
+shim_read_file(FILE *f)
+{
+    uint32_t magic = 0, metric = 0;
+    int dim = 0; int64_t n = 0;
+    if (fread(&magic, sizeof(magic), 1, f) != 1 || magic != SHIM_MAGIC ||
+        fread(&metric, sizeof(metric), 1, f) != 1 ||
+        fread(&dim, sizeof(dim), 1, f) != 1 ||
+        fread(&n, sizeof(n), 1, f) != 1) return NULL;
+    ShimIndex *ix = shim_new(NULL, n, dim, metric);
+    if (ix && n > 0 &&
+        fread(ix->vecs, sizeof(float), (size_t)n * dim, f) != (size_t)n * dim) {
+        shim_free(ix); return NULL;
+    }
+    if (ix && fread(&ix->degree, sizeof(ix->degree), 1, f) != 1)
+        ix->degree = 0;
+    return ix;
 }
 
 static ShimIndex *
@@ -179,17 +201,7 @@ shim_read(const char *path)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
-    uint32_t magic = 0, metric = 0;
-    int dim = 0; int64_t n = 0;
-    if (fread(&magic, sizeof(magic), 1, f) != 1 || magic != SHIM_MAGIC ||
-        fread(&metric, sizeof(metric), 1, f) != 1 ||
-        fread(&dim, sizeof(dim), 1, f) != 1 ||
-        fread(&n, sizeof(n), 1, f) != 1) { fclose(f); return NULL; }
-    ShimIndex *ix = shim_new(NULL, n, dim, metric);
-    if (ix && n > 0 &&
-        fread(ix->vecs, sizeof(float), (size_t)n * dim, f) != (size_t)n * dim) {
-        shim_free(ix); fclose(f); return NULL;
-    }
+    ShimIndex *ix = shim_read_file(f);
     fclose(f);
     return ix;
 }
@@ -231,6 +243,19 @@ CuvsBfIndex
 cuvs_bf_build(const float *vecs, int64_t n, int dim, uint32_t metric,
               uint32_t precision, int device_id)
 { (void)precision; (void)device_id; return (CuvsBfIndex) shim_new(vecs, n, dim, metric); }
+
+CuvsBfBuildStatus
+cuvs_bf_build_from_cagra(CuvsCagraIndex source, int64_t n, int dim, uint32_t metric,
+                        uint32_t precision, int device_id, CuvsBfIndex *result)
+{
+    const ShimIndex *base = (const ShimIndex *) source;
+
+    if (!result || *result || !base || base->n != n || base->dim != dim ||
+        base->metric != metric || precision > 1)
+        return CUVS_BF_BUILD_FAILED;
+    *result = cuvs_bf_build(base->vecs, n, dim, metric, precision, device_id);
+    return *result ? CUVS_BF_BUILD_OK : CUVS_BF_BUILD_FAILED;
+}
 
 void cuvs_bf_free(CuvsBfIndex index, int device_id)
 { (void)device_id; shim_free((ShimIndex *)index); }
@@ -308,14 +333,16 @@ cuvs_cagra_build(const float *vecs, int64_t n_vecs, int dim, uint32_t metric,
                  int graph_degree, int intermediate_graph_degree,
                  uint32_t build_algo, int device_id,
                  uint32_t lw_overflow, CuvsLwBuildStats *lw_out)
-{ (void)graph_degree; (void)intermediate_graph_degree; (void)build_algo; (void)device_id;
+{ (void)intermediate_graph_degree; (void)build_algo; (void)device_id;
   shim_lw_record(lw_overflow, lw_out);
   if (shim_build_oom_armed()) return NULL;
   /* Test seam (CPU shim only): hold the build so a test can act while its
    * VRAM reservation is pending (I3-B reload-under-build scenario). */
   { const char *d = getenv("CUVS_SHIM_BUILD_DELAY_MS");
     if (d && atol(d) > 0) usleep((useconds_t)(atol(d) * 1000)); }
-  return (CuvsCagraIndex) shim_new(vecs, n_vecs, dim, metric); }
+  ShimIndex *ix = shim_new(vecs, n_vecs, dim, metric);
+  if (ix) ix->degree = graph_degree > 0 ? graph_degree : 64;
+  return (CuvsCagraIndex) ix; }
 
 CuvsCagraIndex
 cuvs_cagra_build_multi(const float **vecs, const int64_t *n_each, int n_parts,
@@ -324,11 +351,12 @@ cuvs_cagra_build_multi(const float **vecs, const int64_t *n_each, int n_parts,
                        uint32_t build_algo, int device_id,
                        uint32_t lw_overflow, CuvsLwBuildStats *lw_out)
 {
-    (void)graph_degree; (void)intermediate_graph_degree; (void)build_algo; (void)device_id;
+    (void)intermediate_graph_degree; (void)build_algo; (void)device_id;
     shim_lw_record(lw_overflow, lw_out);
     if (shim_build_oom_armed()) return NULL;
     ShimIndex *ix = shim_new(NULL, total, dim, metric);
     if (!ix) return NULL;
+    ix->degree = graph_degree > 0 ? graph_degree : 64;
     int64_t off = 0;
     for (int p = 0; p < n_parts; p++) {
         size_t rows;
@@ -339,6 +367,9 @@ cuvs_cagra_build_multi(const float **vecs, const int64_t *n_each, int n_parts,
     }
     return (CuvsCagraIndex) ix;
 }
+
+int cuvs_cagra_graph_degree(CuvsCagraIndex index)
+{ return index ? ((ShimIndex *)index)->degree : 0; }
 
 void cuvs_cagra_free(CuvsCagraIndex index, int device_id)
 { (void)device_id; shim_free((ShimIndex *)index); }
@@ -352,7 +383,7 @@ cuvs_brute_force_search(const float *corpus_vecs, const float *query_vec,
                         CuvsSearchResult *results, int device_id)
 {
     (void)device_id;
-    ShimIndex tmp = { (float *)corpus_vecs, n_corpus, dim, metric };
+    ShimIndex tmp = { (float *)corpus_vecs, n_corpus, dim, metric, 0 };
     shim_topk(&tmp, query_vec, dim, top_k, NULL, 0, results);
     return 0;
 }
@@ -407,6 +438,45 @@ cuvs_cagra_search(CuvsCagraIndex index, const float *query_vec, int dim,
 }
 
 int
+cuvs_cagra_extra_search_supported(CuvsCagraIndex index, int64_t n_vecs, int dim)
+{
+    const ShimIndex *ix = (const ShimIndex *) index;
+    return ix && ix->vecs && n_vecs > 0 && dim > 0 &&
+           ix->metric == CUVS_METRIC_L2 && ix->n == n_vecs && ix->dim == dim;
+}
+
+CuvsCagraScoreStatus
+cuvs_cagra_score_range(CuvsCagraIndex index, const float *query, int dim,
+                       uint32_t offset, uint32_t rows, double *distances,
+                       int device_id, CuvsExtraSearchStop stop, void *stop_arg,
+                       CuvsExtraSearchProgress *progress)
+{
+    const ShimIndex *ix = (const ShimIndex *) index;
+    (void) device_id;
+    *progress = (CuvsExtraSearchProgress) {0};
+    if (!ix || dim <= 0 || rows == 0 || rows > CUVS_EXTRA_SEARCH_CHUNK_ROWS ||
+        rows > CUVS_EXTRA_SEARCH_CHUNK_COMPONENTS / (uint32_t) dim ||
+        offset > CUVS_EXTRA_SEARCH_MAX_ROWS - rows ||
+        offset + rows > ix->n || !cuvs_cagra_extra_search_supported(index, ix->n, dim))
+        return CUVS_CAGRA_SCORE_ERROR;
+    if (stop(stop_arg))
+        return CUVS_CAGRA_SCORE_STOPPED;
+
+    progress->submitted = 1;
+    for (uint32_t row = 0; row < rows; row++) {
+        const float *vec = ix->vecs + (size_t) (offset + row) * dim;
+        double distance = 0.0;
+        for (int d = 0; d < dim; d++) {
+            double diff = (double) vec[d] - query[d];
+            distance += diff * diff;
+        }
+        distances[row] = distance;
+    }
+    progress->completed = 1;
+    return CUVS_CAGRA_SCORE_OK;
+}
+
+int
 cuvs_cagra_search_filtered(CuvsCagraIndex index, const float *query_vec, int dim,
                            int top_k, const uint32_t *bitset_words,
                            int64_t bitset_bits, CuvsSearchResult *results,
@@ -416,6 +486,18 @@ cuvs_cagra_search_filtered(CuvsCagraIndex index, const float *query_vec, int dim
     if (shim_cagra_too_many(index, top_k)) return 1;
     return cuvs_bf_search_filtered((CuvsBfIndex)index, query_vec, dim, top_k,
                                   bitset_words, bitset_bits, results, device_id);
+}
+
+CuvsCagraResidentSearchStatus
+cuvs_cagra_search_resident_batch(CuvsCagraIndex index, const float *queries, int n_queries,
+                                 int dim, int k, CuvsSearchResult *results, int device,
+                                 uint32_t itopk_size, uint32_t search_width)
+{
+    if (n_queries < 1 || n_queries > CUVS_RESIDENT_CAGRA_BATCH_MAX)
+        return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+    int rc = cuvs_cagra_search_batch(index, queries, n_queries, dim, k, results, device,
+                                    itopk_size, search_width);
+    return rc == 0 ? CUVS_CAGRA_RESIDENT_SEARCH_OK : CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
 }
 
 static int
@@ -486,14 +568,17 @@ cuvs_cagra_extend(CuvsCagraIndex index, const float *new_vecs, int64_t n_new,
 
 CuvsCagraIndex
 cuvs_cagra_compact(CuvsCagraIndex index, const uint32_t *keep_bits_words,
-                   int64_t n_total, uint32_t metric, int device_id, int *ivfpq_retry)
+                   int64_t n_total, uint32_t metric, int graph_degree,
+                   int intermediate_graph_degree, int device_id, int *ivfpq_retry)
 {
     if (ivfpq_retry) *ivfpq_retry = 0;
+    (void)intermediate_graph_degree;
     (void)device_id;
     ShimIndex *ix = (ShimIndex *)index;
     if (!ix) return NULL;
     ShimIndex *out = shim_new(NULL, 0, ix->dim, metric);
     if (!out) return NULL;
+    out->degree = graph_degree > 0 ? graph_degree : ix->degree;
     int64_t kept = 0;
     for (int64_t i = 0; i < n_total && i < ix->n; i++)
         if (keep_bits_words[i >> 5] & (1u << (i & 31))) kept++;
@@ -518,6 +603,16 @@ int cuvs_cagra_serialize(CuvsCagraIndex index, const char *path, int device_id)
 CuvsCagraIndex cuvs_cagra_deserialize(const char *path, int dim, int device_id)
 { (void)dim; (void)device_id; return (CuvsCagraIndex) shim_read(path); }
 
+/* Direct .cagra write: the shim has no cuVS file format, so there is nothing to lay out:
+ * the daemon sees -1 and keeps using cuvs_cagra_serialize. */
+int cuvs_cagra_file_layout(int64_t n_rows, int dim, int graph_degree, uint32_t metric,
+                           CuvsCagraFileLayout *out)
+{ (void)n_rows; (void)dim; (void)graph_degree; (void)metric; (void)out; return -1; }
+
+int cuvs_cagra_write_prefix(CuvsCagraIndex index, int fd, const CuvsCagraFileLayout *layout,
+                            int device_id)
+{ (void)index; (void)fd; (void)layout; (void)device_id; return -1; }
+
 int cuvs_ivfpq_build(const float *vecs, int64_t n_vecs, int dim, uint32_t metric,
                      uint32_t n_lists, uint32_t pq_bits, uint32_t pq_dim,
                      int device_id, CuvsIvfPqIndex *out)
@@ -538,6 +633,21 @@ int cuvs_ivfpq_serialize(CuvsIvfPqIndex index, const char *path, int device_id)
 
 CuvsIvfPqIndex cuvs_ivfpq_deserialize(const char *path, int device_id)
 { (void)device_id; return (CuvsIvfPqIndex) shim_read(path); }
+
+CuvsIvfPqIndex
+cuvs_ivfpq_deserialize_fd(int fd, int device_id)
+{
+    (void)device_id;
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "rb");
+    if (!f) {
+        close(fd);
+        return NULL;
+    }
+    CuvsIvfPqIndex index = (CuvsIvfPqIndex) shim_read_file(f);
+    fclose(f);
+    return index;
+}
 
 void cuvs_ivfpq_free(CuvsIvfPqIndex index, int device_id)
 { (void)device_id; shim_free((ShimIndex *)index); }
@@ -564,6 +674,12 @@ int cuvs_hnsw_search(CuvsHnswIndex hidx, const float *query, int dim, int k,
   if (!ix) return 1;
   if (dim != ix->dim) return 2;
   shim_topk(ix, query, dim, k, NULL, 0, out);
+  /* cuVS HNSW exposes hnswlib InnerProductSpace distance: 1 - dot.
+   * Keep the raw-dot contract of the CAGRA/BF shim entry points. */
+  if (ix->metric == CUVS_METRIC_IP)
+      for (int i = 0; i < k; ++i)
+          if (out[i].item_id != CUVS_PAD_ITEM_ID)
+              out[i].distance = 1.0f - out[i].distance;
   return 0; }
 
 void cuvs_hnsw_free(CuvsHnswIndex hidx) { shim_free((ShimIndex *)hidx); }
@@ -572,7 +688,7 @@ void cuvs_hnsw_free(CuvsHnswIndex hidx) { shim_free((ShimIndex *)hidx); }
 int
 cuvs_cagra_extract_adjacency(CuvsCagraIndex handle, uint32_t **adj_out,
                              float **vecs_out, size_t *n_vecs_out,
-                             int *graph_degree_out, int device_id)
+                             int *graph_degree_out, int *dim_out, int device_id)
 {
     (void)device_id;
     ShimIndex *ix = (ShimIndex *)handle;
@@ -596,6 +712,7 @@ cuvs_cagra_extract_adjacency(CuvsCagraIndex handle, uint32_t **adj_out,
     }
     free(nbr);
     *adj_out = adj; *vecs_out = vecs; *n_vecs_out = (size_t)ix->n; *graph_degree_out = gd;
+    *dim_out = ix->dim;
     return 0;
 }
 

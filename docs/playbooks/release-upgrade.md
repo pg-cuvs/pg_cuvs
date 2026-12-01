@@ -1,8 +1,8 @@
 # Playbook: 릴리스 및 업그레이드 (release-upgrade)
 
 pg_cuvs 설치/재설치, 데몬 재시작 순서, artifact magic 호환성 확인 절차.
-현재 저장소의 `default_version`은 **0.9.3**이다.
-`0.1.0`부터 `0.9.3`까지의 SQL migration chain이 저장소에 있고,
+현재 저장소의 `default_version`은 **0.9.4**이다.
+`0.1.0`부터 `0.9.4`까지의 SQL migration chain이 저장소에 있고,
 `test/sql/upgrade_path.sql`이 설치·업데이트 경로를 회귀 검증한다.
 
 이 playbook은 현재 버전의 신규 설치/재설치, cross-version UPDATE,
@@ -34,7 +34,7 @@ psql -d postgres -c "SELECT name, default_version, installed_version
 ```
  name   | default_version | installed_version
 ---------+-----------------+-------------------
- pg_cuvs | 0.9.3           | 0.9.3
+ pg_cuvs | 0.9.4           | 0.9.4
 ```
 **→ `installed_version IS NULL`:** `CREATE EXTENSION pg_cuvs`가 아직 실행되지 않음  
 **→ `installed_version != default_version`:** `ALTER EXTENSION pg_cuvs UPDATE` 필요
@@ -84,7 +84,7 @@ PostgreSQL을 재시작(`pg_ctl restart`)해야 한다. 데몬은 별도 프로�
 인덱스를 건너뛴다(journal에 magic 불일치 메시지). 이 경우 REINDEX로 현재 버전
 artifact를 새로 만들어야 한다.
 
-> 현재 대상 버전은 0.9.3이다. 소스 변경 없이 같은 코드베이스로 재빌드하면
+> 현재 대상 버전은 0.9.4이다. 소스 변경 없이 같은 코드베이스로 재빌드하면
 > magic은 동일하지만, format-breaking 변경이 있는 버전 전환은 해당 migration
 > script와 REINDEX 필요성을 별도로 확인한다. 저장소의 전체 버전 전환 경로는
 > `test/sql/upgrade_path.sql`에서 다룬다.
@@ -93,8 +93,8 @@ artifact를 새로 만들어야 한다.
 ### D. `ALTER EXTENSION pg_cuvs UPDATE` (cross-version)
 `pg_cuvs--<old>--<new>.sql` migration script가 있을 때 아래 명령으로 카탈로그를
 업데이트한다. 현재 저장소에는 `pg_cuvs--0.7.0--0.8.0.sql`,
-`0.8.0--0.8.1`, `0.8.1--0.8.2`, `0.8.2--0.9.0`, `0.9.0--0.9.1`, `0.9.1--0.9.2`, `0.9.2--0.9.3`을 포함한
-0.1.0→0.9.3 chain이 있다.
+`0.8.0--0.8.1`, `0.8.1--0.8.2`, `0.8.2--0.9.0`, `0.9.0--0.9.1`, `0.9.1--0.9.2`, `0.9.2--0.9.3`, `0.9.3--0.9.4`를 포함한
+0.1.0→0.9.4 chain이 있다.
 
 ---
 
@@ -218,7 +218,7 @@ sudo systemctl restart pg-cuvs-server
 # 확장 버전 일치
 psql -d postgres -c "SELECT installed_version FROM pg_available_extensions
                      WHERE name='pg_cuvs';"
-# 기대: 0.9.3
+# 기대: 0.9.4
 ```
 
 ```bash
@@ -244,7 +244,7 @@ SELECT index_name, resident, search_count, last_status
 -- 기대: resident=t, last_status='ok'
 ```
 
-- [ ] `installed_version = default_version = 0.9.3`
+- [ ] `installed_version = default_version = 0.9.4`
 - [ ] `sudo systemctl is-active pg-cuvs-server` → `active`
 - [ ] journalctl에 `loaded index` 1줄 이상
 - [ ] `EXPLAIN` 결과에 GPU scan path 확인
@@ -269,5 +269,84 @@ SELECT index_name, resident, search_count, last_status
   `pg_config --pkglibdir` 경로가 설치 경로와 맞는지 확인.
 
 관련: `daemon-restart-recovery.md`, `persistence-corruption-recovery.md`.  
-설계 근거: `pg_cuvs.control(default_version=0.9.3)`,
+설계 근거: `pg_cuvs.control(default_version=0.9.4)`,
 `test/sql/upgrade_path.sql`, Makefile `install` / `install-server` 타겟.
+
+---
+
+## 7. Upgrading 0.9.3 to 0.9.4 (cover guarantee)
+
+**Status: Unverified for release; Current / Verified only for the steps tagged
+"executed" below.** 0.9.3 is not released. The executed steps come from
+`test/unit/test_downgrade_pg.py` (this repository's test runner, run on a relocated
+PostgreSQL 16.15 cluster); the other runners for this feature are
+`test/unit/test_rollback_hazards_pg.py` and `test/unit/test_cover_breakglass_pg.py`.
+This section names them; it does not record a run of them at the time of writing. The
+`pg_cuvs_hnsw` indexes in those tests were created by switching the access method of a
+pgvector `hnsw` index in the catalog; they are not GPU-built indexes. What was not run is
+listed in section 7.5 and in "Not verified" of
+[rollback-and-cleanup.md](rollback-and-cleanup.md) section 6.4.
+
+0.9.3 adds the cover guarantee for `pg_cuvs_hnsw` indexes: a cover descriptor in the
+metapage and a ledger of keys on extra pages (see `CHANGELOG.md`). Its SQL moves the
+access method handler to a new C symbol, `pg_cuvs_hnsw_handler_c1p`, which the 0.9.2
+library does not export. That is why the order below matters.
+
+### 7.1 Order
+
+1. Install the package. The running server still uses the old code.
+2. **Restart the server. The restart is mandatory.** Installing without restarting leaves
+   the postmaster on the library image it already loaded, and every new backend keeps using
+   it (executed: `test_downgrade_pg.py`, case S4).
+3. In every database, run `ALTER EXTENSION pg_cuvs UPDATE;`. The extension version is per
+   database, so a cluster with several databases needs one update in each.
+4. Indexes built before 0.9.3 stay LEGACY: they carry no cover descriptor and have no
+   guarantee. Only indexes built from 0.9.3 on carry one.
+
+Check the result in each database:
+
+```sql
+SELECT extversion FROM pg_extension WHERE extname = 'pg_cuvs';   -- 0.9.3
+SELECT pg_cuvs_hnsw_cover_status('schema.index_name'::regclass);
+```
+
+### 7.2 `shared_preload_libraries`
+
+`pg_cuvs` must be in `shared_preload_libraries`. Without it the library cannot be loaded and
+`CREATE EXTENSION pg_cuvs` fails with `FATAL: cannot create PGC_POSTMASTER variables after
+startup` (executed: `test_downgrade_pg.py`, case S0). This is not a new requirement of
+0.9.3; the current library already needs it. The background recertification worker needs it
+as well.
+
+### 7.3 `ALTER EXTENSION UPDATE` run before the restart
+
+Executed: `test_downgrade_pg.py`, case S4.
+
+- Symptom: `ERROR: could not find function "pg_cuvs_hnsw_handler_c1p" in file
+  ".../pg_cuvs.so"`.
+- Effect: none. The update script runs in one transaction, so the extension stays at 0.9.2
+  with the old handler symbol, and tables stay readable and writable.
+- Recovery: restart the server, then run the same `ALTER EXTENSION` again.
+
+### 7.4 Connection pools
+
+After the update, reconnect every pooled connection. A session opened before
+`ALTER EXTENSION pg_cuvs UPDATE` keeps the old index routine in its relation cache, and a
+`REINDEX` run from such a session builds the index as LEGACY again (executed in an
+independent review, script `st1.sh`; it is not one of the three test runners).
+
+### 7.4a Going back to an older 0.9.3 library
+
+A later 0.9.3 library marks the descriptor of an index after the first insert since its certification (two bits of its flags; the format
+version does not change). An older library of the same format reads such an index as before and keeps the bits through its own
+recertification, which ends normally (executed: `test/unit/test_cover_compat_pg.py`, case K5). Back on the later library, the index is
+walked once more and the bits are cleared. The two libraries never run in one server at the same time, so an older library's walk never
+meets an insert of the later one.
+
+### 7.5 Not run for this procedure
+
+- Indexes that the GPU built over a table that already had rows (the test environment has
+  no CAGRA daemon), and a `pg_dump` restore of such a table.
+- A cluster whose databases are at different steps of this procedure.
+- Platforms other than Linux with glibc, for "a replaced file is not used until the
+  restart".

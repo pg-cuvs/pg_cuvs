@@ -37,6 +37,7 @@
 #include "access/genam.h"
 #include "access/heapam.h"
 #include "catalog/pg_attribute.h"  /* Form_pg_attribute, ATTNUM */
+#include "catalog/pg_cast.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_index.h"      /* Anum_pg_index_indclass */
 #include "catalog/pg_opclass.h"    /* Form_pg_opclass, CLAOID */
@@ -45,11 +46,14 @@
 #include "storage/bufmgr.h"
 #include "storage/itemptr.h"
 #include "storage/smgr.h"
+#include "storage/lmgr.h"         /* CheckRelationLockedByMe */
 #include "catalog/storage.h"       /* RelationTruncate */
 #include "utils/rel.h"
+#include "cuvs_cagra_pages.h"
 #include "utils/relcache.h"
 #include "utils/builtins.h"
 #include "catalog/index.h"       /* index_create, INDEX_CREATE_SKIP_BUILD, BuildIndexInfo */
+#include "storage/lmgr.h"         /* LockRelationOid */
 #include "catalog/pg_am.h"        /* AMOID, Form_pg_am */
 #include "commands/defrem.h"     /* get_am_oid */
 #include "commands/extension.h"  /* get_extension_oid */
@@ -59,6 +63,8 @@
 #include "miscadmin.h"
 #include "libpq/pqsignal.h"
 #include "nodes/pg_list.h"       /* list_make1 */
+#include "nodes/parsenodes.h"    /* DefElem */
+#include "nodes/makefuncs.h"
 #include "access/genam.h"        /* GetSysCacheOid3 */
 #include "access/table.h"        /* table_open/table_close (pgvector version guard) */
 #include "access/stratnum.h"     /* BTEqualStrategyNumber */
@@ -67,8 +73,12 @@
 #include "utils/acl.h"
 #include "utils/lsyscache.h"     /* get_rel_name */
 #include "utils/jsonb.h"
+#include "funcapi.h"               /* get_call_result_type (layer counts) */
 #include "utils/guc.h"
 #include "catalog/pg_type.h"     /* Form_pg_type (#162: vector/halfvec type detection) */
+#include "commands/progress.h"
+#include "utils/backend_progress.h"
+#include "cuvs_hnsw_progress.h"
 
 #include <math.h>
 #include <errno.h>
@@ -81,10 +91,20 @@
 
 #include "cuvs_ipc.h"
 #include "cuvs_util.h"
+#include "cuvs_hnsw_source.h"
 #include "cuvs_hnsw_build.h"
 #include "hnsw_export.h"
 #include "cuvs_hnsw_scan.h"
+#include "cuvs_cover_format.h"
+#include "cuvs_cover_ledger.h"
+#include "cuvs_cover_insert.h"
+#include "cuvs_cover_recert.h"
 #include "storage/buffile.h"
+#include "storage/fd.h"
+#include "access/htup_details.h" /* MaxHeapTuplesPerPage */
+#include "access/tableam.h"      /* table_index_fetch_tuple (page source rows) */
+#include "executor/executor.h"   /* CreateExecutorState, FormIndexDatum's EState */
+#include "utils/snapmgr.h"       /* InitNonVacuumableSnapshot */
 
 /* GUC declared in pg_cuvs.c — socket path for daemon IPC */
 extern char *cuvs_socket_path;
@@ -92,6 +112,12 @@ extern char *cuvs_socket_path;
 /* #162: read-only accessor into pg_cuvs.c's local CuvsCagraOptions —
  * used by the pre-GPU dim-ceiling check below. */
 extern int cuvs_cagra_reloption_graph_degree(Relation cagra_rel);
+extern void cuvs_require_maintained_index(Relation index_rel, bool require_valid, const char *caller);
+/* (pg_cuvs.c): the build identity of the source cagra index. */
+extern bool cuvs_build_current_oid(Oid index_oid);
+extern bool cuvs_build_current_strict_oid(Oid index_oid);   /* exports need the table's relfilenode too */
+extern void cuvs_identity_oid(Oid index_oid);
+extern void cuvs_report_not_current(Oid index_oid) pg_attribute_noreturn();
 
 static uint32_t cagra_index_metric(Oid index_oid);
 
@@ -101,8 +127,8 @@ static uint32_t cagra_index_metric(Oid index_oid);
 #define PGV_HNSW_MAGIC          0xA953A953u
 #define PGV_HNSW_VERSION        1u
 #define PGV_HNSW_PAGE_ID        0xFF90u
-#define CUVS_HNSW_BUILD_M       32
-#define CUVS_HNSW_BUILD_EF      128
+/* Heap builds default to M 32, which requests a graph degree of 64. */
+#define CUVS_HNSW_DEFAULT_M     32
 
 /* Byte size of the 13-field hnswlib binary header (fixed across versions):
  * 10 × size_t(8) + 2 × int(4) + 1 × double(8) = 96 bytes. */
@@ -208,14 +234,87 @@ hnsw_store_connectivity(Page page, const CuvsConnectivity *c)
     memcpy((char*)page+at,c,sizeof(*c));
     h->pd_upper=at;
 }
+
+/* An index whose access method routine came from the NEW handler symbol carries a
+ * cover descriptor above pd_upper; one from the old symbol is built exactly as before. The routine is the marker:
+ * only the new one installs cuvs_cover_buildempty. */
+static void cuvs_cover_buildempty(Relation indexRel);
+StaticAssertDecl(sizeof(CuvsConnectivity) == CUVS_COVER_CONN_SIZE, "connectivity record is 64 bytes");
+
+static bool
+hnsw_cover_enabled(Relation rel)
+{
+    return rel->rd_indam != NULL && rel->rd_indam->ambuildempty == cuvs_cover_buildempty;
+}
+
+bool
+cuvs_hnsw_index_is_cover(Relation rel)
+{
+    return hnsw_cover_enabled(rel);
+}
+
+/* The single place that finishes a metapage. `empty` is a build over zero rows: nothing can be
+ * unreachable, so it starts CERTIFIED with an empty ledger at block 2. Every other build starts LOST(uncertified)
+ * until a certification has run. For an old-symbol index this is hnsw_store_connectivity and nothing else. */
+static void
+hnsw_stage_metapage_tail(Relation rel, Page page, const CuvsConnectivity *c, bool empty)
+{
+    CuvsCoverDescriptor d;
+
+    if (!hnsw_cover_enabled(rel))
+    {
+        hnsw_store_connectivity(page, c);
+        return;
+    }
+    memset(&d, 0, sizeof(d));
+    d.magic = CUVS_COVER_D_MAGIC;
+    d.format_version = CUVS_COVER_FORMAT_VERSION;
+    d.min_reader_version = 1;
+    d.d_len = CUVS_COVER_D_SIZE;
+    d.free_head = CUVS_COVER_INVALID_BLOCK;
+    d.ledger_head = CUVS_COVER_INVALID_BLOCK;
+    d.ledger_tail = CUVS_COVER_INVALID_BLOCK;
+    if (empty)
+    {
+        d.state = CUVS_COVER_STATE_CERTIFIED;
+        d.generation = 1;
+        d.ledger_head = d.ledger_tail = 2;
+        d.graph_nblocks_at_cert = 3;
+    }
+    else
+    {
+        d.state = CUVS_COVER_STATE_LOST;
+        d.reason = CUVS_COVER_REASON_UNCERTIFIED;
+    }
+    cuvs_cover_descriptor_seal(&d);
+    if (cuvs_cover_stage_tail((uint8_t *) page, (const uint8_t *) c, &d) != 0)
+        ereport(ERROR, (errmsg("pg_cuvs: the metapage has no room for the cover descriptor")));
+}
+
+/* Fail closed: a pgvector metapage of a cover index is only written when it classifies as a descriptor state. */
+static void
+hnsw_cover_check_metapage(Relation rel, Page staged)
+{
+    CuvsCoverResult r;
+
+    if (!hnsw_cover_enabled(rel) || cuvs_cover_get32((const uint8_t *) staged, CUVS_COVER_OFF_PGV_MAGIC) != CUVS_COVER_PGV_MAGIC)
+        return;
+    cuvs_cover_classify((const uint8_t *) staged, NULL, &r);
+    if (!((r.cls == CUVS_COVER_CERTIFIED || r.cls == CUVS_COVER_LOST || r.cls == CUVS_COVER_OFF) && r.writable))
+        ereport(ERROR, (errcode(ERRCODE_INDEX_CORRUPTED),
+                        errmsg("pg_cuvs: refusing to publish a metapage without a cover descriptor")));
+}
 static CuvsConnectivity
 hnsw_read_connectivity(Page page)
 {
     CuvsConnectivity c={0};
     PageHeader h=(PageHeader)page;
+    /* The record sits right below the special area. An index with a cover descriptor has pd_upper further down
+     * (above the descriptor), so the position is special - 64, not pd_upper; a page whose pd_upper is the special
+     * offset has no record. */
     if(h->pd_special<=BLCKSZ && h->pd_special>=sizeof(c) &&
-       h->pd_upper==h->pd_special-sizeof(c) && h->pd_lower<=h->pd_upper)
-        memcpy(&c,(char*)page+h->pd_upper,sizeof(c));
+       h->pd_upper<=h->pd_special-sizeof(c) && h->pd_lower<=h->pd_upper)
+        memcpy(&c,(char*)page+h->pd_special-sizeof(c),sizeof(c));
     if(c.magic!=CUVS_CONNECTIVITY_MAGIC || c.version!=1 ||
        c.available>CUVS_CONNECTIVITY_DISABLED || c.spilled>1 ||
        c.unreachable>c.nodes || c.unreachable_l0>c.nodes ||
@@ -464,12 +563,39 @@ elems_per_page(int dim, int bytes_per_dim, int m, int level)
 }
 
 /*
- * Errors if not even one element+neighbor pair at the worst-case level
- * fits on a page (#162/#161) — a failure here means the index cannot be
- * built at all with this dim/type/M, regardless of packing.
+ * Errors if the element tuple or the neighbor tuple at the worst-case level
+ * does not fit on a page by itself (#162/#161) — a failure here means the
+ * index cannot be built at all with this dim/type/M. A pair that does not fit
+ * one page together is split the way pgvector's own build splits it (
+ * hnswbuild.c keeps the element and puts its neighbor tuple first on the next
+ * page; hnsw_pack_location_next()).
  */
 static void
 check_hnsw_page_fit(int dim, int bytes_per_dim, int m, int maxlevel)
+{
+    if (dim <= 0)
+        (void) elems_per_page(dim, bytes_per_dim, m, maxlevel);	/* its "no fixed dimension" ERROR */
+    {
+        size_t eneed = elem_tuple_size(dim, bytes_per_dim) + 2 * PGV_ITEM_OVERHEAD;
+        size_t nneed = neigh_tuple_size(maxlevel, m) + 2 * PGV_ITEM_OVERHEAD;
+
+        if (eneed > (size_t) PGV_USABLE_BYTES || nneed > (size_t) PGV_USABLE_BYTES)
+            ereport(ERROR,
+                    (errmsg("pg_cuvs: HNSW tuple too large for one page: "
+                            "element=%zu, neighbor=%zu, available=%d "
+                            "(dim=%d, bytes_per_dim=%d, maxlevel=%d, M=%d)",
+                            eneed, nneed, PGV_USABLE_BYTES, dim, bytes_per_dim,
+                            maxlevel, m)));
+    }
+}
+
+/*
+ * The one-pair-per-page layout (the CAGRA-source 'hnswlib' / 'hnswlib_file'
+ * import, write_elem_page()) has no split pairs: errors unless one
+ * element+neighbor pair at the worst-case level fits a page.
+ */
+static void
+check_hnsw_pair_fit(int dim, int bytes_per_dim, int m, int maxlevel)
 {
     if (elems_per_page(dim, bytes_per_dim, m, maxlevel) < 1)
     {
@@ -618,8 +744,25 @@ typedef struct HnswNodeLocation
     uint32_t elem_blkno;
     uint16_t elem_offno;
     uint8_t  level;
-    uint8_t  reserved;
+    uint8_t  reserved;	/* 0, or HNSW_LOCATION_SPLIT */
 } HnswNodeLocation;
+
+/* a pair too large for one page keeps the element at (elem_blkno, elem_offno) and puts its neighbor tuple first on the next
+ * page, as pgvector's build does (hnswbuild.c: neighborPage = blkno + 1, neighborOffno = FirstOffsetNumber). Otherwise the neighbor
+ * tuple follows the element on the same page. */
+#define HNSW_LOCATION_SPLIT 1
+
+static inline uint32_t
+hnsw_location_neigh_blkno(const HnswNodeLocation *location)
+{
+    return location->elem_blkno + (location->reserved == HNSW_LOCATION_SPLIT ? 1 : 0);
+}
+
+static inline uint16_t
+hnsw_location_neigh_offno(const HnswNodeLocation *location)
+{
+    return location->reserved == HNSW_LOCATION_SPLIT ? 1 : (uint16_t) (location->elem_offno + 1);
+}
 
 _Static_assert(sizeof(HnswNodeLocation) == 8,
                "HNSW location records must stay compact");
@@ -635,7 +778,8 @@ typedef struct HnswNodeAddress
 _Static_assert(sizeof(HnswNodeAddress) <= sizeof(HnswNodeLocation),
                "HNSW address template must fit in one location-table page");
 
-typedef void (*HnswInterruptCheck)(void);
+/* The callback owns the two scratch allocations only if it throws. */
+typedef void (*HnswInterruptCheck)(int *links, void *window_buffer);
 typedef bool (*HnswLocationWriter)(void *arg, uint64_t node,
                                    const HnswNodeLocation *location,
                                    char *error, size_t error_size);
@@ -943,36 +1087,34 @@ hnsw_compute_pack_k(int dim, int bytes_per_dim, int m, uint32_t *k_out)
     return *k_out > 0;
 }
 
-static bool
-hnsw_data_page_count(uint64_t n_nodes, bool packed_nsw, uint32_t pack_k,
-                     uint32_t *page_count_out)
-{
-    uint64_t page_count;
-
-    if (n_nodes == 0 || page_count_out == NULL ||
-        (packed_nsw && pack_k == 0))
-        return false;
-    page_count = packed_nsw ? 1 + (n_nodes - 1) / pack_k : n_nodes;
-    if (page_count == 0 || page_count >= (uint64_t)InvalidBlockNumber)
-        return false;
-    *page_count_out = (uint32_t)page_count;
-    return true;
-}
-
+/* Each tuple fits a page by itself; a pair too large for one page is split (HNSW_LOCATION_SPLIT). */
 static bool
 hnsw_page_pair_fits(int dim, int bytes_per_dim, int m, int level)
 {
-    size_t esize;
-    size_t nsize;
-    size_t needed;
-
     if (dim <= 0 || (bytes_per_dim != 2 && bytes_per_dim != 4) ||
         m <= 0 || level < 0)
         return false;
-    esize = elem_tuple_size(dim, bytes_per_dim);
-    nsize = neigh_tuple_size(level, m);
-    needed = esize + nsize + 4 * PGV_ITEM_OVERHEAD;
-    return needed <= PGV_USABLE_BYTES;
+    return elem_tuple_size(dim, bytes_per_dim) + 2 * PGV_ITEM_OVERHEAD <= PGV_USABLE_BYTES &&
+        neigh_tuple_size(level, m) + 2 * PGV_ITEM_OVERHEAD <= PGV_USABLE_BYTES;
+}
+
+/* Metapage plus the data pages needed when every node is level 0. Upper
+ * levels can increase the page count. A split level-0 pair consumes two
+ * pages: the next element cannot share the previous neighbor's page. */
+uint64_t
+cuvs_hnsw_estimate_index_bytes(uint64_t n, int dim, int bytes_per_dim, int m)
+{
+    uint32_t pairs_per_page;
+    uint64_t data_pages;
+
+    if (n == 0 || n >= InvalidBlockNumber ||
+        !hnsw_page_pair_fits(dim, bytes_per_dim, m, 0))
+        return 0;
+    if (hnsw_compute_pack_k(dim, bytes_per_dim, m, &pairs_per_page))
+        data_pages = 1 + (n - 1) / pairs_per_page;
+    else
+        data_pages = 2 * n;
+    return data_pages < InvalidBlockNumber ? (data_pages + 1) * BLCKSZ : 0;
 }
 
 /* A bounded cursor assigns hierarchical rows in their serialized order.
@@ -992,14 +1134,21 @@ hnsw_pack_location_next(HnswPackingCursor *cursor,
                         int dim, int bytes_per_dim, int m,
                         HnswNodeLocation *location)
 {
+    size_t esize;
+    size_t nsize;
     size_t needed;
+    bool split;
 
     if (!cursor || !location || node != cursor->next_node || node >= n_nodes ||
         level < 0 || level > UINT8_MAX ||
         !hnsw_page_pair_fits(dim, bytes_per_dim, m, level))
         return false;
-    needed = elem_tuple_size(dim, bytes_per_dim) + neigh_tuple_size(level, m)
-        + 4 * PGV_ITEM_OVERHEAD;
+    esize = elem_tuple_size(dim, bytes_per_dim) + 2 * PGV_ITEM_OVERHEAD;
+    nsize = neigh_tuple_size(level, m) + 2 * PGV_ITEM_OVERHEAD;
+    /* pgvector's build rule (hnswbuild.c): keep the pair on one page if it fits one page, else the element here and its
+     * neighbor tuple first on the next page. */
+    split = esize + nsize > PGV_USABLE_BYTES;
+    needed = split ? esize : esize + nsize;
     if (cursor->block == 0 || cursor->remaining < needed)
     {
         if (cursor->block >= InvalidBlockNumber - 1)
@@ -1014,9 +1163,20 @@ hnsw_pack_location_next(HnswPackingCursor *cursor,
     location->elem_blkno = cursor->block;
     location->elem_offno = cursor->next_offset;
     location->level = (uint8_t)level;
-    location->reserved = 0;
-    cursor->remaining -= needed;
-    cursor->next_offset += 2;
+    location->reserved = split ? HNSW_LOCATION_SPLIT : 0;
+    if (split)
+    {
+        if (cursor->block >= InvalidBlockNumber - 1)
+            return false;
+        cursor->block++;
+        cursor->next_offset = 2;
+        cursor->remaining = PGV_USABLE_BYTES - nsize;
+    }
+    else
+    {
+        cursor->remaining -= needed;
+        cursor->next_offset += 2;
+    }
     cursor->next_node++;
     return true;
 }
@@ -1025,7 +1185,7 @@ static bool
 hnsw_file_preflight(int hnsw_fd, int tids_fd,
                     uint64_t expected_n_vecs,
                     uint32_t expected_dim, uint32_t expected_metric,
-                    int bytes_per_dim, bool packed_nsw,
+                    int bytes_per_dim, bool packed_nsw, uint16_t heap_m,
                     HnswlibHeader *hnsw_out,
                     CuvsTidsHeader *tids_out,
                     HnswLocationWriter location_writer,
@@ -1113,7 +1273,7 @@ hnsw_file_preflight(int hnsw_fd, int tids_fd,
         uint64_t *chunk_tids = (uint64_t *)crc_buffer;
 
         if (check_interrupts)
-            check_interrupts();
+            check_interrupts(links, window_buffer);
         if (!hnsw_pread_exact(tids_fd, crc_buffer, chunk, tids_offset))
         {
             hnsw_set_file_error(error, error_size,
@@ -1150,15 +1310,25 @@ hnsw_file_preflight(int hnsw_fd, int tids_fd,
         hnsw_set_file_error(error, error_size, "invalid hnswlib header fields");
         goto done;
     }
+    /* Decode the actual graph width and reserve the heap index's full
+     * configured neighbor capacity in the PostgreSQL layout. */
+    int layout_m = heap_m ? heap_m : (int)h.M;
     int layout_maxlevel = packed_nsw ? 0 : h.maxlevel;
-    if ((uint64_t)(layout_maxlevel + 2) * h.M > UINT16_MAX)
+
+    if ((size_t)layout_m < h.M)
+    {
+        hnsw_set_file_error(error, error_size,
+                            "HNSW graph width exceeds the requested heap M");
+        goto done;
+    }
+    if ((uint64_t)(layout_maxlevel + 2) * layout_m > UINT16_MAX)
     {
         hnsw_set_file_error(error, error_size,
                             "HNSW neighbor slot count exceeds the page format");
         goto done;
     }
     if (!hnsw_page_pair_fits((int)expected_dim, bytes_per_dim,
-                             (int)h.M, layout_maxlevel))
+                             layout_m, layout_maxlevel))
     {
         hnsw_set_file_error(error, error_size,
                             "HNSW element and neighbor tuples do not fit on a page");
@@ -1171,7 +1341,7 @@ hnsw_file_preflight(int hnsw_fd, int tids_fd,
         goto done;
     }
     if (packed_nsw && !hnsw_compute_pack_k((int)expected_dim, bytes_per_dim,
-                                          (int)h.M, &pairs_per_page))
+                                          layout_m, &pairs_per_page))
     {
         hnsw_set_file_error(error, error_size,
                             "NSW element and neighbor tuples do not fit on a page");
@@ -1230,7 +1400,7 @@ hnsw_file_preflight(int hnsw_fd, int tids_fd,
         size_t label;
 
         if (check_interrupts)
-            check_interrupts();
+            check_interrupts(links, window_buffer);
         if (hnsw_mul_u64(node, h.sizeDataPerElement, &row_offset) &&
             hnsw_add_u64(HNSWLIB_HEADER_BYTES, row_offset, &base))
             hnsw_window_reserve(&window, base, h.sizeDataPerElement);
@@ -1284,7 +1454,7 @@ hnsw_file_preflight(int hnsw_fd, int tids_fd,
         HnswNodeLocation location;
 
         if (check_interrupts)
-            check_interrupts();
+            check_interrupts(links, window_buffer);
         if (file_cursor > (uint64_t)hs.st_size ||
             (uint64_t)hs.st_size - file_cursor < sizeof(list_bytes) ||
             !hnsw_window_read(&window, &list_bytes, sizeof(list_bytes), file_cursor))
@@ -1352,7 +1522,7 @@ hnsw_file_preflight(int hnsw_fd, int tids_fd,
                                       true, pairs_per_page, &location)
               : hnsw_pack_location_next(&packing, node, expected_n_vecs,
                                          (int)level, (int)expected_dim,
-                                         bytes_per_dim, (int)h.M, &location)))
+                                         bytes_per_dim, layout_m, &location)))
         {
             hnsw_set_file_error(error, error_size,
                                 "HNSW node layout exceeds PostgreSQL page limits");
@@ -1390,23 +1560,6 @@ done:
     free(window_buffer);
     free(links);
     return ok;
-}
-
-/* ----------------------------------------------------------------
- * External GUCs declared in pg_cuvs.c
- * ---------------------------------------------------------------- */
-extern char *cuvs_index_dir;
-
-/* Forward declaration of get_index_dir from pg_cuvs.c — we replicate the
- * logic here to avoid exposing it as a public symbol. */
-static const char *
-hnsw_get_index_dir(void)
-{
-    static char buf[1024];
-    if (cuvs_index_dir && cuvs_index_dir[0] != '\0')
-        return cuvs_index_dir;
-    snprintf(buf, sizeof(buf), "%s/cuvs_indexes", DataDir);
-    return buf;
 }
 
 /* ----------------------------------------------------------------
@@ -1553,6 +1706,27 @@ free_elem_descs(ElemDesc *elems, size_t n, size_t maxM0)
  * PG_TRY/PG_FINALLY wrappers below run hnsw_fill_res_free() on both the
  * success and the error path.
  * ---------------------------------------------------------------- */
+typedef enum HnswSourceTidResult
+{
+    HNSW_SOURCE_TIDS_UNIQUE,
+    HNSW_SOURCE_TIDS_REDUNDANT,
+    HNSW_SOURCE_TIDS_CONFLICTING,
+    HNSW_SOURCE_FILE_ABSENT         /* page format: the head has no build-time hnswlib file */
+} HnswSourceTidResult;
+
+/* A page-format HNSW source: the exact published head that the daemon exports
+ * and the heap TIDs of its slots, read from the index's TID pages. A legacy
+ * source leaves active false. */
+typedef struct HnswPageSource
+{
+    bool        active;
+    CuvsPageSearchRequest head;
+    uint32      dim;
+    uint32      metric;
+    uint64      delete_generation;
+    uint64     *tids;           /* head.n_slots entries */
+} HnswPageSource;
+
 typedef struct HnswFillRes
 {
     FILE     *hf;           /* .hnsw sidecar */
@@ -1566,7 +1740,110 @@ typedef struct HnswFillRes
     float    *vecs;         /* IPC corpus vectors */
     int      *cand_buf;     /* heuristic candidate scratch */
     int       shm_fd;       /* #165: SCM_RIGHTS sidecar fd (-1 = none) */
+    int       tids_fd;      /* EXPORT_HNSW_UPPER TID memfd (-1 = none) */
+    HnswSourceTidResult tid_result;
+#ifdef CUVS_PAGE_FORMAT
+    File      page_tids;    /* slot TIDs handed to the daemon (-1 = none) */
+#endif
 } HnswFillRes;
+
+#ifdef CUVS_PAGE_FORMAT
+/* Write the slot TIDs as a CuvsTidsHeader file and describe the export of
+ * the page head. hnsw_fill_res_free closes the temporary file. */
+static const CuvsPageExportSource *
+hnsw_page_export_source(const HnswPageSource *page, HnswFillRes *res,
+                        CuvsPageExportSource *out)
+{
+    const size_t chunk = (size_t) 64 << 20;
+    CuvsTidsHeader header = {0};
+    size_t bytes;
+    File file;
+
+    if (page == NULL || !page->active)
+        return NULL;
+    bytes = (size_t) page->head.n_slots * sizeof(uint64);
+    header.magic = CUVS_TIDS_MAGIC;
+    header.version = CUVS_TIDS_VERSION;
+    header.n_vecs = (int64_t) page->head.n_slots;
+    header.dim = page->dim;
+    header.metric = page->metric;
+    header.body_crc32 = cuvs_crc32(page->tids, bytes);
+    file = OpenTemporaryFile(false);
+    res->page_tids = file;
+    if (FileWrite(file, &header, sizeof(header), 0, 0) != (int) sizeof(header))
+        ereport(ERROR, (errcode_for_file_access(),
+                        errmsg("pg_cuvs: could not write the source CAGRA TIDs: %m")));
+    for (size_t done = 0; done < bytes;)
+    {
+        size_t amount = Min(chunk, bytes - done);
+
+        CHECK_FOR_INTERRUPTS();
+        if (FileWrite(file, (const char *) page->tids + done, amount,
+                      (off_t) (sizeof(header) + done), 0) != (int) amount)
+            ereport(ERROR, (errcode_for_file_access(),
+                            errmsg("pg_cuvs: could not write the source CAGRA TIDs: %m")));
+        done += amount;
+    }
+    out->head = page->head;
+    out->tids_fd = FileGetRawDesc(file);
+    out->dim = page->dim;
+    out->metric = page->metric;
+    /* hnsw_page_insert_rows inserts the slots past the exported graph rows. */
+    out->flags = CUVS_PAGE_EXPORT_GRAPH_PREFIX;
+    return out;
+}
+
+/* A page-format export failed in the daemon. Explain the states that the
+ * source check cannot see from PostgreSQL. */
+static void
+hnsw_report_page_export(Oid cagra_oid, int rc)
+{
+    const char *name = get_rel_name(cagra_oid);
+
+    if (rc == CUVS_STATUS_CANCELED)
+        CHECK_FOR_INTERRUPTS();
+    cuvs_report_proto_mismatch(rc);
+    if (rc == CUVS_STATUS_UNAVAILABLE)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pg_cuvs: pg_cuvs_server is unavailable to export source CAGRA index \"%s\"",
+                        name),
+                 errhint("Start pg_cuvs_server and retry, or build the HNSW index from the heap.")));
+    if (rc == CUVS_STATUS_NOT_FOUND)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pg_cuvs: the GPU graph of source CAGRA index \"%s\" is not resident in pg_cuvs_server",
+                        name),
+                 errhint("Retry after pg_cuvs_server has loaded the index again, REINDEX the source CAGRA index, or build the HNSW index from the heap.")));
+    if (rc == CUVS_STATUS_PAGE_HNSW_FILE_IO)
+        ereport(ERROR,
+                (errcode(ERRCODE_IO_ERROR),
+                 errmsg("pg_cuvs: pg_cuvs_server could not read the hnswlib file of source CAGRA index \"%s\"",
+                        name),
+                 errhint("Check the daemon log. Mode hnswlib serializes the graph again without that file.")));
+    /* This extension accepts a graph restored without all of its rows, so
+     * only a daemon that predates that refuses it. */
+    if (rc == CUVS_STATUS_PAGE_GRAPH_PARTIAL)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pg_cuvs: the GPU graph of source CAGRA index \"%s\" was restored without all of its rows",
+                        name),
+                 errdetail("A pg_cuvs_server older than this extension cannot export such a graph."),
+                 errhint("Restart pg_cuvs_server after installing the extension, REINDEX the source CAGRA index, or build the HNSW index from the heap.")));
+    if (rc == CUVS_STATUS_PAGE_GRAPH_PLACEHOLDERS)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pg_cuvs: the GPU graph of source CAGRA index \"%s\" was rebuilt with placeholder rows",
+                        name),
+                 errdetail("Recovery gave rows it found dead a copy of another row's vector."),
+                 errhint("REINDEX the source CAGRA index before converting it, or build the HNSW index from the heap.")));
+    ereport(ERROR,
+            (errmsg("pg_cuvs: pg_cuvs_server could not export source CAGRA index \"%s\" (status %d)",
+                    name, rc),
+             errhint("A daemon older than this extension answers this request with status 1 (unknown op): "
+                     "restart pg_cuvs_server after installing the extension. Otherwise check the daemon log.")));
+}
+#endif
 
 /*
  * #166 review: read the hnswlib sidecar through the descriptor the daemon
@@ -1603,6 +1880,10 @@ hnsw_fill_res_free(HnswFillRes *r)
 {
     if (r->hf)        { fclose(r->hf);      r->hf = NULL; }
     if (r->shm_fd >= 0) { close(r->shm_fd); r->shm_fd = -1; }
+    if (r->tids_fd >= 0) { close(r->tids_fd); r->tids_fd = -1; }
+#ifdef CUVS_PAGE_FORMAT
+    if (r->page_tids >= 0) { FileClose(r->page_tids); r->page_tids = -1; }
+#endif
     if (r->tids)      { free(r->tids);      r->tids = NULL; }
     if (r->lv0_block) { free(r->lv0_block); r->lv0_block = NULL; }
     if (r->llbuf)     { free(r->llbuf);     r->llbuf = NULL; }
@@ -1628,6 +1909,7 @@ hnsw_fill_res_free(HnswFillRes *r)
  * ---------------------------------------------------------------- */
 static void
 write_elem_pair(Page page,
+                Page npage,
                 ElemDesc *e,
                 const float *vec,
                 int dim,
@@ -1766,14 +2048,14 @@ write_elem_pair(Page page,
                         "offno %u, layout pass assigned %u",
                         eoff, e->elem_offno)));
 
-    /* Add neighbor tuple, same assertion. */
-    OffsetNumber noff = PageAddItem(page, (Item)ntup, nsize, InvalidOffsetNumber,
+    /* Add neighbor tuple, same assertion. npage is page unless the layout split the pair (then the next page, at offno 1). */
+    OffsetNumber noff = PageAddItem(npage, (Item)ntup, nsize, InvalidOffsetNumber,
                                     false, false);
     if (noff == InvalidOffsetNumber)
         ereport(ERROR,
                 (errmsg("pg_cuvs: hnsw_export: neighbor tuple does not fit on page "
                         "(nsize=%zu, free=%zu)", nsize,
-                        (size_t)PageGetFreeSpace(page))));
+                        (size_t)PageGetFreeSpace(npage))));
     if (noff != (OffsetNumber) e->neigh_offno)
         ereport(ERROR,
                 (errmsg("pg_cuvs: hnsw_export: internal error — neighbor tuple "
@@ -1820,27 +2102,33 @@ write_elem_page(Relation rel,
         ereport(ERROR,
                 (errmsg("pg_cuvs: invalid HNSW data page chain position")));
 
-    write_elem_pair(page, e, vec, dim, bytes_per_dim, m, n_elems,
+    write_elem_pair(page, page, e, vec, dim, bytes_per_dim, m, n_elems,
                     location_lookup, location_lookup_arg);
 
     hnsw_publish_staged_page(rel, page, skip_wal);
     pfree(page);
 }
 
-/* #161: writes N element+neighbor pairs packed k-per-page (fixed k, not
- * greedy — same k for every page, chosen once from (dim, bytes_per_dim, m,
- * level) so index_bytes stays a pure function of the build parameters, not
- * of runtime packing choices). elems[i].elem_blkno/elem_offno/neigh_blkno/
- * neigh_offno must already encode this k (the layout pass's job, not this
- * function's) — this function only opens/fills/closes each page in that
- * pre-assigned order and asserts (via write_elem_pair()) that what it
- * writes lands where the layout pass said it would.
- *
- * Only valid for a uniform-size element sequence, i.e. every elems[i] at
- * the SAME level (today: the nsw path, where every element is level 0).
- * A hierarchical sequence has per-element neighbor-tuple sizes that vary
- * with level, which a single fixed k cannot pack losslessly — callers with
- * varying levels must keep using write_elem_page() in a per-element loop. */
+/* #161: writes N element+neighbor pairs onto the pages the layout pass assigned: elems[i].elem_blkno must be ascending
+ * from 1 with no gap, elems[i].elem_offno/neigh_offno the slots in that page in order, and a split pair's neighbor tuple
+ * (neigh_blkno = elem_blkno + 1, neigh_offno 1) first on the next page (the layout pass's job, hnsw_pack_location_next()).
+ * This function fills each page in element order and asserts (via write_elem_pair()) that each tuple lands where the
+ * layout said. */
+static void
+hnsw_init_source_data_page(Page page, uint32_t blkno, uint32_t data_page_count)
+{
+    PgvHnswPageOpaque *opaque;
+
+    PageInit(page, BLCKSZ, sizeof(PgvHnswPageOpaque));
+    opaque = (PgvHnswPageOpaque *) PageGetSpecialPointer(page);
+    opaque->nextblkno = InvalidBlockNumber;
+    opaque->unused    = 0;
+    opaque->page_id   = PGV_HNSW_PAGE_ID;
+    if (!hnsw_set_disk_page_chain(page, (uint64_t) blkno, data_page_count))
+        ereport(ERROR,
+                (errmsg("pg_cuvs: invalid packed HNSW data page chain position")));
+}
+
 static void
 write_elem_pages_packed(Relation rel,
                         ElemDesc *elems,
@@ -1849,52 +2137,75 @@ write_elem_pages_packed(Relation rel,
                         int bytes_per_dim,
                         int m,
                         size_t n_elems,
-                        int k,
                         bool skip_wal,
                         HnswNodeAddressLookup location_lookup,
                         void *location_lookup_arg)
 {
     uint32_t data_page_count;
-    Page staged;
+    Page cur;
+    Page next;
+    uint32_t cur_blkno = 0;
+    bool next_started = false;
 
     if (n_elems == 0)
         return;
-    if (k <= 0 ||
-        !hnsw_data_page_count((uint64_t)n_elems, true, (uint32_t)k,
-                              &data_page_count))
+    data_page_count = elems[n_elems - 1].neigh_blkno;
+    if (elems[0].elem_blkno != 1 || data_page_count == 0 ||
+        data_page_count >= InvalidBlockNumber)
         ereport(ERROR,
                 (errmsg("pg_cuvs: invalid packed HNSW data page count")));
 
-    staged = (Page)palloc(BLCKSZ);
-    for (size_t page_start = 0; page_start < n_elems; page_start += (size_t) k)
+    cur = (Page)palloc(BLCKSZ);
+    next = (Page)palloc(BLCKSZ);
+    for (size_t i = 0; i < n_elems; i++)
     {
-        size_t page_end = page_start + (size_t) k;
-        if (page_end > n_elems)
-            page_end = n_elems;
+        ElemDesc *e = &elems[i];
+        const float *vec = vecs + i * (size_t) dim;
 
-        Page page = staged;
-        PageInit(page, BLCKSZ, sizeof(PgvHnswPageOpaque));
-
-        PgvHnswPageOpaque *opaque = (PgvHnswPageOpaque *) PageGetSpecialPointer(page);
-        opaque->nextblkno = InvalidBlockNumber;
-        opaque->unused    = 0;
-        opaque->page_id   = PGV_HNSW_PAGE_ID;
-        if (!hnsw_set_disk_page_chain(page,
-                                      (uint64_t)(page_start / (size_t)k) + 1,
-                                      data_page_count))
-            ereport(ERROR,
-                    (errmsg("pg_cuvs: invalid packed HNSW data page chain position")));
-
-        for (size_t i = page_start; i < page_end; i++)
+        if (e->elem_blkno != cur_blkno)
         {
-            const float *vec = vecs + i * (size_t) dim;
-            write_elem_pair(page, &elems[i], vec, dim, bytes_per_dim, m,
+            if (cur_blkno != 0)
+                hnsw_publish_staged_page(rel, cur, skip_wal);
+            if (next_started)
+            {
+                /* the page holding the last split pair's neighbor tuple; the element may start on it or on the page after */
+                Page t = cur;
+
+                cur = next;
+                next = t;
+                next_started = false;
+                cur_blkno++;
+                if (e->elem_blkno != cur_blkno)
+                    hnsw_publish_staged_page(rel, cur, skip_wal);
+            }
+            if (e->elem_blkno != cur_blkno)
+            {
+                if (e->elem_blkno != cur_blkno + 1)
+                    ereport(ERROR,
+                            (errmsg("pg_cuvs: packed HNSW layout skips a page after block %u", cur_blkno)));
+                hnsw_init_source_data_page(cur, e->elem_blkno, data_page_count);
+                cur_blkno = e->elem_blkno;
+            }
+        }
+        if (e->neigh_blkno == cur_blkno)
+            write_elem_pair(cur, cur, e, vec, dim, bytes_per_dim, m,
+                            n_elems, location_lookup, location_lookup_arg);
+        else
+        {
+            if (e->neigh_blkno != cur_blkno + 1 || e->neigh_offno != 1 || next_started)
+                ereport(ERROR,
+                        (errmsg("pg_cuvs: packed HNSW layout places a neighbor tuple off the next page's first slot")));
+            hnsw_init_source_data_page(next, cur_blkno + 1, data_page_count);
+            next_started = true;
+            write_elem_pair(cur, next, e, vec, dim, bytes_per_dim, m,
                             n_elems, location_lookup, location_lookup_arg);
         }
-
-        hnsw_publish_staged_page(rel, page, skip_wal);
     }
-    pfree(staged);
+    hnsw_publish_staged_page(rel, cur, skip_wal);
+    if (next_started)
+        hnsw_publish_staged_page(rel, next, skip_wal);
+    pfree(cur);
+    pfree(next);
 }
 
 /* pg_cuvs writes pgvector on-disk HNSW_VERSION=1 pages, tested with pgvector
@@ -1961,14 +2272,298 @@ cuvs_warn_pgvector_version(void)
 /* ================================================================
  * Main SQL function
  * ================================================================ */
+/* A zero request is internal only: the source decides M when m was omitted. */
+static void
+hnsw_report_source_m(int requested_m, int actual_m)
+{
+    if (requested_m != 0 && requested_m != actual_m)
+        ereport(WARNING,
+                (errmsg("pg_cuvs_hnsw: source graph uses M = %d, ignoring m = %d",
+                        actual_m, requested_m)));
+}
+
+typedef struct HnswTidMember
+{
+    uint64_t tid;
+    uint32_t label;
+} HnswTidMember;
+
+static int
+hnsw_compare_tid_member(const void *a, const void *b)
+{
+    uint64_t x = ((const HnswTidMember *) a)->tid;
+    uint64_t y = ((const HnswTidMember *) b)->tid;
+
+    return (x > y) - (x < y);
+}
+
+/* Keep original graph labels in the sorted copy. The common heap-order
+ * source needs neither sorting nor vector reads. */
+static HnswTidMember *
+hnsw_duplicate_members(const uint64_t *tids, size_t n)
+{
+    HnswTidMember *members;
+    size_t i;
+
+    if (n < 2)
+        return NULL;
+    for (i = 1; i < n && tids[i - 1] < tids[i]; i++)
+        ;
+    if (i == n)
+        return NULL;
+    if (n > CUVS_TIDS_MAX_VECS)
+        ereport(ERROR, (errmsg("pg_cuvs: exported CAGRA TID count is out of range")));
+    members = palloc_extended(n * sizeof(*members), MCXT_ALLOC_HUGE);
+    for (i = 0; i < n; i++)
+    {
+        members[i].tid = tids[i];
+        members[i].label = (uint32_t) i;
+    }
+    qsort(members, n, sizeof(*members), hnsw_compare_tid_member);
+    for (i = 1; i < n && members[i - 1].tid != members[i].tid; i++)
+        ;
+    if (i < n)
+        return members;
+    pfree(members);
+    return NULL;
+}
+
+static bool
+hnsw_source_vectors_equal(const float *a, const float *b, uint32_t dim)
+{
+    if (memcmp(a, b, (size_t) dim * sizeof(*a)) == 0)
+        return true;
+    for (uint32_t i = 0; i < dim; i++)
+        if (a[i] != b[i])
+            return false;
+    return true;
+}
+
+static HnswSourceTidResult
+hnsw_array_tid_result(const uint64_t *tids, const float *vecs, size_t n, uint32_t dim)
+{
+    HnswTidMember *members = hnsw_duplicate_members(tids, n);
+    HnswSourceTidResult result = HNSW_SOURCE_TIDS_REDUNDANT;
+
+    if (members == NULL)
+        return HNSW_SOURCE_TIDS_UNIQUE;
+    for (size_t i = 1; i < n; i++)
+        if (members[i - 1].tid == members[i].tid &&
+            !hnsw_source_vectors_equal(vecs + (size_t) members[i - 1].label * dim,
+                                       vecs + (size_t) members[i].label * dim, dim))
+        {
+            result = HNSW_SOURCE_TIDS_CONFLICTING;
+            break;
+        }
+    pfree(members);
+    return result;
+}
+
+/*
+ * A page-format export carries graph rows [0, n) of the head with the first n
+ * slot TIDs that PostgreSQL supplied. n is the head's slot count unless the
+ * daemon restored the graph from an older checkpoint. Then
+ * hnsw_page_insert_rows() inserts slots [n, n_slots) from the heap after the
+ * import, and a TID shared by two slots would index one heap row twice: such
+ * a source is rebuilt from the heap, as a legacy source with redundant
+ * entries is. A legacy source (page NULL) keeps its result.
+ */
+static HnswSourceTidResult
+hnsw_page_rows_result(const HnswPageSource *page, const uint64_t *tids, uint64_t n,
+                      HnswSourceTidResult result)
+{
+    HnswTidMember *members;
+
+    if (page == NULL || !page->active)
+        return result;
+    if (n == 0 || n > page->head.n_slots ||
+        memcmp(tids, page->tids, (size_t) n * sizeof(*tids)) != 0)
+        ereport(ERROR,
+                (errmsg("pg_cuvs: pg_cuvs_server exported %llu rows that are not a prefix of the %llu source CAGRA slots",
+                        (unsigned long long) n, (unsigned long long) page->head.n_slots)));
+    if (result != HNSW_SOURCE_TIDS_UNIQUE || n == page->head.n_slots)
+        return result;
+    members = hnsw_duplicate_members(page->tids, (size_t) page->head.n_slots);
+    if (members == NULL)
+        return HNSW_SOURCE_TIDS_UNIQUE;
+    pfree(members);
+    return HNSW_SOURCE_TIDS_REDUNDANT;
+}
+
+static void
+hnsw_pg_check_interrupts(int *links, void *window_buffer)
+{
+    if (!INTERRUPTS_PENDING_CONDITION())
+        return;
+
+    PG_TRY();
+    {
+        CHECK_FOR_INTERRUPTS();
+    }
+    PG_CATCH();
+    {
+        free(window_buffer);
+        free(links);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+}
+
+static HnswSourceTidResult
+hnsw_file_tid_result(int graph_fd, int tids_fd, const uint64_t *tids,
+                     const CuvsTidsHeader *tids_header, int bytes_per_dim)
+{
+    size_t n = (size_t) tids_header->n_vecs;
+    uint32_t dim = tids_header->dim;
+    HnswTidMember *members = hnsw_duplicate_members(tids, n);
+    HnswlibHeader header;
+    char error[160];
+    HnswReadWindow window;
+    void *window_buffer;
+    uint32_t *row_for_label;
+    float *a, *b;
+    size_t vector_bytes;
+    HnswSourceTidResult result = HNSW_SOURCE_TIDS_REDUNDANT;
+
+    if (members == NULL)
+        return HNSW_SOURCE_TIDS_UNIQUE;
+    if (!hnsw_file_preflight(graph_fd, tids_fd, n, dim, tids_header->metric,
+                             bytes_per_dim, false, 0, &header, NULL, NULL, NULL,
+                             hnsw_pg_check_interrupts, error, sizeof(error)))
+        ereport(ERROR, (errmsg("pg_cuvs: cannot validate duplicate source entries: %s", error)));
+
+    /* Level-0 rows need not be in label order. Validate the label mapping
+     * and only compare vectors in duplicate TID groups. */
+    row_for_label = palloc_extended(n * sizeof(*row_for_label), MCXT_ALLOC_HUGE);
+    memset(row_for_label, 0xff, n * sizeof(*row_for_label));
+    window_buffer = palloc(HNSW_READ_WINDOW_BYTES);
+    hnsw_window_init(&window, graph_fd, window_buffer, HNSW_READ_WINDOW_BYTES);
+    for (size_t node = 0; node < n; node++)
+    {
+        uint64_t offset = HNSWLIB_HEADER_BYTES +
+                          (uint64_t) node * header.sizeDataPerElement + header.labelOffset;
+        size_t label;
+
+        CHECK_FOR_INTERRUPTS();
+        if (!hnsw_window_read(&window, &label, sizeof(label), offset) ||
+            label >= n || row_for_label[label] != UINT32_MAX)
+            ereport(ERROR, (errmsg("pg_cuvs: invalid source graph label mapping")));
+        row_for_label[label] = (uint32_t) node;
+    }
+
+    vector_bytes = (size_t) dim * sizeof(float);
+    a = palloc(vector_bytes);
+    b = palloc(vector_bytes);
+    for (size_t i = 1; i < n; i++)
+    {
+        if (members[i - 1].tid != members[i].tid)
+            continue;
+        CHECK_FOR_INTERRUPTS();
+        uint64_t offset_a = HNSWLIB_HEADER_BYTES + header.offsetData +
+            (uint64_t) row_for_label[members[i - 1].label] * header.sizeDataPerElement;
+        uint64_t offset_b = HNSWLIB_HEADER_BYTES + header.offsetData +
+            (uint64_t) row_for_label[members[i].label] * header.sizeDataPerElement;
+        if (!hnsw_pread_exact(graph_fd, a, vector_bytes, offset_a) ||
+            !hnsw_pread_exact(graph_fd, b, vector_bytes, offset_b))
+            ereport(ERROR, (errmsg("pg_cuvs: cannot read duplicate source vectors")));
+        if (!hnsw_source_vectors_equal(a, b, dim))
+        {
+            result = HNSW_SOURCE_TIDS_CONFLICTING;
+            break;
+        }
+    }
+    pfree(a);
+    pfree(b);
+    pfree(window_buffer);
+    pfree(row_for_label);
+    pfree(members);
+    return result;
+}
+
+static void
+hnsw_check_exported_tids(HnswFillRes *res, int bytes_per_dim, const HnswPageSource *page)
+{
+    FILE *file = hnsw_open_stream("exported CAGRA TIDs", res->tids_fd);
+    CuvsTidsHeader header;
+    int rc;
+
+    if (file == NULL)
+        ereport(ERROR, (errmsg("pg_cuvs: cannot open exported CAGRA TIDs: %m")));
+    rc = cuvs_tids_read(file, &header, &res->tids);
+    fclose(file);
+    if (rc != 0)
+        ereport(ERROR, (errmsg("pg_cuvs: invalid exported CAGRA TIDs")));
+    res->tid_result = hnsw_page_rows_result(page, res->tids, (uint64_t) header.n_vecs,
+                                            hnsw_file_tid_result(res->shm_fd, res->tids_fd,
+                                                                 res->tids, &header,
+                                                                 bytes_per_dim));
+    free(res->tids);
+    res->tids = NULL;
+}
+
+static void hnsw_reject_missing_file_binding(void) pg_attribute_noreturn();
+static void hnsw_reject_conflicting_source_tids(void) pg_attribute_noreturn();
+
+static void
+hnsw_reject_conflicting_source_tids(void)
+{
+    ereport(ERROR,
+            (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+             errmsg("pg_cuvs: source CAGRA index has duplicate heap TIDs with different vectors"),
+             errhint("REINDEX the source CAGRA index before converting it, or build the HNSW index from the heap.")));
+}
+
+static void
+hnsw_reject_missing_file_binding(void)
+{
+    ereport(ERROR,
+            (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+             errmsg("pg_cuvs: hnswlib_file sidecar has no matching CAGRA generation binding"),
+             errhint("Use mode 'nsw' to convert the current CAGRA graph, or REINDEX the source with cuvs.cpu_hnsw_fallback enabled. "
+                     "If CREATE INDEX CONCURRENTLY left an invalid target index, drop that index before retrying.")));
+}
+
+static bool
+hnsw_source_binding_cancel_pending(void)
+{
+    return QueryCancelPending || ProcDiePending;
+}
+
+static bool
+hnsw_source_binding_matches(const char *graph_path, FILE *graph, FILE *tids)
+{
+    char path[1056];
+    CuvsHnswSourceBinding recorded;
+    FILE *file;
+    bool found;
+
+    snprintf(path, sizeof(path), "%s%s", graph_path, CUVS_HNSW_SOURCE_SUFFIX);
+    file = AllocateFile(path, PG_BINARY_R);
+    if (file == NULL)
+        return false;
+    found = cuvs_hnsw_source_binding_read(file, fileno(graph), fileno(tids),
+                                         &recorded, hnsw_source_binding_cancel_pending);
+    FreeFile(file);
+    CHECK_FOR_INTERRUPTS();
+    return found;
+}
+
 /* Internal helper: fill an existing HNSW index from hnswlib sidecar.
  * Called by pg_cuvs_build_hnsw() for modes 'hnswlib' and 'hnswlib_file'.
  * use_shm=true  → daemon runs from_cagra() → /dev/shm (no disk I/O)
  * use_shm=false → reads pre-built .hnsw sidecar from index_dir */
 static void
 fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
-                            HnswFillRes *res)
+                           int source_m, uint16_t metapage_ef, HnswFillRes *res,
+                           const HnswPageSource *page)
 {
+    const CuvsPageExportSource *page_export = NULL;
+#ifdef CUVS_PAGE_FORMAT
+    CuvsPageExportSource page_buffer;
+#endif
+    /* A page-format index keeps its files in the daemon's private storage,
+     * so hnswlib_file receives the build's file from the daemon too. */
+    bool from_daemon = use_shm || page != NULL;
 
     /* ---- 0. pgvector compatibility check ---- */
     /* pg_cuvs_import_hnsw is pinned to pgvector HNSW_VERSION=1 (stable since
@@ -1989,6 +2584,7 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
 
     uint32_t db_oid    = (uint32_t)MyDatabaseId;
     uint32_t index_oid = (uint32_t)cagra_oid;
+    const char *idir   = pstrdup(cuvs_resolve_index_dir_rel(cagra_rel));
 
     /* Infer dim from the index tuple descriptor (atttypmod on the first attr). */
     int dim = 0;
@@ -2088,25 +2684,41 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
     /* ---- 2. Build sidecar paths ---- */
     char hnsw_path[1024];
     char tids_path[1024];
-    const char *idir = hnsw_get_index_dir();
 
-    if (use_shm)
+    if (from_daemon)
     {
-        /* Request daemon to run from_cagra() → /dev/shm (no disk I/O) */
+        /* Request daemon to run from_cagra() → /dev/shm (no disk I/O), or
+         * for a page-format hnswlib_file, to pass the build's file. */
         if (!cuvs_socket_path || cuvs_socket_path[0] == '\0')
             ereport(ERROR, (errmsg("pg_cuvs: daemon socket not set")));
+#ifdef CUVS_PAGE_FORMAT
+        page_export = hnsw_page_export_source(page, res, &page_buffer);
+        if (page_export != NULL && !use_shm)
+            page_buffer.flags |= CUVS_PAGE_EXPORT_HNSW_FILE;
+#endif
+        cuvs_identity_oid(cagra_oid);
         int shm_rc = cuvs_ipc_export_hnsw_shm(
             cuvs_socket_path, db_oid, index_oid, hnsw_path, sizeof(hnsw_path),
-            &res->shm_fd);
+            &res->shm_fd, &res->tids_fd, page_export);
         if (shm_rc != CUVS_STATUS_OK)
         {
+#ifdef CUVS_PAGE_FORMAT
+            /* As a legacy file without a binding: the caller refuses it, or
+             * rebuilds an existing target from the heap. */
+            if (page_export != NULL && shm_rc == CUVS_STATUS_PAGE_HNSW_FILE_ABSENT)
+            {
+                res->tid_result = HNSW_SOURCE_FILE_ABSENT;
+                return;
+            }
+            if (page_export != NULL)
+                hnsw_report_page_export(cagra_oid, shm_rc);
+#endif
             cuvs_report_proto_mismatch(shm_rc);
             ereport(ERROR,
                     (errmsg("pg_cuvs: export_hnsw_shm failed (status=%d); "
                             "ensure cagra index %u is loaded in daemon", shm_rc, cagra_oid)));
         }
-        /* .tids comes from the regular index_dir sidecar */
-        snprintf(tids_path, sizeof(tids_path), "%s/%u_%u.tids", idir, db_oid, index_oid);
+        snprintf(tids_path, sizeof(tids_path), "exported CAGRA TIDs");
     }
     else
     {
@@ -2121,6 +2733,66 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
                 (errmsg("pg_cuvs: cannot open .hnsw sidecar \"%s\": %m",
                         hnsw_path)));
     res->hf = hf;
+
+    /* Read the matching TID file before parsing the graph. */
+    FILE *tf = from_daemon ? hnsw_open_stream(tids_path, res->tids_fd)
+                          : AllocateFile(tids_path, PG_BINARY_R);
+    if (!tf)
+    {
+        ereport(ERROR,
+                (errmsg("pg_cuvs: cannot open .tids sidecar \"%s\": %m",
+                        tids_path)));
+    }
+
+    if (!from_daemon && !hnsw_source_binding_matches(hnsw_path, hf, tf))
+    {
+        FreeFile(tf);
+        hnsw_reject_missing_file_binding();
+    }
+
+    CuvsTidsHeader tids_hdr;
+    uint64_t *tids = NULL;
+
+    PG_TRY();
+    {
+        if (cuvs_tids_read(tf, &tids_hdr, &tids) != 0)
+            ereport(ERROR,
+                    (errmsg("pg_cuvs: failed to read/validate .tids sidecar \"%s\"",
+                            tids_path)));
+        res->tids = tids;
+        res->tid_result = hnsw_page_rows_result(page, tids, (uint64_t) tids_hdr.n_vecs,
+                                                hnsw_file_tid_result(fileno(hf), fileno(tf), tids,
+                                                                     &tids_hdr, bytes_per_dim));
+    }
+    PG_FINALLY();
+    {
+        if (from_daemon)
+            fclose(tf);
+        else
+            FreeFile(tf);
+    }
+    PG_END_TRY();
+#ifdef CUVS_PAGE_FORMAT
+    /* A page-format hnswlib_file is a file the daemon read from disk. Check
+     * its whole layout against the TIDs before parsing it. */
+    if (page_export != NULL && !use_shm)
+    {
+        HnswlibHeader checked;
+        char error[160];
+
+        if (!hnsw_file_preflight(res->shm_fd, res->tids_fd, (uint64_t) tids_hdr.n_vecs,
+                                 tids_hdr.dim, tids_hdr.metric, bytes_per_dim, false, 0,
+                                 &checked, NULL, NULL, NULL, hnsw_pg_check_interrupts,
+                                 error, sizeof(error)))
+            ereport(ERROR,
+                    (errcode(ERRCODE_DATA_CORRUPTED),
+                     errmsg("pg_cuvs: the hnswlib file of source CAGRA index %u is invalid: %s",
+                            cagra_oid, error),
+                     errhint("REINDEX the source CAGRA index with cuvs.cpu_hnsw_fallback enabled, or use mode hnswlib.")));
+    }
+#endif
+    if (res->tid_result != HNSW_SOURCE_TIDS_UNIQUE)
+        return;
 
     HnswlibHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -2158,32 +2830,31 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
                                M, M0)));
     }
 
-    /* ---- 4. Read .tids sidecar ---- */
-    FILE *tf = fopen(tids_path, "rb");
-    if (!tf)
+    /* Every field the parser reads must lie inside one element slot, and the
+     * level-0 block must fit in memory arithmetic. A file need not have been
+     * written by this daemon's serializer. */
     {
-        ereport(ERROR,
-                (errmsg("pg_cuvs: cannot open .tids sidecar \"%s\": %m",
-                        tids_path)));
+        uint64_t links_end, label_end, block_bytes;
+
+        if (!hnsw_add_u64(hdr.offsetLevel0, ((uint64_t) M0 + 1) * sizeof(int), &links_end) ||
+            !hnsw_add_u64(hdr.labelOffset, sizeof(size_t), &label_end) ||
+            links_end > hdr.sizeDataPerElement || label_end > hdr.sizeDataPerElement ||
+            !hnsw_mul_u64(N, hdr.sizeDataPerElement, &block_bytes) || block_bytes > SIZE_MAX / 2)
+            ereport(ERROR,
+                    (errcode(ERRCODE_DATA_CORRUPTED),
+                     errmsg("pg_cuvs: .hnsw header in \"%s\" places links or labels outside an element",
+                            hnsw_path)));
     }
 
-    CuvsTidsHeader tids_hdr;
-    uint64_t      *tids = NULL;
-    if (cuvs_tids_read(tf, &tids_hdr, &tids) != 0)
-    {
-        fclose(tf);
-        ereport(ERROR,
-                (errmsg("pg_cuvs: failed to read/validate .tids sidecar \"%s\"",
-                        tids_path)));
-    }
-    fclose(tf);
-    res->tids = tids;
+    hnsw_report_source_m(source_m, M);
 
-    if ((size_t)tids_hdr.n_vecs < N)
+    if ((size_t)tids_hdr.n_vecs != N)
     {
         ereport(ERROR,
-                (errmsg("pg_cuvs: .tids has %lld entries but .hnsw has %zu elements",
-                        (long long)tids_hdr.n_vecs, N)));
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pg_cuvs: .tids has %lld entries but .hnsw has %zu elements",
+                        (long long)tids_hdr.n_vecs, N),
+                 errhint("Build the HNSW index from the heap, or use mode 'nsw' to convert the resident CAGRA graph.")));
     }
 
     /* ---- 4b. Metric (opclass) compatibility check ---- */
@@ -2268,6 +2939,10 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
     res->n_elems     = N;
     res->elems_maxM0 = (size_t)M0;
 
+    /* Each label names one TID row once. A zero-filled or repeated label
+     * would otherwise bind several elements to one heap TID. */
+    uint8 *label_seen = palloc_extended((N + 7) / 8, MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+
     for (size_t i = 0; i < N; i++)
     {
         char *base = lv0_block + i * hdr.sizeDataPerElement;
@@ -2300,6 +2975,12 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
                     (errmsg("pg_cuvs: .hnsw element %zu has label %zu but "
                             ".tids has only %lld entries",
                             i, label, (long long)tids_hdr.n_vecs)));
+        if (label_seen[label / 8] & (1u << (label % 8)))
+            ereport(ERROR,
+                    (errcode(ERRCODE_DATA_CORRUPTED),
+                     errmsg("pg_cuvs: .hnsw element %zu repeats label %zu in \"%s\"",
+                            i, label, hnsw_path)));
+        label_seen[label / 8] |= (uint8) (1u << (label % 8));
         elems[i].tid_encoded = tids[label];
 
         /* level and upper links come from the upper-level block; set defaults */
@@ -2308,6 +2989,7 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
         elems[i].upper_counts = NULL;
     }
 
+    pfree(label_seen);
     free(lv0_block);
     res->lv0_block = NULL;
 
@@ -2417,7 +3099,7 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
 
     /* Verify that elem+neigh fit on one page for the worst-case element level.
      * We check against the largest possible level. */
-    check_hnsw_page_fit(dim, bytes_per_dim, M, hdr.maxlevel);
+    check_hnsw_pair_fit(dim, bytes_per_dim, M, hdr.maxlevel);
 
     /* ---- 9. Re-open .hnsw to read vectors sequentially ---- */
     hf = hnsw_open_stream(hnsw_path, res->shm_fd);
@@ -2495,7 +3177,7 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
         metap->version       = PGV_HNSW_VERSION;
         metap->dimensions    = (uint32_t)dim;
         metap->m             = (uint16_t)M;
-        metap->efConstruction = (uint16_t)hdr.efConstruction;
+        metap->efConstruction = metapage_ef ? metapage_ef : (uint16_t)hdr.efConstruction;
 
         /* entrypoint: the node with the highest level (= hdr.enterpointNode) */
         int ep = hdr.enterpointNode;
@@ -2517,7 +3199,7 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
         /* Update pd_lower to reflect the metapage data (pgvector pattern). */
         ((PageHeader)page)->pd_lower =
             (uint16_t)(((char *)metap + sizeof(PgvHnswMeta)) - (char *)page);
-        hnsw_store_connectivity(page,&connectivity);
+        hnsw_stage_metapage_tail(hnsw_rel,page,&connectivity,false);
 
         hnsw_publish_staged_page(hnsw_rel, page, hnsw_unlogged);
         pfree(page);
@@ -2583,7 +3265,9 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
  * scalar) and is unreachable on the error path, where PG_TRY's longjmp
  * skips the return entirely — no stale-value case to guard against. */
 static size_t
-fill_hnsw_from_hnswlib(Oid cagra_oid, Oid hnsw_oid, bool use_shm)
+fill_hnsw_from_hnswlib(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
+                      int source_m, uint16_t metapage_ef, HnswSourceTidResult *tid_result,
+                      const HnswPageSource *page)
 {
     /*
      * #166 review 3: `res` is written inside PG_TRY (through the pointer the
@@ -2593,18 +3277,29 @@ fill_hnsw_from_hnswlib(Oid cagra_oid, Oid hnsw_oid, bool use_shm)
      */
     volatile HnswFillRes res;
 
+    /* the source's build must be the one made for the cagra index as the catalog has it now (not a rolled-back or emptied one,
+     * which names other rows); there is no exact path to take instead. Both entries (pg_cuvs_hnsw source mode, pg_cuvs_build_hnsw)
+     * come through here. */
+    if (!cuvs_build_current_strict_oid(cagra_oid))
+        cuvs_report_not_current(cagra_oid);
+
     memset((void *) &res, 0, sizeof(res));
     res.shm_fd = -1;            /* #165: 0 is stdin — never a valid sentinel */
+    res.tids_fd = -1;
+#ifdef CUVS_PAGE_FORMAT
+    res.page_tids = -1;
+#endif
     PG_TRY();
     {
-        fill_hnsw_from_hnswlib_impl(cagra_oid, hnsw_oid, use_shm,
-                                    (HnswFillRes *) &res);
+        fill_hnsw_from_hnswlib_impl(cagra_oid, hnsw_oid, use_shm, source_m, metapage_ef,
+                                    (HnswFillRes *) &res, page);
     }
     PG_FINALLY();
     {
         hnsw_fill_res_free((HnswFillRes *) &res);
     }
     PG_END_TRY();
+    *tid_result = res.tid_result;
     return res.n_elems;
 }
 
@@ -2990,12 +3685,6 @@ hnsw_location_table_address_lookup(void *arg, uint32_t node,
 }
 
 static void
-hnsw_pg_check_interrupts(void)
-{
-    CHECK_FOR_INTERRUPTS();
-}
-
-static void
 hnsw_disk_row_init(HnswDiskRow *row, const HnswlibHeader *header,
                    uint32_t dim)
 {
@@ -3081,8 +3770,8 @@ hnsw_read_disk_row(int hnsw_fd, int tids_fd,
     row->elem.upper_counts = row->upper_counts;
     row->elem.elem_blkno = location.elem_blkno;
     row->elem.elem_offno = location.elem_offno;
-    row->elem.neigh_blkno = location.elem_blkno;
-    row->elem.neigh_offno = location.elem_offno + 1;
+    row->elem.neigh_blkno = hnsw_location_neigh_blkno(&location);
+    row->elem.neigh_offno = hnsw_location_neigh_offno(&location);
 
     if (!hnsw_window_read(&row->upper, &upper_bytes, sizeof(upper_bytes),
                           *upper_cursor))
@@ -3121,8 +3810,10 @@ hnsw_read_disk_row(int hnsw_fd, int tids_fd,
 static void
 hnsw_publish_staged_page(Relation rel, Page staged, bool skip_wal)
 {
-    Buffer buf = ReadBuffer(rel, P_NEW);
+    Buffer buf;
 
+    hnsw_cover_check_metapage(rel, staged);
+    buf = ReadBuffer(rel, P_NEW);
     LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
     START_CRIT_SECTION();
     memcpy(BufferGetPage(buf), staged, BLCKSZ);
@@ -3188,23 +3879,30 @@ hnsw_publish_staged_data_page(Relation rel, Page staged, bool skip_wal,
 
 static void
 hnsw_write_disk_pages(Relation rel, int hnsw_fd, int tids_fd,
-                      const HnswlibHeader *header, uint64_t n_nodes,
+                      const HnswlibHeader *header, int m, uint64_t n_nodes,
                       uint32_t dim, int bytes_per_dim, uint32_t data_page_count,
-                      bool skip_wal,
+                      bool skip_wal, bool report_progress,
                       HnswLocationTable *locations)
 {
     HnswDiskRow row;
     Page staged = (Page)palloc(BLCKSZ);
+    Page next = (Page)palloc(BLCKSZ);
+    bool next_started = false;
     uint64_t upper_cursor;
     uint64_t level0_bytes;
     uint32_t current_block = 0;
-    int m = (int)header->M;
     HnswDiskPageBatch batch = {0};
 
     if (!hnsw_mul_u64(n_nodes, header->sizeDataPerElement, &level0_bytes) ||
         !hnsw_add_u64(HNSWLIB_HEADER_BYTES, level0_bytes, &upper_cursor))
         ereport(ERROR, (errmsg("pg_cuvs: HNSW level-0 offset overflow")));
     hnsw_disk_row_init(&row, header, dim);
+    if (report_progress)
+    {
+        pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_TOTAL, (int64)n_nodes);
+        pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, 0);
+        pgstat_progress_update_param(PROGRESS_CREATEIDX_SUBPHASE, CUVS_HNSW_SUBPHASE_WRITE);
+    }
 
     for (uint64_t node = 0; node < n_nodes; node++)
     {
@@ -3213,29 +3911,84 @@ hnsw_write_disk_pages(Relation rel, int hnsw_fd, int tids_fd,
                            node, &upper_cursor, locations, &row);
         if (row.elem.elem_blkno != current_block)
         {
-            if (row.elem.elem_blkno != current_block + 1 ||
-                row.elem.elem_blkno > data_page_count)
-                ereport(ERROR,
-                        (errmsg("pg_cuvs: noncontiguous source-less HNSW page layout")));
             if (current_block != 0)
+            {
                 hnsw_publish_staged_data_page(rel, staged, skip_wal,
                                               current_block, data_page_count, &batch);
-            current_block = row.elem.elem_blkno;
-            hnsw_init_disk_page(staged);
-            if (!hnsw_set_disk_page_chain(staged, current_block, data_page_count))
+                /* With a split pair, the preceding node's neighbor page is still staged. */
+                if (report_progress)
+                    pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE,
+                                                 (int64)node - next_started);
+            }
+            if (next_started)
+            {
+                /* the page holding the last split pair's neighbor tuple; the element may start on it or on the page after */
+                Page t = staged;
+
+                staged = next;
+                next = t;
+                next_started = false;
+                current_block++;
+                if (row.elem.elem_blkno != current_block)
+                {
+                    hnsw_publish_staged_data_page(rel, staged, skip_wal,
+                                                  current_block, data_page_count, &batch);
+                    if (report_progress)
+                        pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, (int64)node);
+                }
+            }
+            if (row.elem.elem_blkno != current_block)
+            {
+                if (row.elem.elem_blkno != current_block + 1 ||
+                    row.elem.elem_blkno > data_page_count)
+                    ereport(ERROR,
+                            (errmsg("pg_cuvs: noncontiguous source-less HNSW page layout")));
+                current_block = row.elem.elem_blkno;
+                hnsw_init_disk_page(staged);
+                if (!hnsw_set_disk_page_chain(staged, current_block, data_page_count))
+                    ereport(ERROR,
+                            (errmsg("pg_cuvs: invalid source-less HNSW data page chain position")));
+            }
+        }
+        if (row.elem.neigh_blkno == current_block)
+            write_elem_pair(staged, staged, &row.elem, row.vector, (int)dim,
+                            bytes_per_dim, m, (size_t)n_nodes,
+                            hnsw_location_table_address_lookup, locations);
+        else
+        {
+            /* a split pair's neighbor tuple goes first on the next page (pgvector's build rule). */
+            if (row.elem.neigh_blkno != current_block + 1 || row.elem.neigh_offno != 1 ||
+                next_started || row.elem.neigh_blkno > data_page_count)
+                ereport(ERROR,
+                        (errmsg("pg_cuvs: source-less HNSW layout places a neighbor tuple off the next page's first slot")));
+            hnsw_init_disk_page(next);
+            if (!hnsw_set_disk_page_chain(next, row.elem.neigh_blkno, data_page_count))
                 ereport(ERROR,
                         (errmsg("pg_cuvs: invalid source-less HNSW data page chain position")));
+            next_started = true;
+            write_elem_pair(staged, next, &row.elem, row.vector, (int)dim,
+                            bytes_per_dim, m, (size_t)n_nodes,
+                            hnsw_location_table_address_lookup, locations);
         }
-        write_elem_pair(staged, &row.elem, row.vector, (int)dim,
-                        bytes_per_dim, m, (size_t)n_nodes,
-                        hnsw_location_table_address_lookup, locations);
     }
-    if (current_block != data_page_count)
+    if (current_block + (next_started ? 1 : 0) != data_page_count)
         ereport(ERROR,
                 (errmsg("pg_cuvs: source-less HNSW page count differs from layout")));
     if (current_block != 0)
+    {
         hnsw_publish_staged_data_page(rel, staged, skip_wal,
                                       current_block, data_page_count, &batch);
+        if (report_progress)
+            pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE,
+                                         (int64)n_nodes - next_started);
+    }
+    if (next_started)
+    {
+        hnsw_publish_staged_data_page(rel, next, skip_wal,
+                                      current_block + 1, data_page_count, &batch);
+        if (report_progress)
+            pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, (int64)n_nodes);
+    }
     if (batch.next != batch.count)
         ereport(ERROR, (errmsg("pg_cuvs: unused HNSW extension buffers")));
 }
@@ -3321,7 +4074,7 @@ hnsw_check_connectivity(int fd, const HnswlibHeader *h, CuvsConnectivity *out)
 
 static void
 hnsw_write_disk_metapage(Relation rel, const HnswlibHeader *header,
-                         uint32_t dim, uint32_t n_data_pages, bool skip_wal,
+                         uint16_t m, uint32_t dim, uint32_t n_data_pages, bool skip_wal,
                          HnswLocationTable *locations, const CuvsHnswPolicy *policy,
                          const CuvsHnswAceReadback *ace, const CuvsHnswNnReadback *nn,
                          const CuvsConnectivity *connectivity)
@@ -3332,17 +4085,21 @@ hnsw_write_disk_metapage(Relation rel, const HnswlibHeader *header,
     if (!hnsw_location_table_lookup(locations, (uint32_t)header->enterpointNode,
                                     &entry))
         ereport(ERROR, (errmsg("pg_cuvs: cannot resolve HNSW entrypoint")));
-    if (!hnsw_init_metapage(staged, dim, (uint16_t)header->M,
-                            (uint16_t)header->efConstruction,
+    if (!hnsw_init_metapage(staged, dim, m, (uint16_t)header->efConstruction,
                             entry.elem_blkno, entry.elem_offno, entry.level,
                             n_data_pages))
         ereport(ERROR, (errmsg("pg_cuvs: invalid HNSW metapage fields")));
-    if (!cuvs_hnsw_policy_valid(policy))
+    /* a graph converted from a CAGRA index (policy NULL) has no build
+     * receipt, as the backend's own conversion writes none. */
+    if (policy && !cuvs_hnsw_policy_valid(policy))
         ereport(ERROR, (errmsg("pg_cuvs: missing or invalid native HNSW build policy receipt")));
-    memcpy((char *)PageGetContents(staged) + sizeof(PgvHnswMeta), policy, sizeof(*policy));
-    ((PageHeader)staged)->pd_lower += sizeof(*policy);
+    if (policy)
+    {
+        memcpy((char *)PageGetContents(staged) + sizeof(PgvHnswMeta), policy, sizeof(*policy));
+        ((PageHeader)staged)->pd_lower += sizeof(*policy);
+    }
     /* ACE partition-builder readback right after the receipt (receipt layout unchanged). */
-    if (policy->route == CUVS_HNSW_ROUTE_ACE)
+    if (policy && policy->route == CUVS_HNSW_ROUTE_ACE)
     {
         if (!cuvs_hnsw_ace_readback_valid(ace, policy))
             ereport(ERROR, (errmsg("pg_cuvs: missing or invalid ACE partition-builder readback")));
@@ -3350,7 +4107,7 @@ hnsw_write_disk_metapage(Relation rel, const HnswlibHeader *header,
                ace, sizeof(*ace));
         ((PageHeader)staged)->pd_lower += sizeof(*ace);
     }
-    if (policy->route == CUVS_HNSW_ROUTE_NN_DESCENT)
+    if (policy && policy->route == CUVS_HNSW_ROUTE_NN_DESCENT)
     {
         if (!cuvs_hnsw_nn_readback_valid(nn, policy)
             || ((PageHeader)staged)->pd_lower + sizeof(*nn) > ((PageHeader)staged)->pd_upper)
@@ -3359,7 +4116,7 @@ hnsw_write_disk_metapage(Relation rel, const HnswlibHeader *header,
                nn, sizeof(*nn));
         ((PageHeader)staged)->pd_lower += sizeof(*nn);
     }
-    hnsw_store_connectivity(staged, connectivity);
+    hnsw_stage_metapage_tail(rel, staged, connectivity, false);
     hnsw_publish_staged_page(rel, staged, skip_wal);
     pfree(staged);
 }
@@ -3399,7 +4156,8 @@ hnsw_validate_build_target(Relation indexRel,
 
 static void
 hnsw_import_empty_build_result(Relation indexRel,
-                               const CuvsHnswBuildResult *build)
+                               const CuvsHnswBuildResult *build,
+                               uint16_t m, uint16_t metapage_ef)
 {
     volatile HnswDiskImportState state;
     bool skip_wal;
@@ -3417,7 +4175,7 @@ hnsw_import_empty_build_result(Relation indexRel,
             ereport(ERROR,
                     (errmsg("pg_cuvs: empty HNSW build returned files or a nonzero count")));
         if (!hnsw_init_empty_pages(metapage, first_data_page, build->dim,
-                                   CUVS_HNSW_BUILD_M, CUVS_HNSW_BUILD_EF))
+                                   m, metapage_ef))
             ereport(ERROR, (errmsg("pg_cuvs: cannot initialize empty HNSW pages")));
 
         {
@@ -3426,10 +4184,14 @@ hnsw_import_empty_build_result(Relation indexRel,
                 c.magic=CUVS_CONNECTIVITY_MAGIC;c.version=1;c.available=CUVS_CONNECTIVITY_MEASURED;
             } else
                 cuvs_connectivity_set_disabled(&c);
-            hnsw_store_connectivity(metapage,&c);
+            hnsw_stage_metapage_tail(indexRel,metapage,&c,true);
             hnsw_notice_connectivity(&c);
         }
-        s->target = index_open(index_oid, AccessExclusiveLock);
+        /* The caller holds the lock its command takes on the index being built: AccessExclusiveLock for CREATE INDEX
+         * and REINDEX, RowExclusiveLock for a concurrent build (index_concurrently_build). Asking for more here would
+         * make every writer of the table wait, since a writer opens a not-yet-ready index with RowExclusiveLock too
+         * (ExecOpenIndices); nobody else reads or writes the pages of an index that is not ready. */
+        s->target = index_open(index_oid, NoLock);
         skip_wal = RelationGetForm(s->target)->relpersistence == RELPERSISTENCE_UNLOGGED;
         if (skip_wal)
             ereport(NOTICE,
@@ -3439,12 +4201,30 @@ hnsw_import_empty_build_result(Relation indexRel,
             SMgrRelation smgr = RelationGetSmgr(s->target);
             BlockNumber current = smgrnblocks(smgr, MAIN_FORKNUM);
             if (current > 0)
+            {
+                /* Only an AccessExclusiveLock holder may cut pages others could read; a concurrent build's new
+                 * relation has none. */
+                if (!CheckRelationLockedByMe(s->target, AccessExclusiveLock, false))
+                    ereport(ERROR,
+                            (errmsg("pg_cuvs: HNSW build target \"%s\" already has %u pages",
+                                    RelationGetRelationName(s->target), current)));
                 RelationTruncate(s->target, 0);
+            }
             RelationSetTargetBlock(s->target, InvalidBlockNumber);
         }
         hnsw_publish_staged_page(s->target, metapage, skip_wal);
         hnsw_publish_staged_page(s->target, first_data_page, skip_wal);
-        index_close(s->target, AccessExclusiveLock);
+        if (hnsw_cover_enabled(indexRel))
+        {
+            Page ledger_page = (Page)palloc(BLCKSZ);
+
+            cuvs_ledger_page_init((uint8_t *) ledger_page, CUVS_LEDGER_KIND_KEYS, 1, 0, CUVS_LEDGER_NO_BLOCK, 3);
+            hnsw_publish_staged_page(s->target, ledger_page, skip_wal);
+            pfree(ledger_page);
+            if (RelationGetNumberOfBlocks(s->target) != 3)
+                ereport(ERROR, (errmsg("pg_cuvs: the ledger page of an empty index must be block 2")));
+        }
+        index_close(s->target, NoLock);
         s->target = NULL;
     }
     PG_FINALLY();
@@ -3452,7 +4232,7 @@ hnsw_import_empty_build_result(Relation indexRel,
         HnswDiskImportState *s = (HnswDiskImportState *)&state;
         if (s->target)
         {
-            index_close(s->target, AccessExclusiveLock);
+            index_close(s->target, NoLock);
             s->target = NULL;
         }
     }
@@ -3462,7 +4242,8 @@ hnsw_import_empty_build_result(Relation indexRel,
 static void
 hnsw_import_build_result(Relation indexRel,
                          const CuvsHnswBuildResult *build,
-                         bool packed_nsw)
+                         bool packed_nsw, uint16_t heap_m, int source_m,
+                         uint16_t metapage_ef)
 {
     volatile HnswDiskImportState state;
     HnswlibHeader header;
@@ -3475,6 +4256,7 @@ hnsw_import_build_result(Relation indexRel,
     int bytes_per_dim = bytes_per_dim_for_typid(attr->atttypid);
     bool skip_wal;
     uint32_t data_page_count;
+    uint16_t layout_m;
 
     memset((void *)&state, 0, sizeof(state));
     PG_TRY();
@@ -3486,6 +4268,8 @@ hnsw_import_build_result(Relation indexRel,
             ereport(ERROR,
                     (errmsg("pg_cuvs: source-less HNSW build returned invalid files or count")));
 
+        if (heap_m)
+            pgstat_progress_update_param(PROGRESS_CREATEIDX_SUBPHASE, CUVS_HNSW_SUBPHASE_CHECK);
         s->locations.n_nodes = build->n_vecs;
         s->locations.file = BufFileCreateTemp(false);
         if (!s->locations.file)
@@ -3493,13 +4277,15 @@ hnsw_import_build_result(Relation indexRel,
                     (errmsg("pg_cuvs: cannot create disk-backed HNSW location table")));
         if (!hnsw_file_preflight(build->hnsw_fd, build->tids_fd,
                                  build->n_vecs, build->dim, build->metric,
-                                 bytes_per_dim, packed_nsw,
+                                 bytes_per_dim, packed_nsw, heap_m,
                                  &header, &tids_header,
                                  hnsw_location_table_append, &s->locations,
                                  hnsw_pg_check_interrupts,
                                  error, sizeof(error)))
             ereport(ERROR,
                     (errmsg("pg_cuvs: invalid source-less HNSW files: %s", error)));
+        hnsw_report_source_m(source_m, (int)header.M);
+        layout_m = heap_m ? heap_m : (uint16_t)header.M;
         hnsw_check_connectivity(build->hnsw_fd, &header, &connectivity);
         hnsw_notice_connectivity(&connectivity);
         if (!hnsw_location_table_rewind(&s->locations, build->n_vecs))
@@ -3512,9 +4298,13 @@ hnsw_import_build_result(Relation indexRel,
             last_location.elem_blkno == InvalidBlockNumber)
             ereport(ERROR,
                     (errmsg("pg_cuvs: HNSW data page count exceeds block number limits")));
-        data_page_count = last_location.elem_blkno;
+        data_page_count = hnsw_location_neigh_blkno(&last_location);	/* a split last pair ends one page later */
 
-        s->target = index_open(index_oid, AccessExclusiveLock);
+        /* The caller holds the lock its command takes on the index being built: AccessExclusiveLock for CREATE INDEX
+         * and REINDEX, RowExclusiveLock for a concurrent build (index_concurrently_build). Asking for more here would
+         * make every writer of the table wait, since a writer opens a not-yet-ready index with RowExclusiveLock too
+         * (ExecOpenIndices); nobody else reads or writes the pages of an index that is not ready. */
+        s->target = index_open(index_oid, NoLock);
         skip_wal = RelationGetForm(s->target)->relpersistence == RELPERSISTENCE_UNLOGGED;
         if (skip_wal)
             ereport(NOTICE,
@@ -3524,17 +4314,31 @@ hnsw_import_build_result(Relation indexRel,
             SMgrRelation smgr = RelationGetSmgr(s->target);
             BlockNumber current = smgrnblocks(smgr, MAIN_FORKNUM);
             if (current > 0)
+            {
+                /* Only an AccessExclusiveLock holder may cut pages others could read; a concurrent build's new
+                 * relation has none. */
+                if (!CheckRelationLockedByMe(s->target, AccessExclusiveLock, false))
+                    ereport(ERROR,
+                            (errmsg("pg_cuvs: HNSW build target \"%s\" already has %u pages",
+                                    RelationGetRelationName(s->target), current)));
                 RelationTruncate(s->target, 0);
+            }
             RelationSetTargetBlock(s->target, InvalidBlockNumber);
         }
-        hnsw_write_disk_metapage(s->target, &header, build->dim,
-                                 data_page_count, skip_wal, &s->locations, &build->policy,
+        /* The receipt already records the effective serialized effort.
+         * Build-time SQL options belong in the PostgreSQL metapage. */
+        if (metapage_ef)
+            header.efConstruction = metapage_ef;
+        hnsw_write_disk_metapage(s->target, &header, layout_m, build->dim,
+                                 data_page_count, skip_wal, &s->locations,
+                                 /* Only direct heap builds carry a native receipt. */
+                                 heap_m ? &build->policy : NULL,
                                  &build->ace, &build->nn, &connectivity);
         hnsw_write_disk_pages(s->target, build->hnsw_fd, build->tids_fd,
-                              &header, build->n_vecs, build->dim,
-                              bytes_per_dim, data_page_count, skip_wal,
+                              &header, layout_m, build->n_vecs, build->dim,
+                              bytes_per_dim, data_page_count, skip_wal, heap_m != 0,
                               &s->locations);
-        index_close(s->target, AccessExclusiveLock);
+        index_close(s->target, NoLock);
         s->target = NULL;
     }
     PG_FINALLY();
@@ -3542,7 +4346,7 @@ hnsw_import_build_result(Relation indexRel,
         HnswDiskImportState *s = (HnswDiskImportState *)&state;
         if (s->target)
         {
-            index_close(s->target, AccessExclusiveLock);
+            index_close(s->target, NoLock);
             s->target = NULL;
         }
         if (s->locations.file)
@@ -3557,9 +4361,11 @@ hnsw_import_build_result(Relation indexRel,
 /* ================================================================
  * pg_cuvs_import_cagra — Phase 3J: direct CAGRA → pgvector HNSW
  *
- * Skips the hnswlib intermediate format entirely. Gets CAGRA adjacency
- * + corpus vectors from the daemon via IPC, builds a flat pgvector HNSW
- * (all nodes at level 0), and writes it directly into the target relation.
+ * Skips the hnswlib intermediate format of mode 'hnswlib'. For 'nsw' and
+ * 'hnsw' the daemon builds the upper layers over a copy of the CAGRA graph
+ * (CUVS_OP_EXPORT_HNSW_UPPER) and the heap build's importer writes the
+ * pages; if the daemon builds none (CUVS_STATUS_HNSW_UPPER_SKIPPED), CAGRA
+ * adjacency + corpus vectors come over IPC and the levels are drawn here.
  *
  * Does NOT require cuvs.cpu_hnsw_fallback=on.
  * Supports UNLOGGED target for faster import (see pg_cuvs_import_hnsw).
@@ -3648,13 +4454,22 @@ cagra_assign_level(int M, unsigned int *seed)
 
 /* Internal helper: fill an existing HNSW index from CAGRA adjacency via IPC.
  * Called by pg_cuvs_build_hnsw() for modes 'nsw' and 'hnsw'.
- * mode='nsw'  → flat NSW (no hierarchy, level 0 only)
- * mode='hnsw' → hierarchical with heuristic neighbor selection */
+ * mode='nsw' and mode='hnsw' → upper layers from the daemon (CUVS_OP_EXPORT_HNSW_UPPER); levels drawn here and
+ * heuristic neighbor selection among each row's CAGRA neighbors only when it builds none ('nsw' was level 0 only) */
 static void
 fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
-                              HnswFillRes *res)
+                             int source_m, uint16_t metapage_ef, HnswFillRes *res,
+                             const HnswPageSource *page)
 {
-    bool do_hierarchy = (strcmp(mode, "hnsw") == 0);
+    const CuvsPageExportSource *page_export = NULL;
+#ifdef CUVS_PAGE_FORMAT
+    CuvsPageExportSource page_buffer;
+#endif
+
+    /* 'nsw' assigns levels and links the upper layers too. A graph with layer 0 only lets pgvector's insert make a new element
+     * the entry point (hnswinsert.c, HNSW_UPDATE_ENTRY_GREATER) and link the upper layers among inserted rows only, so a search
+     * descends to them and misses the converted rows when the inserted rows lie elsewhere. */
+    bool do_hierarchy = (strcmp(mode, "hnsw") == 0 || strcmp(mode, "nsw") == 0);
 
     /* ---- 0. pgvector compatibility check ---- */
     {
@@ -3766,6 +4581,90 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
         ereport(ERROR,
                 (errmsg("pg_cuvs: daemon socket not set (cuvs.socket_path); "
                         "is pg_cuvs_server running?")));
+#ifdef CUVS_PAGE_FORMAT
+    /* Both requests below export the same pinned head with these TIDs. */
+    page_export = hnsw_page_export_source(page, res, &page_buffer);
+#endif
+
+    /* the upper layers come from the daemon, built by hnswlib insertion
+     * over a copy of this graph (CUVS_OP_EXPORT_HNSW_UPPER), and are written by
+     * the heap build's importer. Levels drawn here and linked among each
+     * row's CAGRA neighbors leave most upper-layer elements without a link on
+     * level 1. This path is kept for graphs the daemon builds no upper layers
+     * for (CUVS_STATUS_HNSW_UPPER_SKIPPED). */
+    if (do_hierarchy)
+    {
+        size_t up_n = 0;
+        int    up_degree = 0, up_dim = 0;
+        int    urc;
+
+        cuvs_identity_oid(cagra_oid);   /* the daemon refuses a build that is not the source's current one */
+        urc = cuvs_ipc_export_hnsw_upper(cuvs_socket_path, (uint32_t)MyDatabaseId,
+                                         (uint32_t)cagra_oid, &res->shm_fd,
+                                         &res->tids_fd, &up_n, &up_degree, &up_dim,
+                                         page_export);
+
+        if (urc == CUVS_STATUS_OK)
+        {
+            CuvsTidsHeader th;
+            CuvsHnswBuildResult build;
+            Relation target;
+
+            if (pread(res->tids_fd, &th, sizeof(th), 0) != (ssize_t) sizeof(th))
+                ereport(ERROR,
+                        (errmsg("pg_cuvs: cannot read the TID header from the daemon")));
+            if (th.metric != tgt_metric)
+            {
+                static const char *mname[] = {"l2", "cosine", "ip"};
+                ereport(ERROR,
+                        (errmsg("pg_cuvs: metric mismatch: source CAGRA uses %s but "
+                                "target HNSW uses %s",
+                                th.metric < 3 ? mname[th.metric] : "unknown",
+                                tgt_metric < 3 ? mname[tgt_metric] : "unknown")));
+            }
+            if (up_dim != dim)
+                ereport(ERROR,
+                        (errmsg("pg_cuvs: dimension mismatch: daemon graph dim=%d but "
+                                "source CAGRA dim=%d", up_dim, dim)));
+            memset(&build, 0, sizeof(build));
+            build.hnsw_fd = res->shm_fd;
+            build.tids_fd = res->tids_fd;
+            build.n_vecs  = up_n;
+            build.dim     = (uint32_t) up_dim;
+            build.metric  = tgt_metric;
+            hnsw_check_exported_tids(res, bytes_per_dim, page);
+            if (res->tid_result != HNSW_SOURCE_TIDS_UNIQUE)
+                return;
+            target = index_open(hnsw_oid, AccessExclusiveLock);
+            hnsw_import_build_result(target, &build, false, 0, source_m, metapage_ef);
+            index_close(target, AccessExclusiveLock);
+            ereport(NOTICE,
+                    (errmsg("pg_cuvs: direct import %zu elements (dim=%d, M=%d, "
+                            "graph_degree=%d, upper layers built by the daemon, mode=%s) "
+                            "from cagra index %u into hnsw index %u",
+                            up_n, up_dim, up_degree / 2, up_degree, mode,
+                            cagra_oid, hnsw_oid)));
+            res->n_elems = up_n;    /* the element count returned; elems stays NULL */
+            return;
+        }
+        if (urc == CUVS_STATUS_CANCELED)
+            CHECK_FOR_INTERRUPTS();     /* the wait stopped for a pending cancel */
+        if (urc != CUVS_STATUS_HNSW_UPPER_SKIPPED)
+        {
+#ifdef CUVS_PAGE_FORMAT
+            if (page_export != NULL)
+                hnsw_report_page_export(cagra_oid, urc);
+#endif
+            cuvs_report_proto_mismatch(urc);
+            ereport(ERROR,
+                    (errmsg("pg_cuvs: IPC export_hnsw_upper failed (status=%d); "
+                            "ensure index %u is loaded in daemon", urc, cagra_oid),
+                     urc == CUVS_STATUS_ERROR
+                     ? errhint("A daemon older than this extension answers this request with status 1 "
+                               "(unknown op): restart pg_cuvs_server after installing the extension.")
+                     : 0));
+        }
+    }
 
     uint32_t *adj   = NULL;
     float    *vecs  = NULL;
@@ -3774,16 +4673,27 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
     int       graph_degree, ipc_dim;
     uint32_t  src_metric;
 
+#ifdef CUVS_PAGE_FORMAT
+    /* fd.c may have closed and reopened the temporary file since the first
+     * request. Hand the daemon its current descriptor. */
+    if (page_export != NULL)
+        page_buffer.tids_fd = FileGetRawDesc(res->page_tids);
+#endif
+    cuvs_identity_oid(cagra_oid);
     int rc = cuvs_ipc_export_adjacency(
         cuvs_socket_path,
         (uint32_t)MyDatabaseId,
         (uint32_t)cagra_oid,
         &adj, &vecs, &tids,
         &N, &graph_degree, &ipc_dim,
-        &src_metric);
+        &src_metric, page_export);
 
     if (rc != CUVS_STATUS_OK)
     {
+#ifdef CUVS_PAGE_FORMAT
+        if (page_export != NULL)
+            hnsw_report_page_export(cagra_oid, rc);
+#endif
         cuvs_report_proto_mismatch(rc);
         ereport(ERROR,
                 (errmsg("pg_cuvs: IPC export_adjacency failed (status=%d); "
@@ -3792,6 +4702,10 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
     res->adj  = adj;
     res->vecs = vecs;
     res->tids = tids;
+    res->tid_result = hnsw_page_rows_result(page, tids, N,
+                                            hnsw_array_tid_result(tids, vecs, N, (uint32_t) ipc_dim));
+    if (res->tid_result != HNSW_SOURCE_TIDS_UNIQUE)
+        return;
 
     /* Metric mismatch check */
     if (src_metric != tgt_metric)
@@ -3811,6 +4725,7 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
     if (M0 % 2 != 0) M0--;
     if (M0 < 2) M0 = 2;
     int M = M0 / 2;
+    hnsw_report_source_m(source_m, M);
 
     ElemDesc *elems = (ElemDesc *)calloc(N, sizeof(ElemDesc));
     if (!elems)
@@ -3935,40 +4850,31 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
     res->tids = NULL;
 
     /* ---- 4. Layout pass ---- */
-    /* Verify elem+neigh fit on one page (worst-case: max_level, M neighbors)
-     * BEFORE computing pack_k below — pack_k divides the loop that follows,
-     * and elems_per_page() (which both this check and pack_k are built on)
-     * returns 0 when a pair doesn't fit at all. This call is what turns
-     * that 0 into a clean ERROR instead of a SIGFPE two lines down; it must
-     * run first, not after. (It used to run after the old one-element/page
-     * loop too, harmlessly, since that loop never divided by anything —
-     * this ordering only became load-bearing when the loop below started
-     * dividing by pack_k.) */
+    /* Verify elem+neigh fit on one page (worst case: max_level, M neighbors) before the layout below, so a pair that cannot fit
+     * at all is the user-facing page-fit ERROR rather than the layout's internal one. */
     check_hnsw_page_fit((int)ipc_dim, bytes_per_dim, M, max_level);
 
-    /* #161: pack k elements/page on the nsw path (do_hierarchy=false), where
-     * every element is level 0 and neighbor-tuple size is therefore uniform
-     * — the one case a single fixed k packs losslessly (see
-     * write_elem_pages_packed()'s header comment). The hierarchical path
-     * keeps one element per page: per-element level varies there, so no
-     * single k fits every element without wasting space on the low-level
-     * majority — out of scope for #161 (mode='nsw' is the recommended
-     * default per #161's own lever-2b measurement; 'hnsw' is not). */
-    int pack_k = do_hierarchy ? 1 : elems_per_page((int)ipc_dim, bytes_per_dim, M, 0);
-    if (pack_k < 1)
-        ereport(ERROR,
-                (errmsg("pg_cuvs: internal error — pack_k=%d after "
-                        "check_hnsw_page_fit() passed (dim=%d, bytes_per_dim=%d, M=%d)",
-                        pack_k, (int)ipc_dim, bytes_per_dim, M)));
-    for (size_t i = 0; i < N; i++)
+    /* #161: pack element+neighbor pairs onto pages in element order, each pair taking its own size (a level-l element's
+     * neighbor tuple has (l + 2) * M slots), with the cursor the heap build's importer uses (hnsw_pack_location_next). With every
+     * element at level 0 this is the fixed k per page of #161; upper-layer elements take more room. */
     {
-        size_t   page_idx = i / (size_t) pack_k;
-        size_t   slot      = i % (size_t) pack_k;
-        uint32_t blkno = (uint32_t)(page_idx + 1);   /* block 0 = meta */
-        elems[i].elem_blkno  = blkno;
-        elems[i].elem_offno  = (uint16_t)(2 * slot + 1);
-        elems[i].neigh_blkno = blkno;
-        elems[i].neigh_offno = (uint16_t)(2 * slot + 2);
+        HnswPackingCursor packing = {0};
+
+        for (size_t i = 0; i < N; i++)
+        {
+            HnswNodeLocation location;
+
+            if (!hnsw_pack_location_next(&packing, (uint64_t) i, (uint64_t) N, elems[i].level,
+                                         (int) ipc_dim, bytes_per_dim, M, &location))
+                ereport(ERROR,
+                        (errmsg("pg_cuvs: HNSW element %zu (level %d) does not fit the page layout "
+                                "(dim=%d, bytes_per_dim=%d, M=%d)",
+                                i, elems[i].level, (int) ipc_dim, bytes_per_dim, M)));
+            elems[i].elem_blkno  = location.elem_blkno;
+            elems[i].elem_offno  = location.elem_offno;
+            elems[i].neigh_blkno = hnsw_location_neigh_blkno(&location);
+            elems[i].neigh_offno = hnsw_location_neigh_offno(&location);
+        }
     }
 
     /* ---- 5. Open target HNSW with AccessExclusiveLock and truncate ---- */
@@ -4002,7 +4908,7 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
         metap->version        = PGV_HNSW_VERSION;
         metap->dimensions     = (uint16_t)ipc_dim;
         metap->m              = (uint16_t)M;
-        metap->efConstruction = (uint16_t)(M0 * 2);  /* reasonable default */
+        metap->efConstruction = metapage_ef ? metapage_ef : (uint16_t)(M0 * 2);
         if (N > 0)
         {
             /* entry_elem is the node with highest level (0 for flat NSW).
@@ -4026,43 +4932,20 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
          * (= 1 + (N-1)/pack_k) — pointing INSERT at the true last page,
          * not one past it, preserves the "append into free space" property
          * pgvector's own writer already relies on (hnswinsert.c). */
-        metap->insertPage = (N > 0) ? elems[N - 1].elem_blkno : (uint32_t) N;
+        metap->insertPage = (N > 0) ? elems[N - 1].neigh_blkno : (uint32_t) N;	/* the last page, also when the last pair is split */
 
         ((PageHeader)page)->pd_lower =
             (uint16_t)(((char *)metap + sizeof(PgvHnswMeta)) - (char *)page);
-        hnsw_store_connectivity(page,&connectivity);
+        hnsw_stage_metapage_tail(hnsw_rel,page,&connectivity,false);
 
         hnsw_publish_staged_page(hnsw_rel, page, hnsw_unlogged);
         pfree(page);
     }
 
     /* ---- 7. Write element+neighbor pages ---- */
-    /* #161: pack_k>1 only when !do_hierarchy (nsw); the packed writer with
-     * pack_k==1 would behave identically to the per-element loop below (one
-     * ReadBuffer(P_NEW) per element) but takes the dedicated path anyway to
-     * keep this branch a direct, obviously-correct mirror of the layout
-     * pass's pack_k choice above. */
-    if (pack_k > 1)
-    {
-        write_elem_pages_packed(hnsw_rel, elems, vecs, ipc_dim, bytes_per_dim,
-                                M, N, pack_k, hnsw_unlogged,
-                                hnsw_lookup_elem_array, elems);
-    }
-    else
-    {
-        for (size_t i = 0; i < N; i++)
-        {
-            const float *vec = vecs + i * (size_t)ipc_dim;
-
-            write_elem_page(hnsw_rel,
-                            elems[i].elem_blkno,
-                            &elems[i],
-                            vec,
-                            ipc_dim, bytes_per_dim, M,
-                            N, hnsw_unlogged,
+    write_elem_pages_packed(hnsw_rel, elems, vecs, ipc_dim, bytes_per_dim,
+                            M, N, hnsw_unlogged,
                             hnsw_lookup_elem_array, elems);
-        }
-    }
 
     /* vecs / elems are released by the PG_FINALLY in fill_hnsw_from_cagra_ipc(). */
 
@@ -4079,31 +4962,57 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
 /* #161: returns the actual element count — see the matching comment on
  * fill_hnsw_from_hnswlib(). */
 static size_t
-fill_hnsw_from_cagra_ipc(Oid cagra_oid, Oid hnsw_oid, const char *mode)
+fill_hnsw_from_cagra_ipc(Oid cagra_oid, Oid hnsw_oid, const char *mode,
+                        int source_m, uint16_t metapage_ef, HnswSourceTidResult *tid_result,
+                        const HnswPageSource *page)
 {
     /* #166 review 3: volatile across the longjmp — see fill_hnsw_from_hnswlib. */
     volatile HnswFillRes res;
 
+    /* the source's build must be the one made for the cagra index as the catalog has it now (not a rolled-back or emptied one,
+     * which names other rows); there is no exact path to take instead. Both entries (pg_cuvs_hnsw source mode, pg_cuvs_build_hnsw)
+     * come through here. */
+    if (!cuvs_build_current_strict_oid(cagra_oid))
+        cuvs_report_not_current(cagra_oid);
+
     memset((void *) &res, 0, sizeof(res));
     res.shm_fd = -1;            /* #165: 0 is stdin — never a valid sentinel */
+    res.tids_fd = -1;
+#ifdef CUVS_PAGE_FORMAT
+    res.page_tids = -1;
+#endif
     PG_TRY();
     {
-        fill_hnsw_from_cagra_ipc_impl(cagra_oid, hnsw_oid, mode,
-                                      (HnswFillRes *) &res);
+        fill_hnsw_from_cagra_ipc_impl(cagra_oid, hnsw_oid, mode, source_m, metapage_ef,
+                                      (HnswFillRes *) &res, page);
     }
     PG_FINALLY();
     {
         hnsw_fill_res_free((HnswFillRes *) &res);
     }
     PG_END_TRY();
+    *tid_result = res.tid_result;
     return res.n_elems;
+}
+
+/* page is NULL for a legacy source. */
+static size_t
+hnsw_fill_source(Oid source, Oid target, const char *mode, int source_m,
+                 uint16_t metapage_ef, HnswSourceTidResult *tid_result,
+                 const HnswPageSource *page)
+{
+    if (strcmp(mode, "nsw") == 0 || strcmp(mode, "hnsw") == 0)
+        return fill_hnsw_from_cagra_ipc(source, target, mode, source_m, metapage_ef, tid_result,
+                                        page);
+    return fill_hnsw_from_hnswlib(source, target, strcmp(mode, "hnswlib") == 0,
+                                  source_m, metapage_ef, tid_result, page);
 }
 
 /* ================================================================
  * pg_cuvs_build_hnsw — unified GPU import: creates HNSW WITHOUT CPU build.
  *
- * Uses INDEX_CREATE_SKIP_BUILD so pgvector's CPU ambuild() is never called.
- * The 285s CPU HNSW build is eliminated entirely.
+ * Creates the target with INDEX_CREATE_SKIP_BUILD. Import normally populates
+ * it directly. Redundant source entries require an ordinary heap build.
  *
  * Usage: SELECT pg_cuvs_build_hnsw('my_cagra'::regclass, 'hnsw');
  * Returns: OID of the newly created HNSW index (regclass).
@@ -4169,35 +5078,17 @@ cagra_index_metric(Oid cagra_oid)
 
 /* ---- create empty HNSW on parent table, no CPU build ---- */
 static Oid
-create_empty_hnsw(Oid cagra_oid)
+create_empty_hnsw(Relation heap_rel, Relation cagra_rel)
 {
-    HeapTuple ix_tup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(cagra_oid));
-    if (!HeapTupleIsValid(ix_tup))
-        ereport(ERROR, (errmsg("pg_cuvs: CAGRA index %u not found", cagra_oid)));
-    Oid heap_oid = ((Form_pg_index) GETSTRUCT(ix_tup))->indrelid;
-    ReleaseSysCache(ix_tup);
-
-    if (!object_ownercheck(RelationRelationId, heap_oid, GetUserId()))
-        aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE,
-                       get_rel_name(heap_oid));
-
+    Oid      cagra_oid    = RelationGetRelid(cagra_rel);
     uint32_t metric       = cagra_index_metric(cagra_oid);
     Oid      hnsw_opclass = find_hnsw_opclass_oid(metric);
-
-    Relation heap_rel  = table_open(heap_oid, ShareLock);
-    Relation cagra_rel = index_open(cagra_oid, AccessShareLock);
-
-    AttrNumber col_attnum = cagra_rel->rd_index->indkey.values[0];
-    Form_pg_attribute att = TupleDescAttr(heap_rel->rd_att, col_attnum - 1);
+    Form_pg_attribute att = TupleDescAttr(RelationGetDescr(cagra_rel), 0);
     char  *col_name  = pstrdup(NameStr(att->attname));
-    Oid    collation = att->attcollation;
+    Oid    collation = cagra_rel->rd_indcollation[0];
     int16  coloption = 0;
 
     IndexInfo *iinfo = BuildIndexInfo(cagra_rel);
-    iinfo->ii_Predicate      = NIL;
-    iinfo->ii_PredicateState = NULL;
-
-    index_close(cagra_rel, AccessShareLock);
 
     /* Include a sequence so multiple calls with the same CAGRA produce unique names. */
     static int hnsw_build_seq = 0;
@@ -4231,9 +5122,420 @@ create_empty_hnsw(Oid cagra_oid)
         true,                 /* is_internal */
         NULL);                /* constraintId */
 
-    table_close(heap_rel, ShareLock);
     CommandCounterIncrement();
     return hnsw_oid;
+}
+
+#ifdef CUVS_PAGE_FORMAT
+/*
+ * A page-format source is exported from the daemon's graph of the published
+ * head read here, with the heap TIDs of its slots [0, n_slots).
+ *
+ * The caller holds ShareLock on the heap (ShareUpdateExclusiveLock for a
+ * concurrent build) and AccessShareLock on the source. VACUUM, the only
+ * writer of slot TIDs, cannot run. Folding publishes only appended slots, and
+ * without a pending position nothing can be folded. A concurrent build admits
+ * new inserts, so a fold can publish a newer head; the slots of this head stay
+ * fixed, but the daemon may then no longer hold its graph and the export fails
+ * with "not resident". hnsw_page_source_recheck() confirms the slots after the
+ * import.
+ *
+ * Dead slots are refused: an element without a heap TID is not a valid
+ * pgvector element (see hnsw_read_tid_window). Pending positions are refused
+ * as the legacy .delta is. Both checks precede any daemon request. A daemon
+ * that restored the head's graph from an older checkpoint exports fewer rows
+ * than the head has slots; hnsw_page_insert_rows() inserts the others.
+ */
+static const char *
+hnsw_page_source_problem(Relation source, HnswPageSource *page, char **hint)
+{
+    CuvsCagraMeta meta;
+    BlockNumber nblocks;
+    uint64 tail, dead;
+    uint64 *tids;
+
+    /* VACUUM FULL and CLUSTER rebuild the indexes of the new heap one at a
+     * time. A source not rebuilt yet still holds the old heap's TIDs. */
+    if (ReindexIsProcessingIndex(RelationGetRelid(source)))
+        return "does not match the current heap generation";
+    nblocks = RelationGetNumberOfBlocks(source);
+    if (cuvs_cagra_reindex_required(source) || !cuvs_cagra_read_meta(source, &meta))
+        return "has an unreadable page-format metapage";
+    if (meta.graph_nonce == 0 || meta.n_slots == 0)
+    {
+        *hint = pstrdup("A source needs a GPU graph: REINDEX the source CAGRA index once its table has at least two rows, or build the HNSW index from the heap.");
+        return "has no GPU graph";
+    }
+    if (meta.n_slots > INT32_MAX)
+        return "has more rows than an HNSW conversion supports";
+    tids = palloc_extended((Size) meta.n_slots * sizeof(*tids), MCXT_ALLOC_HUGE);
+    if (!cuvs_cagra_copy_slot_tids(source, &meta, nblocks, tids, &dead))
+    {
+        pfree(tids);
+        return "has an unreadable TID page";
+    }
+    /* Page format has no compaction, so only a REINDEX removes these. */
+    if (dead != 0)
+    {
+        pfree(tids);
+        return "has rows removed by VACUUM";
+    }
+    if (!cuvs_cagra_read_tail(source, &meta, nblocks, &tail) || tail < meta.folded)
+    {
+        pfree(tids);
+        return "has an unreadable pending list";
+    }
+    if (tail > meta.folded)
+    {
+        pfree(tids);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        *hint = psprintf("Fold them by repeating SELECT pg_cuvs_compact(%s) until none remain, "
+                         "REINDEX the source CAGRA index, or build the HNSW index from the heap.",
+                         quote_literal_cstr(quote_qualified_identifier(
+                             get_namespace_name(RelationGetNamespace(source)),
+                             RelationGetRelationName(source))));
+#endif
+        return "has pending inserts";
+    }
+
+    page->active = true;
+    page->head = (CuvsPageSearchRequest) {
+        .length = sizeof(page->head),
+        .system_identifier = GetSystemIdentifier(),
+        .index_nonce = meta.index_nonce,
+        .base_nonce = meta.base_nonce,
+        .graph_nonce = meta.graph_nonce,
+        .n_slots = meta.n_slots,
+        .folded = meta.folded,
+        .tail = tail,
+    };
+    page->dim = meta.dim;
+    page->metric = meta.metric;
+    page->delete_generation = meta.delete_generation;
+    page->tids = tids;
+    return NULL;
+}
+#endif
+
+/*
+ * Insert the source slots that the exported graph does not hold, and return
+ * how many were inserted.
+ *
+ * A daemon that restored the source's graph from a checkpoint older than the
+ * published head exports its graph rows, slots [0, exported). It holds slots
+ * [exported, n_slots), folded after that checkpoint, as proxy vectors outside
+ * the graph. These slots enter the target through pgvector's insert, as rows
+ * inserted after a conversion do, with the target's own key over the heap row.
+ *
+ * A slot's TID is the root of a HOT chain whose members share the indexed
+ * value. As an index build does, insert every row that some transaction can
+ * still see, deleted or not yet committed ones included, and skip a row that
+ * no transaction can see any longer: its TOAST chunks may be gone already.
+ * The caller's lock on the heap keeps VACUUM from removing these TIDs. The
+ * insert goes through the access method as an index build writes its own
+ * pages: REINDEX marks the target as being rebuilt, and index_insert() would
+ * refuse it.
+ */
+static size_t
+hnsw_page_insert_rows(Relation heap, Relation target, IndexInfo *info,
+                      const HnswPageSource *page, size_t exported, Relation source)
+{
+    size_t inserted = 0;
+#ifdef CUVS_PAGE_FORMAT
+    Datum values[INDEX_MAX_KEYS];
+    bool isnull[INDEX_MAX_KEYS];
+    BlockNumber heap_blocks;
+    IndexFetchTableData *fetch;
+    TupleTableSlot *slot;
+    EState *estate;
+    ExprContext *econtext;
+    Oid saved_user;
+    int saved_sec, nest_level;
+    size_t dead = 0;
+    SnapshotData visible_to_any = {0};
+
+    if (!page->active || exported >= page->head.n_slots)
+        return 0;
+    /* As index_build does, evaluate the key as the table owner. */
+    GetUserIdAndSecContext(&saved_user, &saved_sec);
+    SetUserIdAndSecContext(heap->rd_rel->relowner, saved_sec | SECURITY_RESTRICTED_OPERATION);
+    nest_level = NewGUCNestLevel();
+#if PG_VERSION_NUM >= 170000
+    RestrictSearchPath();
+#endif
+    InitNonVacuumableSnapshot(visible_to_any, GlobalVisTestFor(heap));
+    estate = CreateExecutorState();
+    econtext = GetPerTupleExprContext(estate);
+    slot = table_slot_create(heap, NULL);
+    econtext->ecxt_scantuple = slot;
+    fetch = table_index_fetch_begin(heap);
+    heap_blocks = RelationGetNumberOfBlocks(heap);
+    for (uint64 i = exported; i < page->head.n_slots; ++i)
+    {
+        ItemPointerData root, member;
+        uint32_t block;
+        uint16_t offset;
+        bool call_again = false;
+
+        CHECK_FOR_INTERRUPTS();
+        cuvs_tid_decode(page->tids[i], &block, &offset);
+        if (block >= heap_blocks || offset == InvalidOffsetNumber || offset > MaxHeapTuplesPerPage)
+            ereport(ERROR,
+                    (errcode(ERRCODE_DATA_CORRUPTED),
+                     errmsg("pg_cuvs: source CAGRA index \"%s\" has slot %llu outside its table",
+                            RelationGetRelationName(source), (unsigned long long) i)));
+        ItemPointerSet(&root, block, offset);
+        member = root;
+        table_index_fetch_reset(fetch);
+        if (!table_index_fetch_tuple(fetch, &member, &visible_to_any, slot, &call_again, NULL))
+        {
+            ++dead;
+            continue;
+        }
+        ResetExprContext(econtext);
+        FormIndexDatum(info, slot, estate, values, isnull);
+        if (isnull[0])
+            continue;
+        /* index_insert() refuses an index that REINDEX is building. */
+        (void) target->rd_indam->aminsert(target, values, isnull, &root, heap, UNIQUE_CHECK_NO,
+                                          false, info);
+        ++inserted;
+    }
+    table_index_fetch_end(fetch);
+    ExecDropSingleTupleTableSlot(slot);
+    FreeExecutorState(estate);
+    /* The prepared expressions lived in the freed executor state. */
+    info->ii_ExpressionsState = NIL;
+    info->ii_PredicateState = NULL;
+#if PG_VERSION_NUM >= 170000
+    if (target->rd_indam->aminsertcleanup)
+        target->rd_indam->aminsertcleanup(target, info);
+#endif
+    AtEOXact_GUC(false, nest_level);
+    SetUserIdAndSecContext(saved_user, saved_sec);
+    ereport(NOTICE,
+            (errmsg("pg_cuvs: inserted %zu rows from the heap after the %zu graph rows of source CAGRA index \"%s\"",
+                    inserted, exported, RelationGetRelationName(source)),
+             dead == 0 ?
+             errdetail("pg_cuvs_server restored that graph from a checkpoint older than the index.") :
+             errdetail("pg_cuvs_server restored that graph from a checkpoint older than the index. "
+                       "%zu slots point to rows that no transaction can see any longer.", dead)));
+#else
+    (void) heap;
+    (void) target;
+    (void) info;
+    (void) page;
+    (void) exported;
+    (void) source;
+#endif
+    return inserted;
+}
+
+/* The exported head is still the published prefix of the source: same
+ * incarnation and base, no VACUUM since the check, at least as many slots. */
+static void
+hnsw_page_source_recheck(Relation source, const HnswPageSource *page)
+{
+#ifdef CUVS_PAGE_FORMAT
+    CuvsCagraMeta meta;
+
+    if (!page->active)
+        return;
+    if (!cuvs_cagra_read_meta(source, &meta) ||
+        meta.index_nonce != page->head.index_nonce || meta.base_nonce != page->head.base_nonce ||
+        meta.n_slots < page->head.n_slots || meta.delete_generation != page->delete_generation)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pg_cuvs: source CAGRA index \"%s\" changed during the conversion",
+                        RelationGetRelationName(source)),
+                 errhint("Retry the conversion.")));
+#endif
+}
+
+static void
+hnsw_page_source_free(HnswPageSource *page)
+{
+    if (page->tids != NULL)
+        pfree(page->tids);
+    page->tids = NULL;
+}
+
+/* A pending file with a valid empty header contains no work. Treat missing
+ * files as empty, but refuse files whose emptiness cannot be established. */
+static bool
+hnsw_pending_file_empty(const char *stem,
+                        const char *suffix)
+{
+    char path[MAXPGPATH];
+    struct stat st;
+    FILE *file;
+    bool empty = false;
+
+    if (snprintf(path, sizeof(path), "%s.%s", stem, suffix) >= sizeof(path))
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("pg_cuvs: CAGRA source path is too long")));
+    file = AllocateFile(path, PG_BINARY_R);
+    if (file == NULL && errno == ENOENT)
+        return true;
+    if (file != NULL)
+    {
+        if (fstat(fileno(file), &st) == 0 && S_ISREG(st.st_mode))
+        {
+            if (strcmp(suffix, "delta") == 0)
+            {
+                CuvsDeltaHeader header;
+                empty = st.st_size == sizeof(header) &&
+                    cuvs_delta_read_header(file, &header) == 0 &&
+                    cuvs_delta_validate(&header, 0) == 0;
+            }
+            else
+            {
+                CuvsTombstoneHeader header;
+                empty = st.st_size == sizeof(header) &&
+                    cuvs_tombstone_read_header(file, &header) == 0 &&
+                    cuvs_tombstone_validate(&header, 0) == 0;
+            }
+        }
+        FreeFile(file);
+    }
+    return empty;
+}
+
+/* A non-NULL hint replaces the default REINDEX hint. A usable page-format
+ * source fills page. */
+static const char *
+hnsw_cagra_source_problem(Relation source, Relation heap, HnswPageSource *page, char **hint)
+{
+    char stem[MAXPGPATH];
+    char path[MAXPGPATH];
+    struct stat st;
+    FILE *file;
+    uint32 heap_rfn, table_oid;
+    bool same_heap;
+
+    memset(page, 0, sizeof(*page));
+    *hint = NULL;
+#ifndef CUVS_PAGE_FORMAT
+    cuvs_cagra_require_legacy(source);
+#endif
+    if (!source->rd_index->indisvalid || !source->rd_index->indislive)
+        return "is not valid";
+#ifdef CUVS_PAGE_FORMAT
+    if (cuvs_cagra_has_pages(source))
+        return hnsw_page_source_problem(source, page, hint);
+#endif
+
+    if ((size_t) snprintf(stem, sizeof(stem), "%s/%u_%u",
+                          cuvs_resolve_index_dir_rel(source), MyDatabaseId,
+                          RelationGetRelid(source)) > sizeof(path) - sizeof(".relfilenode"))
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("pg_cuvs: CAGRA source path is too long")));
+    snprintf(path, sizeof(path), "%s.stale", stem);
+    if (stat(path, &st) == 0)
+        return "is stale";
+    if (errno != ENOENT)
+        return "has an unreadable stale marker";
+
+    /* The sidecar describes the heap whose TIDs were exported by CAGRA.
+     * VACUUM FULL and CLUSTER can rebuild the HNSW target before CAGRA. */
+    snprintf(path, sizeof(path), "%s.relfilenode", stem);
+    file = AllocateFile(path, PG_BINARY_R);
+    same_heap = file != NULL &&
+        fscanf(file, "%u %u", &heap_rfn, &table_oid) == 2 &&
+        table_oid == RelationGetRelid(heap) && heap_rfn == heap->rd_rel->relfilenode;
+    if (file != NULL)
+        FreeFile(file);
+    if (!same_heap)
+        return "does not match the current heap generation";
+    /* the build must also be the one made for the source index as the catalog has it now (not a rolled-back
+     * or emptied one, which names other rows): its build record names the index's current relfilenode. */
+    if (!cuvs_build_current_strict_oid(RelationGetRelid(source)))
+        return "has no GPU build for its current contents";
+
+    if (!hnsw_pending_file_empty(stem, "delta"))
+        return "has pending inserts or an unreadable delta file";
+    if (!hnsw_pending_file_empty(stem, "tombstone"))
+        return "has pending deletes or an unreadable tombstone file";
+    return NULL;
+}
+
+static void
+hnsw_report_source_problem(Relation source, const char *problem, const char *hint)
+{
+    ereport(ERROR,
+            (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+             errmsg("pg_cuvs: source CAGRA index \"%s\" %s",
+                    RelationGetRelationName(source), problem),
+             errhint("%s", hint != NULL ? hint :
+                     "REINDEX the source CAGRA index before converting it, or build the HNSW index from the heap.")));
+}
+
+static bool
+hnsw_file_source_available(Relation source)
+{
+    const char *dir = cuvs_resolve_index_dir_rel(source);
+    char graph_path[MAXPGPATH];
+    char tids_path[MAXPGPATH];
+    FILE *graph;
+    FILE *tids;
+    bool available;
+
+    if ((size_t) snprintf(graph_path, sizeof(graph_path), "%s/%u_%u.hnsw",
+                          dir, MyDatabaseId, RelationGetRelid(source)) >= sizeof(graph_path) ||
+        (size_t) snprintf(tids_path, sizeof(tids_path), "%s/%u_%u.tids",
+                          dir, MyDatabaseId, RelationGetRelid(source)) >= sizeof(tids_path))
+        return false;
+    graph = AllocateFile(graph_path, PG_BINARY_R);
+    tids = AllocateFile(tids_path, PG_BINARY_R);
+    available = graph != NULL && tids != NULL &&
+                hnsw_source_binding_matches(graph_path, graph, tids);
+    if (graph != NULL)
+        FreeFile(graph);
+    if (tids != NULL)
+        FreeFile(tids);
+    return available;
+}
+
+/* The existing vector -> halfvec import applies the pgvector cast in the
+ * page writer. Keep that conversion when it wraps exactly the source key. */
+static bool
+hnsw_source_key_matches(Relation source, Relation target)
+{
+    AttrNumber src_attno = source->rd_index->indkey.values[0];
+    AttrNumber dst_attno = target->rd_index->indkey.values[0];
+    List *src_exprs = RelationGetIndexExpressions(source);
+    List *dst_exprs = RelationGetIndexExpressions(target);
+    Form_pg_attribute src = TupleDescAttr(RelationGetDescr(source), 0);
+    Form_pg_attribute dst = TupleDescAttr(RelationGetDescr(target), 0);
+    FuncExpr *cast;
+    HeapTuple cast_tuple;
+    Oid cast_function;
+    Node *source_key;
+
+    if (src_attno == dst_attno && equal(src_exprs, dst_exprs))
+        return true;
+    if (dst_attno != 0 || list_length(dst_exprs) != 1 ||
+        !IsA(linitial(dst_exprs), FuncExpr) ||
+        bytes_per_dim_for_typid(dst->atttypid) != 2 ||
+        src->atttypmod != dst->atttypmod)
+        return false;
+
+    cast = linitial_node(FuncExpr, dst_exprs);
+    cast_tuple = SearchSysCache2(CASTSOURCETARGET,
+                                ObjectIdGetDatum(src->atttypid),
+                                ObjectIdGetDatum(dst->atttypid));
+    if (!HeapTupleIsValid(cast_tuple))
+        return false;
+    cast_function = ((Form_pg_cast) GETSTRUCT(cast_tuple))->castfunc;
+    ReleaseSysCache(cast_tuple);
+    if (cast->funcid != cast_function || cast->args == NIL)
+        return false;
+
+    source_key = src_attno != 0
+        ? (Node *) makeVar(1, src_attno, src->atttypid, src->atttypmod,
+                          src->attcollation, 0)
+        : linitial(src_exprs);
+    return equal(source_key, linitial(cast->args));
 }
 
 PG_FUNCTION_INFO_V1(pg_cuvs_build_hnsw);
@@ -4243,6 +5545,12 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
     Oid         cagra_oid = PG_GETARG_OID(0);
     const char *mode = (PG_NARGS() >= 2 && !PG_ARGISNULL(1)) ?
                        text_to_cstring(PG_GETARG_TEXT_PP(1)) : "nsw";
+    Oid heap_oid = IndexGetRelation(cagra_oid, false);
+    Relation heap_rel;
+    Relation cagra_rel;
+    int graph_degree;
+    int dim;
+    Oid hnsw_oid;
 
     /* Phase 3K (ADR-038): the function form is deprecated in favor of the
      * CREATE INDEX ... USING pg_cuvs_hnsw DDL, which integrates with the
@@ -4267,33 +5575,33 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
      * rd_options to CuvsCagraOptions, so a non-cagra argument here would
      * read that AM's option struct at CuvsCagraOptions's field offsets
      * instead of failing with a clear "not a cagra index" error. */
-    {
-        Relation cagra_rel_pc = index_open(cagra_oid, AccessShareLock);
-        if (cagra_rel_pc->rd_rel->relam != get_am_oid("cagra", false))
-        {
-            index_close(cagra_rel_pc, AccessShareLock);
-            ereport(ERROR,
-                    (errmsg("pg_cuvs_build_hnsw: \"%s\" is not a cagra index",
-                            get_rel_name(cagra_oid))));
-        }
-        int precheck_dim = (int) TupleDescAttr(RelationGetDescr(cagra_rel_pc), 0)->atttypmod;
-        int graph_degree  = cuvs_cagra_reloption_graph_degree(cagra_rel_pc);
-        index_close(cagra_rel_pc, AccessShareLock);
-        int m0 = (graph_degree < 64) ? graph_degree : 64;
-        /* mode='nsw' always builds level 0 only (see cuvs_hnsw_ambuild()'s
-         * matching comment) -- the exact bound, not a guess, there. */
-        int precheck_maxlevel = (strcmp(mode, "nsw") == 0) ? 0 : 5;
-        check_hnsw_page_fit(precheck_dim, 4, m0 / 2, precheck_maxlevel);
-    }
+    if (!object_ownercheck(RelationRelationId, heap_oid, GetUserId()))
+        aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, get_rel_name(heap_oid));
+    heap_rel = table_open(heap_oid, ShareLock);
+    cagra_rel = index_open(cagra_oid, AccessShareLock);
+    if (cagra_rel->rd_rel->relam != get_am_oid("cagra", false))
+        ereport(ERROR,
+                (errmsg("pg_cuvs_build_hnsw: \"%s\" is not a cagra index",
+                        get_rel_name(cagra_oid))));
+    cuvs_require_maintained_index(cagra_rel, true, "pg_cuvs_build_hnsw");
+    HnswPageSource page;
+    char *hint;
+    const char *problem = hnsw_cagra_source_problem(cagra_rel, heap_rel, &page, &hint);
+    if (problem != NULL)
+        hnsw_report_source_problem(cagra_rel, problem, hint);
+    dim = (int) TupleDescAttr(RelationGetDescr(cagra_rel), 0)->atttypmod;
+    graph_degree = cuvs_cagra_reloption_graph_degree(cagra_rel);
+    check_hnsw_page_fit(dim, 4, Min(graph_degree, 64) / 2, 5);
 
     /* Create empty HNSW on parent table — INDEX_CREATE_SKIP_BUILD, no CPU build */
-    Oid hnsw_oid = create_empty_hnsw(cagra_oid);
+    hnsw_oid = create_empty_hnsw(heap_rel, cagra_rel);
 
     /* Dispatch to internal C helpers — no SQL/SPI overhead.
      *
      * RECOMMENDED modes:
-     *   'nsw'     — flat NSW via IPC adjacency. 117s, 2.4x speedup.
-     *               Empirically equal quality at ef>=40 (Cohere 1M×1024 benchmark).
+     *   'nsw'     — level 0 from the CAGRA graph, upper layers built by the daemon
+     *               (the same as 'hnsw' now). The 117s / 2.4x of the old level-0-only
+     *               conversion (Cohere 1M×1024) are not measured again.
      *   'hnswlib' — from_cagra() hierarchy via /dev/shm (no disk I/O). 139s, 2.0x.
      *               Slight recall advantage at ef<20.
      *
@@ -4303,13 +5611,56 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
      *                    Retained pending future improvement of level assignment.
      *   'hnswlib_file' — on-disk .hnsw sidecar; superceded by 'hnswlib' (shm).
      */
-    if (strcmp(mode, "nsw") == 0 || strcmp(mode, "hnsw") == 0)
-        fill_hnsw_from_cagra_ipc(cagra_oid, hnsw_oid, mode);
-    else if (strcmp(mode, "hnswlib") == 0)
-        fill_hnsw_from_hnswlib(cagra_oid, hnsw_oid, true);
-    else  /* hnswlib_file */
-        fill_hnsw_from_hnswlib(cagra_oid, hnsw_oid, false);
+    HnswSourceTidResult tid_result;
 
+    size_t exported = hnsw_fill_source(cagra_oid, hnsw_oid, mode, 0, 0, &tid_result,
+                                       page.active ? &page : NULL);
+
+    if (tid_result == HNSW_SOURCE_TIDS_UNIQUE && page.active && exported < page.head.n_slots)
+    {
+        Relation target = index_open(hnsw_oid, AccessExclusiveLock);
+
+        (void) hnsw_page_insert_rows(heap_rel, target, BuildIndexInfo(target), &page, exported,
+                                     cagra_rel);
+        index_close(target, AccessExclusiveLock);
+    }
+    hnsw_page_source_recheck(cagra_rel, &page);
+    hnsw_page_source_free(&page);
+    if (tid_result == HNSW_SOURCE_FILE_ABSENT)
+        hnsw_reject_missing_file_binding();
+    if (tid_result == HNSW_SOURCE_TIDS_CONFLICTING)
+        hnsw_reject_conflicting_source_tids();
+    if (tid_result == HNSW_SOURCE_TIDS_REDUNDANT)
+    {
+        Relation target = index_open(hnsw_oid, AccessExclusiveLock);
+        IndexInfo *index_info = BuildIndexInfo(target);
+
+        /* Let PostgreSQL run expressions and predicates as the heap owner,
+         * with security-restricted operations and command-local GUCs. */
+        index_build(heap_rel, target, index_info, false, false);
+        ereport(NOTICE,
+                (errmsg("pg_cuvs_hnsw: rebuilt from the heap because the source has redundant entries")));
+        index_close(target, AccessExclusiveLock);
+    }
+
+    /* the same tail as a build by CREATE INDEX: certify the new index (it started LOST, uncertified) */
+    {
+        Relation hnsw_idx = index_open(hnsw_oid, ShareUpdateExclusiveLock);
+
+        if (hnsw_cover_enabled(hnsw_idx))
+        {
+            Relation hnsw_heap = table_open(IndexGetRelation(hnsw_oid, false), ShareUpdateExclusiveLock);
+
+            cuvs_cover_certify_after_build(hnsw_heap, hnsw_idx);
+            table_close(hnsw_heap, NoLock);
+        }
+        index_close(hnsw_idx, NoLock);
+    }
+
+    index_close(cagra_rel, AccessShareLock);
+    /* As in a regular CREATE INDEX, block table writes through commit of the
+     * populated, ready index. The source probe and the import use one lock. */
+    table_close(heap_rel, NoLock);
     PG_RETURN_OID(hnsw_oid);
 }
 
@@ -4323,10 +5674,9 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
  *
  * ambuild() writes pgvector-HNSW page format into the index's OWN relation
  * (reusing fill_hnsw_from_cagra_ipc / fill_hnsw_from_hnswlib). The read path
- * (scan/cost/insert/bulkdelete/vacuum) is delegated to pgvector's hnsw AM by
- * copying its IndexAmRoutine and overriding only ambuild + amoptions. A single
- * catalog index results, so pg_indexes / DROP INDEX / REINDEX / pg_dump behave
- * naturally.
+ * (scan/cost/insert/bulkdelete/vacuum) delegates to pgvector's hnsw AM. The
+ * wrapper supplies the build callbacks and reloption parser. A single catalog
+ * index results, so pg_indexes / DROP INDEX / REINDEX / pg_dump behave naturally.
  * ================================================================ */
 
 /* WITH() storage. The m / ef_construction prefix mirrors pgvector's HnswOptions
@@ -4382,8 +5732,8 @@ cuvs_hnsw_init_reloptions(void)
                          "HNSW route: auto=tiny/resident IVF-PQ, explicit ivf_pq, nn_descent or ace; estimates are not memory upper bounds",
                          "auto", cuvs_hnsw_validate_build_algo, AccessExclusiveLock);
     add_int_reloption(cuvs_hnsw_relopt_kind, "m",
-                      "pgvector HNSW M; informational (graph degree drives layout)",
-                      16, 2, 100, AccessExclusiveLock);
+                      "HNSW M for heap builds; source builds use the converted graph's M and warn about a differing explicit m",
+                      CUVS_HNSW_DEFAULT_M, 2, 100, AccessExclusiveLock);
     add_int_reloption(cuvs_hnsw_relopt_kind, "ef_construction",
                       "Construction effort: default 64 preserves route defaults; changes intermediate degree / ACE effort",
                       64, 4, 1000, AccessExclusiveLock);
@@ -4405,6 +5755,20 @@ cuvs_hnsw_amoptions(Datum reloptions, bool validate)
                                       tab, lengthof(tab));
 }
 
+/* A concurrent build writes the pages of an index that is not ready yet without a lock that keeps readers out (its
+ * writers' RowExclusiveLock must not wait), so a function that reads those pages refuses the index until it is ready;
+ * a failed concurrent build leaves such an index behind too. */
+static void
+hnsw_require_ready_index(Relation rel, const char *fn)
+{
+    if (!rel->rd_index->indisready)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("%s: index \"%s\" is not ready: a concurrent build is writing it, or one failed",
+                        fn, RelationGetRelationName(rel)),
+                 errhint("Wait for CREATE INDEX CONCURRENTLY to finish, or DROP INDEX the invalid index and build it again.")));
+}
+
 /* Read the build-time receipt, never infer history from today's GUCs. The
  * pgvector-compatible prefix stays unchanged, including for INSERT/VACUUM. */
 PG_FUNCTION_INFO_V1(pg_cuvs_hnsw_build_info);
@@ -4420,10 +5784,12 @@ pg_cuvs_hnsw_build_info(PG_FUNCTION_ARGS)
     CuvsHnswPolicyReadStatus ace_status = CUVS_HNSW_POLICY_NOT_RECORDED;
     StringInfoData json;
     CuvsConnectivity connectivity = {0};
+    uint16_t meta_m = 0;
     Oid heap;
     if (rel->rd_rel->relam != get_am_oid("pg_cuvs_hnsw", true))
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
             errmsg("pg_cuvs_hnsw_build_info requires a pg_cuvs_hnsw index")));
+    hnsw_require_ready_index(rel, "pg_cuvs_hnsw_build_info");
     heap = IndexGetRelation(oid, false);
     if (pg_class_aclcheck(heap, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
         aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_TABLE, get_rel_name(heap));
@@ -4434,6 +5800,8 @@ pg_cuvs_hnsw_build_info(PG_FUNCTION_ARGS)
         LockBuffer(buffer, BUFFER_LOCK_SHARE);
         page = BufferGetPage(buffer);
         policy_status = hnsw_read_disk_policy(page, &policy);
+        if (policy_status == CUVS_HNSW_POLICY_RECORDED)
+            meta_m = ((const PgvHnswMeta *)PageGetContents(page))->m;
         if (policy_status == CUVS_HNSW_POLICY_RECORDED && policy.route == CUVS_HNSW_ROUTE_ACE)
             ace_status = hnsw_read_disk_ace(page, &policy, &ace);
         if (policy_status == CUVS_HNSW_POLICY_RECORDED && policy.route == CUVS_HNSW_ROUTE_NN_DESCENT)
@@ -4496,6 +5864,8 @@ pg_cuvs_hnsw_build_info(PG_FUNCTION_ARGS)
         policy.route != CUVS_HNSW_ROUTE_IVF_PQ ? "not_applicable"
             : (policy.route_flags & CUVS_HNSW_ROUTE_FLAG_IVFPQ_FP32) ? "fp32" : "fp16",
         (policy.route_flags & CUVS_HNSW_ROUTE_FLAG_GRAPH_FALLBACK) ? "true" : "false");
+    if (policy.degree < 2u * meta_m)
+        appendStringInfoString(&json, ",\"graph_degree_limited_by\":\"input_rows\"");
     /* ace_ef_construction above is A; the SDK consumes q = A / 16 (cuvs_hnsw_policy.h). */
     if (policy.route != CUVS_HNSW_ROUTE_ACE)
         appendStringInfoString(&json, ",\"ace_readback\":\"not_applicable\"");
@@ -4534,6 +5904,33 @@ pg_cuvs_hnsw_build_info(PG_FUNCTION_ARGS)
     PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(json.data)));
 }
 
+/* The parsed rd_options fills in defaults. Keep the catalog's distinction
+ * between omission and an explicit default, including after ALTER or REINDEX. */
+static bool
+cuvs_hnsw_m_is_explicit(Oid index_oid)
+{
+    HeapTuple tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(index_oid));
+    bool isnull;
+    Datum options;
+    List *defs;
+    ListCell *cell;
+
+    if (!HeapTupleIsValid(tuple))
+        elog(ERROR, "cache lookup failed for relation %u", index_oid);
+    options = SysCacheGetAttr(RELOID, tuple, Anum_pg_class_reloptions, &isnull);
+    defs = isnull ? NIL : untransformRelOptions(options);
+    ReleaseSysCache(tuple);
+
+    foreach(cell, defs)
+    {
+        DefElem *def = lfirst_node(DefElem, cell);
+
+        if (strcmp(def->defname, "m") == 0)
+            return true;
+    }
+    return false;
+}
+
 /* ambuild: build a pgvector-HNSW index, served by pgvector (Phase 3K).
  *
  * Two modes (ADR-041):
@@ -4545,8 +5942,69 @@ pg_cuvs_hnsw_build_info(PG_FUNCTION_ARGS)
  *                               heap with no source dependency. The CAGRA is an
  *                               intermediate build artifact (like a .o), so it
  *                               is dropped — to keep a CAGRA, use source mode. */
+/* pgvector uses the target's IndexInfo and reads its options from the
+ * pgvector-compatible prefix of CuvsHnswOptions. A source index can store
+ * a pair that pgvector would reject at build time, so raise ef locally.
+ * A NULL heap skips the scan. A NULL IndexInfo selects the init fork. */
 static IndexBuildResult *
-cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
+hnsw_cpu_build(Relation heap, Relation index, IndexInfo *index_info,
+               const char *reason)
+{
+    IndexAmRoutine *hnsw = GetIndexAmRoutineByAmId(get_am_oid("hnsw", false), false);
+    ambuild_function build = hnsw->ambuild;
+    ambuildempty_function build_empty = hnsw->ambuildempty;
+    CuvsHnswOptions *opts = (CuvsHnswOptions *) index->rd_options;
+    int m = opts ? opts->m : 16;
+    int configured_ef = opts ? opts->ef_construction : 64;
+    bool adjust_ef = opts != NULL && opts->source_offset != 0 &&
+        ((const char *) opts)[opts->source_offset] != '\0' &&
+        configured_ef < 2 * m;
+    int build_ef = adjust_ef ? 2 * m : configured_ef;
+    int guc_nestlevel = adjust_ef && heap != NULL ? NewGUCNestLevel() : 0;
+    IndexBuildResult *result = NULL;
+
+    pfree(hnsw);
+    PG_TRY();
+    {
+        /* Workers reopen the index and read the catalog's unadjusted
+         * options. pgvector chooses its own worker count via this GUC. */
+        if (guc_nestlevel != 0)
+            set_config_option("max_parallel_maintenance_workers", "0",
+                              PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE,
+                              true, ERROR, false);
+        if (adjust_ef)
+            opts->ef_construction = build_ef;
+        if (index_info != NULL)
+            result = build(heap, index, index_info);
+        else
+            build_empty(index);
+    }
+    PG_FINALLY();
+    {
+        /* If relcache reloaded the options, it restored the catalog value. */
+        if (adjust_ef && index->rd_options == (bytea *) opts)
+            opts->ef_construction = configured_ef;
+        if (guc_nestlevel != 0)
+            AtEOXact_GUC(false, guc_nestlevel);
+    }
+    PG_END_TRY();
+
+    if (reason != NULL)
+        ereport(NOTICE,
+                (errmsg("pg_cuvs_hnsw: rebuilt from the heap because %s", reason),
+                 errdetail("pgvector build used m = %d, ef_construction = %d (configured ef_construction = %d).",
+                           m, build_ef, configured_ef)));
+    return result;
+}
+
+static void
+cuvs_hnsw_ambuildempty(Relation index)
+{
+    (void) hnsw_cpu_build(NULL, index, NULL, NULL);
+}
+
+static IndexBuildResult *
+cuvs_hnsw_ambuild_impl(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
 {
     CuvsHnswOptions *opts = (CuvsHnswOptions *) indexRel->rd_options;
     const char *source_name = (opts != NULL && opts->source_offset != 0)
@@ -4558,6 +6016,7 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     const char *algorithm = (opts && opts->build_algo_offset)
         ? (const char *)opts + opts->build_algo_offset : "auto";
     uint32_t requested_ef = opts ? opts->ef_construction : 64;
+    uint32_t requested_m = opts ? (uint32_t) opts->m : CUVS_HNSW_DEFAULT_M;
     cuvs_hnsw_validate_build_algo(algorithm);
     uint32_t build_algo = cuvs_hnsw_algo_from_name(algorithm);
     if (source_name[0] && build_algo != CUVS_HNSW_ALGO_AUTO)
@@ -4577,41 +6036,38 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
      * rare case where this pre-check's M assumption undershoots the actual
      * build.
      *
-     * mode='nsw' is the one case where maxlevel is not a guess: do_hierarchy
-     * in fill_hnsw_from_cagra_ipc_impl() is only true for mode='hnsw', so
-     * 'nsw' always builds every element at level 0 (elems[i].level stays
-     * calloc'd 0, max_level=0). Using the conservative 5 there anyway
-     * rejects fp32 builds in the dim≈1679–1918 band that built fine before
-     * this pre-check existed — a real regression on the default mode, not a
-     * conservative-but-safe over-reject. Every other mode ('hnsw',
-     * 'hnswlib', 'hnswlib_file') genuinely can reach a nonzero level, so
-     * they keep the conservative bound. */
+     * every mode builds upper layers, and the check asks that the element
+     * tuple and the level-5 neighbor tuple each fit a page (a pair too large for
+     * one page is split as pgvector's build splits it), so the bound of 5 no
+     * longer narrows the dimension ceiling below pgvector's own. */
     Form_pg_attribute precheck_att = TupleDescAttr(RelationGetDescr(indexRel), 0);
     int precheck_dim           = (int) precheck_att->atttypmod;
     int precheck_bytes_per_dim = bytes_per_dim_for_typid(precheck_att->atttypid);
-    const int safe_maxlevel = (strcmp(mode, "nsw") == 0) ? 0 : 5;
+    const int safe_maxlevel = 5;	/* nsw builds upper layers too, so its elements reach nonzero levels like every other mode */
 
     /* ── Source-less: build and convert from regular disk files. ── */
     if (source_name[0] == '\0')
     {
         volatile CuvsHnswBuildResult build;
 
-        /* The helper uses graph degree 64, which serializes HNSW M=32. */
+        /* The daemon builds the graph with degree 2 * m, which serializes HNSW M = m. */
         check_hnsw_page_fit(precheck_dim, precheck_bytes_per_dim,
-                            CUVS_HNSW_BUILD_M, safe_maxlevel);
+                            (int) requested_m, safe_maxlevel);
         memset((void *)&build, 0, sizeof(build));
         ((CuvsHnswBuildResult *)&build)->hnsw_fd = -1;
         ((CuvsHnswBuildResult *)&build)->tids_fd = -1;
         PG_TRY();
         {
             CuvsHnswBuildResult *b = (CuvsHnswBuildResult *)&build;
-            cuvs_build_hnsw_from_heap(heapRel, indexRel, indexInfo, mode, build_algo, requested_ef, b);
+            cuvs_build_hnsw_from_heap(heapRel, indexRel, indexInfo, mode, build_algo, requested_ef, requested_m, b);
             result->heap_tuples = b->reltuples;
             result->index_tuples = (double)b->n_vecs;
             if (b->n_vecs > 0)
-                hnsw_import_build_result(indexRel, b, strcmp(mode, "nsw") == 0);
+                hnsw_import_build_result(indexRel, b, false, (uint16_t)requested_m, 0,
+                                         (uint16_t)requested_ef);	/* the graph has upper layers, so not the level-0-only packing */
             else
-                hnsw_import_empty_build_result(indexRel, b);
+                hnsw_import_empty_build_result(indexRel, b, (uint16_t)requested_m,
+                                               (uint16_t)requested_ef);
         }
         PG_FINALLY();
         {
@@ -4633,9 +6089,28 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     }
 
     /* ── Source mode: reuse an existing CAGRA index. ── */
+    bool rebuilding = ReindexIsProcessingIndex(self_oid);
+
+    /* In-place TRUNCATE rebuilds an existing index without setting the
+     * reindex flag. A regular CREATE has a newly created index with relpages
+     * zero until index_build() records the pages, even for an empty HNSW.
+     * Concurrent CREATE also gets a new index, in an earlier transaction.
+     * Leave both CREATE paths subject to the source checks below. */
+    bool existing_index = !indexInfo->ii_Concurrent &&
+        (indexRel->rd_createSubid == InvalidSubTransactionId ||
+         indexRel->rd_rel->relpages > 0);
+    if ((rebuilding || existing_index) && RelationGetNumberOfBlocks(heapRel) == 0)
+    {
+        pfree(result);
+        /* pgvector can initialize the main fork without planning a scan or
+         * consulting expressions/predicates from the dummy IndexInfo. */
+        return hnsw_cpu_build(NULL, indexRel, indexInfo, "the heap is empty");
+    }
+
     /* Resolve source name (schema-qualified, search_path aware) to an OID. */
     Oid cagra_oid = DatumGetObjectId(
         DirectFunctionCall1(regclassin, CStringGetDatum((char *) source_name)));
+    Relation cagra_rel;
 
     /* Source must be a cagra index on the same table we are indexing. */
     {
@@ -4664,14 +6139,13 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
 
         /* #162: dim-ceiling pre-check using the source CAGRA's own
          * graph_degree reloption, before paying the IPC round-trip. */
-        {
-            Relation cagra_rel_gd = index_open(cagra_oid, AccessShareLock);
-            int graph_degree = cuvs_cagra_reloption_graph_degree(cagra_rel_gd);
-            index_close(cagra_rel_gd, AccessShareLock);
-            int m0 = (graph_degree < 64) ? graph_degree : 64;
-            check_hnsw_page_fit(precheck_dim, precheck_bytes_per_dim,
-                                 m0 / 2, safe_maxlevel);
-        }
+        cagra_rel = index_open(cagra_oid, AccessShareLock);
+        /* A rebuild of an existing index falls back to a CPU build below when the source is not valid. */
+        if (!rebuilding)
+            cuvs_require_maintained_index(cagra_rel, true, "pg_cuvs_hnsw");
+        int graph_degree = cuvs_cagra_reloption_graph_degree(cagra_rel);
+        check_hnsw_page_fit(precheck_dim, precheck_bytes_per_dim,
+                            Min(graph_degree, 64) / 2, safe_maxlevel);
 
         /* Fail fast: the source CAGRA's metric must match this index's opclass
          * BEFORE paying an IPC round-trip. cagra_index_metric() is opclass-name
@@ -4696,18 +6170,84 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
         }
     }
 
+    int source_m = cuvs_hnsw_m_is_explicit(self_oid) ? (int) requested_m : 0;
+    HnswPageSource page;
+    char *hint;
+    const char *problem = hnsw_cagra_source_problem(cagra_rel, heapRel, &page, &hint);
+    bool predicate_matches = equal(RelationGetIndexPredicate(cagra_rel),
+                                  RelationGetIndexPredicate(indexRel));
+    bool key_matches = predicate_matches && hnsw_source_key_matches(cagra_rel, indexRel);
+    if (rebuilding && problem == NULL)
+    {
+        if (!predicate_matches || !key_matches)
+            problem = "does not match the target definition";
+        /* A page-format source's file is the daemon's; the import below
+         * reports whether the head has one. */
+        else if (strcmp(mode, "hnswlib_file") == 0 && !page.active &&
+                 !hnsw_file_source_available(cagra_rel))
+            problem = "has no matching HNSW file binding";
+    }
+    if (problem != NULL && rebuilding)
+    {
+        char *reason = psprintf("source CAGRA index \"%s\" %s",
+                                RelationGetRelationName(cagra_rel), problem);
+
+        hnsw_page_source_free(&page);
+        index_close(cagra_rel, AccessShareLock);
+        pfree(result);
+        return hnsw_cpu_build(heapRel, indexRel, indexInfo, reason);
+    }
+    if (problem != NULL)
+        hnsw_report_source_problem(cagra_rel, problem, hint);
+    if (!predicate_matches)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+                 errmsg("pg_cuvs_hnsw: source CAGRA predicate does not match the target"),
+                 errhint("Use the same WHERE clause as the source index, or build from the heap without a source.")));
+    if (!key_matches)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_TABLE_DEFINITION),
+                 errmsg("pg_cuvs_hnsw: source CAGRA index key does not match the target"),
+                 errhint("Use the same column or expression as the source index, or build from the heap without a source.")));
+
     /* Fill THIS index's relation (pgvector page format) from the CAGRA graph.
-     * fill_* open the target by OID with AccessExclusiveLock; re-locking an
-     * object this backend already holds (the index under construction) is a
-     * no-op re-grant, and the freshly created relation has 0 blocks so no
-     * truncate happens. */
-    size_t n_elems_written;
-    if (strcmp(mode, "nsw") == 0 || strcmp(mode, "hnsw") == 0)
-        n_elems_written = fill_hnsw_from_cagra_ipc(cagra_oid, self_oid, mode);
-    else if (strcmp(mode, "hnswlib") == 0)
-        n_elems_written = fill_hnsw_from_hnswlib(cagra_oid, self_oid, true);
-    else  /* hnswlib_file */
-        n_elems_written = fill_hnsw_from_hnswlib(cagra_oid, self_oid, false);
+     * fill_* open the target by OID with AccessExclusiveLock. For CREATE INDEX
+     * and REINDEX this backend already holds that lock on the index under
+     * construction (a no-op re-grant); a concurrent build holds RowExclusiveLock
+     * only, so there the request waits for the table's writers and queues new
+     * ones behind it. The freshly created relation has 0 blocks so no truncate
+     * happens. */
+    HnswSourceTidResult tid_result;
+    size_t n_elems_written = hnsw_fill_source(cagra_oid, self_oid, mode, source_m,
+                                             (uint16_t)requested_ef, &tid_result,
+                                             page.active ? &page : NULL);
+
+    if (tid_result == HNSW_SOURCE_TIDS_UNIQUE)
+        n_elems_written += hnsw_page_insert_rows(heapRel, indexRel, indexInfo, &page,
+                                                 n_elems_written, cagra_rel);
+    hnsw_page_source_recheck(cagra_rel, &page);
+    hnsw_page_source_free(&page);
+
+    if (tid_result == HNSW_SOURCE_FILE_ABSENT)
+    {
+        char *reason = psprintf("source CAGRA index \"%s\" has no matching HNSW file binding",
+                                RelationGetRelationName(cagra_rel));
+
+        if (!rebuilding)
+            hnsw_reject_missing_file_binding();
+        index_close(cagra_rel, AccessShareLock);
+        pfree(result);
+        return hnsw_cpu_build(heapRel, indexRel, indexInfo, reason);
+    }
+    if (tid_result == HNSW_SOURCE_TIDS_CONFLICTING && !rebuilding)
+        hnsw_reject_conflicting_source_tids();
+    if (tid_result != HNSW_SOURCE_TIDS_UNIQUE)
+    {
+        index_close(cagra_rel, AccessShareLock);
+        pfree(result);
+        return hnsw_cpu_build(heapRel, indexRel, indexInfo, "the source contains duplicate TIDs");
+    }
+    index_close(cagra_rel, AccessShareLock);
 
     /* #161: element count from fill_*'s own return, not inferred from block
      * count. nblocks-1 == N only holds while every page carries exactly one
@@ -4723,9 +6263,259 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     return result;
 }
 
-PG_FUNCTION_INFO_V1(pg_cuvs_hnsw_handler);
+/*
+ * mode='nsw' before 0.9.3 wrote every element of a pg_cuvs_hnsw index at level 0, so the upper layers of such an index
+ * hold only rows pgvector inserted after the build, and a search that descends through them can miss the built rows. This
+ * counts, for one index, the elements that are not marked deleted, those above level 0, the metapage's m and entry level,
+ * the hierarchy flag of the heap build's policy receipt (NULL when the build recorded none, e.g. a CAGRA-source build), and
+ * how many elements above level 0 have no link at level 1 (a search descending through level 1 stops at such an element;
+ * a connected upper layer has none). pg_cuvs_hnsw_layer_status() turns these into a verdict. It reads every page of the
+ * index, and the neighbor tuple of every element above level 0.
+ */
+PG_FUNCTION_INFO_V1(pg_cuvs_hnsw_layer_counts);
 Datum
-pg_cuvs_hnsw_handler(PG_FUNCTION_ARGS)
+pg_cuvs_hnsw_layer_counts(PG_FUNCTION_ARGS)
+{
+    Oid oid = PG_GETARG_OID(0);
+    Relation rel;
+    Oid heap;
+    TupleDesc tupdesc;
+    Datum values[6];
+    bool nulls[6] = {false, false, true, true, true, false};
+    int64 elements = 0;
+    int64 upper = 0;
+    int64 unlinked = 0;
+    int m = 0;
+    BlockNumber nblocks;
+    BufferAccessStrategy strategy;
+    ItemPointerData *ntids = NULL;
+    uint8 *nlevels = NULL;
+    int64 nupper_alloc = 0;
+
+    if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+        elog(ERROR, "pg_cuvs_hnsw_layer_counts: return type must be a row type");
+    heap = IndexGetRelation(oid, false);
+    if (pg_class_aclcheck(heap, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+        aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_TABLE, get_rel_name(heap));
+    rel = index_open(oid, AccessShareLock);
+    if (rel->rd_rel->relam != get_am_oid("pg_cuvs_hnsw", true))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+            errmsg("pg_cuvs_hnsw_layer_counts requires a pg_cuvs_hnsw index")));
+    hnsw_require_ready_index(rel, "pg_cuvs_hnsw_layer_counts");
+    nblocks = RelationGetNumberOfBlocks(rel);
+    if (nblocks > 0)
+    {
+        Buffer buffer = ReadBuffer(rel, 0);
+        Page page;
+        PgvHnswMeta *meta;
+        CuvsHnswPolicy policy = {0};
+
+        LockBuffer(buffer, BUFFER_LOCK_SHARE);
+        page = BufferGetPage(buffer);
+        meta = (PgvHnswMeta *) PageGetContents(page);
+        if (meta->magicNumber == PGV_HNSW_MAGIC)
+        {
+            values[2] = Int32GetDatum((int32) meta->m);
+            m = (int) meta->m;
+            values[3] = Int32GetDatum((int32) meta->entryLevel);
+            nulls[2] = nulls[3] = false;
+        }
+        if (hnsw_read_disk_policy(page, &policy) == CUVS_HNSW_POLICY_RECORDED)
+        {
+            values[4] = Int32GetDatum((int32) policy.hierarchy);
+            nulls[4] = false;
+        }
+        UnlockReleaseBuffer(buffer);
+    }
+    strategy = GetAccessStrategy(BAS_BULKREAD);
+    for (BlockNumber blkno = 1; blkno < nblocks; blkno++)
+    {
+        Buffer buffer;
+        Page page;
+        OffsetNumber maxoff;
+
+        CHECK_FOR_INTERRUPTS();
+        buffer = ReadBufferExtended(rel, MAIN_FORKNUM, blkno, RBM_NORMAL, strategy);
+        LockBuffer(buffer, BUFFER_LOCK_SHARE);
+        page = BufferGetPage(buffer);
+        maxoff = PageGetMaxOffsetNumber(page);
+        for (OffsetNumber off = FirstOffsetNumber; off <= maxoff; off = OffsetNumberNext(off))
+        {
+            ItemId item = PageGetItemId(page, off);
+            const PgvHnswElemHdr *etup;
+
+            if (!ItemIdIsUsed(item) || !ItemIdHasStorage(item) ||
+                ItemIdGetLength(item) < sizeof(PgvHnswElemHdr))
+                continue;
+            etup = (const PgvHnswElemHdr *) PageGetItem(page, item);
+            if (etup->type != 1 || etup->deleted)
+                continue;
+            elements++;
+            if (etup->level > 0)
+            {
+                if (upper == nupper_alloc)
+                {
+                    nupper_alloc = nupper_alloc ? 2 * nupper_alloc : 1024;
+                    ntids = ntids ? repalloc(ntids, nupper_alloc * sizeof(ItemPointerData))
+                        : palloc(nupper_alloc * sizeof(ItemPointerData));
+                    nlevels = nlevels ? repalloc(nlevels, nupper_alloc) : palloc(nupper_alloc);
+                }
+                ItemPointerSet(&ntids[upper],
+                               ((BlockNumber) etup->neighbortid.ip_blkid.bi_hi << 16) | etup->neighbortid.ip_blkid.bi_lo,
+                               etup->neighbortid.ip_posid);
+                nlevels[upper] = etup->level;
+                upper++;
+            }
+        }
+        UnlockReleaseBuffer(buffer);
+    }
+    /* Level-1 links of the elements above level 0: their neighbor tuple lists the highest level first, m slots per level
+     * above 0, so level 1 is slots [(level - 1) * m, level * m). An empty slot has offset 0. */
+    for (int64 i = 0; i < upper && m > 0; i++)
+    {
+        BlockNumber nblk = ItemPointerGetBlockNumber(&ntids[i]);
+        OffsetNumber noff = ItemPointerGetOffsetNumber(&ntids[i]);
+        Buffer buffer;
+        Page page;
+        bool linked = false;
+
+        CHECK_FOR_INTERRUPTS();
+        if (nblk == 0 || nblk >= nblocks)
+        {
+            unlinked++;
+            continue;
+        }
+        buffer = ReadBufferExtended(rel, MAIN_FORKNUM, nblk, RBM_NORMAL, strategy);
+        LockBuffer(buffer, BUFFER_LOCK_SHARE);
+        page = BufferGetPage(buffer);
+        if (noff >= FirstOffsetNumber && noff <= PageGetMaxOffsetNumber(page))
+        {
+            ItemId item = PageGetItemId(page, noff);
+            const PgvHnswNeighHdr *ntup = (const PgvHnswNeighHdr *) PageGetItem(page, item);
+            size_t first = (size_t) (nlevels[i] - 1) * (size_t) m;
+
+            if (ItemIdHasStorage(item) && ntup->type == 2 &&
+                first + (size_t) m <= ntup->count &&
+                ItemIdGetLength(item) >= sizeof(PgvHnswNeighHdr) + (first + (size_t) m) * sizeof(PgvItemPointer))
+            {
+                const PgvItemPointer *slots = (const PgvItemPointer *) ((const char *) ntup + sizeof(PgvHnswNeighHdr));
+
+                for (int s = 0; s < m && !linked; s++)
+                    linked = slots[first + s].ip_posid != 0;
+            }
+        }
+        UnlockReleaseBuffer(buffer);
+        if (!linked)
+            unlinked++;
+    }
+    FreeAccessStrategy(strategy);
+    index_close(rel, AccessShareLock);
+    values[0] = Int64GetDatum(elements);
+    values[1] = Int64GetDatum(upper);
+    values[5] = Int64GetDatum(unlinked);
+    PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
+}
+
+_Static_assert(CUVS_HNSW_SUBPHASE_INITIALIZE == PROGRESS_CREATEIDX_SUBPHASE_INITIALIZE,
+               "the AM's first subphase is PostgreSQL's initializing subphase");
+
+/* pgvector's own phase names. A build handed to pgvector's CPU build reports
+ * pgvector's subphases (2 is "loading tuples"). */
+static char *(*cuvs_hnsw_pgvector_phasename)(int64 phasenum);
+
+static char *
+cuvs_hnsw_buildphasename(int64 phasenum)
+{
+    const char *name = cuvs_hnsw_build_phase_name(phasenum);
+    if (!name && cuvs_hnsw_pgvector_phasename)
+        return cuvs_hnsw_pgvector_phasename(phasenum);
+    return (char *)name;
+}
+
+/* ambuild: the build above, then (for an index of the new handler symbol) the certification every build of rows ends with.
+ * An empty table starts CERTIFIED already and the certification finds nothing to do. */
+static IndexBuildResult *
+cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
+{
+    IndexBuildResult *result = cuvs_hnsw_ambuild_impl(heapRel, indexRel, indexInfo);
+
+    if (hnsw_cover_enabled(indexRel))
+        cuvs_cover_certify_after_build(heapRel, indexRel);
+    return result;
+}
+
+/* ambuildempty of a cover index: let pgvector write the init fork, then give its metapage the descriptor (CERTIFIED,
+ * empty ledger) and append the ledger page as block 2. UNLOGGED indexes are copied from this fork by crash recovery,
+ * so a crash reset yields the same classification as a fresh empty build. */
+static void (*pgv_ambuildempty) (Relation) = NULL;
+
+static void
+cuvs_cover_buildempty(Relation indexRel)
+{
+    Buffer      buf;
+    Page        meta = (Page) palloc(BLCKSZ);
+    Page        ledger = (Page) palloc(BLCKSZ);
+    CuvsConnectivity c;
+
+    Assert(pgv_ambuildempty != NULL);
+    pgv_ambuildempty(indexRel);
+
+    memset(&c, 0, sizeof(c));
+    if (cuvs_hnsw_connectivity_check)
+    {
+        c.magic = CUVS_CONNECTIVITY_MAGIC;
+        c.version = 1;
+        c.available = CUVS_CONNECTIVITY_MEASURED;
+    }
+    else
+        cuvs_connectivity_set_disabled(&c);
+
+    buf = ReadBufferExtended(indexRel, INIT_FORKNUM, 0, RBM_NORMAL, NULL);
+    LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+    memcpy(meta, BufferGetPage(buf), BLCKSZ);
+    hnsw_stage_metapage_tail(indexRel, meta, &c, true);
+    hnsw_cover_check_metapage(indexRel, meta);
+    START_CRIT_SECTION();
+    memcpy(BufferGetPage(buf), meta, BLCKSZ);
+    MarkBufferDirty(buf);
+    log_newpage_buffer(buf, true);
+    END_CRIT_SECTION();
+    UnlockReleaseBuffer(buf);
+
+    cuvs_ledger_page_init((uint8_t *) ledger, CUVS_LEDGER_KIND_KEYS, 1, 0, CUVS_LEDGER_NO_BLOCK, 3);
+    buf = ReadBufferExtended(indexRel, INIT_FORKNUM, P_NEW, RBM_NORMAL, NULL);
+    LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+    if (BufferGetBlockNumber(buf) != 2)
+        ereport(ERROR, (errmsg("pg_cuvs: the ledger page of an empty index must be block 2, got %u", BufferGetBlockNumber(buf))));
+    START_CRIT_SECTION();
+    memcpy(BufferGetPage(buf), ledger, BLCKSZ);
+    MarkBufferDirty(buf);
+    log_newpage_buffer(buf, true);
+    END_CRIT_SECTION();
+    UnlockReleaseBuffer(buf);
+    pfree(meta);
+    pfree(ledger);
+}
+
+
+/*
+ * Two C symbols name the same access method handler on purpose.
+ *
+ *   pg_cuvs_hnsw_handler      the OLD symbol: SQL of 0.9.3 and earlier points here. It must
+ *                             keep returning the routine of an index without a cover
+ *                             descriptor (no cover wrappers), so a cluster that has not run
+ *                             ALTER EXTENSION UPDATE never gets a new-format index.
+ *   pg_cuvs_hnsw_handler_c1p  the NEW symbol: SQL of 0.9.4 points here. An older library does
+ *                             not export it, so an index of an updated database cannot be
+ *                             opened by it: the failure is loud (could not find function)
+ *                             instead of an old build writing into a new-format index.
+ *
+ * Both return the same routine today because no cover wrapper is wired into the product yet.
+ * When one is, only the NEW symbol may install it; test-cover-symbols checks that both
+ * symbols are exported and that the SQL points at the right one.
+ */
+static IndexAmRoutine *
+cuvs_hnsw_handler_routine(bool cover)
 {
     /* Borrow pgvector's build-independent operations and read capabilities.
      * The scan wrapper delegates by default and selects exact heap execution
@@ -4742,11 +6532,37 @@ pg_cuvs_hnsw_handler(PG_FUNCTION_ARGS)
     IndexAmRoutine *amroutine = (IndexAmRoutine *)
         DatumGetPointer(OidFunctionCall1(amhandler, (Datum) 0));
 
-    amroutine->ambuild   = cuvs_hnsw_ambuild;   /* GPU CAGRA -> HNSW pages */
+    amroutine->ambuild = cuvs_hnsw_ambuild;   /* GPU CAGRA -> HNSW pages */
+    amroutine->ambuildempty = cuvs_hnsw_ambuildempty;
     amroutine->amoptions = cuvs_hnsw_amoptions;  /* WITH (source, mode, ...) */
-    /* Writes/maintenance retain pgvector's behavior. The scan wrapper keeps
+    cuvs_hnsw_pgvector_phasename = amroutine->ambuildphasename;
+    amroutine->ambuildphasename = cuvs_hnsw_buildphasename;
+    /* Inserts and vacuum retain pgvector's behavior. The scan wrapper keeps
      * its delegate path and connects the explicitly selected exact heap mode. */
     cuvs_hnsw_scan_wrap(amroutine);
 
-    PG_RETURN_POINTER(amroutine);
+    /* cover wrappers belong here and only when `cover`. ambuildempty is also the marker hnsw_cover_enabled() looks for. */
+    if (cover)
+    {
+        pgv_ambuildempty = amroutine->ambuildempty;
+        amroutine->ambuildempty = cuvs_cover_buildempty;
+        cuvs_cover_wrap_insert(amroutine);
+        cuvs_cover_wrap_vacuum(amroutine);
+    }
+
+    return amroutine;
+}
+
+PG_FUNCTION_INFO_V1(pg_cuvs_hnsw_handler);
+Datum
+pg_cuvs_hnsw_handler(PG_FUNCTION_ARGS)
+{
+    PG_RETURN_POINTER(cuvs_hnsw_handler_routine(false));
+}
+
+PG_FUNCTION_INFO_V1(pg_cuvs_hnsw_handler_c1p);
+Datum
+pg_cuvs_hnsw_handler_c1p(PG_FUNCTION_ARGS)
+{
+    PG_RETURN_POINTER(cuvs_hnsw_handler_routine(true));
 }

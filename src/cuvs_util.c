@@ -6,6 +6,10 @@
  * PostgreSQL, CUDA, or cuVS dependencies.
  */
 
+#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "cuvs_util.h"
 #include "cuvs_ipc.h"   /* CUVS_STATUS_* defines (PG-free, CUDA-free) */
 #include "cuvs_admission_contract.h"   /* CuvsAdmissionReason (breaker classification) */
@@ -18,6 +22,8 @@
 #include <limits.h>
 #include <stddef.h>   /* offsetof (cuvs_hw_profile crc range) */
 #include <time.h>     /* time(): legacy breaker wrappers */
+#include <pthread.h>  /* crc32 table once-init, parallel crc verifier */
+#include <unistd.h>   /* sysconf: parallel crc thread count */
 
 int
 cuvs_notice_decode(const char *wire, size_t len, CuvsNoticeBatch *out)
@@ -242,6 +248,8 @@ cuvs_status_str(int status)
         case CUVS_STATUS_DIM_MISMATCH:   return "dim_mismatch";
         case CUVS_STATUS_METRIC_MISMATCH: return "metric_mismatch";
         case CUVS_STATUS_STALE:          return "stale";
+        case CUVS_STATUS_NOT_CURRENT:    return "not_current";
+        case CUVS_STATUS_SEARCH_RETRY:   return "search_retry";
         case CUVS_STATUS_PROTO_MISMATCH: return "proto_mismatch";
         default:                       return "unknown";
     }
@@ -365,22 +373,44 @@ cuvs_lat_percentile(const uint32_t *buckets, int nbuckets, double q)
  * CRC-32 (IEEE 802.3, reflected, poly 0xEDB88320) and versioned .tids I/O.
  * LE-only: see cuvs_util.h header comment.
  * ---------------------------------------------------------------- */
-static uint32_t crc32_table[256];
-static int      crc32_table_init = 0;
+/* Slicing-by-8 tables: crc32_tab[0] is the classic byte table; crc32_tab[k]
+ * advances a byte that sits k positions earlier in an 8-byte word. Same
+ * polynomial and same values as the byte-at-a-time loop, eight bytes per
+ * step. pthread_once: the parallel verifier (cuvs_crc32_parallel) can make
+ * the first call from several threads at once.
+ * The guard needs __BYTE_ORDER__ (GCC, Clang and the nvcc host compilers
+ * define it); a compiler without it compiles this file unchecked. */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "cuvs_util.c: slicing-by-8 crc32 assumes a little-endian host (see cuvs_util.h)"
+#endif
+static uint32_t       crc32_tab[8][256];
+static pthread_once_t crc32_once = PTHREAD_ONCE_INIT;
 
 static void
-crc32_ensure_table(void)
+crc32_init_tables(void)
 {
-    if (crc32_table_init)
-        return;
     for (uint32_t i = 0; i < 256; i++)
     {
         uint32_t c = i;
         for (int k = 0; k < 8; k++)
             c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        crc32_table[i] = c;
+        crc32_tab[0][i] = c;
     }
-    crc32_table_init = 1;
+    for (uint32_t i = 0; i < 256; i++)
+    {
+        uint32_t c = crc32_tab[0][i];
+        for (int k = 1; k < 8; k++)
+        {
+            c = crc32_tab[0][c & 0xFFu] ^ (c >> 8);
+            crc32_tab[k][i] = c;
+        }
+    }
+}
+
+static void
+crc32_ensure_table(void)
+{
+    pthread_once(&crc32_once, crc32_init_tables);
 }
 
 uint32_t
@@ -395,9 +425,176 @@ cuvs_crc32_stream_update(uint32_t crc, const void *data, size_t len)
 {
     const unsigned char *p = (const unsigned char *)data;
     crc32_ensure_table();
-    for (size_t i = 0; i < len; i++)
-        crc = crc32_table[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
+    /* LE-only (see cuvs_util.h): the low word of an 8-byte load holds the
+     * first four bytes. memcpy keeps unaligned loads defined. */
+    while (len >= 8)
+    {
+        uint64_t w;
+        uint32_t lo, hi;
+        memcpy(&w, p, 8);
+        lo = (uint32_t)w ^ crc;
+        hi = (uint32_t)(w >> 32);
+        crc = crc32_tab[7][lo & 0xFFu] ^ crc32_tab[6][(lo >> 8) & 0xFFu]
+            ^ crc32_tab[5][(lo >> 16) & 0xFFu] ^ crc32_tab[4][lo >> 24]
+            ^ crc32_tab[3][hi & 0xFFu] ^ crc32_tab[2][(hi >> 8) & 0xFFu]
+            ^ crc32_tab[1][(hi >> 16) & 0xFFu] ^ crc32_tab[0][hi >> 24];
+        p += 8;
+        len -= 8;
+    }
+    while (len--)
+        crc = crc32_tab[0][(crc ^ *p++) & 0xFFu] ^ (crc >> 8);
     return crc;
+}
+
+/* GF(2) 32x32 matrix helpers for crc32_combine (zlib's method). A matrix is
+ * 32 columns; mat[i] is the image of bit i. */
+static uint32_t
+gf2_times(const uint32_t *mat, uint32_t vec)
+{
+    uint32_t sum = 0;
+    while (vec)
+    {
+        if (vec & 1u)
+            sum ^= *mat;
+        vec >>= 1;
+        mat++;
+    }
+    return sum;
+}
+
+static void
+gf2_square(uint32_t *square, const uint32_t *mat)
+{
+    for (int n = 0; n < 32; n++)
+        square[n] = gf2_times(mat, mat[n]);
+}
+
+uint32_t
+cuvs_crc32_combine(uint32_t crc1, uint32_t crc2, size_t len2)
+{
+    uint32_t even[32], odd[32], row = 1;
+
+    if (len2 == 0)
+        return crc1;
+    /* odd = operator for one zero bit */
+    odd[0] = 0xEDB88320u;
+    for (int n = 1; n < 32; n++)
+    {
+        odd[n] = row;
+        row <<= 1;
+    }
+    gf2_square(even, odd);   /* two zero bits */
+    gf2_square(odd, even);   /* four zero bits */
+    /* apply len2 zero bytes to crc1: square up to 8, 16, ... bits per step */
+    for (;;)
+    {
+        gf2_square(even, odd);
+        if (len2 & 1u)
+            crc1 = gf2_times(even, crc1);
+        len2 >>= 1;
+        if (len2 == 0)
+            break;
+        gf2_square(odd, even);
+        if (len2 & 1u)
+            crc1 = gf2_times(odd, crc1);
+        len2 >>= 1;
+        if (len2 == 0)
+            break;
+    }
+    return crc1 ^ crc2;
+}
+
+int
+cuvs_crc_threads(int ncpu)
+{
+    int n = ncpu / 3;
+    if (n < 2)
+        n = 2;
+    if (n > 8)
+        n = 8;
+    return n;
+}
+
+/* Parallel CRC over fixed-size chunks: workers take chunk indices from a
+ * shared counter, then the per-chunk crcs are folded in order. Every chunk
+ * but the last has the same length, so the "append chunk bytes" operator is
+ * built once (32 combines) and each fold costs one matrix-vector product. */
+typedef struct CrcChunkJob {
+    const unsigned char *p;
+    size_t   len, chunk, nchunks;
+    uint32_t *crcs;
+    size_t   next;   /* taken with __atomic_fetch_add */
+} CrcChunkJob;
+
+static void *
+crc_chunk_worker(void *arg)
+{
+    CrcChunkJob *j = (CrcChunkJob *)arg;
+    for (;;)
+    {
+        size_t k = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED);
+        size_t off, n;
+        if (k >= j->nchunks)
+            break;
+        off = k * j->chunk;
+        n = j->len - off < j->chunk ? j->len - off : j->chunk;
+        j->crcs[k] = cuvs_crc32(j->p + off, n);
+    }
+    return NULL;
+}
+
+uint32_t
+cuvs_crc32_parallel_ex(const void *data, size_t len, int nthreads, size_t chunk)
+{
+    CrcChunkJob j;
+    pthread_t   th[CUVS_CRC_MAX_THREADS];
+    uint32_t    op[32], crc;
+    int         started = 0, extra;
+    size_t      last_len;
+
+    if (chunk == 0)
+        chunk = CUVS_CRC_CHUNK_BYTES;
+    if (nthreads > CUVS_CRC_MAX_THREADS)
+        nthreads = CUVS_CRC_MAX_THREADS;
+    memset(&j, 0, sizeof(j));
+    j.p = (const unsigned char *)data;
+    j.len = len;
+    j.chunk = chunk;
+    j.nchunks = len ? (len - 1) / chunk + 1 : 0;
+    if (nthreads <= 1 || j.nchunks <= 1)
+        return cuvs_crc32(data, len);
+    j.crcs = malloc(j.nchunks * sizeof(uint32_t));
+    if (!j.crcs)
+        return cuvs_crc32(data, len);
+    crc32_ensure_table();
+
+    /* The caller works too; start at most one helper per remaining chunk.
+     * A failed pthread_create only means fewer workers. */
+    extra = nthreads - 1;
+    if ((size_t)extra > j.nchunks - 1)
+        extra = (int)(j.nchunks - 1);
+    for (int i = 0; i < extra; i++)
+        if (pthread_create(&th[started], NULL, crc_chunk_worker, &j) == 0)
+            started++;
+    crc_chunk_worker(&j);
+    for (int i = 0; i < started; i++)
+        pthread_join(th[i], NULL);
+
+    for (int b = 0; b < 32; b++)
+        op[b] = cuvs_crc32_combine(1u << b, 0, chunk);
+    crc = j.crcs[0];
+    for (size_t k = 1; k + 1 < j.nchunks; k++)
+        crc = gf2_times(op, crc) ^ j.crcs[k];
+    last_len = len - (j.nchunks - 1) * chunk;
+    crc = cuvs_crc32_combine(crc, j.crcs[j.nchunks - 1], last_len);
+    free(j.crcs);
+    return crc;
+}
+
+uint32_t
+cuvs_crc32_parallel(const void *data, size_t len, int nthreads)
+{
+    return cuvs_crc32_parallel_ex(data, len, nthreads, CUVS_CRC_CHUNK_BYTES);
 }
 
 uint32_t
@@ -565,33 +762,64 @@ cuvs_vectors_read(FILE *f, CuvsVectorsHeader *hdr_out, float **vecs_out)
     *vecs_out = NULL;
 
     if (fread(&hdr, sizeof(hdr), 1, f) != 1)
-        return -1;
+        return CUVS_VECTORS_READ_IO;
     if (hdr.magic != CUVS_VECTORS_MAGIC)
-        return -1;
+        return CUVS_VECTORS_READ_BAD;
     if (hdr.version != CUVS_VECTORS_VERSION)
-        return -1;
+        return CUVS_VECTORS_READ_BAD;
     if (hdr.n_vecs <= 0 || hdr.n_vecs > CUVS_TIDS_MAX_VECS)
-        return -1;
+        return CUVS_VECTORS_READ_BAD;
     if (hdr.dim == 0 || hdr.dim > CUVS_VECTORS_MAX_DIM)
-        return -1;
+        return CUVS_VECTORS_READ_BAD;
     /* reserved must be 0 (forward-compat, like .tids). */
     if (hdr.reserved != 0)
-        return -1;
+        return CUVS_VECTORS_READ_BAD;
 
     body_n = (size_t)hdr.n_vecs * (size_t)hdr.dim;
+
+    /* A file shorter than its header says (header + n_vecs * dim floats) is
+     * truncated: that is content, so the same file fails the same way again
+     * (READ_BAD), not a short read. The size comes from seeking to the end
+     * (ISO C: this file is also built with -std=c11, so no fstat/fileno) and
+     * is compared by division so the size product cannot overflow. A stream
+     * that cannot seek falls through to the read below. */
+    {
+        long pos = ftell(f);
+
+        if (pos >= 0 && fseek(f, 0, SEEK_END) == 0)
+        {
+            long end = ftell(f);
+
+            if (fseek(f, pos, SEEK_SET) != 0)
+                return CUVS_VECTORS_READ_IO;
+            if (end >= 0)
+            {
+                uint64_t avail = end > pos ? (uint64_t)(end - pos) : 0;
+                if (avail / sizeof(float) < (uint64_t) body_n)
+                    return CUVS_VECTORS_READ_BAD;
+            }
+        }
+    }
+
     vecs = malloc(body_n * sizeof(float));
     if (!vecs)
-        return -1;
+        return CUVS_VECTORS_READ_IO;
 
     if (fread(vecs, sizeof(float), body_n, f) != body_n)
     {
         free(vecs);
-        return -1;
+        return CUVS_VECTORS_READ_IO;
     }
-    if (cuvs_crc32(vecs, body_n * sizeof(float)) != hdr.body_crc32)
+    /* Whole-body verification runs while the daemon holds g_index_mutex
+     * (brute_force cache build), so it is split over clamp(ncpu / 3, 2, 8)
+     * threads (ncpu = online cpus; a cgroup quota is not seen) to shorten that
+     * stall. Same crc value. */
+    if (cuvs_crc32_parallel(vecs, body_n * sizeof(float),
+                            cuvs_crc_threads((int)sysconf(_SC_NPROCESSORS_ONLN)))
+        != hdr.body_crc32)
     {
         free(vecs);
-        return -1;
+        return CUVS_VECTORS_READ_BAD;
     }
 
     if (hdr_out)
@@ -882,7 +1110,254 @@ cuvs_tombstone_header_init(CuvsTombstoneHeader *h, uint32_t base_tids_crc32)
     h->n_entries       = 0;
     h->base_tids_crc32 = base_tids_crc32;
     h->reserved        = 0;
-    h->_pad0           = 0;
+    h->base_n_vecs     = 0;
+}
+
+int
+cuvs_tombstone_positions_hold(const CuvsTombstoneHeader *h, const uint64_t *tids, int64_t n_vecs)
+{
+    if (h->base_n_vecs == 0)
+        return 1;
+    if (n_vecs < 0 || h->base_n_vecs > (uint64_t) n_vecs)
+        return 0;
+    return cuvs_crc32(tids, (size_t) h->base_n_vecs * sizeof(uint64_t)) == h->base_tids_crc32;
+}
+
+int
+cuvs_tombstone_absorbed(uint32_t absorbed_crc32, uint32_t tids_crc32, int64_t journal_rows)
+{
+    return absorbed_crc32 != 0 && absorbed_crc32 == tids_crc32 && journal_rows == 0;
+}
+
+/* ----------------------------------------------------------------
+ * Absorbed mark (see cuvs_util.h)
+ * ---------------------------------------------------------------- */
+void
+cuvs_absorbed_init(CuvsAbsorbed *a, uint32_t tids_body_crc32)
+{
+    a->magic           = CUVS_ABSORBED_MAGIC;
+    a->version         = CUVS_ABSORBED_VERSION;
+    a->tids_body_crc32 = tids_body_crc32;
+    a->crc             = cuvs_crc32(a, offsetof(CuvsAbsorbed, crc));
+}
+
+uint32_t
+cuvs_absorbed_tids_crc(const void *buf, size_t len)
+{
+    CuvsAbsorbed a;
+
+    if (len != sizeof(a))
+        return 0;
+    memcpy(&a, buf, sizeof(a));
+    if (a.magic != CUVS_ABSORBED_MAGIC || a.version != CUVS_ABSORBED_VERSION
+        || a.crc != cuvs_crc32(&a, offsetof(CuvsAbsorbed, crc)))
+        return 0;
+    return a.tids_body_crc32;
+}
+
+/* ----------------------------------------------------------------
+ * Pair file (see cuvs_util.h)
+ * ---------------------------------------------------------------- */
+void
+cuvs_pair_init(CuvsPair *p, int64_t tids_n_vecs, uint32_t tids_body_crc32, uint64_t cagra_size,
+               int64_t cagra_mtime_sec, int64_t cagra_mtime_nsec, uint64_t cagra_ino)
+{
+    memset(p, 0, sizeof(*p));
+    p->magic            = CUVS_PAIR_MAGIC;
+    p->version          = CUVS_PAIR_VERSION;
+    p->tids_n_vecs      = tids_n_vecs;
+    p->tids_body_crc32  = tids_body_crc32;
+    p->cagra_size       = cagra_size;
+    p->cagra_mtime_sec  = cagra_mtime_sec;
+    p->cagra_mtime_nsec = cagra_mtime_nsec;
+    p->cagra_ino        = cagra_ino;
+    p->crc              = cuvs_crc32(p, offsetof(CuvsPair, crc));
+}
+
+int
+cuvs_pair_matches(const void *buf, size_t len, const CuvsPair *now)
+{
+    CuvsPair p;
+
+    if (len != sizeof(p))
+        return 0;
+    memcpy(&p, buf, sizeof(p));
+    if (p.magic != CUVS_PAIR_MAGIC || p.version != CUVS_PAIR_VERSION
+        || p.crc != cuvs_crc32(&p, offsetof(CuvsPair, crc)))
+        return 0;
+    return memcmp(&p, now, sizeof(p)) == 0;
+}
+
+/* ----------------------------------------------------------------
+ * Extend journal (see cuvs_util.h)
+ * ---------------------------------------------------------------- */
+size_t
+cuvs_xlog_record_bytes(uint32_t dim)
+{
+    return 24 + (size_t) dim * sizeof(float) + 4;
+}
+
+void
+cuvs_xlog_header_init(CuvsXlogHeader *h, uint32_t dim, uint32_t metric,
+                      int64_t base_n_vecs, uint32_t base_tids_crc32, uint64_t base_graph_inode)
+{
+    memset(h, 0, sizeof(*h));
+    h->magic           = CUVS_XLOG_MAGIC;
+    h->version         = CUVS_XLOG_VERSION;
+    h->dim             = dim;
+    h->metric          = metric;
+    h->base_n_vecs     = base_n_vecs;
+    h->base_graph_inode = base_graph_inode;
+    h->base_tids_crc32 = base_tids_crc32;
+    h->hdr_crc         = cuvs_crc32(h, offsetof(CuvsXlogHeader, hdr_crc));
+    h->synced_rows_crc = cuvs_crc32(&h->synced_rows, sizeof(h->synced_rows));
+}
+
+int
+cuvs_xlog_header_ok(const CuvsXlogHeader *h)
+{
+    return h->magic == CUVS_XLOG_MAGIC && h->version == CUVS_XLOG_VERSION
+           && h->hdr_crc == cuvs_crc32(h, offsetof(CuvsXlogHeader, hdr_crc));
+}
+
+void
+cuvs_xlog_record_encode(unsigned char *buf, uint32_t dim, uint64_t item, uint64_t tid,
+                        uint64_t durable, const float *vec)
+{
+    size_t   body = 24 + (size_t) dim * sizeof(float);
+    uint32_t crc;
+
+    memcpy(buf, &item, 8);
+    memcpy(buf + 8, &tid, 8);
+    memcpy(buf + 16, &durable, 8);
+    memcpy(buf + 24, vec, (size_t) dim * sizeof(float));
+    crc = cuvs_crc32(buf, body);
+    memcpy(buf + body, &crc, 4);
+}
+
+int
+cuvs_xlog_record_decode(const unsigned char *buf, uint32_t dim, uint64_t *item, uint64_t *tid,
+                        uint64_t *durable, float *vec)
+{
+    size_t   body = 24 + (size_t) dim * sizeof(float);
+    uint32_t crc;
+
+    memcpy(&crc, buf + body, 4);
+    if (crc != cuvs_crc32(buf, body))
+        return -1;
+    memcpy(item, buf, 8);
+    memcpy(tid, buf + 8, 8);
+    memcpy(durable, buf + 16, 8);
+    if (vec)
+        memcpy(vec, buf + 24, (size_t) dim * sizeof(float));
+    return 0;
+}
+
+void
+cuvs_xlog_scan(const unsigned char *buf, size_t len, uint32_t dim, uint32_t metric,
+               int64_t tids_n_vecs, uint32_t tids_crc32, CuvsXlogScan *out)
+{
+    CuvsXlogHeader h;
+    size_t         rb, off;
+    int64_t        n = 0;
+    uint64_t       first = 0, prev = 0, synced = 0;
+
+    memset(out, 0, sizeof(*out));
+    if (len == 0)
+    {
+        out->cls = CUVS_XLOG_NONE;
+        return;
+    }
+    if (len < sizeof(h) || dim == 0)
+    {
+        out->cls = CUVS_XLOG_CORRUPT;
+        return;
+    }
+    memcpy(&h, buf, sizeof(h));
+    if (!cuvs_xlog_header_ok(&h))
+    {
+        out->cls = CUVS_XLOG_CORRUPT;
+        return;
+    }
+    if (h.base_n_vecs != tids_n_vecs || h.base_tids_crc32 != tids_crc32)
+    {
+        out->cls = CUVS_XLOG_OTHER;
+        return;
+    }
+    if (h.dim != dim || h.metric != metric)
+    {
+        out->cls = CUVS_XLOG_CORRUPT;
+        return;
+    }
+    if (h.synced_rows_crc == cuvs_crc32(&h.synced_rows, sizeof(h.synced_rows)))
+        synced = h.synced_rows;
+    rb  = cuvs_xlog_record_bytes(dim);
+    off = sizeof(h);
+    while (off + rb <= len)
+    {
+        uint64_t item, tid, durable;
+
+        if (cuvs_xlog_record_decode(buf + off, dim, &item, &tid, &durable, NULL) != 0)
+            break;                              /* torn or damaged: nothing after it counts */
+        if (n == 0)
+            first = item;
+        else if (item != prev + 1)
+            break;                              /* not contiguous */
+        if (durable <= (uint64_t) n && durable > synced)
+            synced = durable;
+        prev = item;
+        n++;
+        off += rb;
+    }
+    out->n_rows    = n;
+    out->n_dropped = (int64_t) (len - off);
+    out->cls       = CUVS_XLOG_REPLAY;
+    if ((n > 0 && first != (uint64_t) tids_n_vecs) || synced > (uint64_t) n)
+    {
+        out->cls    = CUVS_XLOG_CORRUPT;
+        out->n_rows = 0;
+        return;
+    }
+    out->n_durable = (int64_t) synced;
+    out->base_graph_inode = h.base_graph_inode;
+    /* What follows the valid prefix is a torn tail unless a later intact record says record n was
+     * already fsynced when it was written: then record n was acknowledged and is lost. */
+    for (size_t o2 = off + rb; o2 + rb <= len; o2 += rb)
+    {
+        uint64_t item, tid, durable;
+
+        if (cuvs_xlog_record_decode(buf + o2, dim, &item, &tid, &durable, NULL) == 0
+            && durable > (uint64_t) n)
+        {
+            out->cls    = CUVS_XLOG_CORRUPT;
+            out->n_rows = 0;
+            return;
+        }
+    }
+}
+
+int
+cuvs_first_unique_tids(const void *base, size_t stride, size_t tid_off, int n, int k, int *idx_out)
+{
+    int out = 0;
+
+    for (int i = 0; i < n && out < k; i++)
+    {
+        uint64_t t;
+        int      dup = 0;
+
+        memcpy(&t, (const char *) base + (size_t) i * stride + tid_off, sizeof(t));
+        for (int j = 0; j < out && !dup; j++)
+        {
+            uint64_t u;
+
+            memcpy(&u, (const char *) base + (size_t) idx_out[j] * stride + tid_off, sizeof(u));
+            dup = t == u;
+        }
+        if (!dup)
+            idx_out[out++] = i;
+    }
+    return out;
 }
 
 int
@@ -957,7 +1432,7 @@ find_or_create_breaker(uint32_t index_oid)
 
 /* Statuses that never touch the breaker: success, the caller's own cancel,
  * user/config errors (DIM/METRIC), and states already gated at plan time
- * (STALE, NO_VECTORS). */
+ * (STALE, NO_VECTORS), or a concurrent change that can be retried. */
 static int
 circuit_status_is_counted(int status)
 {
@@ -966,6 +1441,8 @@ circuit_status_is_counted(int status)
              || status == CUVS_STATUS_DIM_MISMATCH
              || status == CUVS_STATUS_METRIC_MISMATCH
              || status == CUVS_STATUS_STALE
+             || status == CUVS_STATUS_NOT_CURRENT
+             || status == CUVS_STATUS_SEARCH_RETRY
              || status == CUVS_STATUS_NO_VECTORS);
 }
 
@@ -1162,7 +1639,8 @@ cuvs_batch_group(const CuvsBatchKey *keys, int n,
                 keys[j].mode      == keys[i].mode &&
                 (keys[i].mode != 0 ||
                  (keys[j].itopk_size == keys[i].itopk_size &&
-                  keys[j].search_width == keys[i].search_width)))
+                  keys[j].search_width == keys[i].search_width &&
+                  keys[j].delta_search_mode == keys[i].delta_search_mode)))
             {
                 g = group_id_out[j];
                 break;

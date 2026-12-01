@@ -45,6 +45,8 @@
 #include <fcntl.h>
 #include <time.h>
 #include <poll.h>   /* 3S: interruptible reply wait */
+#include <signal.h>
+#include <pthread.h>
 
 /* Circuit breaker state machine moved to cuvs_util.c (structural commit). */
 
@@ -61,12 +63,23 @@ static uint32_t g_cagra_search_width = 0;
  * (cuvs_ipc_set_wait_callback) that reports whether an interrupt is pending;
  * the search reply-wait and every connect() wait (#224) poll it. */
 static int (*g_wait_cb)(void) = NULL;
+static void (*g_build_terminal_cb)(void) = NULL;
 
 void
 cuvs_ipc_set_cagra_search_params(uint32_t itopk_size, uint32_t search_width)
 {
     g_cagra_itopk_size = itopk_size;
     g_cagra_search_width = search_width;
+}
+
+/* see send_cmd. */
+static uint32_t g_identity_oid, g_identity_rfn, g_identity_heap;
+void
+cuvs_ipc_set_index_identity(uint32_t index_oid, uint32_t index_relfilenode, uint32_t heap_relfilenode)
+{
+    g_identity_oid = index_oid;
+    g_identity_rfn = index_relfilenode;
+    g_identity_heap = heap_relfilenode;
 }
 
 void
@@ -91,7 +104,7 @@ cuvs_ipc_set_daemon_uid(int uid)
 static void forget_reply(void);
 
 static int
-uds_connect_wait(const char *socket_path, int recv_timeout_sec, int *canceled)
+uds_connect_wait_impl(const char *socket_path, int recv_timeout_sec, int *canceled)
 {
     int fd;
 
@@ -308,10 +321,46 @@ uds_connect_wait(const char *socket_path, int recv_timeout_sec, int *canceled)
     return fd;
 }
 
+/* an IPC that returns before send_cmd (no daemon) would leave the identity set for a later frame of the same
+ * index; a failed connect drops it. */
+static int
+uds_connect_wait(const char *socket_path, int recv_timeout_sec, int *canceled)
+{
+    int fd = uds_connect_wait_impl(socket_path, recv_timeout_sec, canceled);
+    if (fd < 0)
+    {
+        g_identity_oid = 0;
+        g_identity_rfn = 0;
+        g_identity_heap = 0;
+    }
+    return fd;
+}
+
 static int
 uds_connect_ex(const char *socket_path, int recv_timeout_sec)
 {
     return uds_connect_wait(socket_path, recv_timeout_sec, NULL);
+}
+
+/* BUILD retains the connect and send budgets. After sending the request,
+ * keep waiting for the daemon's terminal reply with the PostgreSQL locks
+ * held. Clear the receive timeout before sending any request bytes. */
+static int
+uds_connect_build(const char *socket_path)
+{
+    const struct timeval no_timeout = {0};
+    int fd = uds_connect_ex(socket_path, 600);
+
+    if (fd < 0)
+        return -1;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout)) != 0)
+    {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+    return fd;
 }
 
 static int
@@ -321,13 +370,14 @@ uds_connect(const char *socket_path)
 }
 
 static int
-send_all(int fd, const void *buf, size_t len)
+send_all_flags(int fd, const void *buf, size_t len, int flags)
 {
     const char *p = buf;
     size_t sent = 0;
     while (sent < len)
     {
-        ssize_t n = write(fd, p + sent, len - sent);
+        ssize_t n = flags ? send(fd, p + sent, len - sent, flags) :
+                            write(fd, p + sent, len - sent);
         if (n < 0)
         {
             if (errno == EINTR)
@@ -339,6 +389,22 @@ send_all(int fd, const void *buf, size_t len)
         sent += (size_t)n;
     }
     return 0;
+}
+
+static int
+send_all(int fd, const void *buf, size_t len)
+{
+    return send_all_flags(fd, buf, len, 0);
+}
+
+static int
+send_page_resident(int fd, const void *buf, size_t len)
+{
+#ifdef MSG_NOSIGNAL
+    return send_all_flags(fd, buf, len, MSG_NOSIGNAL);
+#else
+    return send_all(fd, buf, len);
+#endif
 }
 
 /* Every client-side reply header is read through these two, so per-reply
@@ -398,6 +464,104 @@ recv_reply_interruptible(int fd, CuvsReplyHeader *hdr, int timeout_sec)
     return rc;
 }
 
+/* Commit the approval decision with PostgreSQL cancel, timeout and
+ * termination signals masked. The final cancel snapshot under that mask
+ * orders those interrupts against the single nonblocking approval write. */
+static int
+send_build_approval(int fd)
+{
+    const unsigned char approval = CUVS_BUILD_APPROVE_BYTE;
+    sigset_t blocked, previous, pending;
+    int flags = MSG_DONTWAIT;
+    int result = CUVS_STATUS_ERROR;
+    bool canceled;
+
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGINT);
+    sigaddset(&blocked, SIGALRM);
+    sigaddset(&blocked, SIGTERM);
+    if (pthread_sigmask(SIG_BLOCK, &blocked, &previous) != 0)
+        return CUVS_STATUS_ERROR;
+
+    canceled = g_wait_cb && g_wait_cb();
+    if (sigpending(&pending) == 0)
+    {
+        /* SIGALRM also carries non-cancel PostgreSQL timers. Its handler
+         * must actually set the backend cancel flag before it is a cancel. */
+        bool queued_cancel =
+            (sigismember(&pending, SIGINT) && !sigismember(&previous, SIGINT)) ||
+            (sigismember(&pending, SIGTERM) && !sigismember(&previous, SIGTERM));
+
+        if (canceled || (g_wait_cb && queued_cancel))
+            result = CUVS_STATUS_CANCELED;
+        else if (send(fd, &approval, sizeof(approval), flags) == (ssize_t) sizeof(approval))
+            result = CUVS_STATUS_OK;
+    }
+
+    (void) pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    return result;
+}
+
+/* Once approved, receive the complete result (including a page nonce)
+ * without running the interruptible wait callback. */
+static int
+recv_build_terminal(int fd, uint64_t *graph_nonce_out, bool approved)
+{
+    CuvsReplyHeader hdr;
+
+    if (recv_reply(fd, &hdr) != 0)
+        return CUVS_STATUS_ERROR;
+    if (hdr.status == CUVS_STATUS_BUILD_READY || hdr.status == CUVS_STATUS_BUILD_ACCEPTED)
+        return CUVS_STATUS_PROTO_MISMATCH;
+    if (hdr.status == CUVS_STATUS_OK && graph_nonce_out &&
+        recv_all(fd, graph_nonce_out, sizeof(*graph_nonce_out)) != 0)
+        return CUVS_STATUS_ERROR;
+    if (approved && g_build_terminal_cb)
+        g_build_terminal_cb();
+    return (int) hdr.status;
+}
+
+static int
+recv_build_result(int fd, bool approval_protocol, uint64_t *graph_nonce_out)
+{
+    CuvsReplyHeader hdr;
+    int waiting;
+
+    if (!approval_protocol)
+        return recv_build_terminal(fd, graph_nonce_out, false);
+    if (g_wait_cb && g_wait_cb())
+        return CUVS_STATUS_CANCELED;
+    waiting = recv_all_interruptible(fd, &hdr, sizeof(hdr), 0);
+    if (waiting != 0)
+        return waiting == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
+    if (hdr.status != CUVS_STATUS_BUILD_READY)
+    {
+        remember_reply(&hdr);
+        return hdr.status == CUVS_STATUS_OK || hdr.status == CUVS_STATUS_BUILD_ACCEPTED ?
+            CUVS_STATUS_PROTO_MISMATCH : (int) hdr.status;
+    }
+
+    waiting = send_build_approval(fd);
+    if (waiting != CUVS_STATUS_OK)
+        return waiting;
+    return recv_build_terminal(fd, graph_nonce_out, true);
+}
+
+/* the identity set for this index goes with this one frame only, so a path that does not set it sends 0 and is refused.
+ * send_cmd stamps every frame; a request that writes its frame itself (cuvs_ipc_search_extra) stamps it here. */
+static void
+stamp_identity(CuvsCmdFrame *cmd)
+{
+    cmd->index_relfilenode = (g_identity_oid != 0 && cmd->index_oid == g_identity_oid) ? g_identity_rfn : 0;
+    cmd->heap_relfilenode = (g_identity_oid != 0 && cmd->index_oid == g_identity_oid) ? g_identity_heap : 0;
+    g_identity_oid = 0;
+    g_identity_rfn = 0;
+    g_identity_heap = 0;
+}
+
 /*
  * #77: stamp the protocol identity, then send the command frame. Every
  * CuvsCmdFrame leaves the backend through here, so a newly added op cannot
@@ -408,12 +572,233 @@ send_cmd(int fd, CuvsCmdFrame *cmd)
 {
     cmd->proto_magic = CUVS_PROTO_MAGIC;
     cmd->proto_version = CUVS_PROTO_VERSION;
+    stamp_identity(cmd);
     if (cmd->op == CUVS_OP_SEARCH || cmd->op == CUVS_OP_SEARCH_BATCH)
     {
         cmd->itopk_size = g_cagra_itopk_size;
         cmd->search_width = g_cagra_search_width;
     }
+    if (cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT)
+        return send_page_resident(fd, cmd, sizeof(*cmd));
     return send_all(fd, cmd, sizeof(*cmd));
+}
+
+/* The legacy socket helpers keep their per-call timeouts. Only the opt-in
+ * request uses one deadline across both sockets and their complete replies. */
+static int64_t
+extra_search_now_ms(void)
+{
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return -1;
+    return (int64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+int64_t
+cuvs_ipc_extra_search_deadline_ms(void)
+{
+    int64_t now = extra_search_now_ms();
+
+    return now < 0 ? -1 : now + CUVS_EXTRA_SEARCH_TIMEOUT_MS;
+}
+
+static int
+extra_search_io(int fd, void *buffer, size_t len, int sending,
+                int64_t deadline_ms)
+{
+    char *bytes = buffer;
+    size_t done = 0;
+    int send_flags = MSG_DONTWAIT;
+
+#ifdef MSG_NOSIGNAL
+    send_flags |= MSG_NOSIGNAL;
+#endif
+    while (done < len)
+    {
+        struct pollfd pfd = {.fd = fd, .events = sending ? POLLOUT : POLLIN};
+        int64_t now = extra_search_now_ms();
+        int64_t left_ms = deadline_ms - now;
+        ssize_t n;
+
+        if (g_wait_cb && g_wait_cb())
+            return CUVS_STATUS_CANCELED;
+        if (now < 0 || left_ms <= 0)
+            return CUVS_EXTRA_SEARCH_DEADLINE;
+
+        n = sending ? send(fd, bytes + done, len - done, send_flags)
+                    : recv(fd, bytes + done, len - done, MSG_DONTWAIT);
+        if (n > 0)
+        {
+            done += (size_t) n;
+            continue;
+        }
+        if (n == 0)
+            return CUVS_STATUS_ERROR;
+        if (errno == EINTR)
+            continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            return CUVS_STATUS_ERROR;
+        if (poll(&pfd, 1, left_ms < 25 ? (int) left_ms : 25) < 0 &&
+            errno != EINTR)
+            return CUVS_STATUS_ERROR;
+    }
+    return CUVS_STATUS_OK;
+}
+
+int
+cuvs_ipc_search_extra(const char *socket_path, uint32_t db_oid,
+                      uint32_t index_oid, const float *query, int dim, int k,
+                      uint64_t generation, uint32_t max_components,
+                      uint64_t dir_dev, uint64_t dir_ino,
+                      int64_t deadline_ms, CuvsResult *results, int *count,
+                      CuvsExtraSearchReply *details, uint32_t *latency_us)
+{
+    CuvsExtraSearchRequest request = {
+        .version = CUVS_EXTRA_SEARCH_VERSION,
+        .max_components = max_components,
+        .generation = generation,
+        .dir_dev = dir_dev,
+        .dir_ino = dir_ino,
+        .deadline_ms = deadline_ms
+    };
+    CuvsCmdFrame cmd = {
+        .proto_magic = CUVS_PROTO_MAGIC,
+        .proto_version = CUVS_PROTO_VERSION,
+        .op = CUVS_OP_SEARCH_EXTRA,
+        .db_oid = db_oid,
+        .index_oid = index_oid,
+        .k = (uint32_t) k,
+        .metric = CUVS_METRIC_L2,
+        .dim = (uint32_t) dim,
+        .itopk_size = g_cagra_itopk_size,
+        .search_width = g_cagra_search_width
+    };
+    CuvsReplyHeader header;
+    CuvsExtraSearchReply reply;
+    int64_t now;
+    int64_t left_ms;
+    int canceled = 0;
+    int payload_status;
+    int status;
+    int fd;
+
+    stamp_identity(&cmd);   /* before any return, so an early refusal does not leave the identity for a later frame */
+    *count = 0;
+    memset(details, 0, sizeof(*details));
+    if (latency_us)
+        *latency_us = 0;
+    if (dim < 1 || (uint32_t) dim > CUVS_EXTRA_SEARCH_MAX_DIM ||
+        k < 1 || (uint32_t) k > CUVS_EXTRA_SEARCH_MAX_K ||
+        (generation == 0) != (max_components == 0) ||
+        max_components > CUVS_EXTRA_SEARCH_MAX_COMPONENTS || !dir_ino)
+        return CUVS_STATUS_ERROR;
+    if (g_wait_cb && g_wait_cb())
+        return CUVS_STATUS_CANCELED;
+
+    now = extra_search_now_ms();
+    if (deadline_ms <= 0 || now < 0 || deadline_ms <= now)
+        return CUVS_EXTRA_SEARCH_DEADLINE;
+    left_ms = deadline_ms - now;
+    /* The shared connector accepts whole seconds and checks peer identity.
+     * Round down so a full backlog cannot outlive the remaining deadline. */
+    if (left_ms < 1000)
+        return CUVS_EXTRA_SEARCH_DEADLINE;
+    if (left_ms > CUVS_EXTRA_SEARCH_TIMEOUT_MS)
+        left_ms = CUVS_EXTRA_SEARCH_TIMEOUT_MS;
+    fd = uds_connect_wait(socket_path, (int) (left_ms / 1000), &canceled);
+    if (fd < 0)
+    {
+        if (canceled)
+            return CUVS_STATUS_CANCELED;
+        if (errno == EAGAIN || errno == EINTR || errno == ETIMEDOUT)
+            return CUVS_EXTRA_SEARCH_DEADLINE;
+        return CUVS_STATUS_UNAVAILABLE;
+    }
+#ifdef SO_NOSIGPIPE
+    {
+        int enabled = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+    }
+#endif
+
+    status = extra_search_io(fd, &cmd, sizeof(cmd), 1, deadline_ms);
+    if (status != CUVS_STATUS_OK)
+        goto out;
+
+    payload_status = extra_search_io(fd, &request, sizeof(request), 1, deadline_ms);
+    if (payload_status == CUVS_STATUS_OK)
+        payload_status = extra_search_io(fd, (void *) query, (size_t) dim * sizeof(*query),
+                                         1, deadline_ms);
+    if (payload_status != CUVS_STATUS_OK && payload_status != CUVS_STATUS_ERROR)
+    {
+        status = payload_status;
+        goto out;
+    }
+
+    /* An older daemon can reject the complete command frame and close before
+     * it reads the payload. An explicit pre-dispatch refusal already queued
+     * on the socket is still authoritative after a payload write error. */
+    status = extra_search_io(fd, &header, sizeof(header), 0, deadline_ms);
+    if (status == CUVS_STATUS_CANCELED)
+        goto out;
+    if (status == CUVS_STATUS_OK && header.n_results == 0 &&
+        (header.status == CUVS_EXTRA_SEARCH_UNSUPPORTED ||
+         (header.status == CUVS_STATUS_ERROR &&
+          strncmp(header.error, "unknown op", sizeof(header.error)) == 0)))
+    {
+        status = CUVS_EXTRA_SEARCH_UNSUPPORTED;
+        goto out;
+    }
+    if (payload_status != CUVS_STATUS_OK)
+        status = payload_status;
+    if (status != CUVS_STATUS_OK)
+        goto out;
+    if (header.status != CUVS_STATUS_OK)
+    {
+        /* UNAVAILABLE here is a reply, never a failure to connect. Neither
+         * it nor an error carrying results can authorize a legacy retry. */
+        status = header.n_results || header.status == CUVS_STATUS_UNAVAILABLE ?
+            CUVS_STATUS_ERROR : (int) header.status;
+        goto out;
+    }
+    if (header.n_results > (uint32_t) k)
+    {
+        status = CUVS_STATUS_ERROR;
+        goto out;
+    }
+
+    status = extra_search_io(fd, &reply, sizeof(reply), 0, deadline_ms);
+    if (status != CUVS_STATUS_OK)
+        goto out;
+    if (!reply.generation || (generation && reply.generation != generation))
+    {
+        status = CUVS_EXTRA_SEARCH_GENERATION;
+        goto out;
+    }
+    if ((!generation && (reply.components || reply.scored_rows)) ||
+        (generation && (!reply.scored_rows ||
+                        reply.scored_rows > CUVS_EXTRA_SEARCH_MAX_ROWS ||
+                        reply.scored_rows < header.n_results ||
+                        reply.components != (uint64_t) reply.scored_rows * dim ||
+                        reply.components > max_components)))
+    {
+        status = CUVS_STATUS_ERROR;
+        goto out;
+    }
+
+    status = extra_search_io(fd, results, header.n_results * sizeof(*results),
+                             0, deadline_ms);
+    if (status == CUVS_STATUS_OK)
+    {
+        *details = reply;
+        *count = (int) header.n_results;
+        if (latency_us)
+            *latency_us = header.latency_us;
+    }
+out:
+    close(fd);
+    return status;
 }
 
 static int
@@ -448,12 +833,19 @@ cuvs_ipc_set_wait_callback(int (*cb)(void))
     g_wait_cb = cb;
 }
 
+void
+cuvs_ipc_set_build_terminal_callback(void (*cb)(void))
+{
+    g_build_terminal_cb = cb;
+}
+
 /* Interruptible recv: like recv_all, but poll()s in short slices so a pending
  * PG cancel/statement_timeout (reported by g_wait_cb) can abort a long reply
  * wait instead of blocking the backend uninterruptibly. Returns 0 on full read,
  * -1 on error/EOF/overall-timeout, 1 if the wait callback asked to abort. */
 static int
-recv_all_interruptible(int fd, void *buf, size_t len, int timeout_sec)
+recv_all_interruptible_with_deadline(int fd, void *buf, size_t len, int timeout_sec,
+                                     bool limit_partial_reads)
 {
     char  *p = buf;
     size_t got = 0;
@@ -463,7 +855,26 @@ recv_all_interruptible(int fd, void *buf, size_t len, int timeout_sec)
     while (got < len)
     {
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int pr = poll(&pfd, 1, 250 /* ms slice */);
+        int slice_ms = 250;
+        int pr;
+
+        if (limit_partial_reads)
+        {
+            struct timespec now;
+            long long remaining_ms;
+
+            if (g_wait_cb && g_wait_cb())
+                return 1;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            remaining_ms = (long long) timeout_sec * 1000 -
+                ((long long) (now.tv_sec - start.tv_sec) * 1000 +
+                 (now.tv_nsec - start.tv_nsec) / 1000000);
+            if (remaining_ms <= 0)
+                return -1;
+            if (remaining_ms < slice_ms)
+                slice_ms = (int) remaining_ms;
+        }
+        pr = poll(&pfd, 1, slice_ms);
 
         if (pr < 0)
         {
@@ -480,8 +891,10 @@ recv_all_interruptible(int fd, void *buf, size_t len, int timeout_sec)
             struct timespec now;
             if (g_wait_cb && g_wait_cb())
                 return 1;
+            if (limit_partial_reads)
+                continue;   /* the next iteration checks the precise deadline */
             clock_gettime(CLOCK_MONOTONIC, &now);
-            if ((now.tv_sec - start.tv_sec) >= timeout_sec)
+            if (timeout_sec > 0 && (now.tv_sec - start.tv_sec) >= timeout_sec)
                 return -1;      /* daemon never replied within the budget */
             continue;
         }
@@ -498,6 +911,58 @@ recv_all_interruptible(int fd, void *buf, size_t len, int timeout_sec)
         got += (size_t)n;
     }
     return 0;
+}
+
+static int
+recv_all_interruptible(int fd, void *buf, size_t len, int timeout_sec)
+{
+    return recv_all_interruptible_with_deadline(fd, buf, len, timeout_sec, false);
+}
+
+/* Negotiate before sending a corpus descriptor, so a daemon that rejects the
+ * command cannot have started a build. The legacy receive behavior is retained
+ * on a fresh socket only for an explicit old-daemon rejection. */
+static int
+begin_build_request(const char *socket_path, CuvsCmdFrame *cmd, uint32_t legacy_op,
+                    int *fd, bool *approval_protocol)
+{
+    CuvsReplyHeader hdr;
+    int waiting;
+
+    *approval_protocol = false;
+    *fd = uds_connect_build(socket_path);
+    if (*fd < 0)
+        return g_wait_cb && g_wait_cb() ? CUVS_STATUS_CANCELED : CUVS_STATUS_UNAVAILABLE;
+    if (send_cmd(*fd, cmd) != 0)
+        return CUVS_STATUS_ERROR;
+    waiting = recv_all_interruptible_with_deadline(*fd, &hdr, sizeof(hdr), 30, true);
+    if (waiting != 0)
+        return waiting == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
+
+    if (hdr.status == CUVS_STATUS_BUILD_ACCEPTED)
+    {
+        *approval_protocol = true;
+        return CUVS_STATUS_OK;
+    }
+    if (hdr.status != CUVS_STATUS_ERROR ||
+        strncmp(hdr.error, "unknown op", sizeof(hdr.error)) != 0)
+    {
+        remember_reply(&hdr);
+        return hdr.status == CUVS_STATUS_OK || hdr.status == CUVS_STATUS_BUILD_READY ?
+            CUVS_STATUS_PROTO_MISMATCH : (int) hdr.status;
+    }
+
+    close(*fd);
+    *fd = -1;
+    if (g_wait_cb && g_wait_cb())
+        return CUVS_STATUS_CANCELED;
+    *fd = uds_connect_ex(socket_path, 600);
+    if (*fd < 0)
+        return g_wait_cb && g_wait_cb() ? CUVS_STATUS_CANCELED : CUVS_STATUS_UNAVAILABLE;
+    cmd->op = legacy_op;
+    /* the first send_cmd consumed the identity; the resent frame names the same build. */
+    cuvs_ipc_set_index_identity(cmd->index_oid, cmd->index_relfilenode, cmd->heap_relfilenode);
+    return send_cmd(*fd, cmd) == 0 ? CUVS_STATUS_OK : CUVS_STATUS_ERROR;
 }
 
 /* ----------------------------------------------------------------
@@ -649,10 +1114,8 @@ shm_write_query_batch(const char *shm_key, const float *queries,
 
 /* Write query vector into a new shm segment. Returns shm fd or -1. */
 static int
-shm_write_query(const char *shm_key, const float *query_vec, int dim)
+shm_write_page_bytes(const char *shm_key, const void *query_vec, size_t vec_bytes)
 {
-    size_t vec_bytes = (size_t)dim * sizeof(float);
-
     int fd = shm_open(shm_key, O_CREAT | O_EXCL | O_RDWR, 0644);
     if (fd < 0)
         return -1;
@@ -679,6 +1142,935 @@ shm_write_query(const char *shm_key, const float *query_vec, int dim)
     return fd;
 }
 
+static int
+shm_write_query(const char *shm_key, const float *query_vec, int dim)
+{
+    return shm_write_page_bytes(shm_key, query_vec, (size_t) dim * sizeof(float));
+}
+
+static int
+shm_write_page_supplement(const char *key, const CuvsPageSupplement *supplement, uint32_t dim)
+{
+    size_t marks = (size_t) supplement->positions * sizeof(CuvsPagePosition);
+    size_t values = (size_t) supplement->vector_rows * dim * sizeof(float);
+    size_t bytes = marks + values;
+    int fd = shm_open(key, O_CREAT | O_EXCL | O_RDWR, 0644);
+    void *memory = MAP_FAILED;
+
+    if (fd < 0)
+        return -1;
+    if (fchmod(fd, 0644) == 0 && ftruncate(fd, (off_t) bytes) == 0)
+        memory = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (memory == MAP_FAILED)
+    {
+        close(fd);
+        shm_unlink(key);
+        return -1;
+    }
+    memcpy(memory, supplement->marks, marks);
+    if (values)
+        memcpy((char *) memory + marks, supplement->vectors, values);
+    munmap(memory, bytes);
+    return fd;
+}
+
+typedef struct PageOverlayConnection
+{
+    int sock;
+    int query_fd;
+    int supplement_fd;
+} PageOverlayConnection;
+
+static _Thread_local bool g_page_overlay_recovery_placeholders;
+
+bool
+cuvs_ipc_page_overlay_used_recovery_placeholders(void)
+{
+    return g_page_overlay_recovery_placeholders;
+}
+
+static int
+page_overlay_send_request(const char *socket_path, CuvsCmdFrame *cmd, CuvsPageOverlayRequest *frame,
+                          const float *queries, const CuvsPageSupplement *supplement,
+                          PageOverlayConnection *connection)
+{
+    bool resident = cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT;
+    int canceled;
+
+    *connection = (PageOverlayConnection) {.sock = -1, .query_fd = -1, .supplement_fd = -1};
+    if (cmd->dim == 0 || cmd->dim > 65535 || cmd->n_vecs > 1024 || cmd->k > CUVS_PAGE_SEARCH_MAX_K)
+        return CUVS_STATUS_ERROR;
+    if (queries)
+    {
+        if (make_shm_key(cmd->shm_key, sizeof(cmd->shm_key)) != 0)
+            return CUVS_STATUS_ERROR;
+        connection->query_fd = cmd->n_vecs > 1 ?
+            shm_write_query_batch(cmd->shm_key, queries, cmd->n_vecs, cmd->dim) :
+            shm_write_query(cmd->shm_key, queries, cmd->dim);
+        if (connection->query_fd < 0)
+            return CUVS_STATUS_ERROR;
+    }
+    frame->base.length = sizeof(*frame);
+    frame->positions = frame->vector_rows = 0;
+    if (supplement)
+    {
+        if (!supplement->positions || supplement->positions > CUVS_PAGE_BATCH_MAX ||
+            supplement->vector_rows > supplement->positions || !supplement->marks ||
+            (supplement->vector_rows && !supplement->vectors) ||
+            make_shm_key(frame->supplement_shm, sizeof(frame->supplement_shm)) != 0)
+            return CUVS_STATUS_ERROR;
+        connection->supplement_fd = shm_write_page_supplement(frame->supplement_shm, supplement,
+                                                               cmd->dim);
+        if (connection->supplement_fd < 0)
+            return CUVS_STATUS_ERROR;
+        frame->positions = supplement->positions;
+        frame->vector_rows = supplement->vector_rows;
+    }
+    connection->sock = uds_connect_wait(socket_path, 30, &canceled);
+    if (connection->sock < 0)
+        return canceled ? CUVS_STATUS_CANCELED : CUVS_STATUS_UNAVAILABLE;
+#ifdef SO_NOSIGPIPE
+    if (resident)
+    {
+        int enabled = 1;
+
+        if (setsockopt(connection->sock, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) < 0)
+            return CUVS_STATUS_ERROR;
+    }
+#endif
+    if (send_cmd(connection->sock, cmd) < 0)
+        return CUVS_STATUS_ERROR;
+    if ((resident ? send_page_resident(connection->sock, frame, sizeof(*frame)) :
+                    send_all(connection->sock, frame, sizeof(*frame))) < 0)
+        return CUVS_STATUS_ERROR;
+    return CUVS_STATUS_OK;
+}
+
+static void
+page_overlay_cleanup(const CuvsCmdFrame *cmd, const CuvsPageOverlayRequest *frame,
+                     const PageOverlayConnection *connection)
+{
+    if (connection->sock >= 0)
+        close(connection->sock);
+    if (connection->query_fd >= 0)
+    {
+        close(connection->query_fd);
+        shm_unlink(cmd->shm_key);
+    }
+    if (connection->supplement_fd >= 0)
+    {
+        close(connection->supplement_fd);
+        shm_unlink(frame->supplement_shm);
+    }
+}
+
+static bool
+page_overlay_has_progress(uint32_t status)
+{
+    return status == CUVS_STATUS_OK || status == CUVS_STATUS_PAGE_NEED ||
+        status == CUVS_STATUS_PAGE_OVERLAY_FULL || status == CUVS_STATUS_PAGE_OVERLAY_HOST_FULL;
+}
+
+static int
+page_overlay_exchange(const char *socket_path, CuvsCmdFrame *cmd, CuvsPageOverlayRequest *frame,
+                      const float *queries, const CuvsPageSupplement *supplement,
+                      CuvsPageOverlayResult *results, int *count, uint32_t *latency_us,
+                      CuvsPageProgress *progress)
+{
+    CuvsReplyHeader reply;
+    PageOverlayConnection connection;
+    int sock, status, waiting;
+
+    *count = 0;
+    *latency_us = 0;
+    g_page_overlay_recovery_placeholders = false;
+    memset(progress, 0, sizeof(*progress));
+    status = page_overlay_send_request(socket_path, cmd, frame, queries, supplement, &connection);
+    if (status != CUVS_STATUS_OK)
+        goto done;
+    sock = connection.sock;
+    status = CUVS_STATUS_ERROR;
+    waiting = recv_reply_interruptible(sock, &reply, 30);
+    if (waiting != 0)
+    {
+        if (waiting == 1)
+            status = CUVS_STATUS_CANCELED;
+        goto done;
+    }
+    status = (int) reply.status;
+    if (page_overlay_has_progress(reply.status))
+    {
+        waiting = recv_all_interruptible(sock, progress, sizeof(*progress), 30);
+        if (waiting != 0)
+        {
+            status = waiting == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
+            goto done;
+        }
+        if (status == CUVS_STATUS_OK)
+        {
+            if (reply.n_results > cmd->n_vecs * cmd->k)
+            {
+                status = CUVS_STATUS_ERROR;
+                goto done;
+            }
+            waiting = reply.n_results ?
+                recv_all_interruptible(sock, results, reply.n_results * sizeof(*results), 30) : 0;
+            if (waiting != 0)
+                status = waiting == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
+            else
+            {
+                g_page_overlay_recovery_placeholders =
+                    reply.delta_merged == CUVS_PAGE_OVERLAY_RECOVERY_PLACEHOLDERS;
+                *count = (int) reply.n_results;
+                *latency_us = reply.latency_us;
+            }
+        }
+    }
+
+done:
+    page_overlay_cleanup(cmd, frame, &connection);
+    return status;
+}
+
+static int
+page_overlay_supply(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, int dim, uint32_t metric,
+    const CuvsPageSupplement *supplement, uint32_t flags, CuvsPageProgress *progress)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_SUPPLY_PAGES, .db_oid = db_oid, .index_oid = index_oid,
+        .dim = (uint32_t) dim, .metric = metric, .shard_overfetch = flags};
+    CuvsPageOverlayRequest frame = *request;
+    int count;
+    uint32_t latency_us;
+
+    if (!progress)
+        return CUVS_STATUS_ERROR;
+    return page_overlay_exchange(socket_path, &cmd, &frame, NULL,
+                                  supplement, NULL, &count, &latency_us, progress);
+}
+
+int
+cuvs_ipc_supply_pages(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, int dim, uint32_t metric,
+    const CuvsPageSupplement *supplement, CuvsPageProgress *progress)
+{
+    if (!supplement)
+    {
+        if (progress)
+            memset(progress, 0, sizeof(*progress));
+        return CUVS_STATUS_ERROR;
+    }
+    return page_overlay_supply(socket_path, db_oid, index_oid, request, dim, metric, supplement, 0, progress);
+}
+
+int
+cuvs_ipc_query_page_supply(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, int dim, uint32_t metric, CuvsPageProgress *progress)
+{
+    if (request->base.tail != request->from)
+        return CUVS_STATUS_ERROR;
+    return page_overlay_supply(socket_path, db_oid, index_oid, request, dim, metric, NULL, 0, progress);
+}
+
+int
+cuvs_ipc_fold_supply_pages(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, int dim, uint32_t metric,
+    const CuvsPageSupplement *supplement, bool fold_now, CuvsPageProgress *progress)
+{
+    if (!supplement && request->base.tail != request->from)
+        return CUVS_STATUS_ERROR;
+    return page_overlay_supply(socket_path, db_oid, index_oid, request, dim, metric, supplement,
+                               fold_now ? CUVS_PAGE_SUPPLY_FOLD_NOW : 0, progress);
+}
+
+int
+cuvs_ipc_search_page_overlay(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, const float *queries, int nq, int dim, int k,
+    uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
+    uint32_t search_mode, uint32_t bf_precision, const CuvsPageSupplement *supplement,
+    CuvsPageOverlayResult *results, int *count, uint32_t *latency_us, CuvsPageProgress *progress)
+{
+    CuvsCmdFrame cmd = {.op = nq > 1 ? CUVS_OP_SEARCH_PAGE_OVERLAY_BATCH : CUVS_OP_SEARCH_PAGE_OVERLAY,
+        .db_oid = db_oid, .index_oid = index_oid, .dim = (uint32_t) dim, .k = (uint32_t) k,
+        .metric = metric, .itopk_size = itopk_size, .search_width = search_width,
+        .n_vecs = nq, .search_mode = search_mode, .bf_precision = bf_precision,
+        .use_cpu_hnsw = use_cpu_hnsw};
+    CuvsPageOverlayRequest frame = *request;
+
+    if (!queries || !results || !count || !latency_us || !progress || nq < 1 || k < 1)
+        return CUVS_STATUS_ERROR;
+    return page_overlay_exchange(socket_path, &cmd, &frame, queries,
+                                  supplement, results, count, latency_us, progress);
+}
+
+static bool
+page_resident_buffer_valid(const CuvsPageOverlayResult *results, size_t capacity, uint32_t limit)
+{
+    return limit <= CUVS_PAGE_SEARCH_MAX_K && (limit == 0 || (results && capacity >= limit));
+}
+
+static int
+page_resident_read(int sock, void *buffer, size_t bytes)
+{
+    int waiting;
+
+    if (!bytes)
+        return CUVS_STATUS_OK;
+    waiting = recv_all_interruptible_with_deadline(sock, buffer, bytes, 30, true);
+    if (waiting == 0)
+        return CUVS_STATUS_OK;
+    return waiting == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
+}
+
+static int
+page_resident_recv(int sock, const CuvsPageResidentAdvance *limits,
+                   CuvsPageOverlayResult *base_results, CuvsPageOverlayResult *pending_results,
+                   CuvsPageResidentWindow *window, uint32_t *latency_us, CuvsPageProgress *progress)
+{
+    CuvsReplyHeader reply;
+    CuvsPageProgress coverage;
+    CuvsPageResidentWindow received;
+    uint32_t expected_base_k = limits->base_k ? limits->base_k : window->base_k;
+    int status;
+
+    status = page_resident_read(sock, &reply, sizeof(reply));
+    if (status != CUVS_STATUS_OK)
+        return status;
+    remember_reply(&reply);
+    if (!page_overlay_has_progress(reply.status))
+        return (int) reply.status;
+    status = page_resident_read(sock, &coverage, sizeof(coverage));
+    if (status != CUVS_STATUS_OK)
+        return status;
+    *progress = coverage;
+    if (reply.status != CUVS_STATUS_OK)
+        return (int) reply.status;
+
+    status = page_resident_read(sock, &received, sizeof(received));
+    if (status != CUVS_STATUS_OK)
+        return status;
+    if (received.base_count > limits->base_k || received.pending_count > limits->pending_limit ||
+        received.base_k != expected_base_k ||
+        reply.n_results != received.base_count + received.pending_count)
+        return CUVS_STATUS_ERROR;
+
+    status = page_resident_read(sock, base_results, received.base_count * sizeof(*base_results));
+    if (status == CUVS_STATUS_OK)
+        status = page_resident_read(sock, pending_results,
+                                    received.pending_count * sizeof(*pending_results));
+    if (status == CUVS_STATUS_OK)
+    {
+        *window = received;
+        *latency_us = reply.latency_us;
+    }
+    return status;
+}
+
+int
+cuvs_ipc_search_page_resident(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, const float *query, int dim, int k,
+    uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
+    uint32_t search_mode, uint32_t bf_precision, uint32_t cagra_batch_wait_us,
+    const CuvsPageSupplement *supplement,
+    CuvsPageResidentCursor *cursor,
+    CuvsPageOverlayResult *base_results, size_t base_capacity,
+    CuvsPageOverlayResult *pending_results, size_t pending_capacity,
+    CuvsPageResidentWindow *window, uint32_t *latency_us, CuvsPageProgress *progress)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_SEARCH_PAGE_RESIDENT,
+        .db_oid = db_oid, .index_oid = index_oid, .dim = (uint32_t) dim, .k = (uint32_t) k,
+        .metric = metric, .itopk_size = itopk_size, .search_width = search_width,
+        .n_vecs = 1, .search_mode = search_mode, .bf_precision = bf_precision,
+        .use_cpu_hnsw = use_cpu_hnsw, .cagra_batch_wait_us = cagra_batch_wait_us};
+    CuvsPageResidentAdvance limits = {.base_k = cmd.k, .pending_limit = cmd.k};
+    CuvsPageOverlayRequest frame;
+    PageOverlayConnection connection;
+    int status;
+
+    forget_reply();
+    if (!socket_path || !request || !query || k < 1 || !cursor || cursor->fd != -1 ||
+        !window || !latency_us || !progress ||
+        !page_resident_buffer_valid(base_results, base_capacity, limits.base_k) ||
+        !page_resident_buffer_valid(pending_results, pending_capacity, limits.pending_limit))
+        return CUVS_STATUS_ERROR;
+    *latency_us = 0;
+    memset(progress, 0, sizeof(*progress));
+    if (g_wait_cb && g_wait_cb())
+        return CUVS_STATUS_CANCELED;
+
+    frame = *request;
+    status = page_overlay_send_request(socket_path, &cmd, &frame, query, supplement, &connection);
+    if (status == CUVS_STATUS_OK)
+        status = page_resident_recv(connection.sock, &limits, base_results, pending_results,
+                                    window, latency_us, progress);
+    if (status == CUVS_STATUS_OK)
+    {
+        cursor->fd = connection.sock;
+        connection.sock = -1;
+    }
+    page_overlay_cleanup(&cmd, &frame, &connection);
+    return status;
+}
+
+int
+cuvs_ipc_advance_page_resident(CuvsPageResidentCursor *cursor,
+    uint32_t base_k, uint32_t pending_limit,
+    const uint32_t *excluded, uint32_t filter_words,
+    CuvsPageOverlayResult *base_results, size_t base_capacity,
+    CuvsPageOverlayResult *pending_results, size_t pending_capacity,
+    CuvsPageResidentWindow *window, uint32_t *latency_us, CuvsPageProgress *progress)
+{
+    CuvsPageResidentAdvance advance = {.base_k = base_k, .pending_limit = pending_limit,
+                                       .filter_words = filter_words};
+    int status = CUVS_STATUS_ERROR;
+
+    forget_reply();
+    if (!cursor || cursor->fd < 0)
+        return status;
+    if (!window || window->base_k == 0 || window->base_k > CUVS_PAGE_SEARCH_MAX_K ||
+        (base_k && !filter_words && base_k <= window->base_k) || !latency_us || !progress ||
+        (filter_words && (!excluded || !base_k || filter_words > UINT32_MAX / sizeof(*excluded))) ||
+        !page_resident_buffer_valid(base_results, base_capacity, base_k) ||
+        !page_resident_buffer_valid(pending_results, pending_capacity, pending_limit))
+        goto done;
+    *latency_us = 0;
+    memset(progress, 0, sizeof(*progress));
+    if (g_wait_cb && g_wait_cb())
+        status = CUVS_STATUS_CANCELED;
+    else if (send_page_resident(cursor->fd, &advance, sizeof(advance)) == 0 &&
+             (!filter_words || send_page_resident(cursor->fd, excluded,
+                                                  (size_t) filter_words * sizeof(*excluded)) == 0))
+        status = page_resident_recv(cursor->fd, &advance, base_results, pending_results,
+                                    window, latency_us, progress);
+
+done:
+    if (status != CUVS_STATUS_OK)
+        cuvs_ipc_close_page_resident(cursor);
+    return status;
+}
+
+void
+cuvs_ipc_close_page_resident(CuvsPageResidentCursor *cursor)
+{
+    if (cursor && cursor->fd >= 0)
+    {
+        int fd = cursor->fd;
+
+        cursor->fd = -1;
+        close(fd);
+    }
+}
+
+bool
+cuvs_ipc_hold_page_resident(CuvsPageResidentCursor *cursor)
+{
+    CuvsPageResidentAdvance hold = {.reserved = CUVS_PAGE_RESIDENT_KEEPALIVE};
+
+    if (cursor && cursor->fd >= 0 && send_page_resident(cursor->fd, &hold, sizeof(hold)) == 0)
+        return true;
+    cuvs_ipc_close_page_resident(cursor);
+    return false;
+}
+
+/* A page reply uses CuvsResult.tid as a zero-based slot number. */
+int
+cuvs_ipc_search_pages(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageSearchRequest *request, const float *queries, int nq, int dim, int k,
+    uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
+    uint32_t search_mode, uint32_t bf_precision, const uint32_t *excluded, uint32_t words,
+    CuvsResult *results, int *count, uint32_t *latency_us)
+{
+    char key[64] = "", filter_key[64] = "";
+    int fd = -1, filter_fd = -1;
+    int sock = -1;
+    int status = CUVS_STATUS_ERROR;
+    int canceled;
+    int waiting;
+    CuvsReplyHeader reply;
+    CuvsCmdFrame cmd = {.op = excluded ? CUVS_OP_SEARCH_PAGES_FILTERED :
+            nq > 1 ? CUVS_OP_SEARCH_PAGES_BATCH : CUVS_OP_SEARCH_PAGES,
+        .db_oid = db_oid,
+        .index_oid = index_oid, .dim = (uint32_t) dim, .k = (uint32_t) k,
+        .metric = metric, .itopk_size = itopk_size, .search_width = search_width,
+        .n_vecs = nq, .n_filter_tids = words, .search_mode = search_mode,
+        .bf_precision = bf_precision, .use_cpu_hnsw = use_cpu_hnsw};
+
+    *count = 0;
+    *latency_us = 0;
+    if (nq < 1 || nq > 1024 || make_shm_key(key, sizeof(key)) != 0)
+        goto done;
+    fd = nq > 1 ? shm_write_query_batch(key, queries, (uint32_t) nq, dim) :
+        shm_write_query(key, queries, dim);
+    if (fd < 0)
+        goto done;
+    if (excluded)
+    {
+        if (make_shm_key(filter_key, sizeof(filter_key)) != 0)
+            goto done;
+        filter_fd = shm_write_page_bytes(filter_key, excluded, (size_t) words * sizeof(*excluded));
+        if (filter_fd < 0)
+            goto done;
+        memcpy(cmd.filter_shm_key, filter_key, sizeof(filter_key));
+    }
+    sock = uds_connect_wait(socket_path, 30, &canceled);
+    if (sock < 0)
+    {
+        status = canceled ? CUVS_STATUS_CANCELED : CUVS_STATUS_UNAVAILABLE;
+        goto done;
+    }
+    memcpy(cmd.shm_key, key, sizeof(key));
+    if (send_cmd(sock, &cmd) < 0 || send_all(sock, request, sizeof(*request)) < 0)
+        goto done;
+
+    waiting = recv_reply_interruptible(sock, &reply, 30);
+    if (waiting != 0)
+    {
+        if (waiting == 1)
+            status = CUVS_STATUS_CANCELED;
+        goto done;
+    }
+    status = (int) reply.status;
+    if (status == CUVS_STATUS_OK)
+    {
+        if (reply.n_results > (uint32_t) (nq * k) ||
+            (reply.n_results != 0 &&
+             recv_all(sock, results, reply.n_results * sizeof(*results)) < 0))
+            status = CUVS_STATUS_ERROR;
+        else
+        {
+            *count = (int) reply.n_results;
+            *latency_us = reply.latency_us;
+        }
+    }
+
+done:
+    if (sock >= 0)
+        close(sock);
+    if (fd >= 0)
+    {
+        close(fd);
+        shm_unlink(key);
+    }
+    if (filter_fd >= 0)
+    {
+        close(filter_fd);
+        shm_unlink(filter_key);
+    }
+    return status;
+}
+
+int
+cuvs_ipc_mark_pages_empty(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                          const char *index_dir, const CuvsPageBuildRequest *request)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_MARK_PAGES_EMPTY, .db_oid = db_oid, .index_oid = index_oid};
+    CuvsReplyHeader reply;
+    char dir[CUVS_PAGE_INDEX_DIR_SIZE] = "";
+    int rc = CUVS_STATUS_ERROR;
+    int sock;
+
+    if (index_dir && strlen(index_dir) >= sizeof(dir))
+        return CUVS_STATUS_INVALID_PAGE_ROOT;
+    if (!socket_path || !socket_path[0])
+        return CUVS_STATUS_UNAVAILABLE;
+    sock = uds_connect_ex(socket_path, 1);
+    if (sock < 0)
+        return CUVS_STATUS_UNAVAILABLE;
+    if (index_dir)
+        strcpy(dir, index_dir);
+    if (send_cmd(sock, &cmd) == 0 && send_all(sock, request, sizeof(*request)) == 0 &&
+        cuvs_fd_send(sock, -1, dir, sizeof(dir)) == 0 &&
+        recv_all(sock, &reply, sizeof(reply)) == 0)
+        rc = (int) reply.status;
+    close(sock);
+    return rc;
+}
+
+bool
+cuvs_page_fold_event_valid(const CuvsPageFoldEvent *event)
+{
+    return event && event->length == sizeof(*event) &&
+        event->db_oid && event->index_oid && event->system_identifier &&
+        event->boot_id && event->daemon_id && event->index_nonce && event->base_nonce &&
+        event->parent_graph_nonce && event->graph_nonce &&
+        event->parent_graph_nonce != event->graph_nonce &&
+        event->positions > 0 && event->positions <= CUVS_PAGE_OVERLAY_MAX &&
+        event->parent_folded <= event->parent_n_slots &&
+        event->parent_n_slots <= UINT64_MAX - event->positions;
+}
+
+static int
+page_fold_exchange(const char *socket_path, CuvsCmdFrame *cmd,
+                   const void *payload, size_t payload_size, CuvsPageFoldEvent *candidate)
+{
+    const int timeout_sec = 1;
+    CuvsReplyHeader reply;
+    int sock, canceled, waiting;
+    int status = CUVS_STATUS_ERROR;
+
+    if (!socket_path || !socket_path[0])
+        return CUVS_STATUS_UNAVAILABLE;
+    if (g_wait_cb && g_wait_cb())
+        return CUVS_STATUS_CANCELED;
+    sock = uds_connect_wait(socket_path, timeout_sec, &canceled);
+    if (sock < 0)
+        return canceled ? CUVS_STATUS_CANCELED : CUVS_STATUS_UNAVAILABLE;
+
+    if (send_cmd(sock, cmd) == 0 && send_all(sock, payload, payload_size) == 0)
+    {
+        waiting = recv_all_interruptible_with_deadline(sock, &reply, sizeof(reply), timeout_sec, true);
+        if (waiting == 0)
+        {
+            remember_reply(&reply);
+            status = (int) reply.status;
+            if (status == CUVS_STATUS_OK && candidate)
+            {
+                waiting = recv_all_interruptible_with_deadline(sock, candidate, sizeof(*candidate),
+                                                               timeout_sec, true);
+                if (waiting != 0)
+                    status = waiting == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
+            }
+        }
+        else if (waiting == 1)
+            status = CUVS_STATUS_CANCELED;
+    }
+    close(sock);
+    return status;
+}
+
+static int
+page_fold_ready(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                uint64_t index_nonce, uint64_t system_identifier, uint64_t boot_id,
+                uint64_t boot_started_us, CuvsPageFoldEvent *event)
+{
+    CuvsCmdFrame cmd = {.op = boot_started_us ? CUVS_OP_FOLD_RESIDENT_READY : CUVS_OP_FOLD_READY,
+                        .db_oid = db_oid, .index_oid = index_oid};
+    CuvsPageResidentFoldQuery payload = {
+        .query = {.system_identifier = system_identifier, .boot_id = boot_id},
+        .index_nonce = index_nonce, .boot_started_us = boot_started_us,
+    };
+    CuvsPageFoldEvent candidate;
+    int status;
+
+    forget_reply();
+    if (!event || !db_oid || !system_identifier || !boot_id || (!!index_oid != !!index_nonce))
+        return CUVS_STATUS_ERROR;
+    payload.query.length = boot_started_us ? sizeof(payload) :
+        (index_oid ? sizeof(payload.query) + sizeof(payload.index_nonce) : sizeof(payload.query));
+    status = page_fold_exchange(socket_path, &cmd, &payload, payload.query.length, &candidate);
+    if (status != CUVS_STATUS_OK)
+        return status;
+    if (!cuvs_page_fold_event_valid(&candidate) || candidate.db_oid != db_oid ||
+        (index_oid && (candidate.index_oid != index_oid || candidate.index_nonce != index_nonce)) ||
+        candidate.system_identifier != system_identifier || candidate.boot_id != boot_id)
+        return CUVS_STATUS_ERROR;
+    *event = candidate;
+    return CUVS_STATUS_OK;
+}
+
+int
+cuvs_ipc_page_fold_ready_index(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                               uint64_t index_nonce, uint64_t system_identifier, uint64_t boot_id,
+                               CuvsPageFoldEvent *event)
+{
+    if (!index_oid)
+        return CUVS_STATUS_ERROR;
+    return page_fold_ready(socket_path, db_oid, index_oid,
+                            index_nonce, system_identifier, boot_id, 0, event);
+}
+
+int
+cuvs_ipc_page_fold_ready(const char *socket_path, uint32_t db_oid,
+                         uint64_t system_identifier, uint64_t boot_id, CuvsPageFoldEvent *event)
+{
+    return page_fold_ready(socket_path, db_oid, 0, 0, system_identifier, boot_id, 0, event);
+}
+
+int
+cuvs_ipc_page_fold_resident_ready(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                                  uint64_t index_nonce, uint64_t system_identifier, uint64_t boot_id,
+                                  uint64_t boot_started_us, CuvsPageFoldEvent *event)
+{
+    if (!boot_started_us)
+        return CUVS_STATUS_ERROR;
+    return page_fold_ready(socket_path, db_oid, index_oid, index_nonce, system_identifier,
+                            boot_id, boot_started_us, event);
+}
+
+int
+cuvs_ipc_page_fold_result(const char *socket_path, const CuvsPageFoldEvent *event,
+                          uint64_t transition_lsn)
+{
+    forget_reply();
+    if (!cuvs_page_fold_event_valid(event))
+        return CUVS_STATUS_ERROR;
+
+    CuvsCmdFrame cmd = {.op = transition_lsn ? CUVS_OP_FOLD_COMMITTED : CUVS_OP_FOLD_DISCARD,
+                        .db_oid = event->db_oid, .index_oid = event->index_oid};
+    CuvsPageFoldResult result = {.event = *event, .transition_lsn = transition_lsn};
+
+    return page_fold_exchange(socket_path, &cmd, &result, sizeof(result), NULL);
+}
+
+int
+cuvs_ipc_page_fold_resident_result(const char *socket_path, const CuvsPageFoldEvent *event,
+                                   uint64_t transition_lsn, uint32_t transition_xid)
+{
+    CuvsCmdFrame cmd;
+    CuvsPageResidentFoldResult result;
+
+    forget_reply();
+    if (!transition_lsn || transition_xid < 3 || !cuvs_page_fold_event_valid(event))
+        return CUVS_STATUS_ERROR;
+    cmd = (CuvsCmdFrame) {.op = CUVS_OP_FOLD_RESIDENT_COMMITTED, .db_oid = event->db_oid,
+                          .index_oid = event->index_oid};
+    result = (CuvsPageResidentFoldResult) {
+        .fold = {.event = *event, .transition_lsn = transition_lsn},
+        .transition_xid = transition_xid,
+    };
+    return page_fold_exchange(socket_path, &cmd, &result, sizeof(result), NULL);
+}
+
+int
+cuvs_ipc_page_history_prune(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                            const CuvsPageOverlayRequest *request, uint32_t horizon,
+                            uint64_t boot_started_us)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_HISTORY_PRUNE, .db_oid = db_oid, .index_oid = index_oid};
+    CuvsPageHistoryPrune prune = {.base = request->base, .boot_id = request->boot_id,
+                                  .boot_started_us = boot_started_us};
+
+    forget_reply();
+    if (!prune.boot_id || !prune.boot_started_us || horizon < 3)
+        return CUVS_STATUS_ERROR;
+    prune.base.length = sizeof(prune);
+    prune.base.reserved = horizon;
+    return page_fold_exchange(socket_path, &cmd, &prune, sizeof(prune), NULL);
+}
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+static int
+page_recovery_exchange(const char *socket_path, CuvsCmdFrame *cmd, const char *root,
+                       const CuvsPageRecoveryRequest *request, const void *input,
+                       size_t input_bytes, int rows_fd, void *output, size_t output_size,
+                       uint32_t output_limit, uint32_t *reported, int *continuation)
+{
+    const int timeout = request->operation == CUVS_PAGE_RECOVERY_INSTALL_AUTHORIZED ? 600 :
+        request->operation == CUVS_PAGE_RECOVERY_PRUNE ? 120 : 5;
+    CuvsReplyHeader reply;
+    char dir[CUVS_PAGE_INDEX_DIR_SIZE] = {0};
+    int canceled, waiting, sock;
+    int status = CUVS_STATUS_UNAVAILABLE;
+
+    *reported = 0;
+    if (continuation)
+        *continuation = -1;
+    if (!socket_path || !socket_path[0] || !root || strlen(root) >= sizeof(dir) ||
+        (input_bytes && !input))
+        return CUVS_STATUS_ERROR;
+    memcpy(dir, root, strlen(root));
+    sock = uds_connect_wait(socket_path, 1, &canceled);
+    if (sock < 0)
+        return canceled ? CUVS_STATUS_CANCELED : status;
+    if (send_cmd(sock, cmd) != 0 || send_all(sock, request, sizeof(*request)) != 0 ||
+        cuvs_fd_send(sock, rows_fd, dir, sizeof(dir)) != 0 ||
+        (input_bytes && send_all(sock, input, input_bytes) != 0))
+        goto done;
+    waiting = recv_all_interruptible_with_deadline(sock, &reply, sizeof(reply), timeout, true);
+    if (waiting == 0)
+    {
+        status = reply.status;
+        if (status == CUVS_STATUS_OK && request->operation == CUVS_PAGE_RECOVERY_FIND)
+            reply.n_results = 1; /* The initial recovery daemon sent the fixed payload with count zero. */
+        if (status == CUVS_STATUS_OK && output_size &&
+            (reply.n_results > output_limit ||
+             (reply.n_results && (!output ||
+              recv_all_interruptible_with_deadline(sock, output, reply.n_results * output_size,
+                                                   timeout, true) != 0))))
+            status = CUVS_STATUS_ERROR;
+        if (status == CUVS_STATUS_OK)
+            *reported = reply.n_results;
+    }
+    else if (waiting == 1)
+        status = CUVS_STATUS_CANCELED;
+done:
+    if (continuation && status == CUVS_STATUS_OK && *reported == 1)
+        *continuation = sock;
+    else
+        close(sock);
+    return status;
+}
+
+int
+cuvs_ipc_page_sweep(const char *socket_path, uint32_t db_oid, CuvsPageSweepRequest *request,
+                    bool *work)
+{
+    const int timeout_sec = 1;
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_SWEEP, .db_oid = db_oid};
+    CuvsReplyHeader reply;
+    int sock, canceled;
+    int status = CUVS_STATUS_UNAVAILABLE;
+
+    *work = true;
+    if (!socket_path || !socket_path[0])
+        return status;
+    sock = uds_connect_wait(socket_path, timeout_sec, &canceled);
+    if (sock < 0)
+        return canceled ? CUVS_STATUS_CANCELED : status;
+    status = CUVS_STATUS_ERROR;
+    if (send_cmd(sock, &cmd) == 0 && send_all(sock, request, sizeof(*request)) == 0 &&
+        recv_all_interruptible_with_deadline(sock, &reply, sizeof(reply), timeout_sec, true) == 0)
+    {
+        status = (int) reply.status;
+        if (status == CUVS_STATUS_OK && request->operation == CUVS_PAGE_SWEEP_QUERY)
+        {
+            if (recv_all_interruptible_with_deadline(sock, &request->generation,
+                                                     sizeof(request->generation), timeout_sec, true) == 0)
+                *work = reply.n_results != 0;
+            else
+                status = CUVS_STATUS_ERROR;
+        }
+    }
+    close(sock);
+    return status;
+}
+
+int
+cuvs_ipc_page_recover(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                     uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
+                     uint32_t algo, const char *root, const CuvsPageRecoveryRequest *request,
+                     const CuvsPageRecoveryHead *lineage, int rows_fd,
+                     CuvsPageRecoveryHead *found, bool *reconcile_due)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_RECOVERY, .db_oid = db_oid, .index_oid = index_oid,
+                       .dim = dim, .metric = metric, .graph_degree = degree,
+                       .intermediate_graph_degree = intermediate, .build_algo = algo};
+    uint32_t reported;
+    int status;
+
+    if (request->count > CUVS_PAGE_RECOVERY_BATCH)
+        return CUVS_STATUS_ERROR;
+    status = page_recovery_exchange(socket_path, &cmd, root, request, lineage,
+                                   request->count * sizeof(*lineage), rows_fd,
+                                   found, found ? sizeof(*found) : 0, 1, &reported, NULL);
+    if (reconcile_due)
+        *reconcile_due = status == CUVS_STATUS_OK && reported == 1;
+    if (found && status == CUVS_STATUS_OK && reported != 1)
+        return CUVS_STATUS_ERROR;
+    return status;
+}
+
+int
+cuvs_ipc_page_install_begin(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                           uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
+                           uint32_t algo, const char *root, const CuvsPageRecoveryRequest *request,
+                           int rows_fd, const CuvsPageRecoveryAuthority *authority,
+                           CuvsPageRecoveryOffer *offer, int *connection)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_RECOVERY, .db_oid = db_oid, .index_oid = index_oid,
+                       .dim = dim, .metric = metric, .graph_degree = degree,
+                       .intermediate_graph_degree = intermediate, .build_algo = algo};
+    uint32_t reported;
+
+    return page_recovery_exchange(socket_path, &cmd, root, request, authority, sizeof(*authority),
+                                  rows_fd, offer, sizeof(*offer), 1, &reported, connection);
+}
+
+int
+cuvs_ipc_page_install_confirm(int connection, const CuvsPageRecoveryOffer *offer)
+{
+    CuvsReplyHeader reply;
+    int waiting;
+
+    if (send_all(connection, offer, sizeof(*offer)) != 0)
+        return CUVS_STATUS_ERROR;
+    waiting = recv_all_interruptible_with_deadline(connection, &reply, sizeof(reply), 5, true);
+    if (waiting == 0)
+        return reply.status;
+    return waiting == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
+}
+
+int
+cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                       uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
+                       uint32_t algo, const char *root, const CuvsPageRecoveryRequest *request,
+                       CuvsPageCheckpointRef *entries, uint32_t *listed)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_RECOVERY, .db_oid = db_oid, .index_oid = index_oid,
+                       .dim = dim, .metric = metric, .graph_degree = degree,
+                       .intermediate_graph_degree = intermediate, .build_algo = algo};
+    const bool list = request->operation == CUVS_PAGE_RECOVERY_LIST;
+
+    if ((!list && request->operation != CUVS_PAGE_RECOVERY_PRUNE) ||
+        request->count > CUVS_PAGE_RECOVERY_BATCH)
+        return CUVS_STATUS_ERROR;
+    return page_recovery_exchange(socket_path, &cmd, root, request, list ? NULL : entries,
+                                  list ? 0 : request->count * sizeof(*entries), -1,
+                                  list ? entries : NULL, list ? sizeof(*entries) : 0,
+                                  CUVS_PAGE_RECOVERY_BATCH, listed, NULL);
+}
+
+/* The rebuild runs on the GPU while this waits, as a legacy COMPACT does. */
+#define PAGE_REBUILD_TIMEOUT_SEC 600
+
+int
+cuvs_ipc_page_rebuild(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                      uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
+                      const CuvsPageRebuildRequest *request, const uint32_t *keep,
+                      CuvsPageRebuildReply *out)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_REBUILD, .db_oid = db_oid, .index_oid = index_oid,
+                       .dim = dim, .metric = metric, .graph_degree = degree,
+                       .intermediate_graph_degree = intermediate};
+    CuvsReplyHeader reply;
+    int canceled, waiting, sock;
+    int status = CUVS_STATUS_ERROR;
+
+    forget_reply();
+    if (!socket_path || !socket_path[0])
+        return CUVS_STATUS_UNAVAILABLE;
+    if (request->length != sizeof(*request) || !request->n_slots || !keep ||
+        request->n_slots > (uint64_t) SIZE_MAX / sizeof(*keep))
+        return CUVS_STATUS_ERROR;
+    sock = uds_connect_wait(socket_path, 1, &canceled);
+    if (sock < 0)
+        return canceled ? CUVS_STATUS_CANCELED : CUVS_STATUS_UNAVAILABLE;
+    if (send_cmd(sock, &cmd) == 0 && send_all(sock, request, sizeof(*request)) == 0 &&
+        send_all(sock, keep, (size_t) ((request->n_slots + 31) / 32) * sizeof(*keep)) == 0)
+    {
+        waiting = recv_all_interruptible_with_deadline(sock, &reply, sizeof(reply),
+                                                       PAGE_REBUILD_TIMEOUT_SEC, true);
+        if (waiting == 0)
+        {
+            remember_reply(&reply);
+            status = (int) reply.status;
+            if (status == CUVS_STATUS_OK)
+            {
+                waiting = recv_all_interruptible_with_deadline(sock, out, sizeof(*out), 5, true);
+                if (waiting != 0)
+                    status = waiting == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
+            }
+        }
+        else
+            status = waiting == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
+    }
+    close(sock);
+    return status;
+}
+
+int
+cuvs_ipc_page_rebuild_result(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                             const CuvsPageRebuildResult *result)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_REBUILD_RESULT, .db_oid = db_oid, .index_oid = index_oid};
+
+    forget_reply();
+    if (result->length != sizeof(*result) || !result->graph_nonce)
+        return CUVS_STATUS_ERROR;
+    return page_fold_exchange(socket_path, &cmd, result, sizeof(*result), NULL);
+}
+#endif
+
 /* ----------------------------------------------------------------
  * Public API: cuvs_ipc_search
  * ---------------------------------------------------------------- */
@@ -698,6 +2090,7 @@ cuvs_ipc_search(
     uint32_t      bf_precision,
     uint32_t      bf_batch_wait_us,
     uint32_t      cagra_batch_wait_us,
+    uint32_t      delta_search_mode,
     uint64_t     *tids_out,
     float        *dist_out,
     int          *n_out,
@@ -747,6 +2140,7 @@ cuvs_ipc_search(
         .bf_precision    = bf_precision,
         .bf_batch_wait_us = bf_batch_wait_us,
         .cagra_batch_wait_us = cagra_batch_wait_us,
+        .delta_search_mode = delta_search_mode,
     };
     strncpy(cmd.shm_key, shm_key, sizeof(cmd.shm_key) - 1);
 
@@ -998,8 +2392,9 @@ cuvs_ipc_stats(
             rc = CUVS_STATUS_ERROR;
             goto cleanup;
         }
-        for (int i = 0; i < n_copy; i++)
-            out[i] = buf[i];
+        /* memcpy, not struct assignment: page_format sits in what older
+         * daemons sent as (zeroed) padding, so copy every byte. */
+        memcpy(out, buf, (size_t)n_copy * sizeof(CuvsIndexStats));
         if (n_out) *n_out = n_copy;
         free(buf);
     }
@@ -1241,29 +2636,48 @@ cuvs_ipc_mark_stale(const char *socket_path, uint32_t db_oid, uint32_t index_oid
 /* ----------------------------------------------------------------
  * Public API: cuvs_ipc_drop (Phase 3G.1)
  * ---------------------------------------------------------------- */
-int
-cuvs_ipc_drop(const char *socket_path, uint32_t db_oid, uint32_t index_oid)
+static int
+ipc_drop(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+         const char *index_dir)
 {
-    int sock = uds_connect(socket_path);
-    int rc;
-    CuvsCmdFrame cmd;
+    char dir[CUVS_PAGE_INDEX_DIR_SIZE] = {0};
+    CuvsCmdFrame cmd = {
+        .op = index_dir ? CUVS_OP_DROP_PAGES_INDEX : CUVS_OP_DROP_INDEX,
+        .db_oid = db_oid,
+        .index_oid = index_oid,
+    };
     CuvsReplyHeader hdr;
+    int rc = CUVS_STATUS_ERROR;
+    int sock;
 
+    /* Forward a committed DROP even if its path is too long. An overlong
+     * path fills the wire field without a terminator and cannot name a root. */
+    if (index_dir)
+        memcpy(dir, index_dir, strnlen(index_dir, sizeof(dir)));
+    sock = index_dir ? uds_connect_ex(socket_path, 2) : uds_connect(socket_path);
     if (sock < 0)
         return CUVS_STATUS_UNAVAILABLE;   /* daemon down — caller must not fail the DROP */
 
-    memset(&cmd, 0, sizeof(cmd));
-    cmd.op        = CUVS_OP_DROP_INDEX;
-    cmd.db_oid    = db_oid;
-    cmd.index_oid = index_oid;
-
-    rc = CUVS_STATUS_ERROR;
-    if (send_cmd(sock, &cmd) == 0
-        && recv_reply(sock, &hdr) == 0)
+    if (send_cmd(sock, &cmd) == 0 &&
+        (!index_dir || send_all(sock, dir, sizeof(dir)) == 0) &&
+        recv_reply(sock, &hdr) == 0)
         rc = (int) hdr.status;
 
     close(sock);
     return rc;
+}
+
+int
+cuvs_ipc_drop(const char *socket_path, uint32_t db_oid, uint32_t index_oid)
+{
+    return ipc_drop(socket_path, db_oid, index_oid, NULL);
+}
+
+int
+cuvs_ipc_drop_pages(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                    const char *index_dir)
+{
+    return ipc_drop(socket_path, db_oid, index_oid, index_dir ? index_dir : "");
 }
 
 /* ----------------------------------------------------------------
@@ -1290,7 +2704,9 @@ cuvs_ipc_build(
     uint32_t       use_cpu_hnsw,
     uint32_t       graph_degree,
     uint32_t       intermediate_graph_degree,
-    uint32_t       build_algo)
+    uint32_t       build_algo,
+    const CuvsPageBuildRequest *page_build,
+    uint64_t       *graph_nonce_out)
 {
     char shm_key[64] = "";
     int  legacy_shm_fd = -1;   /* CORPUS_HEAP only: created + unlinked here */
@@ -1298,8 +2714,10 @@ cuvs_ipc_build(
     int  sock = -1;
     int  rc   = CUVS_STATUS_ERROR;
     CuvsCmdFrame cmd;
-    char dir_buf[256] = {0};
-    CuvsReplyHeader hdr;
+    char dir_buf[CUVS_PAGE_INDEX_DIR_SIZE] = {0};
+
+    if (page_build && index_dir && strlen(index_dir) >= sizeof(dir_buf))
+        return CUVS_STATUS_INVALID_PAGE_ROOT;
 
     /* Stage the payload by tier. */
     if (corpus->kind == CORPUS_MEMFD)
@@ -1324,16 +2742,10 @@ cuvs_ipc_build(
     LOG_DEBUG("[cuvs_ipc_build] tier=%d shm_key=%s pass_fd=%d socket=%s n_vecs=%lld dim=%d\n",
         (int)corpus->kind, shm_key, pass_fd, socket_path, (long long)n_vecs, dim);
 
-    sock = uds_connect_ex(socket_path, 600);  /* BUILD can take minutes */
-    if (sock < 0) {
-        LOG_ERROR("[cuvs_ipc_build] uds_connect FAILED errno=%d (%s)\n",
-                errno, strerror(errno));
-        rc = CUVS_STATUS_UNAVAILABLE;   /* daemon not reachable */
-        goto cleanup;
-    }
+    bool approval_protocol;
 
     memset(&cmd, 0, sizeof(cmd));
-    cmd.op           = CUVS_OP_BUILD;
+    cmd.op           = page_build ? CUVS_OP_BUILD_PAGES_APPROVAL : CUVS_OP_BUILD_APPROVAL;
     cmd.db_oid       = db_oid;
     cmd.index_oid    = index_oid;
     cmd.metric       = metric;
@@ -1348,7 +2760,12 @@ cuvs_ipc_build(
     cmd.build_algo                = build_algo;                /* 3R; 0 = AUTO */
     strncpy(cmd.shm_key, shm_key, sizeof(cmd.shm_key) - 1);  /* "" for memfd tier */
 
-    if (send_cmd(sock, &cmd) < 0)
+    rc = begin_build_request(socket_path, &cmd, page_build ? CUVS_OP_BUILD_PAGES : CUVS_OP_BUILD, &sock, &approval_protocol);
+    if (rc != CUVS_STATUS_OK)
+        goto cleanup;
+    rc = CUVS_STATUS_ERROR;
+
+    if (page_build && send_all(sock, page_build, sizeof(*page_build)) < 0)
         goto cleanup;
 
     /* index_dir (fixed 256B) carries the SCM_RIGHTS fd for the memfd tier; for
@@ -1358,10 +2775,7 @@ cuvs_ipc_build(
     if (cuvs_fd_send(sock, pass_fd, dir_buf, sizeof(dir_buf)) < 0)
         goto cleanup;
 
-    if (recv_reply(sock, &hdr) < 0)
-        goto cleanup;
-
-    rc = (int)hdr.status;
+    rc = recv_build_result(sock, approval_protocol, page_build ? graph_nonce_out : NULL);
 
 cleanup:
     if (sock >= 0)
@@ -1407,7 +2821,6 @@ cuvs_ipc_build_flat(
     int  rc   = CUVS_STATUS_ERROR;
     CuvsCmdFrame cmd;
     char dir_buf[256] = {0};
-    CuvsReplyHeader hdr;
 
     /* Stage the payload by tier (identical to cuvs_ipc_build). */
     if (corpus->kind == CORPUS_MEMFD)
@@ -1432,16 +2845,10 @@ cuvs_ipc_build_flat(
     LOG_DEBUG("[cuvs_ipc_build_flat] tier=%d shm_key=%s pass_fd=%d socket=%s n_vecs=%lld dim=%d\n",
         (int)corpus->kind, shm_key, pass_fd, socket_path, (long long)n_vecs, dim);
 
-    sock = uds_connect_ex(socket_path, 600);  /* BUILD can take a while */
-    if (sock < 0) {
-        LOG_ERROR("[cuvs_ipc_build_flat] uds_connect FAILED errno=%d (%s)\n",
-                errno, strerror(errno));
-        rc = CUVS_STATUS_UNAVAILABLE;   /* daemon not reachable */
-        goto cleanup;
-    }
+    bool approval_protocol;
 
     memset(&cmd, 0, sizeof(cmd));
-    cmd.op           = CUVS_OP_BUILD_FLAT;
+    cmd.op           = CUVS_OP_BUILD_FLAT_APPROVAL;
     cmd.db_oid       = db_oid;
     cmd.index_oid    = index_oid;
     cmd.metric       = metric;
@@ -1452,8 +2859,10 @@ cuvs_ipc_build_flat(
     cmd.shard_count  = 1;   /* flat is always unsharded; daemon ignores this */
     strncpy(cmd.shm_key, shm_key, sizeof(cmd.shm_key) - 1);  /* "" for memfd tier */
 
-    if (send_cmd(sock, &cmd) < 0)
+    rc = begin_build_request(socket_path, &cmd, CUVS_OP_BUILD_FLAT, &sock, &approval_protocol);
+    if (rc != CUVS_STATUS_OK)
         goto cleanup;
+    rc = CUVS_STATUS_ERROR;
 
     /* index_dir (fixed 256B) carries the SCM_RIGHTS fd for the memfd tier; for
      * shm/heap pass_fd is -1 and only the bytes are sent. Daemon recvmsg's both. */
@@ -1462,10 +2871,7 @@ cuvs_ipc_build_flat(
     if (cuvs_fd_send(sock, pass_fd, dir_buf, sizeof(dir_buf)) < 0)
         goto cleanup;
 
-    if (recv_reply(sock, &hdr) < 0)
-        goto cleanup;
-
-    rc = (int)hdr.status;
+    rc = recv_build_result(sock, approval_protocol, NULL);
 
 cleanup:
     if (sock >= 0)
@@ -1510,7 +2916,6 @@ cuvs_ipc_build_multi(
     int  rc   = CUVS_STATUS_ERROR;
     CuvsCmdFrame cmd;
     char dir_buf[256] = {0};
-    CuvsReplyHeader hdr;
 
     if (n_partials == 0 || partials == NULL)
     {
@@ -1518,15 +2923,10 @@ cuvs_ipc_build_multi(
         return CUVS_STATUS_ERROR;
     }
 
-    sock = uds_connect_ex(socket_path, 600);  /* BUILD can take minutes */
-    if (sock < 0) {
-        LOG_ERROR("[cuvs_ipc_build_multi] uds_connect FAILED errno=%d (%s)\n",
-                errno, strerror(errno));
-        return CUVS_STATUS_UNAVAILABLE;
-    }
+    bool approval_protocol;
 
     memset(&cmd, 0, sizeof(cmd));
-    cmd.op           = CUVS_OP_BUILD;
+    cmd.op           = CUVS_OP_BUILD_APPROVAL;
     cmd.db_oid       = db_oid;
     cmd.index_oid    = index_oid;
     cmd.metric       = metric;
@@ -1545,8 +2945,10 @@ cuvs_ipc_build_multi(
     LOG_DEBUG("[cuvs_ipc_build_multi] n_partials=%u total=%lld dim=%d socket=%s\n",
         n_partials, (long long)total, dim, socket_path);
 
-    if (send_cmd(sock, &cmd) < 0)
+    rc = begin_build_request(socket_path, &cmd, CUVS_OP_BUILD, &sock, &approval_protocol);
+    if (rc != CUVS_STATUS_OK)
         goto cleanup;
+    rc = CUVS_STATUS_ERROR;
 
     /* index_dir frame: no SCM_RIGHTS fd for the multi-partial path. */
     if (index_dir)
@@ -1558,15 +2960,32 @@ cuvs_ipc_build_multi(
     if (send_all(sock, partials, (size_t)n_partials * sizeof(CuvsPartialDesc)) < 0)
         goto cleanup;
 
-    if (recv_reply(sock, &hdr) < 0)
-        goto cleanup;
-
-    rc = (int)hdr.status;
+    rc = recv_build_result(sock, approval_protocol, NULL);
 
 cleanup:
     if (sock >= 0)
         close(sock);
     return rc;   /* caller owns the partials' lifetime */
+}
+
+/* A page-format source turns a legacy HNSW export into its page opcode, which
+ * names the exact head after the command and passes the slot TIDs with it. */
+static int
+send_export_cmd(int sock, CuvsCmdFrame *cmd, uint32_t page_op, const CuvsPageExportSource *page)
+{
+    if (page != NULL)
+    {
+        if (page->head.length != sizeof(page->head) || page->tids_fd < 0)
+            return -1;
+        cmd->op = page_op;
+        cmd->dim = page->dim;
+        cmd->metric = page->metric;
+        if (page->flags & CUVS_PAGE_EXPORT_GRAPH_PREFIX)
+            cmd->n_vecs = CUVS_PAGE_EXPORT_PREFIX_OK;
+    }
+    if (send_cmd(sock, cmd) < 0)
+        return -1;
+    return page == NULL ? 0 : cuvs_fd_send(sock, page->tids_fd, &page->head, sizeof(page->head));
 }
 
 /* ----------------------------------------------------------------
@@ -1586,7 +3005,8 @@ cuvs_ipc_export_adjacency(
     size_t      *n_vecs_out,
     int         *graph_degree_out,
     int         *dim_out,
-    uint32_t    *metric_out)
+    uint32_t    *metric_out,
+    const CuvsPageExportSource *page)
 {
     int  sock = -1;
     int  shm_fd = -1;
@@ -1603,7 +3023,7 @@ cuvs_ipc_export_adjacency(
         .db_oid    = db_oid,
         .index_oid = index_oid,
     };
-    if (send_cmd(sock, &cmd) < 0)
+    if (send_export_cmd(sock, &cmd, CUVS_OP_EXPORT_PAGE_ADJACENCY, page) < 0)
         goto cleanup;
 
     /* #165: the segment arrives as an SCM_RIGHTS fd. The daemon unlinks the
@@ -1703,13 +3123,16 @@ cuvs_ipc_export_hnsw_shm(
     uint32_t    index_oid,
     char       *shm_path_out,
     size_t      shm_path_len,
-    int        *fd_out)
+    int        *fd_out,
+    int        *tids_fd_out,
+    const CuvsPageExportSource *page)
 {
     int sock    = -1;
     int rc      = CUVS_STATUS_ERROR;
     int pass_fd = -1;
+    int tids_fd = -1;
 
-    if (fd_out) *fd_out = -1;
+    *fd_out = *tids_fd_out = -1;
 
     /* from_cagra() can take 30s+ for large indexes */
     sock = uds_connect_ex(socket_path, 120);
@@ -1720,8 +3143,10 @@ cuvs_ipc_export_hnsw_shm(
         .op        = CUVS_OP_EXPORT_HNSW_SHM,
         .db_oid    = db_oid,
         .index_oid = index_oid,
+        .k         = CUVS_HNSW_EXPORT_PAIRED,
     };
-    if (send_cmd(sock, &cmd) < 0)
+    if (send_export_cmd(sock, &cmd, page && (page->flags & CUVS_PAGE_EXPORT_HNSW_FILE) ?
+                        CUVS_OP_EXPORT_PAGE_HNSW_FILE : CUVS_OP_EXPORT_PAGE_HNSW_SHM, page) < 0)
         goto cleanup;
 
     /* #165: the sidecar arrives as an SCM_RIGHTS fd, already unlinked daemon-side. */
@@ -1731,6 +3156,10 @@ cuvs_ipc_export_hnsw_shm(
 
     if (hdr.status != CUVS_STATUS_OK) {
         rc = (int)hdr.status;
+        goto cleanup;
+    }
+    if (hdr.n_results != 2) {
+        rc = CUVS_STATUS_PROTO_MISMATCH;
         goto cleanup;
     }
 
@@ -1744,6 +3173,10 @@ cuvs_ipc_export_hnsw_shm(
         LOG_ERROR("[export_hnsw_shm] sidecar owner mismatch on passed fd\n");
         goto cleanup;
     }
+    char token;
+    if (cuvs_fd_recv(sock, &token, 1, &tids_fd) < 0 || tids_fd < 0 ||
+        !shm_check_daemon_owner(sock, tids_fd))
+        goto cleanup;
 
     /*
      * #166 review: do NOT hand back a "/proc/self/fd/N" path. Opening that
@@ -1755,12 +3188,104 @@ cuvs_ipc_export_hnsw_shm(
      */
     strncpy(shm_path_out, hdr.error, shm_path_len - 1);
     shm_path_out[shm_path_len - 1] = '\0';
-    if (fd_out) *fd_out = pass_fd;
-    pass_fd = -1;                  /* ownership transferred to the caller */
+    *fd_out = pass_fd;
+    *tids_fd_out = tids_fd;
+    pass_fd = tids_fd = -1;        /* ownership transferred to the caller */
     rc = CUVS_STATUS_OK;
 
 cleanup:
     if (pass_fd >= 0) close(pass_fd);
+    if (tids_fd >= 0) close(tids_fd);
+    if (sock >= 0)    close(sock);
+    return rc;
+}
+
+/* ----------------------------------------------------------------
+ * CUVS_OP_EXPORT_HNSW_UPPER — the hnswlib file and the TID file of a
+ * loaded CAGRA index, each as a daemon-owned memfd (see cuvs_ipc.h).
+ * ---------------------------------------------------------------- */
+int
+cuvs_ipc_export_hnsw_upper(
+    const char  *socket_path,
+    uint32_t     db_oid,
+    uint32_t     index_oid,
+    int         *hnsw_fd_out,
+    int         *tids_fd_out,
+    size_t      *n_vecs_out,
+    int         *degree_out,
+    int         *dim_out,
+    const CuvsPageExportSource *page)
+{
+    int  sock = -1, hnsw_fd = -1, tids_fd = -1;
+    int  rc = CUVS_STATUS_ERROR;
+    char token;
+
+    *hnsw_fd_out = *tids_fd_out = -1;
+    sock = uds_connect_ex(socket_path, 120);
+    if (sock < 0)
+        return CUVS_STATUS_UNAVAILABLE;
+
+    CuvsCmdFrame cmd = {
+        .op        = CUVS_OP_EXPORT_HNSW_UPPER,
+        .db_oid    = db_oid,
+        .index_oid = index_oid,
+    };
+    if (send_export_cmd(sock, &cmd, CUVS_OP_EXPORT_PAGE_HNSW_UPPER, page) < 0)
+        goto cleanup;
+
+    /* The daemon replies only after building the upper layers, which grows
+     * with the index and may take longer than any fixed receive timeout. Wait
+     * for the reply without one, in 250 ms slices that ask the wait callback
+     * (query cancel, statement_timeout): on a cancel the socket is closed,
+     * which the daemon takes as the signal to stop building. A daemon that
+     * exits closes the socket as well and ends the wait. */
+    for (;;)
+    {
+        struct pollfd pfd = { .fd = sock, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 250);
+
+        if (pr > 0)
+            break;
+        if (pr < 0 && errno != EINTR)
+            goto cleanup;
+        if (g_wait_cb && g_wait_cb())
+        {
+            rc = CUVS_STATUS_CANCELED;
+            goto cleanup;
+        }
+    }
+
+    CuvsReplyHeader hdr;
+    if (cuvs_fd_recv(sock, &hdr, sizeof(hdr), &hnsw_fd) < 0)
+        goto cleanup;
+    if (hdr.status != CUVS_STATUS_OK) {
+        rc = (int)hdr.status;
+        goto cleanup;
+    }
+    if (hnsw_fd < 0 || cuvs_fd_recv(sock, &token, 1, &tids_fd) < 0 || tids_fd < 0) {
+        LOG_ERROR("[export_hnsw_upper] reply without its two SCM_RIGHTS fds\n");
+        goto cleanup;
+    }
+    if (!shm_check_daemon_owner(sock, hnsw_fd) || !shm_check_daemon_owner(sock, tids_fd)) {
+        LOG_ERROR("[export_hnsw_upper] owner mismatch on a passed fd\n");
+        goto cleanup;
+    }
+    if (hdr.n_results == 0 || hdr.latency_us == 0 || hdr.delta_merged == 0) {
+        LOG_ERROR("[export_hnsw_upper] bad reply n=%u degree=%u dim=%u\n",
+                  hdr.n_results, hdr.latency_us, hdr.delta_merged);
+        goto cleanup;
+    }
+    *n_vecs_out  = (size_t)hdr.n_results;
+    *degree_out  = (int)hdr.latency_us;
+    *dim_out     = (int)hdr.delta_merged;
+    *hnsw_fd_out = hnsw_fd;
+    *tids_fd_out = tids_fd;
+    hnsw_fd = tids_fd = -1;        /* ownership transferred to the caller */
+    rc = CUVS_STATUS_OK;
+
+cleanup:
+    if (hnsw_fd >= 0) close(hnsw_fd);
+    if (tids_fd >= 0) close(tids_fd);
     if (sock >= 0)    close(sock);
     return rc;
 }
@@ -2259,7 +3784,6 @@ cuvs_ipc_build_ivfpq(
     int  rc      = CUVS_STATUS_ERROR;
     CuvsCmdFrame    cmd;
     char            dir_buf[256] = {0};
-    CuvsReplyHeader hdr;
 
     if (make_shm_key(shm_key, sizeof(shm_key)) != 0)   /* #87 finding 2 */
         goto cleanup;
@@ -2270,16 +3794,10 @@ cuvs_ipc_build_ivfpq(
         goto cleanup;
     }
 
-    sock = uds_connect_ex(socket_path, 600);  /* IVF-PQ build can take minutes */
-    if (sock < 0) {
-        LOG_ERROR("[cuvs_ipc_build_ivfpq] uds_connect FAILED errno=%d (%s)\n",
-                  errno, strerror(errno));
-        rc = CUVS_STATUS_UNAVAILABLE;
-        goto cleanup;
-    }
+    bool approval_protocol;
 
     memset(&cmd, 0, sizeof(cmd));
-    cmd.op          = CUVS_OP_BUILD_IVFPQ;
+    cmd.op          = CUVS_OP_BUILD_IVFPQ_APPROVAL;
     cmd.db_oid      = db_oid;
     cmd.index_oid   = index_oid;
     cmd.metric      = metric;
@@ -2292,18 +3810,17 @@ cuvs_ipc_build_ivfpq(
     cmd.pq_dim      = pq_dim;
     strncpy(cmd.shm_key, shm_key, sizeof(cmd.shm_key) - 1);
 
-    if (send_cmd(sock, &cmd) < 0)
+    rc = begin_build_request(socket_path, &cmd, CUVS_OP_BUILD_IVFPQ, &sock, &approval_protocol);
+    if (rc != CUVS_STATUS_OK)
         goto cleanup;
+    rc = CUVS_STATUS_ERROR;
 
     if (index_dir)
         strncpy(dir_buf, index_dir, sizeof(dir_buf) - 1);
     if (cuvs_fd_send(sock, -1, dir_buf, sizeof(dir_buf)) < 0)
         goto cleanup;
 
-    if (recv_reply(sock, &hdr) < 0)
-        goto cleanup;
-
-    rc = (int)hdr.status;
+    rc = recv_build_result(sock, approval_protocol, NULL);
 
 cleanup:
     if (sock >= 0) close(sock);
@@ -2493,8 +4010,10 @@ cleanup:
 /* ----------------------------------------------------------------
  * 3Q: cuvs_ipc_compact
  *
- * Sends CUVS_OP_COMPACT with no extra payload — the daemon reads the
- * .tombstone sidecar directly from index_dir. Timeout is 120 s because
+ * Sends CUVS_OP_COMPACT with no payload beyond the frame and index_dir — the
+ * daemon reads the .tombstone sidecar directly from index_dir. graph_degree and
+ * intermediate_graph_degree ride in the BUILD fields of the frame
+ * (0 = not sent; the daemon then keeps the resident graph's width). Timeout is 120 s because
  * cagra::merge rebuilds the graph (O(new_n * graph_degree)).
  * ---------------------------------------------------------------- */
 int
@@ -2502,7 +4021,11 @@ cuvs_ipc_compact(
     const char *socket_path,
     uint32_t    db_oid,
     uint32_t    index_oid,
-    const char *index_dir)
+    const char *index_dir,
+    uint32_t    graph_degree,
+    uint32_t    intermediate_graph_degree,
+    uint32_t   *width_before,
+    uint32_t   *width_after)
 {
     int  sock = -1;
     int  rc   = CUVS_STATUS_ERROR;
@@ -2510,6 +4033,8 @@ cuvs_ipc_compact(
     char            dir_buf[256] = {0};
     CuvsReplyHeader hdr;
 
+    if (width_before) *width_before = 0;
+    if (width_after)  *width_after  = 0;
     sock = uds_connect_ex(socket_path, 120);
     if (sock < 0)
         return CUVS_STATUS_UNAVAILABLE;
@@ -2518,6 +4043,9 @@ cuvs_ipc_compact(
     cmd.op        = CUVS_OP_COMPACT;
     cmd.db_oid    = db_oid;
     cmd.index_oid = index_oid;
+    /* #261: the merge rebuilds the graph with these degrees. */
+    cmd.graph_degree              = graph_degree;
+    cmd.intermediate_graph_degree = intermediate_graph_degree;
 
     if (send_cmd(sock, &cmd) < 0)
         goto cleanup;
@@ -2531,6 +4059,12 @@ cuvs_ipc_compact(
         goto cleanup;
 
     rc = (int)hdr.status;
+    /* A compaction that ran reports the graph width before and after it. */
+    if (rc == CUVS_STATUS_OK)
+    {
+        if (width_before) *width_before = hdr.latency_us;
+        if (width_after)  *width_after  = hdr.n_results;
+    }
 
 cleanup:
     if (sock >= 0) close(sock);

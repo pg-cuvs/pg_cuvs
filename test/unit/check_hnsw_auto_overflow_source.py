@@ -130,7 +130,8 @@ def check(src):
     # --- backend order (CK-17 (14)) -----------------------------------------
     b = function(code['backend'], 'cuvs_build_hnsw_from_heap(Relation heapRel')
     ordered(b, ['cuvs_hnsw_preflight(stats_rows', 'table_index_build_scan(',
-                'prespool == CUVS_HNSW_PRESPOOL_FALLBACK', 'cuvs_ipc_build_hnsw_file_idle(',
+                'prespool == CUVS_HNSW_PRESPOOL_FALLBACK', 'cuvs_hnsw_preflight((double)spool->n',
+                'cuvs_hnsw_disk_plan_check(', 'cuvs_ipc_build_hnsw_file_idle(',
                 'cuvs_hnsw_timing_flags(stats_rows, prespool)', 'cuvs_hnsw_build_notices(&out->policy, transition_sent)'],
             'BACKEND_ORDER')
     assert 'heapRel->rd_rel->reltuples' in b.split('table_index_build_scan(', 1)[0], 'STATS_BEFORE_SCAN'
@@ -159,19 +160,31 @@ def check(src):
     seg = disk[1].split(';', 1)[0] + disk[1].split('if (rc != CUVS_STATUS_OK)', 1)[0]
     assert 'errmsg("%s", error)' in seg and 'errhint("%s", CUVS_HNSW_DISK_HINT)' in seg, 'POSTSCAN_DISK_SURFACE'
     p = function(code['backend'], 'cuvs_hnsw_preflight(double rows')
+    nonempty = function(b, 'if (spool->n > 0)')
+    assert 'cuvs_hnsw_disk_plan_check(' not in p and b.count('cuvs_hnsw_disk_plan_check(') == 1, 'DISK_CHECK_POSTSCAN_ONLY'
+    assert re.search(r'if \(postscan == CUVS_HNSW_PRESPOOL_PROCEED \|\| postscan == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW\)\s*'
+                     r'cuvs_hnsw_disk_plan_check\(indexRel, &postscan_reply, spool, m, when\);', nonempty), 'DISK_CHECK_SUCCESSFUL_FORECAST_ONLY'
+    assert 'ef_construction, 2 * m, cap, true, when, NULL' in b.split('table_index_build_scan(', 1)[0], 'PRESPOOL_ROUTE_ADMISSION'
+    assert 'ef_construction, 2 * m, cap, false,' in nonempty, 'POSTSCAN_FORECAST_DEFERS_ROUTE_ADMISSION'
+    assert 'announce_after_scan ? when : NULL, &postscan_reply' in b, 'NO_DUPLICATE_TRANSITION'
+    dc = function(code['backend'], 'cuvs_hnsw_disk_plan_check(Relation indexRel')
+    assert re.search(r'if \(cuvs_hnsw_disk_refuses\(&verdict, cuvs_hnsw_build_disk_check\)\)\s*'
+                     r'ereport\(ERROR, \(errcode\(ERRCODE_DISK_FULL\)', dc), 'DISK_CHECK_SETTING'
+    assert re.search(r'"cuvs\.hnsw_build_disk_check",.*?&cuvs_hnsw_build_disk_check,\s*true,\s*PGC_USERSET,',
+                     code['backend'], re.S), 'DISK_CHECK_SETTING_DEFAULT_ON'
     rb = p.split('action == CUVS_HNSW_PRESPOOL_REJECT_BUDGET', 1)[1].split('return action;', 1)[0]
     assert 'cuvs_hnsw_preflight_budget(&reply)' in rb.split('cuvs_hnsw_budget_error(build_algo, &budget);', 1)[0], 'PRESPOOL_STATUS13_BUDGET'
     pd = p.split('cuvs_hnsw_disk_refusal(rc, reply.header.error)', 1)
     assert len(pd) == 2 and 'errmsg("%s", reply.header.error)' in pd[1].split(';', 1)[0] + pd[1].split('if (action == CUVS_HNSW_PRESPOOL_REJECT)', 1)[0], 'PRESPOOL_DISK_MESSAGE'
     assert 'errhint("%s", CUVS_HNSW_DISK_HINT)' in pd[1].split('if (action == CUVS_HNSW_PRESPOOL_REJECT)', 1)[0], 'PRESPOOL_DISK_HINT'
-    rj = pd[1].split('if (action == CUVS_HNSW_PRESPOOL_REJECT)', 1)[1].split('if (action == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW)', 1)[0]
+    rj = pd[1].split('if (action == CUVS_HNSW_PRESPOOL_REJECT)', 1)[1].split('if (action == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW && when)', 1)[0]
     assert 'cuvs_hnsw_budget_detail(detail, sizeof(detail), &budget)' in rj and 'errdetail("%s", detail)' in rj, 'PRESPOOL_STATUS5_DETAIL'
-    assert 'action == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW' in p and 'cuvs_hnsw_transition_notice(' in p.split('CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW)', 1)[1], 'PN1_NOTICE'
+    assert re.search(r'if \(action == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW && when\)\s*cuvs_hnsw_transition_notice\(', p), 'PN1_NOTICE'
     t = function(code['backend'], 'cuvs_hnsw_transition_notice(uint64_t host_est')
     assert 'build_algo=auto exceeded the resident budget (need %u MiB, budget %u MiB); building with ACE on disk' in src['backend'], 'TRANSITION_TEXT'
     assert 'ereport(NOTICE' in t, 'TRANSITION_IS_NOTICE'
     # CAGRA reltuples AR0 before any scan
-    c = function(code['backend'], 'cuvs_build_cagra_from_heap(Relation heapRel')
+    c = function(code['backend'], 'cuvs_build_cagra_from_heap_impl(Relation heapRel')
     ordered(c, ['cuvs_cagra_prespool_ar0(', 'cuvs_build_parallel(', 'table_index_build_scan('], 'CAGRA_AR0_BEFORE_SCAN')
     return 'PASS_SOURCE_INVARIANT_NOT_CUDA'
 
@@ -188,10 +201,29 @@ MUTANTS = [
      '            if (notices & CUVS_HNSW_NOTICE_TRANSITION)\n                cuvs_hnsw_transition_notice(',
      '            if (0)\n                (void)('),
     ('pn1_notice_dropped', 'backend',
-     '    if (action == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW)\n        cuvs_hnsw_transition_notice(',
-     '    if (action == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW)\n        (void)('),
+     '    if (action == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW && when)\n        cuvs_hnsw_transition_notice(',
+     '    if (action == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW && when)\n        (void)('),
     ('decision_after_spool', 'backend',
      '        prespool = cuvs_hnsw_preflight(stats_rows,', '        prespool = CUVS_HNSW_PRESPOOL_FALLBACK; (void)(stats_rows,'),
+    ('disk_check_uses_stats_rows', 'backend',
+     'postscan = cuvs_hnsw_preflight((double)spool->n,', 'postscan = cuvs_hnsw_preflight(stats_rows,'),
+    ('disk_check_without_accepted_forecast', 'backend',
+     '            if (postscan == CUVS_HNSW_PRESPOOL_PROCEED || postscan == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW)',
+     '            if (postscan != CUVS_HNSW_PRESPOOL_REJECT)'),
+    ('disk_check_always_skipped', 'backend',
+     '    if (cuvs_hnsw_disk_refuses(&verdict, cuvs_hnsw_build_disk_check))\n        ereport(ERROR',
+     '    if (0 && cuvs_hnsw_disk_refuses(&verdict, cuvs_hnsw_build_disk_check))\n        ereport(ERROR'),
+    ('disk_check_ignores_setting', 'backend',
+     '    if (cuvs_hnsw_disk_refuses(&verdict, cuvs_hnsw_build_disk_check))\n        ereport(ERROR',
+     '    if (cuvs_hnsw_disk_refuses(&verdict, true))\n        ereport(ERROR'),
+    ('disk_check_default_off', 'backend',
+     '        &cuvs_hnsw_build_disk_check,\n        true,', '        &cuvs_hnsw_build_disk_check,\n        false,'),
+    ('prespool_route_admission_disabled', 'backend',
+     'cap, true, when, NULL', 'cap, false, when, NULL'),
+    ('postscan_forecast_rejects_route', 'backend',
+     'cap, false,\n                                         announce_after_scan', 'cap, true,\n                                         announce_after_scan'),
+    ('postscan_transition_repeated', 'backend',
+     'announce_after_scan ? when : NULL, &postscan_reply', 'when, &postscan_reply'),
     ('daemon_decision_after_mkdtemp', 'server',
      '    CuvsHnswForecast route;\n', '    CuvsHnswForecast route; (void)mkdtemp(workdir);\n'),
     ('daemon_disk_check_removed', 'server',
@@ -239,7 +271,7 @@ MUTANTS = [
     ('route_log_status_gated', 'server',
      '        cuvs_hnsw_forecast_route_name(f),',
      '        f->status == CUVS_STATUS_OK ? cuvs_hnsw_route_name(f->decision.route) : "none",'),
-    ('cagra_ar0_after_scan', 'backend',
+    ('cagra_ar0_removed', 'backend',
      '            && cuvs_cagra_prespool_ar0(reltuples_est,', '            && 0 && (reltuples_est,'),
     # R1 kNN-graph fallback (217d29b)
     ('graph_fallback_for_explicit_ivf_pq', 'common',
@@ -301,6 +333,21 @@ def main(output):
             rows.append(dict(name=name, status='PASS_SOURCE_MUTANT_DETECTED', reason=str(e)))
         else:
             raise AssertionError('SOURCE_MUTANT_SURVIVED:' + name)
+
+    backend = src['backend']
+    impl = backend.index('cuvs_build_cagra_from_heap_impl(Relation heapRel')
+    start = backend.index('    /* I3-C (', impl)
+    stop = backend.index('    /* ADR-034', start)
+    after_scan = backend.index('        if (out_reltuples)', stop)
+    moved = dict(src, backend=(backend[:start] + backend[stop:after_scan]
+                               + backend[start:stop] + backend[after_scan:]))
+    try:
+        check(moved)
+    except AssertionError as e:
+        assert str(e) == 'CAGRA_AR0_BEFORE_SCAN:ORDER', str(e)
+        rows.append(dict(name='cagra_ar0_after_scan', status='PASS_SOURCE_MUTANT_DETECTED', reason=str(e)))
+    else:
+        raise AssertionError('SOURCE_MUTANT_SURVIVED:cagra_ar0_after_scan')
     result['count'] = len(rows)
     (out / 'RESULT.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result))

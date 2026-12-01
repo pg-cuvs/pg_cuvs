@@ -11,6 +11,12 @@
  */
 
 #include "cuvs_wrapper.h"
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+#include "cuvs_cagra_fold_capacity.h"
+#include "cuvs_cagra_fold.h"
+#include "cuvs_cagra_fold_sdk.hpp"
+#include "cuvs_page_overlay_gpu_rmm.hpp"
+#endif
 #include "cuvs_hnsw_build_common.h"
 #include "cuvs_ipc.h"   /* CUVS_METRIC_* (PG-free, CUDA-free defines) */
 #include "cuvs_util.h"  /* ADR-075: CUVS_HWPROBE_* bits (PG-free, CUDA-free) */
@@ -33,6 +39,8 @@
 #include <raft/core/resource/thrust_policy.hpp>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/host_mdarray.hpp>
+#include <raft/core/serialize.hpp>   /* raft::serialize_scalar (same call cagra::serialize makes) */
+#include <raft/core/detail/mdspan_numpy_serializer.hpp>   /* npy header writer (direct .cagra write) */
 #include <raft/core/bitset.cuh>      /* 3O: raft::core::bitset device ops */
 
 #include <rmm/mr/pool_memory_resource.hpp>
@@ -47,12 +55,20 @@
 #include <rmm/mr/managed_memory_resource.hpp>          /* I4: build-only large_workspace */
 #include <raft/core/resource/device_memory_resource.hpp>
 #include "cuvs_lw_guard.hpp"
+#include "cuvs_search_staging.hpp"
 #include "cuvs_host_free_fence.hpp"        /* Q6: fenced RAFT host frees */
 #include <raft/mr/host_memory_resource.hpp>
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>   /* Phase 3L: half precision for brute-force (cuvs.bf_precision) */
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <cerrno>
+#include <sstream>
+#include <string>
+#include <unistd.h>
 #include <memory>
 #include <vector>
 #include <chrono>   /* ADR-075: host wall-clock for the BF throughput probe */
@@ -65,6 +81,7 @@
 #include <utility>
 #include <variant>
 #include <filesystem>
+#include <ext/stdio_filebuf.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/file.h>
@@ -99,6 +116,10 @@ struct RaftResTraits {
     using Res = raft::device_resources;
     using Stream = rmm::cuda_stream;
     static std::unique_ptr<Stream> make_stream() { return std::make_unique<Stream>(); }
+    static bool stream_ready(Stream *stream) noexcept
+    {
+        return cudaStreamQuery(stream->view().value()) == cudaSuccess;
+    }
     static std::unique_ptr<Res> make_res(Stream *stream)
     {
         return stream ? std::make_unique<Res>(stream->view()) : std::make_unique<Res>();
@@ -355,32 +376,36 @@ static void cagra_knn_precision(raft::device_resources &res, const float *rows_d
  * call threw, the stream/handles may carry a sticky error; reusing such a
  * resource from the pool can abort a later, unrelated request (the whole
  * daemon, since one process serves every backend). poison() makes the
- * destructor DESTROY the resource instead of pooling it, so a failed request
- * cannot corrupt healthy ones. Declare PooledRes OUTSIDE the try block and
- * call poison() in the catch so it is still alive when the catch runs.
+ * destructor discard the handles instead of pooling them, while retaining
+ * the dedicated stream for buffers that still refer to it. Declare
+ * PooledRes OUTSIDE the try block and call poison() in the catch.
  *
  * cudaSetDevice is per-thread state. Since the daemon spawns one pthread per
  * connection and each handles exactly one request, setting the device in the
  * constructor is safe -- no other thread can race the device selection within
  * the same PooledRes lifetime. */
 struct PooledRes {
-    std::unique_ptr<ResSlot> r; /* poisoned: destroyed with its own stream */
+    std::unique_ptr<ResSlot> r;
     int dev;
     bool poisoned = false;
     /* Q6: host frees on this thread wait for the borrowed stream until the
      * resource is returned or destroyed (closed first in the destructor). */
     std::optional<CuvsHostFreeFence::Scope> fence;
     explicit PooledRes(int device_id) : r(acquire_res(device_id)), dev(device_id) {
-        cudaError_t err = cudaSetDevice(device_id);
-        if (err != cudaSuccess) {
-            fprintf(stderr, "[PooledRes] cudaSetDevice(%d) failed: %s\n",
-                    device_id, cudaGetErrorString(err));
-            poisoned = true;
-            throw std::runtime_error("cudaSetDevice failed");
+        try {
+            cudaError_t err = cudaSetDevice(device_id);
+            if (err != cudaSuccess) {
+                fprintf(stderr, "[PooledRes] cudaSetDevice(%d) failed: %s\n",
+                        device_id, cudaGetErrorString(err));
+                throw std::runtime_error("cudaSetDevice failed");
+            }
+            ensure_fenced_host_resource();
+            fence.emplace(static_cast<void *>(r->res->get_stream().value()), fence_sync_stream,
+                          device_id, fence_log_failure);
+        } catch (...) {
+            g_device_pools[dev].retire(std::move(r));
+            throw;
         }
-        ensure_fenced_host_resource();
-        fence.emplace(static_cast<void *>(r->res->get_stream().value()), fence_sync_stream,
-                      device_id, fence_log_failure);
     }
     ~PooledRes()
     {
@@ -394,6 +419,7 @@ struct PooledRes {
             poisoned = true;
         }
         if (r && !poisoned) release_res(dev, std::move(r));
+        else if (r) g_device_pools[dev].retire(std::move(r));
     }
     raft::device_resources &get() { return *r->res; }
     void poison() { poisoned = true; }
@@ -557,6 +583,29 @@ cuvs_rmm_pool_stats(int device_id, CuvsRmmPoolStats *out)
     out->peak_bytes = g_rmm_registry->usages[device_id]->get_peak_bytes();   /* I3-B */
     return 0;
 }
+
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+void *
+cuvs_page_overlay_rmm_allocate(int device, std::size_t bytes, cudaStream_t stream) noexcept
+{
+    if (!g_rmm_registry || device < 0 || device >= CUVS_MAX_GPUS ||
+        !g_rmm_registry->usages[device])
+        return nullptr;
+    const RmmUpstream::NoGrowth existing_backing(g_rmm_registry->upstreams[device].get());
+    try {
+        return g_rmm_registry->usages[device]->allocate(rmm::cuda_stream_view{stream}, bytes);
+    } catch (...) {
+        cuvs_failed_allocation::clear();
+        return nullptr;
+    }
+}
+
+void
+cuvs_page_overlay_rmm_free(int device, void *data, std::size_t bytes, cudaStream_t stream) noexcept
+{
+    g_rmm_registry->usages[device]->deallocate(rmm::cuda_stream_view{stream}, data, bytes);
+}
+#endif
 
 /* I3-B: lock-free peak of live pool allocations since the last reset. */
 extern "C" size_t
@@ -962,6 +1011,273 @@ cuvs_vram_free_bytes(void)
     return cuvs_vram_free_bytes_on(0);
 }
 
+namespace {
+
+/* C7: a stream borrows an exclusive staging block from its device's host
+ * pool. PooledRes still owns the stream, and outlives every staging lease. */
+struct SearchStageCuda {
+    using Stream = cudaStream_t;
+    using Event = cudaEvent_t;
+
+    static size_t pin_granularity() noexcept
+    {
+        static const size_t bytes = [] {
+            const long value = sysconf(_SC_PAGESIZE);
+            return value > 0 ? (size_t)value : size_t{0};
+        }();
+        return bytes;
+    }
+
+    static bool allocate_pinned(void **data, size_t bytes) noexcept
+    {
+        if (cudaMallocHost(data, bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true))
+                fprintf(stderr, "[pin_stage] cudaMallocHost(%zu) failed; using pageable buffers\n", bytes);
+            return false;
+        }
+        fprintf(stderr, "[pin_stage] region grown to %zu bytes\n", bytes);
+        return true;
+    }
+
+    static void *allocate_pageable(size_t bytes) noexcept { return std::malloc(bytes); }
+    static void free_pageable(void *data) noexcept { std::free(data); }
+
+    static bool free_pinned(void *data) noexcept
+    {
+        const cudaError_t status = cudaFreeHost(data);
+        if (status == cudaSuccess)
+            return true;
+        fprintf(stderr, "[pin_stage] cudaFreeHost failed (%s); retaining the budget charge\n",
+                cudaGetErrorString(status));
+        return false;
+    }
+
+    static bool wait(Stream stream) noexcept
+    {
+        return cudaStreamSynchronize(stream) == cudaSuccess;
+    }
+
+    static Event record_event(Stream stream) noexcept
+    {
+        Event event = nullptr;
+        if (cudaEventCreateWithFlags(&event, cudaEventDisableTiming) != cudaSuccess)
+            return nullptr;
+        if (cudaEventRecord(event, stream) == cudaSuccess)
+            return event;
+        destroy_event(event);
+        return nullptr;
+    }
+
+    static cuvs_search_staging::EventState query_event(Event event) noexcept
+    {
+        using cuvs_search_staging::EventState;
+        // Leave any error already present on the borrowing thread untouched.
+        if (cudaPeekAtLastError() != cudaSuccess)
+            return EventState::pending;
+        const cudaError_t status = cudaEventQuery(event);
+        if (status == cudaSuccess)
+            return EventState::complete;
+        if (cudaPeekAtLastError() == status)
+            (void)cudaGetLastError();
+        return status == cudaErrorNotReady ? EventState::pending : EventState::failed;
+    }
+
+    static void destroy_event(Event event) noexcept
+    {
+        const cudaError_t previous = cudaPeekAtLastError();
+        const cudaError_t status = cudaEventDestroy(event);
+        if (previous == cudaSuccess && status != cudaSuccess && cudaPeekAtLastError() == status)
+            (void)cudaGetLastError();
+    }
+
+    static void quarantine() noexcept
+    {
+        fprintf(stderr, "[pin_stage] stream completion unconfirmed; quarantining staging buffers\n");
+    }
+};
+
+using SearchStagePool = cuvs_search_staging::Pool<SearchStageCuda>;
+using SearchStageLease = cuvs_search_staging::Lease<SearchStageCuda>;
+static SearchStagePool g_search_stage_pools[CUVS_MAX_GPUS];
+
+static SearchStagePool &search_stage_pool(int device)
+{
+    if (device < 0 || device >= CUVS_MAX_GPUS)
+        throw std::out_of_range("search staging device out of range");
+    return g_search_stage_pools[device];
+}
+
+static size_t pin_stage_env(const char *name, size_t fallback, size_t maximum)
+{
+    const char *value = std::getenv(name);
+    if (!value || *value < '0' || *value > '9')
+        return fallback;
+    char *end = nullptr;
+    errno = 0;
+    const auto parsed = std::strtoull(value, &end, 10);
+    return errno != ERANGE && *end == '\0' && parsed <= maximum ? (size_t)parsed : fallback;
+}
+
+static size_t pin_stage_max_bytes()
+{
+    static const size_t cap = [] {
+        const size_t bytes = pin_stage_env("CUVS_PIN_STAGE_MAX_BYTES", 64ULL << 20, SIZE_MAX);
+        const size_t granularity = SearchStageCuda::pin_granularity();
+        return granularity ? bytes - bytes % granularity : size_t{0};
+    }();
+    return cap;
+}
+
+static void pin_stage_prewarm(int device_id)
+{
+    const size_t cap = pin_stage_max_bytes();
+    if (!cap || device_id < 0 || device_id >= CUVS_MAX_GPUS)
+        return;
+    const size_t count = pin_stage_env("CUVS_PIN_STAGE_PREWARM", 32, 1024);
+    if (!count || cudaSetDevice(device_id) != cudaSuccess)
+        return;
+
+    const size_t bytes = std::min(size_t{2} << 20, cap);
+    SearchStagePool &pool = g_search_stage_pools[device_id];
+    std::vector<SearchStagePool::Block *> held;
+    held.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        auto *block = pool.acquire(bytes, cap);
+        if (!block)
+            break;
+        held.push_back(block);
+    }
+    fprintf(stderr, "[pin_stage] device %d prewarmed %zu region(s) of %zu bytes (cap %zu)\n",
+            device_id, held.size(), bytes, cap);
+    for (auto *block : held)
+        pool.release(block);
+}
+
+template <class Id>
+class SearchHostIo {
+    struct Offsets {
+        Offsets(size_t queries, size_t results, size_t words, bool fp16)
+        {
+            cuvs_search_staging::Layout layout;
+            indices = layout.add<Id>(results);
+            distances = layout.add<float>(results);
+            /* Keep large filters pageable so they cannot grow every block. */
+            if (words <= (size_t{1} << 20) / sizeof(uint32_t))
+                filter = layout.add<uint32_t>(words);
+            else
+                extra_bytes = words * sizeof(uint32_t);
+            query = layout.size();
+            if (fp16)
+                layout.add<half>(queries);
+            fallback_bytes = layout.size();
+            if (!fp16)
+                layout.add<float>(queries);
+            bytes = layout.size();
+        }
+
+        size_t indices, distances, query, fallback_bytes, bytes;
+        size_t filter = 0;
+        size_t extra_bytes = 0;
+    };
+
+public:
+    SearchHostIo(raft::device_resources &res, int device, size_t queries, size_t results,
+                 size_t words = 0, bool fp16 = false)
+        : res_{res}, queries_{queries}, results_{results}, words_{words},
+          offsets_{queries, results, words, fp16}
+    {
+        try {
+            const size_t cap = pin_stage_max_bytes();
+            lease_.emplace(search_stage_pool(device), cap, res.get_stream().value(),
+                           offsets_.bytes, offsets_.fallback_bytes, offsets_.extra_bytes);
+            if (cap && offsets_.bytes > cap) {
+                static std::atomic<bool> reported{false};
+                if (!reported.exchange(true))
+                    fprintf(stderr, "[pin_stage] request %zu exceeds pinned cap %zu; using pageable buffers\n",
+                            offsets_.bytes, cap);
+            }
+        } catch (const cuvs_search_staging::PageableAllocationError &error) {
+            // Only CPU staging preparation is handled here, before GPU work.
+            fprintf(stderr, "[pin_stage] %s\n", error.what());
+        }
+    }
+
+    explicit operator bool() const { return lease_.has_value(); }
+
+    void upload_query(float *dst, const float *src)
+    {
+        if (!queries_)
+            return;
+        if (lease_->pinned()) {
+            float *query = at<float>(offsets_.query);
+            std::memcpy(query, src, queries_ * sizeof(float));
+            copy(dst, query, queries_, true);
+        } else {
+            raft::copy(dst, src, queries_, res_.get_stream());
+        }
+    }
+
+    void upload_query(half *dst, const float *src)
+    {
+        half *query = at<half>(offsets_.query);
+        for (size_t i = 0; i < queries_; ++i)
+            query[i] = __float2half(src[i]);
+        copy(dst, query, queries_, lease_->pinned());
+    }
+
+    void upload_filter(uint32_t *dst, const uint32_t *src)
+    {
+        const bool extra = offsets_.extra_bytes != 0;
+        uint32_t *filter = extra ? static_cast<uint32_t *>(lease_->extra())
+                                 : at<uint32_t>(offsets_.filter);
+        /* The daemon supplies EXCLUDE bits, and cuVS consumes INCLUDE bits. */
+        for (size_t i = 0; i < words_; ++i)
+            filter[i] = ~src[i];
+        copy(dst, filter, words_, !extra && lease_->pinned(), extra);
+    }
+
+    void sync()
+    {
+        res_.sync_stream();
+        lease_->completed();
+    }
+
+    void download(const Id *indices_d, const float *distances_d)
+    {
+        copy(at<Id>(offsets_.indices), indices_d, results_, lease_->pinned());
+        copy(at<float>(offsets_.distances), distances_d, results_, lease_->pinned());
+        sync();
+    }
+
+    const Id *indices() const { return at<Id>(offsets_.indices); }
+    const float *distances() const { return at<float>(offsets_.distances); }
+
+private:
+    template <class T>
+    T *at(size_t offset) const
+    {
+        return reinterpret_cast<T *>(static_cast<char *>(lease_->data()) + offset);
+    }
+
+    template <class T>
+    void copy(T *dst, const T *src, size_t count, bool pinned, bool extra = false)
+    {
+        if (!count)
+            return;
+        lease_->mark_pending(pinned, extra);
+        raft::copy(dst, src, count, res_.get_stream());
+    }
+
+    raft::device_resources &res_;
+    size_t queries_, results_, words_;
+    Offsets offsets_;
+    std::optional<SearchStageLease> lease_;
+};
+
+} // namespace
+
 /* ----------------------------------------------------------------
  * Brute-force search (exact, no index)
  * Used when no CAGRA index is available.
@@ -993,11 +1309,15 @@ cuvs_brute_force_search(
     try {
         raft::device_resources &res = _pr.get();
 
+        SearchHostIo<int64_t> io(res, device_id, dim, bk);
+        if (!io)
+            return 1;
+
         auto d_corpus = raft::make_device_matrix<float, int64_t>(res, n_corpus, (int64_t)dim);
         raft::copy(d_corpus.data_handle(), corpus_vecs, n_corpus * dim, res.get_stream());
 
         auto d_queries = raft::make_device_matrix<float, int64_t>(res, (int64_t)1, (int64_t)dim);
-        raft::copy(d_queries.data_handle(), query_vec, dim, res.get_stream());
+        io.upload_query(d_queries.data_handle(), query_vec);
 
         auto d_indices   = raft::make_device_matrix<int64_t, int64_t>(res, 1, bk);
         auto d_distances = raft::make_device_matrix<float,   int64_t>(res, 1, bk);
@@ -1013,13 +1333,10 @@ cuvs_brute_force_search(
             d_indices.view(),
             d_distances.view());
 
-        res.sync_stream();
-
-        std::vector<int64_t> h_indices(bk);
-        std::vector<float>   h_distances(bk);
-        raft::copy(h_indices.data(),   d_indices.data_handle(),   bk, res.get_stream());
-        raft::copy(h_distances.data(), d_distances.data_handle(), bk, res.get_stream());
-        res.sync_stream();
+        io.sync();
+        io.download(d_indices.data_handle(), d_distances.data_handle());
+        const auto *h_indices = io.indices();
+        const auto *h_distances = io.distances();
 
         for (int i = 0; i < bk; i++) {
             results[i].item_id  = h_indices[i];
@@ -1093,6 +1410,92 @@ cuvs_bf_build(const float *vecs, int64_t n, int dim, uint32_t metric,
     }
 }
 
+static __global__ void
+copy_cagra_dataset_to_half(const float *source, size_t stride, size_t dim,
+                           size_t rows, half *target)
+{
+    for (size_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        const float *input = source + row * stride;
+        half *output = target + row * dim;
+        for (size_t col = threadIdx.x; col < dim; col += blockDim.x)
+            output[col] = __float2half(input[col]);
+    }
+}
+
+extern "C" CuvsBfBuildStatus
+cuvs_bf_build_from_cagra(CuvsCagraIndex source, int64_t n, int dim, uint32_t metric,
+                        uint32_t precision, int device_id, CuvsBfIndex *result)
+{
+    if (!result || *result || !source || n <= 0 || dim <= 0 || precision > 1 ||
+        (uint64_t) n > SIZE_MAX / sizeof(float) / (size_t) dim)
+        return CUVS_BF_BUILD_FAILED;
+
+    std::unique_ptr<PooledRes> resources;
+    std::unique_ptr<CuvsBfIndexImpl> impl;
+    try {
+        const auto &base = *static_cast<const CuvsCagraIndexImpl *>(source);
+        const auto &idx = base.idx;
+        if (base.metric != metric || idx.size() != n || idx.dim() != dim ||
+            idx.dataset_fd().has_value() || idx.source_indices().has_value() ||
+            idx.mapping_fd().has_value())
+            return CUVS_BF_BUILD_FAILED;
+        const auto dataset = idx.dataset();
+        if (!dataset.data_handle() || dataset.extent(0) != n || dataset.extent(1) != dim ||
+            dataset.stride(0) < dim || dataset.stride(1) != 1)
+            return CUVS_BF_BUILD_FAILED;
+
+        resources = std::make_unique<PooledRes>(device_id);
+        auto &res = resources->get();
+        auto distance = cuvs_distance_type(metric);
+        impl = std::make_unique<CuvsBfIndexImpl>(dim, n, precision, metric);
+
+        if (precision == 1) {
+            constexpr unsigned threads = 256;
+            unsigned blocks = (unsigned) std::min<int64_t>(n, 65535);
+            impl->ds_f16 = new raft::device_matrix<half, int64_t>(
+                raft::make_device_matrix<half, int64_t>(res, n, (int64_t) dim));
+            copy_cagra_dataset_to_half<<<blocks, threads, 0, res.get_stream().value()>>>(
+                dataset.data_handle(), dataset.stride(0), dim, n,
+                impl->ds_f16->data_handle());
+            RAFT_CUDA_TRY(cudaGetLastError());
+            auto bf = cuvs::neighbors::brute_force::build(
+                res, raft::make_const_mdspan(impl->ds_f16->view()), distance);
+            impl->idx_f16 = new cuvs::neighbors::brute_force::index<half, float>(std::move(bf));
+        } else {
+            const size_t width = (size_t) dim * sizeof(float);
+            impl->ds_f32 = new raft::device_matrix<float, int64_t>(
+                raft::make_device_matrix<float, int64_t>(res, n, (int64_t) dim));
+            RAFT_CUDA_TRY(cudaMemcpy2DAsync(impl->ds_f32->data_handle(), width,
+                dataset.data_handle(), dataset.stride(0) * sizeof(float), width, n,
+                cudaMemcpyDeviceToDevice, res.get_stream().value()));
+            auto bf = cuvs::neighbors::brute_force::build(
+                res, raft::make_const_mdspan(impl->ds_f32->view()), distance);
+            impl->idx_f32 = new cuvs::neighbors::brute_force::index<float>(std::move(bf));
+        }
+        res.sync_stream();
+        resources->fence_check();
+        *result = impl.release();
+        return CUVS_BF_BUILD_OK;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "[cuvs_bf_build_from_cagra] exception: %s\n", e.what());
+    } catch (...) {
+        fprintf(stderr, "[cuvs_bf_build_from_cagra] unknown exception\n");
+    }
+    if (resources) {
+        const cudaError_t sync = cudaStreamSynchronize(resources->get().get_stream().value());
+        const cudaError_t last = cudaGetLastError();
+        if (sync != cudaSuccess || (last != cudaSuccess && last != cudaErrorMemoryAllocation) ||
+            (resources->fence && resources->fence->failures() > 0)) {
+            /* Queued GPU work may still use both graphs and the stream. */
+            (void) impl.release();
+            (void) resources.release();
+            return CUVS_BF_BUILD_CUDA_UNCONFIRMED;
+        }
+        resources->poison();
+    }
+    return CUVS_BF_BUILD_FAILED;
+}
+
 extern "C" int
 cuvs_bf_search(
     CuvsBfIndex       index,
@@ -1124,17 +1527,16 @@ cuvs_bf_search(
     try {
         raft::device_resources &res = _pr.get();
 
+        SearchHostIo<int64_t> io(res, device_id, dim, bk, 0, impl->precision == 1);
+        if (!io)
+            return 1;
+
         auto d_indices   = raft::make_device_matrix<int64_t, int64_t>(res, 1, bk);
         auto d_distances = raft::make_device_matrix<float,   int64_t>(res, 1, bk);
 
         if (impl->precision == 1 /* float16 */) {
             auto d_queries = raft::make_device_matrix<half, int64_t>(res, (int64_t)1, (int64_t)dim);
-            {
-                std::vector<half> h_q(dim);
-                for (int i = 0; i < dim; i++)
-                    h_q[i] = __float2half(query_vec[i]);
-                raft::copy(d_queries.data_handle(), h_q.data(), dim, res.get_stream());
-            }
+            io.upload_query(d_queries.data_handle(), query_vec);
             cuvs::neighbors::brute_force::search(
                 res, *impl->idx_f16,
                 raft::make_const_mdspan(d_queries.view()),
@@ -1142,7 +1544,7 @@ cuvs_bf_search(
                 d_distances.view());
         } else {
             auto d_queries = raft::make_device_matrix<float, int64_t>(res, (int64_t)1, (int64_t)dim);
-            raft::copy(d_queries.data_handle(), query_vec, dim, res.get_stream());
+            io.upload_query(d_queries.data_handle(), query_vec);
             cuvs::neighbors::brute_force::search(
                 res, *impl->idx_f32,
                 raft::make_const_mdspan(d_queries.view()),
@@ -1150,13 +1552,10 @@ cuvs_bf_search(
                 d_distances.view());
         }
 
-        res.sync_stream();
-
-        std::vector<int64_t> h_indices(bk);
-        std::vector<float>   h_distances(bk);
-        raft::copy(h_indices.data(),   d_indices.data_handle(),   bk, res.get_stream());
-        raft::copy(h_distances.data(), d_distances.data_handle(), bk, res.get_stream());
-        res.sync_stream();
+        io.sync();
+        io.download(d_indices.data_handle(), d_distances.data_handle());
+        const auto *h_indices = io.indices();
+        const auto *h_distances = io.distances();
 
         for (int i = 0; i < bk; i++) {
             results[i].item_id  = h_indices[i];
@@ -1219,7 +1618,7 @@ cuvs_bf_search_filtered(
         return 1;
     /* The bitset is dereferenced unconditionally below; the CPU shim refuses
      * NULL the same way rather than reading it as "no filter" (#110). */
-    if (!bitset_words)
+    if (!bitset_words || bitset_bits < 0)
         return 1;
     if (top_k <= 0)
         return 0;
@@ -1234,6 +1633,11 @@ cuvs_bf_search_filtered(
     PooledRes _pr(device_id);
     try {
         raft::device_resources &res = _pr.get();
+
+        const int64_t n_words = bitset_bits / 32 + (bitset_bits % 32 != 0);
+        SearchHostIo<int64_t> io(res, device_id, dim, bk, n_words, impl->precision == 1);
+        if (!io)
+            return 1;
 
         auto d_indices   = raft::make_device_matrix<int64_t, int64_t>(res, 1, bk);
         auto d_distances = raft::make_device_matrix<float,   int64_t>(res, 1, bk);
@@ -1259,12 +1663,8 @@ cuvs_bf_search_filtered(
          * clears kept items); cuVS bitset_filter keeps SET bits (bit=1 = INCLUDE),
          * so invert at this cuVS boundary. Padding bits past bitset_bits are ignored
          * by bitset_view (bounded to bitset_bits). */
-        int64_t n_words = (bitset_bits + 31) / 32;
-        std::vector<uint32_t> inv_bits((size_t)n_words);
-        for (int64_t w = 0; w < n_words; w++)
-            inv_bits[w] = ~bitset_words[w];
         auto d_bs_data = raft::make_device_vector<uint32_t, int64_t>(res, n_words);
-        raft::copy(d_bs_data.data_handle(), inv_bits.data(), (size_t)n_words, res.get_stream());
+        io.upload_filter(d_bs_data.data_handle(), bitset_words);
 
         auto bv        = cuvs::core::bitset_view<uint32_t, int64_t>(
                              d_bs_data.data_handle(), bitset_bits);
@@ -1278,12 +1678,7 @@ cuvs_bf_search_filtered(
         cuvs::neighbors::brute_force::search_params params;
         if (impl->precision == 1 /* float16 */) {
             auto d_queries = raft::make_device_matrix<half, int64_t>(res, (int64_t)1, (int64_t)dim);
-            {
-                std::vector<half> h_q(dim);
-                for (int i = 0; i < dim; i++)
-                    h_q[i] = __float2half(query_vec[i]);
-                raft::copy(d_queries.data_handle(), h_q.data(), dim, res.get_stream());
-            }
+            io.upload_query(d_queries.data_handle(), query_vec);
             cuvs::neighbors::brute_force::search(
                 res, params, *impl->idx_f16,
                 raft::make_const_mdspan(d_queries.view()),
@@ -1292,7 +1687,7 @@ cuvs_bf_search_filtered(
                 prefilter);
         } else {
             auto d_queries = raft::make_device_matrix<float, int64_t>(res, (int64_t)1, (int64_t)dim);
-            raft::copy(d_queries.data_handle(), query_vec, dim, res.get_stream());
+            io.upload_query(d_queries.data_handle(), query_vec);
             cuvs::neighbors::brute_force::search(
                 res, params, *impl->idx_f32,
                 raft::make_const_mdspan(d_queries.view()),
@@ -1301,13 +1696,10 @@ cuvs_bf_search_filtered(
                 prefilter);
         }
 
-        res.sync_stream();
-
-        std::vector<int64_t> h_indices(bk);
-        std::vector<float>   h_distances(bk);
-        raft::copy(h_indices.data(),   d_indices.data_handle(),   bk, res.get_stream());
-        raft::copy(h_distances.data(), d_distances.data_handle(), bk, res.get_stream());
-        res.sync_stream();
+        io.sync();
+        io.download(d_indices.data_handle(), d_distances.data_handle());
+        const auto *h_indices = io.indices();
+        const auto *h_distances = io.distances();
 
         for (int i = 0; i < bk; i++)
             store_result(&results[i], h_indices[i], h_distances[i],
@@ -1349,7 +1741,7 @@ cuvs_cagra_search_filtered(
         return 2;
     /* The bitset is dereferenced unconditionally below; the CPU shim refuses
      * NULL the same way rather than reading it as "no filter" (#110). */
-    if (!bitset_words)
+    if (!bitset_words || bitset_bits < 0)
         return 1;
     if (top_k <= 0)
         return 0;
@@ -1367,6 +1759,11 @@ cuvs_cagra_search_filtered(
     try {
         raft::device_resources &res = _pr.get();
 
+        const int64_t n_words = bitset_bits / 32 + (bitset_bits % 32 != 0);
+        SearchHostIo<uint32_t> io(res, device_id, dim, bk, n_words);
+        if (!io)
+            return 1;
+
         auto d_queries   = raft::make_device_matrix<float,    int64_t>(res, (int64_t)1, (int64_t)dim);
         auto d_indices   = raft::make_device_matrix<uint32_t, int64_t>(res, 1, bk);
         auto d_distances = raft::make_device_matrix<float,    int64_t>(res, 1, bk);
@@ -1379,17 +1776,13 @@ cuvs_cagra_search_filtered(
          * not depend on it. A slot cuVS does write overwrites this. */
         cudaMemsetAsync(d_indices.data_handle(), 0xFF,
                          (size_t)bk * sizeof(uint32_t), res.get_stream());
-        raft::copy(d_queries.data_handle(), query_vec, dim, res.get_stream());
+        io.upload_query(d_queries.data_handle(), query_vec);
 
         /* Upload bitset. pg_cuvs builds bit=1 = EXCLUDE; cuVS bitset_filter keeps
          * SET bits (bit=1 = INCLUDE), so invert at this cuVS boundary. Padding bits
          * past bitset_bits are ignored by bitset_view (bounded to bitset_bits). */
-        int64_t n_words = (bitset_bits + 31) / 32;
-        std::vector<uint32_t> inv_bits((size_t)n_words);
-        for (int64_t w = 0; w < n_words; w++)
-            inv_bits[w] = ~bitset_words[w];
         auto d_bs_data = raft::make_device_vector<uint32_t, int64_t>(res, n_words);
-        raft::copy(d_bs_data.data_handle(), inv_bits.data(), (size_t)n_words, res.get_stream());
+        io.upload_filter(d_bs_data.data_handle(), bitset_words);
 
         auto bv        = cuvs::core::bitset_view<uint32_t, int64_t>(
                              d_bs_data.data_handle(), bitset_bits);
@@ -1414,13 +1807,10 @@ cuvs_cagra_search_filtered(
             d_distances.view(),
             prefilter);
 
-        res.sync_stream();
-
-        std::vector<uint32_t> h_indices(bk);
-        std::vector<float>    h_distances(bk);
-        raft::copy(h_indices.data(),   d_indices.data_handle(),   bk, res.get_stream());
-        raft::copy(h_distances.data(), d_distances.data_handle(), bk, res.get_stream());
-        res.sync_stream();
+        io.sync();
+        io.download(d_indices.data_handle(), d_distances.data_handle());
+        const auto *h_indices = io.indices();
+        const auto *h_distances = io.distances();
 
         for (int i = 0; i < bk; i++)
             store_result(&results[i], (int64_t)h_indices[i], h_distances[i],
@@ -1655,8 +2045,12 @@ cuvs_cagra_search(
     try {
         raft::device_resources &res = _pr.get();
 
+        SearchHostIo<uint32_t> io(res, device_id, dim, bk);
+        if (!io)
+            return 1;
+
         auto d_queries = raft::make_device_matrix<float, int64_t>(res, (int64_t)1, (int64_t)dim);
-        raft::copy(d_queries.data_handle(), query_vec, dim, res.get_stream());
+        io.upload_query(d_queries.data_handle(), query_vec);
 
         auto d_indices   = raft::make_device_matrix<uint32_t, int64_t>(res, 1, bk);
         auto d_distances = raft::make_device_matrix<float,    int64_t>(res, 1, bk);
@@ -1681,13 +2075,10 @@ cuvs_cagra_search(
             d_indices.view(),
             d_distances.view());
 
-        res.sync_stream();
-
-        std::vector<uint32_t> h_indices(bk);
-        std::vector<float>    h_distances(bk);
-        raft::copy(h_indices.data(),   d_indices.data_handle(),   bk, res.get_stream());
-        raft::copy(h_distances.data(), d_distances.data_handle(), bk, res.get_stream());
-        res.sync_stream();
+        io.sync();
+        io.download(d_indices.data_handle(), d_distances.data_handle());
+        const auto *h_indices = io.indices();
+        const auto *h_distances = io.distances();
 
         for (int i = 0; i < bk; i++) {
             results[i].item_id  = (int64_t)h_indices[i];
@@ -1704,6 +2095,178 @@ cuvs_cagra_search(
         _pr.poison();
         return 1;
     }
+}
+
+/* Keep both staging and device allocations live across exception handling. */
+struct ResidentCagraBatchStorage {
+    std::optional<PooledRes> resources;
+    std::optional<SearchHostIo<uint32_t>> io;
+    std::optional<raft::device_matrix<float, int64_t>> query, distances;
+    std::optional<raft::device_matrix<uint32_t, int64_t>> indices;
+};
+
+extern "C" CuvsCagraResidentSearchStatus
+cuvs_cagra_search_resident_batch(CuvsCagraIndex index, const float *queries, int n_queries,
+                                 int dim, int k, CuvsSearchResult *results, int device,
+                                 uint32_t itopk_size, uint32_t search_width)
+{
+    if (!index || !queries || !results || n_queries < 1 ||
+        n_queries > CUVS_RESIDENT_CAGRA_BATCH_MAX || dim <= 0 || k <= 0)
+        return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+    const auto &impl = *static_cast<const CuvsCagraIndexImpl *>(index);
+    if (impl.idx.dim() != dim)
+        return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+    const int bk = static_cast<int>(std::min<int64_t>(k, impl.idx.size()));
+    if (bk <= 0) {
+        for (int q = 0; q < n_queries; ++q)
+            pad_results(results + (size_t) q * k, 0, k, impl.metric);
+        return CUVS_CAGRA_RESIDENT_SEARCH_OK;
+    }
+
+    std::unique_ptr<ResidentCagraBatchStorage> storage;
+    try {
+        storage = std::make_unique<ResidentCagraBatchStorage>();
+        auto &res = storage->resources.emplace(device).get();
+        auto &io = storage->io.emplace(res, device, (size_t) n_queries * dim,
+                                       (size_t) n_queries * bk);
+        if (!io)
+            return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+
+        storage->query.emplace(raft::make_device_matrix<float, int64_t>(res, n_queries, dim));
+        io.upload_query(storage->query->data_handle(), queries);
+        storage->indices.emplace(raft::make_device_matrix<uint32_t, int64_t>(res, n_queries, bk));
+        storage->distances.emplace(raft::make_device_matrix<float, int64_t>(res, n_queries, bk));
+
+        cuvs::neighbors::cagra::search_params params;
+        params.itopk_size = cuvs_cagra_itopk_size(itopk_size, (uint32_t) bk);
+        if (search_width)
+            params.search_width = search_width;
+        cuvs::neighbors::cagra::search(res, params, impl.idx,
+            raft::make_const_mdspan(storage->query->view()), storage->indices->view(),
+            storage->distances->view());
+        io.sync();
+        io.download(storage->indices->data_handle(), storage->distances->data_handle());
+        storage->resources->fence_check();
+
+        for (int q = 0; q < n_queries; ++q) {
+            auto *row = results + (size_t) q * k;
+            const size_t offset = (size_t) q * bk;
+            for (int i = 0; i < bk; ++i)
+                row[i] = {(int64_t) io.indices()[offset + i], io.distances()[offset + i]};
+            pad_results(row, bk, k, impl.metric);
+        }
+        return CUVS_CAGRA_RESIDENT_SEARCH_OK;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "[cuvs_cagra_search_resident_batch] exception: %s\n", e.what());
+    } catch (...) {
+        fprintf(stderr, "[cuvs_cagra_search_resident_batch] unknown exception\n");
+    }
+    if (storage && storage->resources) {
+        auto &resources = *storage->resources;
+        const cudaError_t sync = cudaStreamSynchronize(resources.get().get_stream().value());
+        const cudaError_t last = cudaGetLastError();
+        if (sync != cudaSuccess || (last != cudaSuccess && last != cudaErrorMemoryAllocation) ||
+            (resources.fence && resources.fence->failures() > 0)) {
+            (void) storage.release();
+            return CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED;
+        }
+        resources.poison();
+    }
+    return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+}
+
+extern "C" int
+cuvs_cagra_extra_search_supported(CuvsCagraIndex index, int64_t n_vecs, int dim)
+{
+    if (!index || n_vecs <= 0 || dim <= 0)
+        return 0;
+
+    const auto &idx = static_cast<CuvsCagraIndexImpl *>(index)->idx;
+    if (idx.metric() != cuvs_distance_type(CUVS_METRIC_L2) ||
+        idx.dataset_fd().has_value() || idx.graph_fd().has_value() ||
+        idx.source_indices().has_value() || idx.mapping_fd().has_value())
+        return 0;
+
+    const auto dataset = idx.dataset();
+    const auto graph = idx.graph();
+    return dataset.data_handle() && graph.data_handle() &&
+           graph.extent(0) == n_vecs && dataset.extent(0) == n_vecs &&
+           dataset.extent(1) == dim && dataset.stride(0) >= dim &&
+           dataset.stride(1) == 1;
+}
+
+static __global__ void
+cagra_extra_l2(const float *dataset, int64_t stride, const float *query,
+               int dim, uint32_t rows, double *distances)
+{
+    uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows)
+        return;
+
+    const float *vec = dataset + (int64_t) row * stride;
+    double distance = 0.0;
+    for (int d = 0; d < dim; d++) {
+        double diff = (double) vec[d] - query[d];
+        distance += diff * diff;
+    }
+    distances[row] = distance;
+}
+
+extern "C" CuvsCagraScoreStatus
+cuvs_cagra_score_range(CuvsCagraIndex index, const float *query, int dim,
+                       uint32_t offset, uint32_t rows, double *distances,
+                       int device_id, CuvsExtraSearchStop stop, void *stop_arg,
+                       CuvsExtraSearchProgress *progress)
+{
+    *progress = {};
+    if (!index || dim <= 0 || rows == 0 || rows > CUVS_EXTRA_SEARCH_CHUNK_ROWS ||
+        rows > CUVS_EXTRA_SEARCH_CHUNK_COMPONENTS / (uint32_t) dim ||
+        offset > CUVS_EXTRA_SEARCH_MAX_ROWS - rows)
+        return CUVS_CAGRA_SCORE_ERROR;
+
+    const auto &idx = static_cast<CuvsCagraIndexImpl *>(index)->idx;
+    if (offset + rows > idx.size() || !cuvs_cagra_extra_search_supported(index, idx.size(), dim))
+        return CUVS_CAGRA_SCORE_ERROR;
+    if (stop(stop_arg))
+        return CUVS_CAGRA_SCORE_STOPPED;
+
+    const auto dataset = idx.dataset();
+    const float *first_row = dataset.data_handle() + (int64_t) offset * dataset.stride(0);
+    std::unique_ptr<PooledRes> resources;
+    try {
+        resources = std::make_unique<PooledRes>(device_id);
+        auto &res = resources->get();
+        auto d_query = raft::make_device_vector<float, int64_t>(res, dim);
+        auto d_distances = raft::make_device_vector<double, int64_t>(res, rows);
+        if (stop(stop_arg))
+            return CUVS_CAGRA_SCORE_STOPPED;
+        raft::copy(d_query.data_handle(), query, dim, res.get_stream());
+        if (stop(stop_arg)) {
+            res.sync_stream();
+            return CUVS_CAGRA_SCORE_STOPPED;
+        }
+        constexpr uint32_t threads = 128;
+        cagra_extra_l2<<<(rows + threads - 1) / threads, threads, 0, res.get_stream().value()>>>(
+            first_row, dataset.stride(0), d_query.data_handle(), dim, rows,
+            d_distances.data_handle());
+        RAFT_CUDA_TRY(cudaGetLastError());
+        progress->submitted = 1;
+        raft::copy(distances, d_distances.data_handle(), rows, res.get_stream());
+        res.sync_stream();
+        progress->completed = 1;
+        resources->fence_check();
+        return CUVS_CAGRA_SCORE_OK;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "[cuvs_cagra_score_range] exception: %s\n", e.what());
+    } catch (...) {
+        fprintf(stderr, "[cuvs_cagra_score_range] unknown exception\n");
+    }
+    if (resources) {
+        if (cudaStreamSynchronize(resources->get().get_stream().value()) == cudaSuccess)
+            progress->completed = progress->submitted;
+        resources->poison();
+    }
+    return CUVS_CAGRA_SCORE_ERROR;
 }
 
 /* ----------------------------------------------------------------
@@ -1756,8 +2319,12 @@ cuvs_cagra_search_batch(
         int64_t Q = n_queries;
         size_t  n = (size_t)Q * (size_t)bk;
 
+        SearchHostIo<uint32_t> io(res, device_id, (size_t)Q * dim, n);
+        if (!io)
+            return 1;
+
         auto d_queries = raft::make_device_matrix<float, int64_t>(res, Q, (int64_t)dim);
-        raft::copy(d_queries.data_handle(), queries, (size_t)Q * dim, res.get_stream());
+        io.upload_query(d_queries.data_handle(), queries);
 
         auto d_indices   = raft::make_device_matrix<uint32_t, int64_t>(res, Q, bk);
         auto d_distances = raft::make_device_matrix<float,    int64_t>(res, Q, bk);
@@ -1779,13 +2346,10 @@ cuvs_cagra_search_batch(
             raft::make_const_mdspan(d_queries.view()),
             d_indices.view(),
             d_distances.view());
-        res.sync_stream();
-
-        std::vector<uint32_t> h_indices(n);
-        std::vector<float>    h_distances(n);
-        raft::copy(h_indices.data(),   d_indices.data_handle(),   n, res.get_stream());
-        raft::copy(h_distances.data(), d_distances.data_handle(), n, res.get_stream());
-        res.sync_stream();
+        io.sync();
+        io.download(d_indices.data_handle(), d_distances.data_handle());
+        const auto *h_indices = io.indices();
+        const auto *h_distances = io.distances();
 
         for (int64_t q = 0; q < Q; q++) {
             for (int j = 0; j < bk; j++) {
@@ -1842,17 +2406,16 @@ cuvs_bf_search_batch(
         int64_t Q = n_queries;
         size_t  nb = (size_t)Q * (size_t)bk;
 
+        SearchHostIo<int64_t> io(res, device_id, (size_t)Q * dim, nb, 0, impl->precision == 1);
+        if (!io)
+            return 1;
+
         auto d_indices   = raft::make_device_matrix<int64_t, int64_t>(res, Q, bk);
         auto d_distances = raft::make_device_matrix<float,   int64_t>(res, Q, bk);
 
         if (impl->precision == 1 /* float16 */) {
             auto d_q = raft::make_device_matrix<half, int64_t>(res, Q, (int64_t)dim);
-            {
-                std::vector<half> h_q((size_t)Q * dim);
-                for (size_t i = 0; i < (size_t)Q * dim; i++)
-                    h_q[i] = __float2half(queries[i]);
-                raft::copy(d_q.data_handle(), h_q.data(), (size_t)Q * dim, res.get_stream());
-            }
+            io.upload_query(d_q.data_handle(), queries);
             cuvs::neighbors::brute_force::search(
                 res, *impl->idx_f16,
                 raft::make_const_mdspan(d_q.view()),
@@ -1860,20 +2423,17 @@ cuvs_bf_search_batch(
                 d_distances.view());
         } else {
             auto d_q = raft::make_device_matrix<float, int64_t>(res, Q, (int64_t)dim);
-            raft::copy(d_q.data_handle(), queries, (size_t)Q * dim, res.get_stream());
+            io.upload_query(d_q.data_handle(), queries);
             cuvs::neighbors::brute_force::search(
                 res, *impl->idx_f32,
                 raft::make_const_mdspan(d_q.view()),
                 d_indices.view(),
                 d_distances.view());
         }
-        res.sync_stream();
-
-        std::vector<int64_t> h_indices(nb);
-        std::vector<float>   h_distances(nb);
-        raft::copy(h_indices.data(),   d_indices.data_handle(),   nb, res.get_stream());
-        raft::copy(h_distances.data(), d_distances.data_handle(), nb, res.get_stream());
-        res.sync_stream();
+        io.sync();
+        io.download(d_indices.data_handle(), d_distances.data_handle());
+        const auto *h_indices = io.indices();
+        const auto *h_distances = io.distances();
 
         for (int64_t q = 0; q < Q; q++) {
             for (int j = 0; j < bk; j++) {
@@ -1922,6 +2482,232 @@ cuvs_cagra_serialize(CuvsCagraIndex index, const char *path, int device_id)
     }
 }
 
+/* ----------------------------------------------------------------
+ * .cagra written outside cuVS, meant to be byte for byte the output of
+ * cagra::serialize(include_dataset=true); the layout follows the cuVS source
+ * named below.
+ *
+ * Order, from cuvs/cpp/src/neighbors/detail/cagra/cagra_serialize.cuh
+ * detail::serialize (v26.04) and neighbors/detail/dataset_serialize.hpp:
+ *   dtype string (4 bytes) | scalars: version, size, dim, graph_degree,
+ *   metric | graph (npy header + body) | content_map | dataset tag, dtype,
+ *   n_rows, dim, stride | dataset (npy header + unpadded rows).
+ * Every header byte below comes from the SAME RAFT functions called with the
+ * SAME C++ types as in cuVS (see the per-line type notes); nothing is
+ * hand-formatted. Both constants below are private to cuVS (not in an
+ * installed header) and nothing checks them against the linked cuVS at
+ * compile or load time: re-check them on a cuVS upgrade. The daemon's
+ * PG_CUVS_DIRECT_CAGRA_VERIFY=1 (off by default) compares each direct file
+ * with cagra::serialize and commits the cuVS file instead when they differ or
+ * cannot be compared.
+ * ---------------------------------------------------------------- */
+static constexpr int      kCagraSerializationVersion = 5;  /* cagra_serialize.cuh:28 (int) */
+static constexpr uint32_t kCagraStridedDatasetTag    = 2;  /* dataset_serialize.hpp:24 (dataset_instance_tag = uint32_t) */
+
+/* `head` = [0, graph body); `middle` = [end of graph body, dataset body). */
+static void
+cagra_file_pieces(int64_t n_rows, uint32_t dim, uint32_t degree, uint32_t stride,
+                  cuvs::distance::DistanceType metric, std::string &head, std::string &middle)
+{
+    namespace ns = raft::detail::numpy_serializer;
+    raft::resources res;   /* serialize_scalar ignores it; touches no CUDA */
+    std::ostringstream os;
+
+    std::string dtype_string = ns::get_numpy_dtype<float>().to_string();
+    dtype_string.resize(4);
+    os << dtype_string;
+    raft::serialize_scalar(res, os, kCagraSerializationVersion);   /* const int */
+    raft::serialize_scalar(res, os, static_cast<uint32_t>(n_rows)); /* index.size(): IdxT = uint32_t */
+    raft::serialize_scalar(res, os, dim);                          /* index.dim(): uint32_t */
+    raft::serialize_scalar(res, os, degree);                       /* index.graph_degree(): uint32_t */
+    raft::serialize_scalar(res, os, metric);                       /* index.metric(): DistanceType */
+    /* serialize_mdspan(graph): device_matrix_view<const uint32_t, int64_t, row_major>;
+     * header of its host copy = {<u4, C order, (extent0, extent1)} */
+    const ns::header_t graph_hdr = {ns::get_numpy_dtype<uint32_t>(), false,
+                                    std::vector<ns::ndarray_len_t>{
+                                        static_cast<ns::ndarray_len_t>(n_rows),
+                                        static_cast<ns::ndarray_len_t>(degree)}};
+    ns::write_header(os, graph_hdr);
+    head = os.str();
+
+    os.str(std::string());
+    os.clear();
+    const uint32_t content_map = 0x1u;                             /* dataset, no source_indices */
+    raft::serialize_scalar(res, os, content_map);                  /* uint32_t */
+    raft::serialize_scalar(res, os, kCagraStridedDatasetTag);      /* dataset_instance_tag = uint32_t */
+    raft::serialize_scalar(res, os, CUDA_R_32F);                   /* cudaDataType_t, as in cuVS */
+    raft::serialize_scalar(res, os, n_rows);                       /* strided_dataset<float,int64_t>::n_rows(): int64_t */
+    raft::serialize_scalar(res, os, dim);                          /* dataset.dim(): uint32_t */
+    raft::serialize_scalar(res, os, stride);                       /* dataset.stride(): uint32_t */
+    /* serialize_mdspan(host_matrix_view<float, int64_t, row_major> (n_rows, dim)) */
+    const ns::header_t data_hdr = {ns::get_numpy_dtype<float>(), false,
+                                   std::vector<ns::ndarray_len_t>{
+                                       static_cast<ns::ndarray_len_t>(n_rows),
+                                       static_cast<ns::ndarray_len_t>(dim)}};
+    ns::write_header(os, data_hdr);
+    middle = os.str();
+}
+
+extern "C" int
+cuvs_cagra_file_layout(int64_t n_rows, int dim, int graph_degree, uint32_t metric,
+                       CuvsCagraFileLayout *out)
+{
+    /* cagra::index<float, uint32_t>: at most UINT32_MAX rows. */
+    if (!out || n_rows <= 0 || n_rows > (int64_t)UINT32_MAX || dim <= 0)
+        return -1;
+    try {
+        const uint32_t d      = (uint32_t)dim;
+        const uint32_t degree = graph_degree > 0 ? (uint32_t)graph_degree : 64u;
+        const uint32_t stride = (d + 3u) / 4u * 4u;   /* ld of cuvs_cagra_build_multi */
+        std::string head, middle;
+        cagra_file_pieces(n_rows, d, degree, stride, cuvs_distance_type(metric), head, middle);
+        out->n_rows           = n_rows;
+        out->dim              = d;
+        out->graph_degree     = degree;
+        out->stride           = stride;
+        out->metric           = metric;
+        out->graph_body_off   = head.size();
+        out->middle_off       = out->graph_body_off + (uint64_t)n_rows * degree * sizeof(uint32_t);
+        out->dataset_body_off = out->middle_off + middle.size();
+        out->total_bytes      = out->dataset_body_off + (uint64_t)n_rows * d * sizeof(float);
+        return 0;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "[cuvs_cagra_file_layout] exception: %s\n", e.what());
+        return -1;
+    }
+}
+
+static bool
+cagra_pwrite_all(int fd, const void *buf, size_t len, uint64_t off)
+{
+    const char *p = static_cast<const char *>(buf);
+    while (len > 0) {
+        ssize_t w = pwrite(fd, p, len, (off_t)off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (w == 0) {
+            errno = ENOSPC;
+            return false;
+        }
+        p   += w;
+        len -= (size_t)w;
+        off += (uint64_t)w;
+    }
+    return true;
+}
+
+extern "C" int
+cuvs_cagra_write_prefix(CuvsCagraIndex index, int fd, const CuvsCagraFileLayout *layout,
+                        int device_id)
+{
+    if (!index || fd < 0 || !layout)
+        return -1;
+
+    /* One pinned staging buffer for the process lifetime, shared by every call
+     * (portable: usable from any device's stream). The daemon calls this under
+     * g_index_mutex; the lock keeps a stray concurrent caller from interleaving
+     * two graphs in the same buffer. */
+    static std::mutex g_prefix_mutex;
+    static void      *g_prefix_pinned = nullptr;
+    constexpr size_t  kChunk          = (size_t)16 << 20;
+    std::lock_guard<std::mutex> lock(g_prefix_mutex);
+
+    std::unique_ptr<PooledRes> pr;   /* outside the try so the catch can poison it */
+    try {
+        CuvsCagraIndexImpl *impl = static_cast<CuvsCagraIndexImpl *>(index);
+        const auto &idx = impl->idx;
+        const auto *ds = dynamic_cast<const cuvs::neighbors::strided_dataset<float, int64_t> *>(
+            &idx.data());
+        const auto graph = idx.graph();
+        const bool same =
+            !idx.dataset_fd().has_value() && ds != nullptr && layout->n_rows > 0 &&
+            (int64_t)idx.size() == layout->n_rows && idx.dim() == layout->dim &&
+            idx.graph_degree() == layout->graph_degree &&
+            idx.metric() == cuvs_distance_type(layout->metric) &&
+            ds->n_rows() == layout->n_rows && ds->dim() == layout->dim &&
+            ds->stride() == layout->stride && !idx.source_indices().has_value() &&
+            graph.extent(0) == layout->n_rows &&
+            graph.extent(1) == (int64_t)layout->graph_degree;
+        if (!same) {
+            fprintf(stderr, "[cuvs_cagra_write_prefix] index shape differs from the layout "
+                            "(layout n=%lld dim=%u degree=%u stride=%u; index n=%lld dim=%u "
+                            "degree=%u strided_float=%d source_indices=%d)\n",
+                    (long long)layout->n_rows, layout->dim, layout->graph_degree, layout->stride,
+                    (long long)idx.size(), idx.dim(), idx.graph_degree(), ds != nullptr,
+                    (int)idx.source_indices().has_value());
+            return 1;
+        }
+
+        /* The bytes come from the layout's arguments; they must reproduce the
+         * offsets the caller already used for the dataset body. */
+        std::string head, middle;
+        cagra_file_pieces(layout->n_rows, layout->dim, layout->graph_degree, layout->stride,
+                          idx.metric(), head, middle);
+        const uint64_t graph_bytes =
+            (uint64_t)layout->n_rows * layout->graph_degree * sizeof(uint32_t);
+        if (head.size() != layout->graph_body_off ||
+            layout->middle_off != layout->graph_body_off + graph_bytes ||
+            layout->dataset_body_off != layout->middle_off + middle.size()) {
+            fprintf(stderr, "[cuvs_cagra_write_prefix] layout offsets do not match the header bytes\n");
+            return -1;
+        }
+
+        pr = std::make_unique<PooledRes>(device_id);
+        raft::device_resources &res = pr->get();
+        const cudaStream_t stream = res.get_stream().value();
+
+        std::vector<char> heap_buf;   /* used only when pinned memory is unavailable */
+        void *buf = g_prefix_pinned;
+        if (!buf) {
+            if (cudaHostAlloc(&buf, kChunk, cudaHostAllocPortable) == cudaSuccess) {
+                g_prefix_pinned = buf;
+            } else {
+                (void)cudaGetLastError();   /* clear the (non-sticky) allocation error; same result, slower */
+                heap_buf.resize(kChunk);
+                buf = heap_buf.data();
+            }
+        }
+
+        if (!cagra_pwrite_all(fd, head.data(), head.size(), 0)) {
+            fprintf(stderr, "[cuvs_cagra_write_prefix] head pwrite failed errno=%d\n", errno);
+            return -1;
+        }
+
+        const char  *src   = reinterpret_cast<const char *>(graph.data_handle());
+        for (uint64_t off = 0; off < graph_bytes; off += kChunk) {
+            const size_t len = (size_t)std::min<uint64_t>(kChunk, graph_bytes - off);
+            RAFT_CUDA_TRY(cudaMemcpyAsync(buf, src + off, len, cudaMemcpyDefault, stream));
+            RAFT_CUDA_TRY(cudaStreamSynchronize(stream));
+            if (!cagra_pwrite_all(fd, buf, len, layout->graph_body_off + off)) {
+                fprintf(stderr, "[cuvs_cagra_write_prefix] graph pwrite failed errno=%d\n", errno);
+                return -1;
+            }
+        }
+
+        if (!cagra_pwrite_all(fd, middle.data(), middle.size(), layout->middle_off)) {
+            fprintf(stderr, "[cuvs_cagra_write_prefix] middle pwrite failed errno=%d\n", errno);
+            return -1;
+        }
+        if (fsync(fd) != 0) {
+            fprintf(stderr, "[cuvs_cagra_write_prefix] fsync failed errno=%d\n", errno);
+            return -1;
+        }
+        pr->fence_check();
+        return 0;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "[cuvs_cagra_write_prefix] exception: %s\n", e.what());
+        if (pr) pr->poison();
+        return -1;
+    } catch (...) {
+        fprintf(stderr, "[cuvs_cagra_write_prefix] unknown exception\n");
+        if (pr) pr->poison();
+        return -1;
+    }
+}
+
 extern "C" CuvsCagraIndex
 cuvs_cagra_deserialize(const char *path, int dim, int device_id)
 {
@@ -1950,6 +2736,14 @@ cuvs_cagra_deserialize(const char *path, int dim, int device_id)
         fprintf(stderr, "[cuvs_cagra_deserialize] unknown exception\n");
         return nullptr;
     }
+}
+
+extern "C" int
+cuvs_cagra_graph_degree(CuvsCagraIndex index)
+{
+    if (!index)
+        return 0;
+    return (int) static_cast<const CuvsCagraIndexImpl *>(index)->idx.graph_degree();
 }
 
 /* ----------------------------------------------------------------
@@ -2029,6 +2823,156 @@ cuvs_cagra_extend(CuvsCagraIndex index,
     }
 }
 
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+
+extern "C" int
+cuvs_cagra_fold_shape(CuvsCagraIndex source, CuvsCagraFoldShape *shape)
+{
+    if (!source || !shape)
+        return -1;
+    const auto& graph = static_cast<const CuvsCagraIndexImpl *>(source)->idx;
+    using RowId = decltype(graph.data().n_rows());
+    if (graph.dataset_fd().has_value() ||
+        dynamic_cast<const cuvs::neighbors::strided_dataset<float, RowId> *>(&graph.data()) == nullptr)
+        return -1;
+    const auto dataset = graph.dataset();
+    *shape = {uint64_t(graph.size()), uint64_t(graph.dim()),
+              uint64_t(dataset.stride(0)), uint64_t(graph.graph_degree())};
+    return 0;
+}
+
+static bool cagra_fold_stream_confirmed(PooledRes *scope, bool allow_oom = true)
+{
+    if (!scope || (scope->fence && scope->fence->failures() > 0))
+        return false;
+    cudaError_t status = cudaStreamSynchronize(scope->get().get_stream().value());
+    cudaError_t last = cudaGetLastError();
+    return status == cudaSuccess &&
+           (last == cudaSuccess || (allow_oom && last == cudaErrorMemoryAllocation));
+}
+
+extern "C" CuvsCagraFoldStatus
+cuvs_cagra_fold_reuse(CuvsCagraIndex source, const float *new_vectors,
+                      int64_t n_new, int dim, int device_id, CuvsCagraIndex *result)
+{
+    return cuvs_cagra_fold_reuse_with_yield(source, new_vectors, n_new, dim, device_id,
+                                          result, nullptr);
+}
+
+extern "C" CuvsCagraFoldStatus
+cuvs_cagra_fold_reuse_with_yield(CuvsCagraIndex source, const float *new_vectors,
+                                 int64_t n_new, int dim, int device_id, CuvsCagraIndex *result,
+                                 const CuvsCagraFoldControl *control)
+{
+    if (!source || !new_vectors || !result || *result ||
+        n_new <= 0 || dim <= 0 || device_id < 0 || device_id >= CUVS_MAX_GPUS)
+        return CUVS_CAGRA_FOLD_INVALID;
+
+    const auto& old = *static_cast<const CuvsCagraIndexImpl *>(source);
+    const RmmUpstream::NoGrowth keep_backing(g_rmm_registry ?
+        g_rmm_registry->upstreams[device_id].get() : nullptr);
+    std::optional<PooledRes> scope;
+    bool may_have_gpu_work = false;
+    try {
+        using DatasetRowId = decltype(old.idx.data().n_rows());
+        if (old.idx.dataset_fd().has_value() ||
+            dynamic_cast<const cuvs::neighbors::strided_dataset<float, DatasetRowId> *>(&old.idx.data()) == nullptr)
+            return CUVS_CAGRA_FOLD_INVALID;
+
+        const auto old_dataset = old.idx.dataset();
+        const auto old_graph = old.idx.graph();
+        const auto n_old = static_cast<uint64_t>(old.idx.size());
+        const auto stride = old_dataset.stride(0);
+        const auto degree = old.idx.graph_degree();
+        constexpr uint64_t max_rows = UINT32_MAX - 1;
+        if (!n_old || n_old > max_rows || uint64_t(n_new) > max_rows - n_old ||
+            old.idx.dim() != dim || stride < dim || !degree ||
+            !old_dataset.data_handle() || !old_graph.data_handle() ||
+            uint64_t(old_dataset.extent(0)) != n_old || uint64_t(old_graph.extent(0)) != n_old)
+            return CUVS_CAGRA_FOLD_INVALID;
+        if (control && control->filled_rows && control->placeholder_slot >= n_old)
+            return CUVS_CAGRA_FOLD_INVALID;
+        const auto total = static_cast<int64_t>(n_old + uint64_t(n_new));
+        const auto max_float_columns = std::min<uint64_t>(SIZE_MAX, INT64_MAX) / sizeof(float) / total;
+        const auto max_index_columns = std::min<uint64_t>(SIZE_MAX, INT64_MAX) / sizeof(uint32_t) / total;
+        if (uint64_t(stride) > max_float_columns || uint64_t(degree) > max_index_columns)
+            return CUVS_CAGRA_FOLD_INVALID;
+
+        cuvs_cagra_fold_checkpoint(control);
+        scope.emplace(device_id);
+        auto& resources = scope->get();
+        for (const void *pointer : {static_cast<const void *>(old_dataset.data_handle()),
+                                    static_cast<const void *>(old_graph.data_handle())}) {
+            cudaPointerAttributes attributes{};
+            RAFT_CUDA_TRY(cudaPointerGetAttributes(&attributes, pointer));
+            if (attributes.type != cudaMemoryTypeDevice || attributes.device != device_id)
+                return CUVS_CAGRA_FOLD_INVALID;
+        }
+
+        cuvs_cagra_fold_checkpoint(control);
+        /* Device allocation itself can enqueue CUDA work. From this point,
+         * keep the owner and its inputs until the request stream is checked. */
+        may_have_gpu_work = true;
+        CuvsCagraFoldTimer input_timer(control);
+        auto added = raft::make_device_matrix<float, int64_t>(resources, n_new, int64_t(dim));
+        raft::copy(added.data_handle(), new_vectors, size_t(n_new) * size_t(dim), resources.get_stream());
+        resources.sync_stream();
+        cuvs_cagra_fold_checkpoint(control);
+        if (control && control->filled_rows) {
+            const float *sample = old_dataset.data_handle() + uint64_t(control->placeholder_slot) * stride;
+            for (int64_t from = 0; from < n_new; from += CUVS_CAGRA_FOLD_BATCH_ROWS) {
+                for (int64_t row = from; row < std::min(n_new, from + CUVS_CAGRA_FOLD_BATCH_ROWS); ++row)
+                    if (!control->filled_rows[row])
+                        RAFT_CUDA_TRY(cudaMemcpyAsync(added.data_handle() + row * dim, sample,
+                            size_t(dim) * sizeof(float), cudaMemcpyDeviceToDevice, resources.get_stream().value()));
+                resources.sync_stream();
+                cuvs_cagra_fold_checkpoint(control);
+            }
+        }
+        input_timer.finish(&CuvsCagraFoldPhases::input_us);
+        auto dataset = raft::make_device_matrix<float, int64_t>(resources, total, stride);
+        auto dataset_view = raft::make_device_strided_matrix_view<float, int64_t>(
+            dataset.data_handle(), total, dim, stride);
+        cuvs::neighbors::cagra::index<float, uint32_t> next(resources, old.idx.metric());
+        cuvs_cagra_fold_sdk(resources, old.idx, raft::make_const_mdspan(added.view()), dataset_view,
+                            next, control);
+        resources.sync_stream();
+        scope->fence_check();
+
+        if (next.size() != total || next.dataset().data_handle() != dataset.data_handle() ||
+            next.graph().data_handle() == old_graph.data_handle())
+            throw std::runtime_error("completed CAGRA fold has invalid ownership");
+        cuvs_cagra_fold_checkpoint(control);
+        auto completed = std::make_unique<CuvsCagraIndexImpl>(std::move(dataset), std::move(next), old.metric);
+        if (control && control->result_device_graph)
+            *control->result_device_graph = completed->idx.graph().data_handle();
+        *result = completed.release();
+        return CUVS_CAGRA_FOLD_OK;
+    } catch (const CuvsCagraFoldYield &) {
+        /* Unwind the temporary buffers first. A healthy stop leaves the
+         * borrowed stream alive for existing allocations that use it. */
+        if (!may_have_gpu_work || cagra_fold_stream_confirmed(scope ? &*scope : nullptr, false))
+            return CUVS_CAGRA_FOLD_YIELDED;
+        if (scope) scope->poison();
+        return CUVS_CAGRA_FOLD_CUDA_UNCONFIRMED;
+    } catch (const std::bad_alloc &) {
+        if (!may_have_gpu_work)
+            return CUVS_CAGRA_FOLD_OOM;
+        bool confirmed = cagra_fold_stream_confirmed(scope ? &*scope : nullptr);
+        if (scope) scope->poison();
+        return confirmed ? CUVS_CAGRA_FOLD_OOM : CUVS_CAGRA_FOLD_CUDA_UNCONFIRMED;
+    } catch (const std::exception &error) {
+        fprintf(stderr, "[cuvs_cagra_fold_reuse] %s\n", error.what());
+    } catch (...) {
+        fprintf(stderr, "[cuvs_cagra_fold_reuse] unknown exception\n");
+    }
+    bool confirmed = cagra_fold_stream_confirmed(scope ? &*scope : nullptr);
+    if (scope) scope->poison();
+    return confirmed ? CUVS_CAGRA_FOLD_ERROR : CUVS_CAGRA_FOLD_CUDA_UNCONFIRMED;
+}
+
+#endif /* PGCUVS_BETA3A_GPU_FOLD */
+
 /* ----------------------------------------------------------------
  * 3Q: cuvs_cagra_compact — merge-compact a CAGRA index removing dead vectors.
  *
@@ -2052,6 +2996,8 @@ cuvs_cagra_compact(CuvsCagraIndex  index,
                    const uint32_t *keep_bits_words,
                    int64_t         n_total,
                    uint32_t        metric,
+                   int             graph_degree,
+                   int             intermediate_graph_degree,
                    int             device_id,
                    int            *ivfpq_retry)
 {
@@ -2077,6 +3023,21 @@ cuvs_cagra_compact(CuvsCagraIndex  index,
 
         cuvs::neighbors::cagra::index_params params;
         params.metric = cuvs_distance_type(metric);
+        /* #261: cagra::merge rebuilds the kept rows with these params, so the
+         * graph degrees must be the index's own, not index_params{} defaults
+         * (64 and 128). The caller passes the index's reloptions; 0 (a caller
+         * that sends none) keeps the resident graph's width, and the
+         * intermediate degree is never below it. The builder stays auto. */
+        params.graph_degree = graph_degree > 0 ? (size_t)graph_degree
+                                               : (size_t)impl->idx.graph_degree();
+        params.intermediate_graph_degree = intermediate_graph_degree > 0
+            ? (size_t)intermediate_graph_degree : (size_t)128;
+        if (params.intermediate_graph_degree < params.graph_degree)
+            params.intermediate_graph_degree = params.graph_degree;
+        fprintf(stderr, "[cuvs_cagra_compact] rebuild graph_degree=%zu "
+                        "intermediate_graph_degree=%zu (resident width %u)\n",
+                (size_t)params.graph_degree, (size_t)params.intermediate_graph_degree,
+                (unsigned)impl->idx.graph_degree());
         /* B1: cagra::merge rebuilds the kept rows with these params
          * (cagra_merge.cuh -> cagra::build), so the build's fp16 kNN bound
          * applies here too: bound over the index dataset (a superset of the
@@ -2252,10 +3213,14 @@ cuvs_ivfpq_search(
     try {
         raft::device_resources &res = _pr.get();
 
+        SearchHostIo<int64_t> io(res, device_id, dim, bk);
+        if (!io)
+            return 1;
+
         auto d_queries   = raft::make_device_matrix<float,   int64_t>(res, (int64_t)1, (int64_t)dim);
         auto d_indices   = raft::make_device_matrix<int64_t, int64_t>(res, 1, bk);
         auto d_distances = raft::make_device_matrix<float,   int64_t>(res, 1, bk);
-        raft::copy(d_queries.data_handle(), query_vec, dim, res.get_stream());
+        io.upload_query(d_queries.data_handle(), query_vec);
 
         cuvs::neighbors::ivf_pq::search_params sparams;
         sparams.n_probes = n_probes ? n_probes : 64;
@@ -2266,13 +3231,10 @@ cuvs_ivfpq_search(
             d_indices.view(),
             d_distances.view());
 
-        res.sync_stream();
-
-        std::vector<int64_t> h_indices(bk);
-        std::vector<float>   h_distances(bk);
-        raft::copy(h_indices.data(),   d_indices.data_handle(),   bk, res.get_stream());
-        raft::copy(h_distances.data(), d_distances.data_handle(), bk, res.get_stream());
-        res.sync_stream();
+        io.sync();
+        io.download(d_indices.data_handle(), d_distances.data_handle());
+        const auto *h_indices = io.indices();
+        const auto *h_distances = io.distances();
 
         for (int i = 0; i < bk; i++) {
             results[i].item_id  = h_indices[i];
@@ -2313,14 +3275,24 @@ cuvs_ivfpq_serialize(CuvsIvfPqIndex index, const char *path, int device_id)
 }
 
 extern "C" CuvsIvfPqIndex
-cuvs_ivfpq_deserialize(const char *path, int device_id)
+cuvs_ivfpq_deserialize_fd(int fd, int device_id)
 {
-    if (!path)
+    if (fd < 0)
         return nullptr;
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(fdopen(fd, "rb"), std::fclose);
+    if (!file) {
+        close(fd);
+        return nullptr;
+    }
     try {
+        /* The filebuf borrows FILE*. Keep its owner alive until it is gone. */
+        __gnu_cxx::stdio_filebuf<char> buffer(file.get(), std::ios::in | std::ios::binary);
+        if (!buffer.is_open())
+            return nullptr;
+        std::istream input(&buffer);
         PooledRes _pr(device_id); raft::device_resources &res = _pr.get();
         cuvs::neighbors::ivf_pq::index<int64_t> idx(res);
-        cuvs::neighbors::ivf_pq::deserialize(res, std::string(path), &idx);
+        cuvs::neighbors::ivf_pq::deserialize(res, input, &idx);
         res.sync_stream();
         _pr.fence_check();
         int64_t  n   = (int64_t)idx.size();
@@ -2334,6 +3306,14 @@ cuvs_ivfpq_deserialize(const char *path, int device_id)
         fprintf(stderr, "[cuvs_ivfpq_deserialize] unknown exception\n");
         return nullptr;
     }
+}
+
+extern "C" CuvsIvfPqIndex
+cuvs_ivfpq_deserialize(const char *path, int device_id)
+{
+    if (!path)
+        return nullptr;
+    return cuvs_ivfpq_deserialize_fd(open(path, O_RDONLY | O_CLOEXEC), device_id);
 }
 
 extern "C" void
@@ -2479,6 +3459,21 @@ cuvs_hnsw_free(CuvsHnswIndex hidx)
     delete impl;
 }
 
+static void
+copy_cagra_rows(CuvsCagraIndexImpl *index, float *out, size_t n, size_t dim,
+                raft::device_resources &res)
+{
+    auto ds = index->idx.dataset();
+    auto stream = raft::resource::get_cuda_stream(res);
+    size_t stride = (size_t) ds.stride(0);
+
+    if (stride == dim)
+        raft::copy(out, ds.data_handle(), n * dim, stream);
+    else
+        for (size_t i = 0; i < n; ++i)
+            raft::copy(out + i * dim, ds.data_handle() + i * stride, dim, stream);
+}
+
 /* ----------------------------------------------------------------
  * Phase 3J: extract CAGRA adjacency list + corpus vectors from VRAM to CPU.
  * Used by handle_export_adjacency in the daemon to serve pg_cuvs_import_cagra.
@@ -2490,9 +3485,10 @@ cuvs_cagra_extract_adjacency(
     float         **vecs_out,
     size_t         *n_vecs_out,
     int            *graph_degree_out,
+    int            *dim_out,
     int             device_id)
 {
-    if (!handle || !adj_out || !vecs_out || !n_vecs_out || !graph_degree_out)
+    if (!handle || !adj_out || !vecs_out || !n_vecs_out || !graph_degree_out || !dim_out)
         return -1;
     CuvsCagraIndexImpl *cimpl = static_cast<CuvsCagraIndexImpl *>(handle);
     PooledRes _pr(device_id);
@@ -2525,27 +3521,14 @@ cuvs_cagra_extract_adjacency(
 
         auto stream = raft::resource::get_cuda_stream(res);
         raft::copy(adj, graph_view.data_handle(), N * D, stream);
-        /* cagra::index::dataset() is a strided view — cuVS pads rows for
-         * alignment, so a flat N*dim copy is only valid when the row stride
-         * equals dim. Fall back to a row-wise copy otherwise, or every vector
-         * after the first would be read at the wrong offset. */
-        {
-            size_t row_stride = (size_t)ds.stride(0);
-            if (row_stride == dim) {
-                raft::copy(vecs, ds.data_handle(), N * dim, stream);
-            } else {
-                for (size_t i = 0; i < N; i++)
-                    raft::copy(vecs + i * dim,
-                               ds.data_handle() + i * row_stride,
-                               dim, stream);
-            }
-        }
+        copy_cagra_rows(cimpl, vecs, N, dim, res);
         res.sync_stream();
 
         *adj_out          = adj;
         *vecs_out         = vecs;
         *n_vecs_out       = N;
         *graph_degree_out = (int)D;
+        *dim_out          = (int)dim;
         return 0;
     } catch (const std::exception &e) {
         _pr.poison();
@@ -2721,6 +3704,7 @@ cuvs_warmup_device(int device_id)
             (void)cuvs_cagra_search(idx, query.data(), dim, k, out, device_id, 0, 0);
             cuvs_cagra_free(idx, device_id);
         }
+        pin_stage_prewarm(device_id);
     } catch (...) {
         /* warm-up is best-effort; a failure here must not stop the daemon */
     }
@@ -2802,7 +3786,7 @@ static int prepare_hnsw_settings(const CuvsHnswFileBuild *params, int vectors_fd
     degree = params->graph_degree;
     auto &intermediate = prepared.intermediate;
     intermediate = cuvs_hnsw_scaled_quality(params->intermediate_degree,
-        params->ef_construction, degree, 4096);
+        params->ef_construction, degree, CUVS_HNSW_MAX_INTERMEDIATE_DEGREE);
     if (params->policy) memset(params->policy, 0, sizeof(*params->policy));
     if (!cuvs_hnsw_algo_supported(params->build_algo)
         || params->ef_construction < 4 || params->ef_construction > 1000)
@@ -2812,20 +3796,7 @@ static int prepare_hnsw_settings(const CuvsHnswFileBuild *params, int vectors_fd
     }
     prepared.tiny = params->n_vecs > 0 && params->n_vecs < CUVS_HNSW_MIN_ELEMENTS;
     const bool tiny = prepared.tiny;
-    if (tiny)
-    {
-        // A bounded <=15-row GPU exact graph avoids IVF-PQ's minimum training
-        // population and keeps M>=2 even for one/two input rows.
-        degree = std::max<uint32_t>(4, (uint32_t)(params->n_vecs & ~UINT64_C(1)));
-        intermediate = degree;
-    }
-    else
-    {
-        if (degree >= params->n_vecs && params->n_vecs)
-            degree = (uint32_t)((params->n_vecs - 1) & ~UINT64_C(1));
-        if (intermediate >= params->n_vecs && params->n_vecs)
-            intermediate = (uint32_t)(params->n_vecs - 1);
-    }
+    cuvs_hnsw_limit_graph_degrees(params->n_vecs, &degree, &intermediate);
     int capacity_status;
     if (params->build_algo == CUVS_HNSW_ALGO_NN_DESCENT)
     {
@@ -2912,6 +3883,7 @@ static int execute_hnsw_file_build(const CuvsHnswFileBuild *params, int owner_fd
             ? cuvs::distance::DistanceType::InnerProduct : cuvs_distance_type(params->metric);
         cp.graph_degree = degree;
         cp.intermediate_graph_degree = intermediate;
+        receipt.intermediate = (uint32_t) cp.intermediate_graph_degree;
         cp.attach_dataset_on_build = false;
         hnsw::index_params hp;
         hp.hierarchy = params->hierarchy ? hnsw::HnswHierarchy::GPU : hnsw::HnswHierarchy::NONE;
@@ -3187,7 +4159,6 @@ cuvs_hnsw_build_file(int vectors_fd, int owner_fd,
         receipt.route_flags = prepared.route.overflowed ? CUVS_HNSW_ROUTE_FLAG_AUTO_OVERFLOW : 0;
         receipt.requested_ef = params->ef_construction;
         receipt.degree = degree;
-        receipt.intermediate = intermediate;
         receipt.hierarchy = params->hierarchy;
         receipt.n_rows = params->n_vecs;
         receipt.dim = params->dim;

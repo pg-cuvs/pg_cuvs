@@ -5,10 +5,11 @@
 > in [ARCHITECTURE.md](../ARCHITECTURE.md); the rationale behind each is in
 > [design/decisions.md](../design/decisions.md). Source-checked against `src/pg_cuvs.c` and
 > `sql/pg_cuvs--0.9.0.sql` at HEAD `ae818ad` (extension version 0.9.0; source review only).
-> The current install script `sql/pg_cuvs--0.9.3.sql` creates the catalog of `sql/pg_cuvs--0.9.1.sql`
-> (the 0.9.1 → 0.9.2 and 0.9.2 → 0.9.3 scripts change no SQL object), which is the 0.9.0 catalog plus
-> `pg_cuvs_hnsw_connectivity_status()` (`test/sql/upgrade_path.sql` compares the upgrade chain
-> with a fresh install).
+> The current install script `sql/pg_cuvs--0.9.4.sql` creates the catalog of `sql/pg_cuvs--0.9.3.sql`
+> (the 0.9.3 → 0.9.4 script changes no SQL object so far): the 0.9.0 catalog plus
+> `pg_cuvs_hnsw_connectivity_status()` (0.9.1) and `pg_cuvs_hnsw_layer_counts()`,
+> `pg_cuvs_hnsw_layer_status()` and `pg_cuvs_build_identity_status()` (0.9.3; 0.9.2 changed no SQL
+> object). `test/sql/upgrade_path.sql` compares the upgrade chain with a fresh install.
 
 ---
 
@@ -20,10 +21,47 @@ pg_cuvs registers four index AMs. All reuse pgvector's `vector` type and operato
 
 | AM | Create | Tuning (reloptions) | Served by | Storage / sidecars |
 |----|--------|---------------------|-----------|---------------|
-| `cagra` | `CREATE INDEX i ON t USING cagra (col vector_l2_ops)` | `graph_degree`, `intermediate_graph_degree`, `build_algo`, `index_dir` | GPU daemon | `.cagra`, `.tids`, (`.vectors`, `.delta`, `.tombstone`, `.stale`, `.shards`, `.sNNN.cagra`, `.relfilenode`) |
+| `cagra` | `CREATE INDEX i ON t USING cagra (col vector_l2_ops)` | `graph_degree`, `intermediate_graph_degree`, `build_algo`, `index_dir` | GPU daemon | `.cagra`, `.tids`, (`.vectors`, `.delta`, `.tombstone`, `.xlog`, `.pair`, `.absorbed`, `.stale`, `.shards`, `.sNNN.cagra`, `.relfilenode`) |
 | `flat` | `CREATE INDEX i ON t USING flat (col vector_l2_ops) WITH (precision='float16')` | `precision`, `index_dir` | GPU daemon | `.tids`, `.vectors` (no `.cagra` graph) |
 | `ivfpq` | `CREATE INDEX i ON t USING ivfpq (col vector_l2_ops)` | `n_lists`, `pq_bits`, `pq_dim`, `index_dir` | GPU daemon | `.ivfpq`, `.tids` |
 | `pg_cuvs_hnsw` | `CREATE INDEX i ON t USING pg_cuvs_hnsw (col vector_l2_ops) WITH (source='my_cagra', mode='nsw')` | `source`, `mode`, `m`, `ef_construction`, `build_algo` | **pgvector** (CPU) | pgvector-format pages in this index's PostgreSQL relation; optional `.hnsw` hnswlib conversion sidecar, not the index storage |
+
+**Vector dimensions.** For a column declared as `vector` with no dimension,
+`cagra`, `flat`, and `ivfpq` infer the dimension from the first live,
+non-NULL vector visited during the index build. For a partial index, only
+rows satisfying its predicate participate. A different dimension aborts
+`CREATE INDEX` or `REINDEX` with SQLSTATE 22000. The error names the table
+and index, both dimensions, and the index TID (which can be the root of a
+HOT update chain). In an extension built with the experimental page format,
+page-format and expression `cagra` builds report a mixed dimension with
+their own error. Inserts into the index, and updates that insert a new index
+entry, must match the dimension of its current build. When the index has no
+current build (after `TRUNCATE`, a build with no eligible vectors, a
+rolled-back `REINDEX`, or any other state `pg_cuvs_build_identity_status()`
+reports as not current), inserts are not checked and searches use the heap
+until the next nonempty `REINDEX`. Use `vector(n)` to enforce a fixed
+dimension at the table boundary.
+
+Earlier releases could build an index over mixed dimensions and silently
+omit rows. Upgrading does not repair those indexes. For example, audit an
+untyped column named `embedding` as follows, adding the index predicate to
+the `WHERE` clause for a partial index:
+
+```sql
+SELECT vector_dims(embedding), count(*)
+FROM items
+WHERE embedding IS NOT NULL
+GROUP BY 1;
+```
+
+Review and correct rows with the unintended dimension. Where the entire
+column uses a single dimension, consider declaring it as `vector(n)`. Run
+`REINDEX INDEX` to rebuild the affected index after correcting the data.
+A manual or automatic concurrent rebuild of a mixed-dimension index can
+fail with 22000 until the data is corrected. If auto-compaction retries the
+build, pause it while repairing the data. Inspect `pg_index.indisvalid` and
+remove any invalid temporary `_ccnew` indexes left by the failed attempt
+before retrying.
 
 `flat` is the first-class exact GPU brute-force AM (ADR-073, extension v0.4.0). It builds only a
 `.tids` + `.vectors` store — no CAGRA graph — so the build is O(N) copy rather than graph
@@ -41,11 +79,23 @@ corpora that require exhaustive search; use `cagra`/`ivfpq` for approximate sear
 > path couples an exact-BF workload to an unnecessary graph build and cannot be independently cost-
 > calibrated by the planner.
 
-> **Known issue (#237, #239):** once a brute_force search has loaded the daemon's
-> brute-force cache for a `cagra` index, a later INSERT (#237) or a VACUUM that removes dead
-> rows (#239) can make the brute_force path return missing or different rows without an
-> error. The path covers index scans with `cuvs.search_mode = 'brute_force'`,
-> `pg_cuvs_batch_search` in that mode and `cuvs_filtered_knn`. REINDEX the index to recover.
+> For an unsharded legacy `cagra` index, an INSERT that extends the graph or a VACUUM
+> that compacts it invalidates the resident brute-force cache (#237, #239). Before
+> saving the changed graph, the daemon removes its old `.vectors` sidecar. Searches
+> that require that sidecar report an error until it is rebuilt. This
+> includes index scans and `pg_cuvs_batch_search` in `brute_force` mode, and
+> `cuvs_filtered_knn` with a NULL filter. Use `REINDEX` to rebuild the sidecar.
+> An experimental page-format CAGRA index has no `.vectors` sidecar and returns
+> results instead of this error after an INSERT and, with native fold
+> (`PGCUVS_BETA3A_GPU_FOLD=1`), after a fold or a compaction; see the
+> page-format note under the SQL functions.
+
+> If a legacy CAGRA compaction fails to save or remove its tombstones, an
+> INSERT that would extend that resident index reports SQLSTATE `40001`.
+> Complete compaction, then retry the transaction.
+> If the tombstones disappear before their rows are removed, or the daemon
+> shuts down with those rows still in the resident graph, the index is marked
+> stale. Use `REINDEX` to restore GPU searches and writes to the graph.
 
 **NULL query vector.** A `cagra` / `flat` / `ivfpq` index scan cannot answer
 `ORDER BY col <-> NULL` — there is no vector to search with — so it raises
@@ -123,6 +173,18 @@ The planner decides between a GPU index (`cagra`/`flat`) and a CPU seqscan by **
   probe bits are never satisfied), the planner uses the legacy heuristic constants (`CUVS_STARTUP_COST=1000`, `CUVS_FLAT_STARTUP_COST=50`,
   k-dominant). Routing is unchanged from prior versions in this regime.
 
+Before either regime, plan-time gates cost an index at 1e15, above PostgreSQL's `disable_cost`, so
+the planner uses another index on the column or Seq Scan even under `enable_seqscan = off`. A
+legacy `cagra` or `flat` index has nine: `enable_cuvs = off`, an open circuit breaker, the
+`.stale` sidecar, delete drift, a missing daemon socket, a missing `.tids` artifact, a build
+record that is not for the index's current relfilenode, and an unusable `.delta` or
+`.tombstone`. `pg_stat_gpu_fallback` (§6) records which one closed. An
+experimental page-format `cagra` index (`CUVS_PAGE_FORMAT=1`) has two, `enable_cuvs = off` and a
+missing daemon socket, because with either one its scan reads every heap row for an exact
+answer. The other seven read sidecar files, the build record or circuit breaker state that
+page-format scans do not use. With the gates open, a page-format index is costed by the same
+regimes as a legacy one.
+
 Inspect the active profile with `pg_cuvs_hw_profile()` (§5): `source = measured` confirms the
 physical regime; `probe_status` shows which coefficients were measured; `matches_running_daemon`
 flags a stale profile after a GPU swap / migration. The transient-BF (`auto`) path is **not** yet
@@ -166,18 +228,46 @@ Defaults and ranges are from source. "Set by" is the minimum role/scope: `USERSE
 
 | GUC | Type | Default | Range | Set by | Purpose |
 |-----|------|---------|-------|--------|---------|
-| `enable_cuvs` | bool | `on` | — | USERSET | Master switch for the GPU path; off routes everything to CPU |
+| `enable_cuvs` | bool | `on` | — | USERSET | Master switch for the GPU path; off routes everything to CPU. The planner costs `cagra` indexes (legacy and page-format) and `flat` indexes at 1e15, so it uses another index on the column (for example pgvector `hnsw` or `pg_cuvs_hnsw`) or Seq Scan + Sort. See § Cost model & hardware profile |
 | `cuvs.enable_phys_cost` | bool | `on` | — | USERSET | Use the ADR-075 physical (hardware-anchored) cost model for `cagra`/`flat` when the profile is fully probed. Off (or unprobed/Tier-1) → legacy heuristic constants, byte-identical routing. See § Cost model & hardware profile |
 | `cuvs.debug` | bool | `off` | — | USERSET | Emit a per-search NOTICE with daemon latency + metric (for EXPLAIN VERBOSE) |
 | `cuvs.socket_path` | string | `/tmp/.s.pg_cuvs` | — | SUSET | UDS path to the daemon |
 | `cuvs.daemon_uid` | int | `-1` | -1– | SUSET | Expected owner uid of `cuvs.socket_path`; backend refuses to connect if the socket is owned by a different uid. `-1` disables the check. See playbooks/daemon-restart-recovery.md § Security / hardening |
 | `cuvs.index_dir` | string | `$PGDATA/cuvs_indexes` | — | SUSET | Artifact directory (empty = resolved at runtime) |
 | `cuvs.k` | int | `100` | 1–2000 | USERSET | GPU candidates fetched per CAGRA scan; the AM does not read SQL `LIMIT`, which the executor applies afterward. Set high enough for the desired LIMIT and recall. A CAGRA search returns at most 1024: above that the daemon answers the scan exactly from the brute-force data of the index (an error that names the limit if that data is missing or stale) |
+| `cuvs.search_more` | bool | `off` | — | USERSET | Experimental. For eligible CAGRA L2 queries, try one additional candidate search before returning the first row when the first results have too few visible rows |
+| `cuvs.search_more_max_components` | int | `8388608` | 0–8388608 | USERSET | Maximum row-by-dimension evaluations in the additional GPU pass. Zero permits only the initial CAGRA search |
 | `cuvs.rmm_pool_mb` | int/status | daemon value | 0–INT_MAX, or `unavailable` | read-only (INTERNAL) | Applied initial RMM pool reservation per GPU, queried from the daemon. `0` = disabled; `unavailable` = no compatible daemon reply. Set using the daemon CLI and restart, not SQL SET. Record with each benchmark run |
 | `cuvs.rmm_pool_max_percent` | int/status | daemon value | 0–100, or `unavailable` | read-only (INTERNAL) | Applied upstream pool quota as a percentage of total CUDA memory on each GPU. `0` when the pool is disabled |
 | `cuvs.rmm_pool_status` | string/status | daemon value | JSON, or `unavailable` | read-only (INTERNAL) | Applied initial MiB, quota percentage, per-device maximum/reserved/used pool bytes, and `hnsw_auto_overflow` (`ace` or `error`, from `--hnsw-auto-overflow`). Counters cover RMM pool allocations; they are live snapshots, not process-wide GPU memory |
 | `cuvs.circuit_breaker_threshold` | int | `3` | 1–100 | USERSET | Consecutive GPU errors before the (per-backend) breaker trips |
 | `cuvs.circuit_breaker_transient_ttl_s` | int | `30` | 0–3600 | USERSET | Seconds before a breaker opened by a transient reason half-opens and allows one GPU attempt. `0` = half-open immediately. Breakers opened by a permanent reason ignore it. See § 5 `pg_cuvs_reset_circuit` |
+
+`cuvs.search_more` applies to a forward L2 scan of a clean, resident, unsharded
+legacy CAGRA index in the daemon's default index directory. Use a single heap
+table, a non-null vector column, a constant query vector and a positive constant
+`LIMIT <= cuvs.k <= 512`. Plans with filters, joins, or parallel scans keep their
+existing route. Both passes use the same statement snapshot and compare the
+daemon's graph and TID generation. The extra pass scores only a bounded prefix
+of the resident dataset, up to 32,768 rows. The daemon scores at most 1,024
+rows and 262,144 vector components per submission, releases the registry lock
+between submissions and checks for cancellation before each new submission.
+A submitted chunk can finish after a backend cancellation. The configured
+limit counts scored vector components in the extra pass. The initial ANN,
+GPU time and the number of visible rows found are separate.
+`EXPLAIN (ANALYZE)` reports candidate counts,
+additional requests, scored rows and the reason the node stopped.
+
+**Known limitations.** Replacing the configured index directory after the
+final BUILD identity check, while auxiliary sidecars are being published, can
+leave the new files in the previous directory. A subsequent reload from the
+configured path can find missing or older artifacts.
+
+In the [#284 A100 trial](https://github.com/pg-cuvs/pg_cuvs/pull/284), the
+additional search raised median total execution time from 0.575 ms with the
+option off to 5.572 ms with it on. This was a single PostgreSQL 16.16 fixture on
+an A100 80GB with 10,000 seed rows, 768 dimensions, 100 deletions, one additional
+insert and `LIMIT 100`, using 24 `EXPLAIN (ANALYZE)` samples per mode.
 
 Unlocked CAGRA builds reserve estimated RMM quota separately from logical index
 residency under the registry mutex. Admission subtracts all in-flight reservations
@@ -205,15 +295,16 @@ workspace allocations can still produce a genuine allocation failure.
 | `cuvs.gpu_bruteforce_max_mb` | int | `2048` | 1–INT_MAX | USERSET | Host-side hard cap (MiB) on the per-query corpus materialized before the GPU handoff. Queries whose corpus exceeds this limit fail closed with an ERROR |
 | `cuvs.bf_precision` | enum | `float32` | `float32`, `float16` | USERSET | BF precision fallback; float16 halves corpus VRAM but quantizes vectors and queries |
 | `cuvs.bf_batch_wait_us` | int | `0` (off) | 0–10000 | USERSET | Daemon BF micro-batch coalescing window (µs) |
-| `cuvs.cagra_batch_wait_us` | int | `0` (off) | 0–10000 | USERSET | Daemon CAGRA micro-batch coalescing window (µs) |
+| `cuvs.cagra_batch_wait_us` | int | `0` (off) | 0–10000 | USERSET | Daemon CAGRA micro-batch coalescing window (µs), including compatible initial resident GPU CAGRA searches |
 | `cuvs.itopk_size` | int | `0` (auto) | 0–2147483616, multiples of 32 | USERSET | CAGRA intermediate search buffer floor. Auto preserves `max(64, ceil(actual_k/32)*32)`; an explicit value is raised to cover actual k, including shard/tombstone overfetch. Does not change the number of returned candidates |
 | `cuvs.search_width` | int | `0` (SDK default) | 0–INT_MAX | USERSET | CAGRA vertices expanded per iteration. Applies to single, filtered, sharded and batched CAGRA search; ignored by exact BF |
 | `cuvs.cpu_hnsw_fallback` | bool | `off` | — | USERSET | Serve from the `.hnsw` sidecar instead of GPU CAGRA |
 | `cuvs.hnsw_connectivity_check` | bool | `off` | — | USERSET | After a `pg_cuvs_hnsw` build, run the structural connectivity check and record it in `pg_cuvs_hnsw_build_info(index)->'connectivity'` (see § Build connectivity snapshot). Off skips the check, its scratch allocation and its NOTICE and records `disabled`. Read per index build |
+| `cuvs.hnsw_build_disk_check` | bool | `on` | — | USERSET | After the heap scan of a source-less `pg_cuvs_hnsw` build, fail with SQLSTATE 53100 before any GPU work when PostgreSQL's checked disk estimates exceed the free space (see the local disk check in § `pg_cuvs_hnsw`). Off skips only that refusal: the build proceeds, and if the space really runs out it fails with an out-of-space error while writing. On a compressing filesystem (for example ZFS with lz4 or btrfs with compression) the index can take less space than the estimate, which counts full 8 KiB pages against the physical free space |
 | `cuvs.hnsw_exact_scan` | bool | `off` | — | USERSET | When `on`, ordered scans of a `pg_cuvs_hnsw` index compute exact SQL distances over the MVCC-visible heap rows instead of reading the HNSW graph (see § Explicit exact scans for pg_cuvs_hnsw). A scan runs exactly or stops with an error; it never falls back to approximate results. Changing the value invalidates the saved plans and cached expressions of the current backend. Read at scan start and rescan. Does not recover unreachable rows in the default configuration (#203 stays open) |
 | `cuvs.max_stale_fraction` | real | `0.10` | 0.0–1.0 | USERSET | Delete-drift fraction above which a CAGRA index reroutes to CPU; 1.0 disables |
 | `cuvs.max_delta_rows` | int | `10000` | 0–INT_MAX | USERSET | Pending-insert rows merged before CPU reroute; 0 disables delta |
-| `cuvs.delta_search` | enum | `auto` | `auto`, `cpu`, `gpu` | USERSET | Delta merge mode: GPU-with-CPU-fallback / always CPU / GPU-only |
+| `cuvs.delta_search` | enum | `auto` | `auto`, `cpu`, `gpu` | USERSET | Delta merge mode: GPU-with-CPU-fallback / always CPU (the daemon then neither refreshes nor searches its delta cache) / GPU-only. The `delta_search_mode` column of `pg_stat_gpu_search` is per index, not per session: `cpu` when the last CAGRA search of the index asked for `cpu`, otherwise `gpu` while a delta cache is resident, otherwise `none` |
 
 The CAGRA tuning defaults preserve the previous search parameters. Micro-batches
 only combine CAGRA requests with identical tuning, so concurrent sessions can
@@ -258,7 +349,42 @@ These backend GUCs are registered but are not read by the backend build/search p
 | `cuvs.gcs_key_file` | string | `` | — | SUSET | Registered backend setting only; does not configure daemon credentials |
 | `cuvs.warmup_threads` | int | `2` | 1–8 | SUSET | Registered backend setting only; does not configure daemon warmup threads |
 
-CAGRA compaction (`pg_cuvs_compact` and VACUUM) initially preserves the auto
+CAGRA compaction (`pg_cuvs_compact` and VACUUM) rebuilds the kept rows with the
+index's `graph_degree` and `intermediate_graph_degree` reloptions (before #261 it
+used cuVS's defaults, 64 and 128) and logs
+`[cuvs_cagra_compact] rebuild graph_degree=... intermediate_graph_degree=...`.
+An index compacted to width 64 by an earlier version gets its `graph_degree`
+back at its next compaction. The values are read at each compaction, so a value
+set by `ALTER INDEX ... SET` applies from the next compaction, before any
+`REINDEX`, and the session that ran the compaction gets a NOTICE
+`pg_cuvs: compaction rebuilt index "..." at graph width N (was M)` when the width
+moved to `graph_degree` (a graph that cuVS narrows because the index has
+fewer rows than the degree gets no NOTICE). If the reloptions have `intermediate_graph_degree` below
+`graph_degree`, which `CREATE INDEX` rejects, compaction keeps the current
+graph width and raises a WARNING (`pg_cuvs: compaction of index "..." kept graph width
+N: intermediate_graph_degree (...) is below graph_degree (...)`, with a hint)
+instead of an error. Each message appears once per compaction and index, and
+not when there was nothing to compact. Under autovacuum the WARNING goes to
+the server log (the NOTICE does so only if `log_min_messages` is `notice` or
+lower).
+
+Compaction rebuilds the graph with cuVS's automatic builder choice whatever
+the index's `build_algo` is; only `graph_degree` and
+`intermediate_graph_degree` are taken from the index. Compaction runs inside
+VACUUM, usually with nobody watching, so it uses the choice that falls back
+to another builder when memory is short: on fp16-safe data cuVS takes
+NN-descent when the device has enough memory for it and IVF-PQ otherwise
+(on fp16-unsafe data the daemon makes the same choice before the merge and
+uses fp32 IVF-PQ distances), and a memory failure leads to the explicit IVF-PQ
+retry described below. Measured on one A100 (100,000 rows of 768-dimension
+wiki embeddings, 20% deleted, then compacted; recall@10 over 500 queries; three
+runs per setting): an index built with `build_algo = 'ivf_pq'` had a
+recall@10 0.0002 to 0.0010 lower after compaction than after a `REINDEX` with
+`ivf_pq` (`graph_degree` 64 and 128), and an index built with `nn_descent`
+was within the run-to-run variation. All these values are 0.997 or higher; a
+lower search budget was not measured. To get a graph built with the
+index's `build_algo`, run `REINDEX`, which builds it with that method.
+Compaction initially preserves the auto
 builder choice. A memory failure from NN-descent or an unresolved auto choice
 triggers one IVF-PQ merge retry after the first merge's allocations unwind.
 The retry caps the IVF-PQ internal search batch at 4096 rows (the ordinary
@@ -307,6 +433,7 @@ daemon-only ones have no session equivalent.
 | `--rmm-pool-max-percent N` | `cuvs.rmm_pool_max_percent` (read-only status) | `50` | Hard upstream quota: total CUDA memory × N%, rounded down to 256 bytes, on each allowed GPU. Range 1–100; initial reservation must fit. Preserves the pool's doubling/backoff growth policy |
 | `--rmm-scratch-permille N` | — (daemon-only, `scratch_permille` in `cuvs.rmm_pool_status`) | `9593` (Q1 qualification on one NVIDIA A100-SXM4-80GB host with `--cagra-build-overflow managed`; recalibrate for other GPUs or overflow policies) | CAGRA build scratch coefficient ρ. Admission, reservation and GPU choice use `N = final + ceil(final × ρ / 1000)`; residency accounting keeps `final`. Range 0–100000. Restart to change |
 | `--max-indexes N` | — (daemon-only) | `1024` | **Soft** LRU working-set cap (ADR-068), not a hard wall (was 64). At the cap, a reload or `pg_cuvs_load` frees a slot under the § 8 rules (cold first, then soft eviction; reason `slot`); a build over the cap does not evict (with the default `--build-evict-scope none`): its files are saved and the first query reloads it |
+| `--page-overlay-host-bytes N` | — (daemon-only) | `0` | Host budget for page-overlay chunks during receive, residency and active searches, plus fold staging, mirrors and retained host graph buffers when folding is enabled. A zero budget disables chunk allocation. Overlay IPC returns `PAGE_OVERLAY_HOST_FULL` to the caller on budget exhaustion. The per-index row limit also applies. |
 | `--build-evict-scope …` and the other cache flags | — (daemon-only) | see § 8 | Cache, eviction and reclaim knobs (§ 8.2) |
 | `--hnsw-auto-overflow ace\|error` | `hnsw_auto_overflow` in `cuvs.rmm_pool_status` (read-only) | `ace` | What `pg_cuvs_hnsw` `build_algo=auto` does over the resident budget: `ace` spills to ACE-disk with a NOTICE, `error` refuses with SQLSTATE 54000. The same value decides an auto build whose resident IVF-PQ kNN graph cuVS rejects: `ace` rebuilds on ACE-disk with a NOTICE (receipt `graph_fallback`), `error` fails. Startup-only; logged at startup. Explicit `ivf_pq`/`ace` ignore it |
 | `--hnsw-ace-build-quality auto\|Q` | — (daemon-only, restart) | `auto` | ACE partition build quality handed to cuVS (`ace_params.ef_construction` = A; the SDK uses q = A/16, NN-descent runs 5 + q iterations per partition under 1e6 rows). `auto`: q = (the SDK's default NN-descent iterations, 20) − 5 at `ef_construction` 64, i.e. A 240, scaled by `ef_construction`/64. `Q` (0–4095): A = 16·Q for every ACE build, ignoring `ef_construction`. Logged at startup; recorded per index in `pg_cuvs_hnsw_build_info` (`ace_build_quality_source`, `ace_build_quality`). Resident builds ignore it |
@@ -320,6 +447,47 @@ daemon-only ones have no session equivalent.
 | `--cluster-id ID` | separate daemon flag; backend GUC is not forwarded | `` | Cluster id in the GCS artifact path |
 | `--gcs-key-file PATH` | separate daemon flag; backend GUC is not forwarded | `` | Service-account JSON path |
 | `--warmup-threads N` | separate daemon flag; backend GUC is not forwarded | `2` | Background GCS warmup pool size |
+
+### GPU search host staging
+
+The daemon reads `CUVS_PIN_STAGE_MAX_BYTES` at startup. It limits the total
+CUDA pinned search staging capacity **per GPU** to 64 MiB by default. The
+setting is rounded down to a host page and `0` disables pinned staging.
+`CUVS_PIN_STAGE_PREWARM` requests up to 32 two-MiB regions per GPU by default
+(range 0–1024, with 0 disabling prewarm). Prewarm draws from the same budget
+as search.
+
+The budget includes active, idle and quarantined regions, and the full size
+of any allocation in progress. An idle region may be freed to make room for
+a larger request. Its charge remains until CUDA confirms the free. If CUDA
+reports a failed free, or a stream wait fails with a staging copy outstanding,
+the affected region stays charged and the pool keeps it out of circulation
+until process exit.
+
+When pinned staging cannot fit or allocate a region, search uses pageable
+scratch. Under normal operation the host allocator determines whether the
+scratch can be allocated. This applies to large results, large filters,
+concurrent requests and pinned-off mode.
+
+If a submitted pageable copy cannot be confirmed complete, the wrapper
+quarantines only the affected scratch and attempts to record a CUDA event on
+the borrowing stream before the slot is returned. Later pageable requests
+on that GPU can query one pending event without synchronizing. A successful
+query releases the corresponding addresses. If event recording fails or
+the query returns an error other than not-ready, the addresses stay
+quarantined until process exit. Other requests continue to use the host
+allocator normally. A CPU allocation failure returns a search error before
+GPU search work starts and returns the healthy resource slot to its pool.
+Errors after GPU work starts follow the existing resource error path.
+
+`make test-search-staging` covers pinned budget contention, large and
+concurrent pageable requests, allocation and free failures, and pageable
+event recovery with fake CUDA operations. Tier 2 runs
+`make test-gpu-search-staging` against native CUDA. That target checks path
+diagnostics and compares exact results and CAGRA self-match IDs and
+distances across pinned, off and over-cap modes. It checks each CAGRA
+distance against the returned corpus row and prints the full CAGRA and
+IVF-PQ results for diagnosis.
 
 ### RMM quota and memory accounting
 
@@ -492,10 +660,223 @@ cagra/ivfpq") rather than silently failing.
 
 | Reloption | Type | Default | Range / values | Notes |
 |-----------|------|---------|----------------|-------|
-| `graph_degree` | int | `64` | 8–512 | CAGRA output graph degree |
+| `graph_degree` | int | `64` | 8–512 | CAGRA output graph degree. Compaction rebuilds the graph at this degree |
 | `intermediate_graph_degree` | int | `128` | 8–1024 | Must be ≥ `graph_degree` (fail-closed) |
-| `build_algo` | enum | `auto` | `auto`, `ivf_pq`, `nn_descent` | CAGRA build algorithm. The IVF-PQ kNN search (`ivf_pq`, or `auto` when cuVS picks IVF-PQ) uses fp32 LUT, internal and coarse distances when 4 x max\|x\|^2 of the corpus (max\|x\|^2 for inner product and cosine) reaches 65504, the fp16 maximum; otherwise cuVS's fp16 defaults stay. The daemon logs `[cuvs_cagra_build_multi] knn precision` with the bound and the choice. Compaction (`pg_cuvs_compact`, VACUUM) rebuilds the kept rows with cuVS's `auto` choice under the same rule and logs `[cuvs_cagra_compact] knn precision` |
+| `build_algo` | enum | `auto` | `auto`, `ivf_pq`, `nn_descent` | CAGRA build algorithm. The IVF-PQ kNN search (`ivf_pq`, or `auto` when cuVS picks IVF-PQ) uses fp32 LUT, internal and coarse distances when 4 x max\|x\|^2 of the corpus (max\|x\|^2 for inner product and cosine) reaches 65504, the fp16 maximum; otherwise cuVS's fp16 defaults stay. The daemon logs `[cuvs_cagra_build_multi] knn precision` with the bound and the choice. Compaction (`pg_cuvs_compact`, VACUUM) rebuilds the kept rows with cuVS's `auto` choice under the same rule, whatever this option is, and logs `[cuvs_cagra_compact] knn precision`; `REINDEX` rebuilds with this option |
 | `index_dir` | string | (uses `cuvs.index_dir`) | path | Per-index artifact directory (ADR-045); self-describes in `reloptions` so no-GUC sessions still find it |
+
+**Experimental page format (`CUVS_PAGE_FORMAT=1`).** An expression CAGRA index
+uses page storage only when its result type declares `vector(n)` with
+`1 ≤ n ≤ 2030`; an expression without a declared dimension or above that limit
+uses legacy storage, regardless of table contents, TRUNCATE, or REINDEX. Pending
+page records hold the vector evaluated by PostgreSQL. Folded records use TID
+slots. Rebuilding the graph from those slots requires reevaluating the expression.
+
+With `cuvs.search_mode='brute_force'`, a page-format Index Scan searches a
+brute-force copy of the daemon's graph for the `cuvs.bf_precision` in use and
+merges any pending rows. When that copy is missing, the scan uses exact heap
+search and the daemon prepares the copy after replying, as it does for
+`pg_cuvs_batch_search` and `cuvs_filtered_knn`. This holds after a fold, with
+pending rows and with `cuvs.page_resident_search=on`. Later scans use the copy
+once it is ready. The daemon prepares no copy for a fold candidate that awaits
+PostgreSQL's acknowledgment, a graph retained for older snapshots, or a graph
+recovered with placeholder rows or slots outside the GPU graph. Scans of those
+graphs keep using exact heap search.
+
+**Experimental resident pending search.** With matching page-format builds of
+PostgreSQL's extension and its daemon, set `cuvs.page_resident_search=on` in
+`postgresql.conf` and restart the preloaded primary. This setting defaults to
+`off`. A regular CAGRA Index Scan can reuse the daemon's committed pending
+prefix and send at most 4,096 remaining positions. PostgreSQL scores larger
+unsupplied ranges in 4,096-position chunks. The search admits up to 200,000
+pending positions relative to the selected graph and verifies each returned
+candidate against the scan snapshot. Retained graphs for old snapshots count
+toward the daemon's VRAM budget.
+
+With native page-format fold support, `cuvs.resident_supply=on` starts a
+background supplier that visits page-format CAGRA indexes and releases expired
+graph history. This postmaster setting also defaults to `off`. The worker uses
+the daemon's `--page-overlay-host-bytes` budget.
+
+Native page-format daemons can opt into GPU scoring for the resident prefix
+with `--page-overlay-gpu-min-rows`. The default `0` keeps CPU scoring.
+`--page-overlay-gpu-cache-mb` caps the mirrors and scoring workspace per GPU
+(default `1024` MiB). GPU scoring requires an RMM pool. New allocations use
+existing pool backing and defer while a fold is active. A fold that needs
+backing can suspend GPU scoring and reclaim the device allocations and the
+workspace. When a fold cannot reserve host staging, the daemon can reclaim
+workspaces across all devices for its next attempt. If enough rows cannot use
+the GPU, the daemon scores the prefix on the CPU.
+
+Each cached device mirror follows its immutable host chunk. It is released
+when the last graph or cursor releases that chunk. The host budget charges
+packed vectors and mirror metadata together at chunk allocation, and charges
+the pinned scoring workspace separately. The GPU cap and
+daemon VRAM admission also account for the device allocations. Nonstandard
+host floating-point modes use the CPU. The selected
+device returns scores through pinned memory. The daemon resolves uncertain
+scores with its existing ordered CPU calculation and passes all finite scores
+to the resident cursor's visibility checks.
+
+**Experimental page-format fold (`PGCUVS_BETA3A_GPU_FOLD=1`).** Build both the
+extension and daemon with this option and `CUVS_PAGE_FORMAT=1`, using the
+matching cuVS `cpp/src` tree as `CUVS_BETA3A_SDK_SOURCE`. The fold reads only
+unpatched v26.04.00 headers: `scripts/fetch-cuvs-fold-source.sh DIR` places them
+and prints the path, and `infra/brev/bootstrap.sh` and the GPU workflows set the
+variable this way. The fold option defaults to `0`. On a preloaded primary, `SELECT pg_cuvs_compact('index_name');` folds
+the pending rows of the specified page-format CAGRA index into its GPU graph.
+Each step either supplies up to 4,096 committed pending positions to the
+daemon or publishes one fold the daemon has prepared. The call repeats these
+steps until the graph includes every pending row present when the call
+started, polling every 100 ms while the daemon prepares a fold. A call that
+finishes is silent and logs each step at `DEBUG1`. Supply stops before the
+first pending row the step's snapshot cannot see, such as a row of an open
+transaction or a deleted row that VACUUM has not processed. Once the rows
+before it are folded, the call returns without a message. If no step
+supplies rows or folds for 30 seconds, the call returns with a `NOTICE` that
+pending rows remain. Supplying rows appended after the call started also
+counts as progress, so while the daemon defers folds and rows keep arriving,
+the call keeps running until the overlay is full or the call is cancelled. Call it again to continue. `statement_timeout` and query cancellation
+interrupt the call during or between steps. An unavailable daemon or graph, a
+missing base GPU graph, a full overlay host budget and a shortage of shared
+memory or worker slots end the call with a `NOTICE`. The call's supply
+requests make the rows they cover eligible for a fold at once, so the default
+`CUVS_PAGE_FOLD_BATCH_ROWS` policy's 100-position minimum and 300-second wait
+do not apply to them. Until those rows are folded, the exemption covers every
+row supplied to that graph, including rows the background supplier supplies
+meanwhile; after that, rows supplied later keep the normal policy. A daemon without this request support
+ignores it and applies the normal policy. The function uses the existing
+index-owner check. Use a writable statement outside a transaction block or
+subtransaction: each step publishes in its own background-worker
+transaction, which the caller cannot roll back. Folding requires an existing
+base GPU graph.
+
+After the pending rows are folded, `pg_cuvs_compact` compacts the page-format
+graph with legacy semantics. When VACUUM has marked graph slots dead, or the
+index's `graph_degree` differs from the graph's width (for example after
+`ALTER INDEX ... SET (graph_degree = ...)`), the daemon rebuilds the graph
+from the live slots of its resident copy at the index's `graph_degree` and
+`intermediate_graph_degree`, with the same builder and fp16 rule as legacy
+compaction. PostgreSQL then writes new TID pages and publishes the rebuilt
+graph as a new base; one WAL record switches the metapage and the fold log
+to it: the slot count becomes the live row count, the dead-slot count
+becomes 0, and rows that arrived during the call stay pending. The messages are the legacy ones: a `NOTICE`
+`pg_cuvs: compaction rebuilt index "..." at graph width N (was M)` when the
+width moved to `graph_degree`, a `WARNING` `... kept graph width N: ...` when
+`intermediate_graph_degree` is below `graph_degree`, and nothing when there is
+nothing to compact or the width is unchanged. The daemon decides that only
+with the index's graph resident; without it, the call reports an unavailable
+graph as below even when there is nothing to compact. A rebuild uses the fold
+admission rule: it never evicts another index, and it needs VRAM for the new
+graph while the old graph stays resident. If VACUUM, a fold or another
+rebuild changes the index while the daemon builds, the result is discarded
+and the rebuild is retried once. In `pg_cuvs_compact`, a `NOTICE` reports a
+rebuild that could not run (busy index, changed index, GPU memory,
+unavailable graph, worker slots); call `pg_cuvs_compact` again or let the next
+VACUUM compact the index. VACUUM logs these at `DEBUG1`, as it ignores a
+failed legacy compaction.
+VACUUM compacts page-format indexes as it does legacy indexes:
+`amvacuumcleanup` rebuilds when the index has dead slots, and `ambulkdelete`
+rebuilds when the graph rows it removed (not pending rows) reach
+`cuvs.compact_delete_ratio` of the graph's slots. VACUUM waits for the
+rebuild as it waits for a legacy compaction. The rebuild worker waits for
+the index's short page locks held by scans, folds and VACUUM instead of
+giving up, and writes the new TID pages without blocking them; only the
+final check and publication exclude them briefly. A graph that recovery
+rebuilt with placeholder rows, or that still has proxy rows, is not compacted
+until a later recovery replaces it. Scans whose snapshot predates the rebuild
+use exact heap results. The rebuild runs in one background-worker
+transaction that holds a transaction ID, a snapshot and a `RowExclusiveLock`
+on the index while the daemon builds, for up to 600 seconds per attempt and
+at most two attempts. Like any long transaction, it holds back the cleanup
+horizon of VACUUM for the tables of its database, and `DROP INDEX`, `REINDEX` and other
+DDL that needs an `AccessExclusiveLock` on the index wait for it. The
+transaction ID marks the new base's checkpoint as in progress, so checkpoint
+reconciliation cannot remove it before PostgreSQL publishes the base. The
+metapage counts published rebuilds in `compact_count` and records the last
+one's time, which `pg_stat_gpu_search` reports as `compact_count` and
+`last_compact_at`. The old base's TID extents become free for later
+folds and rebuilds of the index once every snapshot taken before the
+rebuild has ended, except those written by `CREATE INDEX`, which `REINDEX`
+reclaims. A rebuild reuses the pending list, so existing pending pages are
+not reclaimed either.
+On a preloaded primary, a background worker recovers WAL-logged page-format
+CAGRA indexes after a daemon or PostgreSQL restart. It checks a saved GPU graph
+against the committed page history and reads any missing rows from PostgreSQL.
+It asks the daemon before it visits a database. A database in which the last
+visit found nothing to recover is visited again after 60 seconds, which also
+runs the routine checkpoint reconciliation, and at once when the daemon has lost
+a graph there, when a recovery check found one missing, or when a scan named an
+index the daemon holds no graph of (at most once a minute for each database). A committed index
+the daemon has no record of, such as one built in a transaction that was still
+open when the daemon restarted, is recovered within those 60 seconds.
+The daemon stores checkpoints and their manifests in the index's storage
+directory, honoring its `index_dir` option.
+A compaction rebuild checkpoints the new base before PostgreSQL publishes it.
+Recovery uses only checkpoints of the base the metapage names; checkpoint
+reconciliation removes those of a replaced base, or of a rebuild that was
+never published, once their builder transaction has ended.
+When a suitable checkpoint is unavailable, the worker can rebuild the GPU
+graph from PostgreSQL. Searches can use exact heap results while the GPU graph
+is unavailable.
+
+The daemon reads these environment variables at startup. Restart it to apply
+a change.
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `CUVS_PAGE_FOLD_BATCH_ROWS` | `0` (or unset) | Uses the existing GPU fold algorithm, with up to 16,384 pending positions per fold. A graph becomes eligible at 100 pending positions or after 300 seconds with pending positions. An integer from `1` to `16384` enables optimized folding, caps the number of positions at that value and makes the graph eligible from the first pending position. Other values log a warning and use the default policy. |
+| `CUVS_PAGE_FOLD_PROFILE` | `0` (or unset) | `1` enables diagnostic `[page_fold_phases]` lines in either fold mode. The lines report `staging_us`, `input_us`, `dataset_us`, `graph_setup_us`, `incoming_us`, `search_us`, `rank_us`, `reverse_us`, `scatter_us`, `final_graph_us` and `host_graph_cache_hit`. Timing can add GPU synchronization. Other values log a warning and leave profiling off. |
+
+Set `--page-overlay-host-bytes` to cover the supplied overlay, packed fold
+input and host mirrors of the expanded output. The existing path mirrors the
+graph and dataset. Optimized folds can copy the dataset directly between GPU
+buffers when the dataset row stride equals the vector dimension. That path
+only needs a host graph mirror. Each fold producer can retain one host graph
+buffer for the next fold of the same graph chain, with its allocated capacity
+charged to the same budget. The producer frees it when switching chains,
+after 30 seconds without a successful update, or on thread exit. The fold
+can use an SDK-owned host graph when the cache allocation cannot fit.
+Supply and fold requests under host-budget pressure reclaim idle buffers
+across devices. Producers release borrowed buffers when their current fold
+finishes if a request reported pressure in the meantime.
+
+With the RMM pool enabled, a fold reuses the pool's existing backing and can
+defer when that backing cannot satisfy its allocations. A fold cannot grow the
+pool's backing, which could stay resident after the fold yields to a build.
+
+The daemon preserves the parent and candidate under memory pressure once it
+has selected a `FOLD_READY` reply for transmission. The graphs stay protected
+until the matching `FOLD_COMMITTED` or a PostgreSQL lifetime change. A lost
+reply or acknowledgment can therefore leave two graphs resident. Competing
+builds in that interval can receive existing admission rejections, including
+`AR8` when the RMM pool cannot provide the required capacity. The foreground
+zero-new-rejections gate covers requests without memory pressure during the
+GPU fold before READY. Zero new rejections under pressure, including the
+READY-to-COMMITTED interval, will be revalidated in γ.
+
+Known admission limits of the experimental flag (sizes in MiB):
+
+- BUILD placement can choose a GPU without accounting for the RMM headroom
+  that the actual admission check requires. For two GPUs with budget and
+  quota 2,048 each, a BUILD needing 1,280 and headroom 256, GPU 0 can admit
+  the build by evicting an eligible LRU of 1,280 out of its 1,536 used. GPU 1
+  uses 1,537, including an unoffered candidate of 641 and eligible LRU of
+  256. Together they cover the placement shortfall of 769. They cannot
+  cover the actual pool shortfall of 1,025, so placement on GPU 1 can still
+  return `AR8`.
+- A legacy EXTEND can wait for a fold on GPU 0 while UNLOAD then LOAD moves
+  its index to GPU 1. With 1,537 used on GPU 1, a 600 increase and a 2,048
+  cap, the request is short by 89. An unoffered candidate of 513 on GPU 1
+  stays in place because the request waited on GPU 0, so EXTEND returns the
+  existing status 5 (`not enough VRAM for extend`).
+- With RMM, discarding an unoffered candidate of at least 16 can reduce the
+  live ledger while the pool keeps its backing. If raw free memory remains
+  16 after the discard, the unchanged 32 MiB floor can still reject the
+  build with `PHYS`.
+
+Sustained inserts can still drive search p99 into seconds when pending rows
+force exact heap search.
 
 ### `ivfpq`
 
@@ -510,11 +891,184 @@ cagra/ivfpq") rather than silently failing.
 
 | Reloption | Type | Default | Values | Notes |
 |-----------|------|---------|--------|-------|
-| `source` | string | `` | a `cagra` index name on the same table | empty = private direct HNSW file build from the heap (op23), without a persistent CAGRA index |
-| `mode` | string | `nsw` | `nsw`, `hnswlib`, `hnsw`, `hnswlib_file` | `nsw` and `hnswlib` are recommended |
-| `m` | int | `16` | 2–100 | **informational** — the CAGRA graph degree drives the HNSW layout, not `m` |
-| `ef_construction` | int | `64` | 4–1000 | Direct heap build: construction effort; source reuse: informational |
+| `source` | string | `` | a `cagra` index name on the same table, legacy or experimental page format | empty = private direct HNSW file build from the heap (op23), without a persistent CAGRA index |
+| `mode` | string | `nsw` | `nsw`, `hnswlib`, `hnsw`, `hnswlib_file` | `nsw` and `hnswlib` are recommended. With `source`, `nsw` and `hnsw` give the same graph: level 0 from the CAGRA graph and upper layers built by the daemon on the host. Since 0.9.3 this path checks the pgvector version as the heap build does (outside the supported range is an error, not a warning) |
+| `m` | int | `32` | 2–100 | Heap builds use `m` as the HNSW neighbor capacity, including the pgvector maintenance fallback of a source index. With `source`, the converted graph supplies M. A differing explicit value produces a warning. |
+| `ef_construction` | int | `64` | 4–1000 | Sets construction effort for direct heap builds. The build records the configured value in the index metapage. A conversion from a legacy CAGRA index uses the option only for that metapage value during the build. pgvector maintenance fallback uses at least `2 * m`. |
 | `build_algo` | enum | `auto` | `auto`, `ivf_pq`, `nn_descent`, `ace` | Direct heap build only; cannot be combined with explicit `source` |
+
+A heap build reserves `m` neighbors per upper layer and 2 × `m` at level 0. The metapage records
+`m`, which later inserts use. The GPU requests degree 2 × `m` and reduces it for small inputs.
+`pg_cuvs_hnsw_build_info()` reports the constructed graph width as `graph_degree` and adds
+`graph_degree_limited_by: "input_rows"` when that width was reduced. Tiny graphs may include
+padding in their serialized width. The daemon removes that padding from the serialized neighbor counts before import.
+Choose `m` above 3 for general use. Values 2 and 3 substantially lowered recall in a 5,000-row
+test (128 dimensions), and quality depends on the data.
+
+In source modes `nsw` and `hnsw`, the converter caps the CAGRA degree at 64 and rounds it down
+to an even number, then divides by two. Modes `hnswlib` and `hnswlib_file` read M from the SDK
+or file header. Omit `m` to inherit that value, including an existing header with M above 32.
+A differing explicit `m` produces one warning per build and the build uses the graph's M.
+The explicit value still applies when maintenance rebuilds the index from the heap through
+pgvector, so the index then has that M.
+Use `(pg_cuvs_hnsw_layer_counts('index_name')).m` to see the built value.
+`ALTER INDEX ... SET (m = ...)` changes the stored option without rebuilding the index. The new
+setting applies on the next `REINDEX` or other rebuild.
+Use `ALTER INDEX ... RESET (m)` to restore the default for a future heap build or inherit M on the
+next source conversion.
+
+An `m` stored on an existing heap-built index by an earlier release starts
+affecting its graph on the next rebuild, including a restore. A heap build without
+an explicit `m` on a table with 1–64 rows now stores M 32 and reserves slots
+for it. The graph itself can still use its smaller width from the row count.
+
+The query below finds valid heap-built indexes whose explicit option differs
+from the M they currently store. It reads index pages through
+`pg_cuvs_hnsw_layer_counts` and requires SELECT on those tables.
+
+```sql
+WITH heap_indexes AS MATERIALIZED (
+    SELECT c.oid::regclass AS index_name, opt.option_value::integer AS configured_m
+    FROM pg_class c
+    JOIN pg_am a ON a.oid = c.relam
+    JOIN pg_index i ON i.indexrelid = c.oid
+    CROSS JOIN LATERAL pg_options_to_table(c.reloptions) opt
+    WHERE a.amname = 'pg_cuvs_hnsw' AND c.relkind = 'i' AND i.indisvalid AND i.indisready
+      AND opt.option_name = 'm'
+      AND NOT EXISTS (
+          SELECT FROM pg_options_to_table(c.reloptions) src
+          WHERE src.option_name = 'source' AND src.option_value <> ''
+      )
+), sizes AS MATERIALIZED (
+    SELECT index_name, configured_m, (pg_cuvs_hnsw_layer_counts(index_name)).m AS built_m
+    FROM heap_indexes
+)
+SELECT * FROM sizes WHERE configured_m IS DISTINCT FROM built_m;
+```
+
+For later inserts, pgvector reads `ef_construction` from the index reloption.
+`ALTER INDEX … SET (ef_construction = …)` changes that option for subsequent
+inserts. The value recorded in the metapage is refreshed by `REINDEX`.
+
+A CAGRA source must be valid and free of pending inserts and deletes. A stale
+source or pending sidecar records cause the conversion to fail with a hint to
+rebuild the source or build the HNSW index from the heap. The target must use
+the same index key and predicate as the source. A cast of the same vector key
+to `halfvec` is supported. The deprecated `pg_cuvs_build_hnsw()` function creates
+its target with the source key and predicate.
+
+During a regular `REINDEX` or table maintenance that rebuilds an existing
+index, pgvector builds the target from the current heap if the CAGRA source
+has pending changes, belongs to a previous heap generation, or cannot supply
+a matching file export. The stored `source` option is preserved. Explicit
+source conversions still require a verified source. The deprecated function
+holds a table lock that blocks writes until its transaction ends.
+
+The heap build can take longer and uses `maintenance_work_mem`. Its graph
+may differ from the source graph. It uses the stored `m` and raises
+`ef_construction` to at least `2 * m` for the build if needed. When it raises
+that value, the build runs serially and leaves the catalog options unchanged.
+
+**Experimental page-format sources (`CUVS_PAGE_FORMAT=1`).** A page-format
+CAGRA index can be a source in every mode and for `pg_cuvs_build_hnsw()`.
+The conversion reads the index's published head and the heap TIDs of its
+slots, and the daemon exports the GPU graph of exactly that head (IPC opcodes
+76–79). A source is refused with SQLSTATE `55000` and
+a hint when it
+
+- has pending inserts (`has pending inserts`). With native page-format
+  folding the hint names `pg_cuvs_compact`: repeat it until the pending rows
+  are folded, or `REINDEX` the source.
+- has slots that VACUUM removed (`has rows removed by VACUUM`). Page format
+  has no compaction, so only a `REINDEX` of the source removes them.
+- has no GPU graph (`has no GPU graph`), which a build of fewer than two rows
+  leaves.
+- is not resident in the daemon with that head (`is not resident in
+  pg_cuvs_server`), for example while the daemon restores it after a restart.
+
+When recovery restored the head's graph from an older checkpoint, the graph
+holds only the slots that checkpoint had, and the daemon keeps the slots
+folded after it as proxy rows. The conversion imports the graph rows and
+inserts the other slots from the heap with pgvector's insert, as rows
+inserted after a conversion are, and a NOTICE reports how many
+(`inserted N rows from the heap after the M graph rows`). As a heap build
+does, it inserts every row that some transaction can still see and skips
+rows that no transaction can see any longer; the NOTICE detail counts them.
+
+Without a usable checkpoint, recovery rebuilds the graph from the heap and
+gives each row it finds deleted a copy of another row's vector. Graph rows
+with such placeholders, in that graph or in a graph restored or folded from
+it, are refused with `was rebuilt with placeholder rows` (SQLSTATE `55000`).
+The daemon reports this refusal, so a `REINDEX` of an existing target fails
+with it too (see below). `REINDEX` the source first. Placeholders among proxy
+rows do not matter, because the conversion reads those slots from the heap.
+After a fold of such a restored graph they are graph rows too, and the folded
+graph is refused the same way.
+
+These messages differ from the legacy messages about `.delta`, `.tombstone`
+and `.stale` files. Without a running daemon the conversion fails with
+`pg_cuvs_server is unavailable`. A daemon older than the extension answers
+the new opcodes with `unknown op`; the error reports status 1 and the hint
+asks to restart `pg_cuvs_server` after installing the extension. A daemon
+that has the opcodes but predates the conversion of a graph restored from an
+older checkpoint refuses that graph with `was restored without all of its
+rows`, and the hint also asks to restart it.
+For `mode = 'hnswlib_file'` the daemon passes the hnswlib file that a build
+with `cuvs.cpu_hnsw_fallback = on` wrote into the index's storage directory.
+The build syncs the file and records its size and CRC-32 in
+`index.hnsw.crc` before it returns, and each export checks the file's
+identity and the CRC-32 of the copy it sends. On builds with native folding
+the file is also used after a daemon restart, when recovery restores that
+build's graph from its checkpoint. Only the head that build published has
+that file. A head with folded rows, a build without the setting, a build of
+fewer than 16 rows (which serializes no hnswlib file even with the setting)
+or a file that no longer matches its record fails as a legacy source without
+a binding does (`hnswlib_file sidecar has no matching CAGRA generation
+binding`, SQLSTATE `55000`). `REINDEX` the source with the setting on to write
+a new file, except below 16 rows, where only modes `nsw` and `hnsw` or a heap
+build apply: mode `hnswlib` serializes no stream there either and fails with
+the not-resident error. A failure to read the file reports
+`could not read the hnswlib file` (SQLSTATE `58030`).
+During a regular `REINDEX` or table maintenance of an existing target, the
+conditions that PostgreSQL finds in the index and heap before it asks the
+daemon (pending inserts, slots removed by VACUUM, no GPU graph, a different
+heap generation, an unreadable index page) rebuild the target from the heap
+as for a legacy source, and so does a `hnswlib_file` head without its file.
+`VACUUM FULL` and `CLUSTER` also rebuild it from the heap while the source
+still waits for its own rebuild. Errors that the daemon reports (`is not
+resident in pg_cuvs_server`, `was rebuilt with placeholder rows`, `was
+restored without all of its rows` from an older daemon, `pg_cuvs_server is
+unavailable`, `unknown op`, `could not read the hnswlib file`) fail the `REINDEX` or maintenance command, as a legacy source fails
+when its daemon cannot export it. Retry once the daemon holds the head,
+`REINDEX` the source first, or drop and recreate the target without a
+source.
+
+Source-based `CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY`
+require a source without pending changes. Rebuild that source before retrying,
+or use an ordinary rebuild of the existing HNSW index. A heap tablespace move
+changes the heap generation and requires a new source build for explicit
+conversion.
+
+For a legacy source, the `hnswlib_file` mode opens files in the source index
+directory and requires a build-time binding between the HNSW graph and the source CAGRA's
+TID file. The binding records each file's device, inode, size and SHA-256.
+Verification reads both files to compute their digests.
+A failed CAGRA rebuild preserves the binding when it restores the same files
+with unchanged contents. Earlier versions could import an older graph after the source
+changed. A missing or invalid binding now causes conversion to fail with
+SQLSTATE `55000`. Files written by earlier versions have no binding, so their
+conversion fails until the files are regenerated. Choose `mode = 'nsw'` for a clean resident source, or set
+`cuvs.cpu_hnsw_fallback = on` and run `REINDEX` on the source to regenerate
+its files. If a failed `CREATE INDEX CONCURRENTLY` leaves its target in
+`pg_index` with `indisvalid = false`, run `DROP INDEX` on that invalid
+target before retrying.
+
+The in-memory `hnswlib` mode exports the graph and TIDs together. Restart the
+daemon after upgrading the extension so both support paired export. When an
+export repeats a TID with the same vector, the target is built from the heap
+using pgvector. An explicit conversion rejects repeated TIDs that carry
+different vectors. Maintenance can rebuild the target from the heap in either
+case.
 
 For direct heap construction, `auto` uses tiny exact GPU construction below 16 rows and
 otherwise the resident IVF-PQ route while its estimate fits the host and GPU budgets.
@@ -543,14 +1097,15 @@ certain AR0 (estimated final size over the per-GPU limit, unsharded) before its 
 when statistics exist.
 Explicit `ace` consumes the matching patched SDK/planner and a private disk workdir.
 `nn_descent` requests a resident NN-descent base graph and never falls back to another
-builder. It rejects fewer than 16 rows, an effective intermediate degree above 1024,
-nonfinite inputs and inputs whose conservative FP32 distance bound overflows. Its
-base dtype is FP32 when dim <= 16, any element exceeds half range, or the resident
+builder. It rejects fewer than 16 rows, nonfinite inputs and inputs whose conservative
+FP32 distance bound overflows. The build applies the SDK's intermediate width limit of
+1024 and the row-count adjustment before the NN-descent capacity check. Its base dtype is FP32 when dim <= 16, any element exceeds half range, or the resident
 IVF-PQ norm bound reaches 65504 (4 x max\|x\|^2 for L2, max\|x\|^2 for inner product and
 cosine), because the SDK's FP16 path mixes FP32 norms with half dot products; otherwise FP16.
 Because the SDK computes L2 as ||a||^2 + ||b||^2 - 2a.b in float32 on both paths, L2 builds
-feed NN-descent a column-centered copy (mean accumulated in float64); with `mode='hnsw'`
-the SDK patch 0005 does the same for each upper level's point set (its own mean). L2 is
+feed NN-descent a column-centered copy (mean accumulated in float64); since every mode of
+the heap build builds the upper layers, the SDK patch 0005 does the same for each upper
+level's point set (its own mean). L2 is
 translation invariant; stored vectors and search distances use the original rows. The base
 copy is counted in the host estimate (n x dim x 4, L2 only) and freed before serialization;
 each upper-level copy is counted in that level's NN-descent host workspace check. IP and
@@ -577,13 +1132,52 @@ tablespace needs a further `n × dim × 4` bytes for the input spool. The `[hnsw
 line then has `status=5` and still names the decided route (`route=none` only when no
 route was decided, such as an over-budget refusal).
 
-`m` remains informational. Direct `ef_construction` scales intermediate degree from128,
-hierarchy construction effort from200, and ACE effort from240 at the default64 (ACE: the
-`--hnsw-ace-build-quality auto` rule, 20 NN-descent iterations per partition at 64);
-receipts record the consumed/clamped values. ACE indexes also record a partition-builder
-readback (`ace_build_quality`, `ace_local_intermediate_degree` = 3 × (graph_degree / 2),
+The backend checks additional PostgreSQL disk needs after the heap scan and before
+sending the build request. It uses a fresh successful route forecast for the number of
+vectors actually spooled. An empty spool skips this check. The earlier route forecast
+and daemon workdir admission still use `reltuples` when statistics are available.
+
+The vector and TID spools already occupy space when the backend probes capacity. It
+credits the vector spool's allocated blocks to the index-write phase on the spool's
+filesystem, since it closes that file before writing pages. It checks the additional
+node-location spill and index pages, grouping probed PostgreSQL paths by filesystem.
+The spill contributes to the check if the configured temporary tablespaces and the
+database default resolve to one filesystem. The page estimate uses the level-0 layout,
+including split pairs. Actual upper levels can require more pages. Insufficient space
+for the checked estimates fails with SQLSTATE 53100 and reports the path and phase.
+The estimate counts full 8 KiB pages against the filesystem's physical free space, so on
+a compressing filesystem (for example ZFS with lz4 or btrfs with compression) a build
+that would fit after compression is refused. `SET cuvs.hnsw_build_disk_check = off`
+skips this refusal; the build then proceeds, and a real shortfall fails with an
+out-of-space error while writing.
+
+An ACE forecast reports the estimated peak additional disk and item breakdown. The
+daemon workdir and surviving graph file are advisory items because the forecast's
+directory string does not establish a shared mount, even when the path is absolute.
+The daemon enforces its own workdir check. Separate checks can miss a shortfall when
+the daemon and PostgreSQL share a filesystem and their combined needs exceed its space.
+An unavailable post-scan forecast leaves the build request to the daemon's existing
+admission checks. Capacity may change after the probe.
+
+The advisory WAL amount uses the level-0 page estimate for the heap writer's page
+logging, including new permanent indexes at `wal_level=minimal`. The writer skips
+this page WAL for UNLOGGED indexes. Actual WAL usage and retained space depend on
+record overhead, compression, checkpoints and retention settings.
+
+Direct `ef_construction` scales the planned intermediate width from 4 × `m` before the
+row-count adjustment and the hnswlib serialization EF from 200 at the default 64.
+The tiny route uses its own graph width. The
+`hierarchy_ef_construction` receipt field reports the value read from that serialized
+file. The GPU upper-graph builder takes its neighbors and budgets through the SDK.
+Heap builds cap the intermediate width at the SDK limit of 1024. With the default `m = 32`,
+a build that reaches that ceiling with a higher requested width issues a NOTICE.
+Under `--hnsw-ace-build-quality auto`,
+the ACE effort scales from 240 at the default 64 (20 NN-descent iterations per small partition with
+cuVS 26.04). ACE indexes also record a partition-builder
+readback computed from the pinned SDK policy (`ace_build_quality`, `ace_local_intermediate_degree` = 3 × (graph_degree / 2),
 `ace_local_nn_descent_iterations`); the receipt's `intermediate_degree` is the resident width
 and the ACE memory-plan input, not the width ACE partitions build and optimize with.
+The readback reports a configured iteration limit. The SDK logs describe individual partitions.
 `ace_partitions` is the effective partition count (`ace_partitions_origin` =
 `same_SDK_stable_explicit_plan`) when pg_cuvs was built with `CUVS_SDK_SOURCE_INCLUDE`. Built
 without it, an ACE build still runs on the patched SDK but records the requested count:
@@ -592,6 +1186,14 @@ without it, an ACE build still runs on the patched SDK but records the requested
 rows; `CREATE INDEX` raises a NOTICE. Reusing a source CAGRA graph does not
 rebuild it according to these options. See [HNSW build options](hnsw-build-options.md)
 for limits, compatibility and estimate-vs-upper-bound caveats.
+
+**Concurrent builds.** `CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY` of a `pg_cuvs_hnsw` index built
+from the heap (no `source`) write the index under the `RowExclusiveLock` PostgreSQL's concurrent build holds, so the
+table's reads and writes go on while it runs. With `source = ...` the conversion still asks for `AccessExclusiveLock`
+on the index it writes: during a concurrent build or reindex it waits for every running statement on the table and
+for every open transaction that updated or deleted rows of it, and every query on the table that starts after it,
+`SELECT` included, waits until the conversion has written the index. `REINDEX TABLE CONCURRENTLY` of a table with such
+an index does the same. Build such an index without `CONCURRENTLY` at a quiet time, or build it from the heap.
 
 ---
 
@@ -608,18 +1210,56 @@ for limits, compatibility and estimate-vs-upper-bound caveats.
 | `pg_cuvs_index_status()` | SETOF record | (0.9.0) Per-index residency, protection, sidecar, pin and eviction history; rows filtered by privilege. See § 8.4 |
 | `pg_cuvs_memory_status()` | SETOF record | (0.9.0) Per-GPU accounting, reclaim state and eviction counters: rows for a superuser and for members of `pg_monitor` or `pg_read_all_stats`, an empty result (not an error) for every other role. See § 8.4 |
 | `pg_cuvs_build_status()` | SETOF record | (0.9.0) In-flight CAGRA builds and their reservations; rows filtered by privilege. See § 8.4 |
-| `pg_cuvs_hnsw_build_info(index regclass)` | jsonb | Read the stored construction route/settings and estimate-based admission. Version2 writer with historical version1 reader; absent legacy/source/empty receipts are not reconstructed from current GUCs. For ACE, `ace_partitions_origin` says whether `ace_partitions` is the effective count or only the requested one. Requires SELECT on the source table; estimates are not memory upper-bound guarantees |
-| `pg_cuvs_build_hnsw(cagra regclass, mode text DEFAULT 'nsw')` | regclass | Build a pgvector HNSW from a CAGRA index without pgvector's CPU build. **Deprecated** in favor of `CREATE INDEX ... USING pg_cuvs_hnsw`; the older two-step `pg_cuvs_import_hnsw` form (empty `USING hnsw` target + import) is removed |
-| `pg_cuvs_compact(index regclass)` | void | Remove tombstoned vectors via `cuvsCagraMerge`, rebuild `.cagra`/`.tids`, drop `.tombstone`. The rebuild uses fp32 IVF-PQ kNN distances under the `build_algo` fp16 rule. If the initial NN-descent or auto merge runs out of memory, retry once with explicit IVF-PQ under that same rule. A pinned IVF-PQ failure is not retried |
+| `pg_cuvs_hnsw_build_info(index regclass)` | jsonb | Read the stored construction route/settings and estimate-based admission. Version2 writer with historical version1 reader; absent legacy/source/empty receipts are not reconstructed from current GUCs. For ACE, `ace_partitions_origin` says whether `ace_partitions` is the effective count or only the requested one. Refuses an index that is not ready (`indisready` false: a concurrent build or reindex has not finished writing it, failed while writing it, or the index is being dropped concurrently; SQLSTATE 55000). A concurrent build that failed after it wrote the index leaves an index that is ready but not valid; that one is read. Requires SELECT on the source table; estimates are not memory upper-bound guarantees |
+| `pg_cuvs_hnsw_layer_counts(index regclass)` | record (elements bigint, upper_elements bigint, m integer, entry_level integer, built_hierarchy integer, level1_unlinked bigint) | One `pg_cuvs_hnsw` index that is ready (`indisready`; an index a concurrent build or reindex has not finished writing, failed while writing, or that is being dropped concurrently is refused with SQLSTATE 55000): elements not marked deleted, how many are above level 0, the metapage `m` and entry level, the hierarchy flag its heap build recorded (NULL when none, e.g. a CAGRA-source build), and how many elements above level 0 have no level-1 link (0 when the upper layer is connected; a search descending through level 1 stops at such an element). Reads every page; requires SELECT on the table |
+| `pg_cuvs_hnsw_layer_status()` | SETOF (index regclass, access_method name, current boolean, reason text) | Every `pg_cuvs_hnsw` index the caller can read that is ready (`indisready`; one a concurrent build or reindex is still writing is left out): whether it has upper layers, and why not. `mode='nsw'` before 0.9.3 wrote level 0 only, so rows inserted afterwards held the upper layers alone and searches could miss the built rows; such an index needs `REINDEX INDEX`. A heap build is judged from its recorded hierarchy flag; a CAGRA-source build from the share of elements above level 0 (about 1/m expected, under a quarter of that means none), and NULL below 16 × m elements. With two or more elements above level 0, any of them without a level-1 link makes an index not current, whatever built it (a single upper element, the entry point, has nobody to link to) |
+| `pg_cuvs_build_hnsw(cagra regclass, mode text DEFAULT 'nsw')` | regclass | Build a pgvector HNSW from a CAGRA index without pgvector's CPU build. Holds a `ShareLock` on the table until the transaction ends, as `CREATE INDEX` does (writes to the table wait). **Deprecated** in favor of `CREATE INDEX ... USING pg_cuvs_hnsw`; the older two-step `pg_cuvs_import_hnsw` form (empty `USING hnsw` target + import) is removed |
+| `pg_cuvs_compact(index regclass)` | void | Remove tombstoned vectors via `cuvsCagraMerge`, rebuild `.cagra`/`.tids` at the index's `graph_degree` and `intermediate_graph_degree`, drop `.tombstone`. The rebuild uses fp32 IVF-PQ kNN distances under the `build_algo` fp16 rule. If the initial NN-descent or auto merge runs out of memory, retry once with explicit IVF-PQ under that same rule. A pinned IVF-PQ failure is not retried |
 | `pg_cuvs_batch_search(rel regclass, queries vector[], k int)` | SETOF (query_idx int, ctid tid, distance real) | Q queries in one IPC/GPU dispatch; JOIN on `ctid` for visible rows, which drops HOT-updated rows (see the note below the table); honors `search_mode`/`bf_precision`. `k` is 1–2000; a CAGRA search returns at most 1024, so a call for more is answered exactly from the brute-force data of the index (an error that names the limit if that data is missing or stale) |
 | `cuvs_filtered_knn(index regclass, query vector, filter_tids bigint[], k int)` | TABLE (ctid tid, distance float4) | Exact GPU BF restricted to a sorted TID set (`block<<16\|off`); NULL = unfiltered. A `ctid` join drops HOT-updated rows (see the note below the table) |
 | `cuvs_filtered_knn(index regclass, query vector, filter_tids tid[], k int)` | TABLE (ctid tid, distance float4) | Type-safe `tid[]` overload (accepts `ctid` directly; a HOT-updated row's current `ctid` does not match, see the note below the table) |
 | `pg_cuvs_gc_orphans(do_delete bool DEFAULT false)` | SETOF (db_oid oid, index_oid oid, reason text, action text) | Reconcile `index_dir` vs catalog; dry-run by default (ADR-046) |
+| `pg_cuvs_build_identity_status()` | SETOF (index regclass, access_method name, current boolean, reason text) | Every `cagra`, `flat` and `ivfpq` index of the database: whether its GPU build is the one for the index as the catalog has it now, and why not (no build record, a record of an earlier version that does not match the table, built for another relfilenode, emptied in place, unlogged index built before the last restart, the daemon refused its build in this session). An index whose table moved with `ALTER TABLE ... SET TABLESPACE` is current, with that said in its reason. An index that is not current answers from the table until `REINDEX INDEX`; the first backend that plans it says so once (NOTICE) |
 | `pg_cuvs_last_search_latency_us()` / `_n_results()` / `_k()` / `_index()` / `_metric()` | int / int / int / oid / text | Process-local stats for the most recent scan in this backend; NULL if none |
 | `pg_cuvs_hw_profile()` | SETOF (gpu_name text, n_gpus int, total_vram_bytes bigint, link_bw_bytes_per_us float8, hbm_bw_bytes_per_us float8, gpu_bf_tput float8, ipc_rtt_us float8, measured_at_epoch bigint, probe_status int, source text, matches_running_daemon bool, cpu_dist_tput float8, gpu_cagra_lat_us float8) | The measured (or DEFAULT) hardware profile the daemon wrote at boot, consumed by the ADR-075 cost model. `source` = `measured` \| `default`; `probe_status` is a bitmask of which coefficients were measured; `matches_running_daemon` = false flags a stale profile (GPU swap / migration). Read-only, no CUDA/IPC |
 
-> **Note (`ctid` results, #243):** `pg_cuvs_batch_search` and `cuvs_filtered_knn` return
-> the TID the index holds. For a row updated by HOT (an UPDATE that changes no indexed
+> With experimental page-format CAGRA indexes, both functions return the
+> `ctid` visible in the caller's snapshot. A `filter_tids` array matches those
+> visible `ctid` values. The GPU path checks candidates in heap block order.
+> The functions can use exact heap search, for example when the GPU shortlist
+> contains fewer than `k` visible rows. When a resident page graph lacks a
+> brute-force dataset for the requested precision, the first request uses exact
+> heap search. The daemon can prepare the GPU copy after replying. Later
+> requests can use the ready copy, and searches continue to use the heap while
+> GPU capacity is unavailable or a copy is being built.
+>
+> A copy belongs to one page graph. In a native fold build
+> (`PGCUVS_BETA3A_GPU_FOLD=1`), a fold or a compaction rebuild (VACUUM or
+> `pg_cuvs_compact`) replaces the graph. The daemon frees the copies of the
+> replaced graph with it and discards a copy that was still being built. A
+> replaced graph that still serves an older snapshot after a fold keeps its
+> copies until the daemon releases it. The first `brute_force` request on the
+> new graph uses exact heap search. The daemon then builds a copy of the new
+> graph when it has capacity: it skips the copy while any other GPU job runs on
+> any device, while a build or a fold holds this device, within one second of
+> its previous attempt for that graph, or when the GPU budget or free memory
+> cannot hold it, and a later request asks again. While the index has any pending row (inserted but not yet
+> folded), these functions run the whole search as an exact heap search, even
+> when the graph has a copy. So in `brute_force` mode they return the current
+> rows after an INSERT and, in a native fold build, after a fold or a
+> compaction, where a legacy index reports that its `.vectors` sidecar is
+> missing or stale until `REINDEX`. Without native fold, VACUUM only marks
+> slots dead; the graph keeps its copies, and searches skip the dead slots.
+>
+> In the `pg_cuvs_batch_search` visibility benchmark on an A100 80 GB PCIe,
+> an FP32 brute-force test fixture held 100,000 vectors of 128 dimensions.
+> For Q=32 and k=100, checking visibility by heap block raised p50 from
+> 1.82 ms to 2.40 ms and from 1.74 ms to 2.36 ms in two repetitions. The
+> prototype measured 2.02 ms to 2.69 ms under the same workload. These comparisons
+> used a read-only workload with no HOT updates.
+>
+> With legacy CAGRA indexes (#243), both functions return the TID the index
+> holds. For a row updated by HOT (an UPDATE that changes no indexed
 > column and fits in the same heap page), that TID is the root of the HOT chain, not the
 > current row version, so `JOIN ... ON t.ctid = b.ctid` finds no row: the row is silently
 > missing and a query can return fewer than `k` rows. A `tid[]` or `bigint[]` filter built
@@ -849,6 +1489,14 @@ cagra_batch_count`
 The single most useful row for "is this index healthy": `resident`, `search_mode` (did it stay on
 GPU?), `error_count`, p50/p95/p99 latency, `stale`, `delta_rows`.
 
+An experimental page-format CAGRA index (`CUVS_PAGE_FORMAT=1`) has one row for its resident page
+graph, and the view leaves out any legacy daemon entry under the same OID. Its search counters and
+latency describe the logical index: they continue when a fold replaces the graph and start again
+after a `REINDEX`, a daemon restart, a recovery rebuild, or an eviction after which the daemon
+loads the graph again. `n_vecs` is the metapage's slot count minus its dead slots, `extend_count` the slots folded since the base graph, and `vram_bytes` the
+graph plus its brute-force copies. `compact_count` and `last_compact_at` come from the metapage's published compaction rebuilds. The numeric `delta_*` columns are 0,
+`delta_search_mode` is `none`, `stale` is false and `warmup_state` is `hot`. A daemon older than this extension reports no page-format rows.
+
 `prefilter_fallback_count` (ADR-083, #133) counts searches where the 3O CAGRA prefilter
 (`cagra_prefilter`) returned a materially short fill — a signal the traversal collapsed on an
 anti-correlated filter — and were retried on the GPU exact BF prefilter (`gpu_bf_prefilter`,
@@ -858,14 +1506,11 @@ above — its cost scales with corpus size (N), not with `1/selectivity` like D-
 quietly paying `gpu_bf_prefilter` latency on some filter shapes even though
 `cuvs.filter_auto_threshold` routes it to 3O.
 
-`cagra_batch_count` (#160) counts coalesced CAGRA micro-batch dispatches — the cagra twin of
-`bf_batch_count`. It stays 0 unless `cuvs.cagra_batch_wait_us > 0`, and is the only SQL-visible
-confirmation that the window is actually routing single-query cagra scans through the daemon's
-batch worker. One dispatch can serve many concurrent requests, so `search_count /
-cagra_batch_count` is the average coalesced batch width. Coalesced requests run the multi-CTA
-batch kernel rather than the single-query kernel; measured recall between the two differs by
-around 0.003 in either direction depending on the graph (#144), the same order as a one-step
-`ef_search` change or graph-build nondeterminism.
+`cagra_batch_count` (#160) counts legacy CAGRA micro-batch dispatches. For resident page
+searches, each `[page_resident_batch]` daemon record reports the dispatch size and graph
+generation. A compatible resident batch shares the initial unfiltered GPU CAGRA call.
+Each cursor independently checks visibility and ranks pending rows and continuations.
+Batch dispatch can change ANN candidates. Validate recall for the chosen window.
 
 ### `pg_stat_gpu_cache` — per-GPU VRAM cache counters (daemon-sourced)
 
@@ -875,12 +1520,19 @@ vram_budget_mb, bf_vram_mb, bf_precision`
 Watch `vram_used_mb` vs `vram_budget_mb` for headroom, and `evictions`/`reloads` for thrashing.
 **`persist_failures > 0` is serious** — eviction could not serialize an index to disk.
 
+`bf_vram_mb` counts the brute-force indexes resident on the GPU: legacy caches built from
+`.vectors` and the per-precision copies of experimental page-format CAGRA graphs. `vram_used_mb`
+includes them. The page-format count includes the copies of a replaced graph that still serves older
+snapshots after a fold, and leaves out those of a replaced graph that only waits for its last
+search to finish, which `vram_used_mb` still counts. When several are resident, `bf_precision`
+reports the precision of one of them.
+
 ### `pg_stat_gpu_fallback` — per-index CPU fallback (backend-shmem sourced)
 
 `index_oid, fallback_count, last_reason, last_fallback_at`
 
 The only place plan-time CPU routing is visible. `last_reason` ∈ `disabled / circuit_breaker /
-stale / delete_drift / daemon_down / no_artifact / delta_unusable / tombstone_unusable`. Watch the
+stale / delete_drift / daemon_down / no_artifact / not_current / delta_unusable / tombstone_unusable`. Watch the
 trend against `pg_stat_gpu_search.search_count` to catch queries silently dropping to CPU. Counts
 are a relative pressure signal (the cost hook can run more than once per query), not exact query
 counts.
@@ -892,13 +1544,40 @@ search_count, error_count, resident, last_status`
 
 One row per shard; empty for unsharded indexes.
 
+### `pg_stat_progress_create_index` — `pg_cuvs_hnsw` heap builds
+
+A `pg_cuvs_hnsw` build without `source` reports its stage in PostgreSQL's own progress
+view as `phase = 'building index: <stage>'`:
+
+| Stage | Counters |
+|---|---|
+| `initializing` | — |
+| `spooling heap rows` | `blocks_done` / `blocks_total` of the heap scan |
+| `building graph in the GPU daemon` | none; the backend waits for the daemon's reply |
+| `checking graph files` | none; validates the returned graph and spills node locations |
+| `writing index pages` | `tuples_done` / `tuples_total` counts graph nodes after both their element and neighbor pages are published |
+
+`tuples_done` is updated after each data page is published. A build that reuses a
+`source` CAGRA graph stays at `initializing`. A build that pg_cuvs hands to pgvector's
+CPU build (for example a `REINDEX` that rebuilds from the heap because the source
+graph cannot be used) shows pgvector's stages, such as `loading tuples`. The daemon
+stage covers the backend's wait for the graph, including ACE partition work, and the
+input digest that the backend finishes after the reply.
+
 ---
 
 ## 7. On-disk artifacts
 
-The sidecar file suffixes (`.cagra`, `.tids`, `.vectors`, `.delta`, `.tombstone`, `.stale`,
+The sidecar file suffixes (`.cagra`, `.tids`, `.vectors`, `.delta`, `.tombstone`, `.xlog`, `.pair`, `.absorbed`, `.stale`,
 `.shards`, `.sNNN.cagra`, `.relfilenode`, `.hnsw`) and their formats/lifecycle are documented in
 [ARCHITECTURE.md §5](../ARCHITECTURE.md#5-index-lifecycle-and-on-disk-artifacts). The `.hnsw` file is an optional hnswlib conversion/fallback artifact; `pg_cuvs_hnsw` stores its searchable pgvector pages in the PostgreSQL index relation.
+
+A journaled, unsharded CAGRA index replays acknowledged EXTEND rows on restart.
+If a downgrade saves the graph and leaves a mismatched `.pair`, upgrading again
+routes queries to the CPU until `REINDEX`. Backups restored with new file inodes
+can require the same rebuild. The first save without a `.pair` still has a crash
+window between publishing the TIDs and the graph. [Issue #295](https://github.com/pg-cuvs/pg_cuvs/issues/295)
+tracks journal-related insert latency.
 
 ---
 
@@ -1056,7 +1735,16 @@ Counters are cumulative and are not reset when read; only a daemon restart reset
 them. Eviction history (`evict_count`, `last_evict_*`) outlives the resident entry,
 is removed by `DROP INDEX`, and keeps at most 65,536 indexes (oldest dropped first,
 counted in `history_dropped`). `DROP INDEX` cleanup counts as `drops`, not as an
-eviction. Every eviction writes one `[evict]` line (`op gpu db idx reason
+eviction. The daemon hears of a drop of a `cagra`, `ivfpq` or `flat` index when the
+dropping transaction commits (`DROP INDEX CONCURRENTLY`: at the commit that ends the command, when
+the index leaves the catalog, so the entry and files stay while it waits for older transactions;
+if it fails after its first internal commit, the index stays in the catalog, invalid, and its
+entry, VRAM and files stay until a later `DROP INDEX` of it; `pg_cuvs_gc_orphans` does not remove
+them, since the index still exists. Once it has stopped maintaining the index (`indislive` is
+false), `cuvs_filtered_knn`, `pg_cuvs_build_hnsw` and a `pg_cuvs_hnsw` `source` refuse it; the two conversions also refuse a
+source that is not valid, such as one left by a failed `DROP INDEX CONCURRENTLY` or `CREATE INDEX CONCURRENTLY`);
+a drop inside a transaction that is prepared with `PREPARE TRANSACTION` is not passed
+on, even after `COMMIT PREPARED`: its daemon entry and files stay. Every eviction writes one `[evict]` line (`op gpu db idx reason
 requester_idx idle_s protect_s hits vram_bytes saved_ms mono_us self_replace`;
 `idle_s = -1` for a never-searched index) and every reclaim pass that acts writes
 one `[reclaim]` line (`op gpu tick resident_before resident_after hi_bytes lo_bytes
@@ -1134,6 +1822,99 @@ pre-search marker check (`ivfpq_gettuple`); its daemon handler currently has no
 stale gate. The error identifies the index and recommends
 `REINDEX INDEX`. A genuine empty filter result remains an empty result.
 
+A refusal by the build identity check below is a separate daemon status
+(`not_current`), not STALE, and has its own message: "index ... was rebuilt,
+truncated or rolled back since this statement was planned" when this session also
+finds the build not current, or "the GPU daemon could not match the build of index
+..." when only the daemon does (it cannot read the build record). Either way the
+statement fails with SQLSTATE `55000` and the next plan answers from the table: the
+plans cached on the table, generic plans included, are invalidated at once.
+
+A `cagra`, `flat` or `ivfpq` build is used only for the index it was built for. Each
+build with rows writes a record `<db>_<index>.relfilenode` beside its files with the
+index's relfilenode and its table's, and the daemon keeps the same values with the
+build. (An experimental page-format `cagra` index keeps its build in its own pages and
+has no such record; this rule applies to the other storage only.) The planner takes the index only while the record names its current relfilenode,
+and the daemon answers a search (the `cuvs.search_more` requests included), `EXTEND` or
+`COMPACT` only when the request carries the value its build was made for. The table's
+relfilenode is compared only when a build is
+exported as the source of a `pg_cuvs_hnsw` index: while a table is rewritten its indexes
+are rebuilt one at a time, and an index not rebuilt yet still has its own relfilenode
+with the new heap; such a rebuild of a `pg_cuvs_hnsw` index builds it from the table
+with pgvector and a NOTICE, as for a stale source, and an explicit `CREATE INDEX ...
+WITH (source = ...)` from it fails with 55000. `ALTER TABLE ... SET TABLESPACE` gives the table a new relfilenode with the
+same rows and TIDs and leaves its indexes alone, so their builds stay in use for
+searches and inserts; such a build is not exported as a source any more (a `REINDEX` of
+a `pg_cuvs_hnsw` index on it builds from the table, and `pg_cuvs_build_hnsw` refuses
+with 55000) until the `cagra` index is rebuilt. The catalog gives the index a new
+relfilenode when its contents are rebuilt by `REINDEX`, `TRUNCATE`, `CLUSTER`, `VACUUM
+FULL` or a rewriting `ALTER TABLE`, and gives the old one back when that rolls back, so
+a build of another heap or of a rolled-back state is not used. Two rebuilds keep the
+relfilenode: a `TRUNCATE` of a table created, or already given a new relfilenode, in the
+same transaction (PostgreSQL empties it in place), and `ON COMMIT DELETE ROWS` of a
+temporary table; there the rebuild with no rows rewrites the record as an empty build. A
+crash reset of an `UNLOGGED` table also keeps it (see below). An index that is not
+current answers from the heap and
+`pg_stat_gpu_fallback.last_reason` is `not_current` until `REINDEX INDEX`. A rebuild
+with no rows writes no record, so after a `TRUNCATE` that commits the index answers from
+the heap until `REINDEX INDEX` with rows, and the old build is dropped from the daemon
+at commit; a `TRUNCATE` that rolls back changes nothing. `pg_cuvs_batch_search`,
+`cuvs_filtered_knn` and the filtered custom scan have no exact path: on an index that is
+not current they fail with SQLSTATE 55000 and a `REINDEX` hint. Four cases answer from
+the heap although the build would still be right (known limits): a rolled-back `REINDEX`
+of an unchanged table, `ALTER INDEX ... SET TABLESPACE` (a new relfilenode without a
+build), an `UNLOGGED` table's index after any restart of PostgreSQL (its contents are
+reset after a crash without a new relfilenode, so the record also keeps the postmaster
+start time), and a transaction that runs `ALTER TABLE ... SET TABLESPACE` and then
+`TRUNCATE` and rolls back (the `TRUNCATE` empties the index in place and rewrites the
+record as empty; the rollback does not bring the record back). A record of an earlier
+version (heap relfilenode and table oid) is accepted when both still match the table;
+its contents are not rewritten, so this also holds on a standby or with a read-only
+`index_dir`: requests carry the table's relfilenode and the daemon accepts a build
+loaded with such a record for the same heap. The backend makes such a record readable
+(mode 0644) for a daemon running as another user; where that cannot be done and the
+daemon cannot read the record, the first statement on the index fails with SQLSTATE
+55000 and the next ones in that session answer from the heap, prepared statements and
+generic plans included (their plans are invalidated at once). The refusal is that
+session's only: other sessions ask the daemon themselves. That session asks the daemon
+again once the index gets a new relfilenode or the record changes (its mode, owner, group
+or modification time, as after an operator's `chmod` or `chown`; it looks at the record
+at most every 60 seconds). A row that session inserts while the refusal holds marks the
+index stale, so every session answers from the heap until `REINDEX INDEX` and no answer
+comes from a build without that row once the refusal is released (if the daemon cannot
+be reached to write the marker, the row is kept in the delta like any other insert).
+A record of an earlier version knows only the table's relfilenode, so after
+an `ALTER TABLE ... SET TABLESPACE` such an index answers from the heap until `REINDEX
+INDEX`; a session that judged it before the move gets one 55000 on its next statement,
+and then the heap. A rebuild with no rows in this version rewrites such a record as an
+emptied build, so the old build is not used again until `REINDEX INDEX` even when its
+reclaim at commit does not reach the daemon (daemon down, `PREPARE TRANSACTION`) or the
+rebuild is rolled back. Known limit (not run): an expression or a partial-index predicate
+that queries the same table while a rewrite rebuilds the indexes (a function that breaks
+IMMUTABLE) may use an index not rebuilt yet. An `ivfpq` index of an earlier version has
+no record, and an `UNLOGGED` index's earlier record is not accepted, so those answer
+from the heap until `REINDEX INDEX`. States of an earlier version that cannot be told
+apart from a good one keep answering as they did in 0.9.2, which answered wrongly in
+them: an index rebuilt with no rows while the table kept its relfilenode, that is a
+`TRUNCATE` that emptied the table in place (in the transaction that created it, or after
+another `TRUNCATE` or rewrite in that transaction) and a `REINDEX` committed while no
+row had a vector (all rows deleted without `TRUNCATE`, or the column NULL in every row);
+and a `REINDEX` rolled back inside a savepoint after a committed `TRUNCATE`. Run with a
+0.9.2 build and then this version (CPU shim), an index emptied in place by `TRUNCATE` answered
+with the same wrong rows after the upgrade, unless the plan-time delete-drift gate
+(`cuvs.max_stale_fraction`) sent it to the heap because its build held more rows than the
+table; that gate, not the build record, is what told those apart. Rebuild an
+index that may have gone through one of them. `pg_cuvs_build_identity_status()` lists
+the indexes that are not current, with the reason; it only reads, and an index locked by
+another session (a `REINDEX`, a `DROP`) is listed as not judged instead of waited for. A
+build that is not used is not reclaimed either: the daemon keeps it in GPU memory and in
+its registry, with its files, until the next `REINDEX` or `DROP` of the index; for an
+`ivfpq` index a `DROP` does not free its GPU memory yet either (a separate fix,
+#251), so there only a daemon restart does. That holds for a
+rolled-back build (also when a `TRUNCATE` commits while a rebuild with rows rolls back
+inside a savepoint), the build of an index moved with `SET TABLESPACE`, the build of an
+index of an earlier version, and the build of an `UNLOGGED` index after a restart.
+
 Marking an index stale immediately invalidates cached plans for its parent
 table, including when the writing transaction later rolls back. When marker IPC
 succeeds, the marker also remains after rollback and new plans can choose CPU.
@@ -1166,7 +1947,7 @@ nothing and emits no NOTICE, and the build snapshot records
 With it on, new `pg_cuvs_hnsw` imports record a CPU structural check in
 `pg_cuvs_hnsw_build_info(index)->'connectivity'`, and a NOTICE reports the
 observation. `pg_cuvs_hnsw_connectivity_status(index)` exposes the same object
-in both cases. `status` is `measured`, `unavailable` (host memory/mapping/check
+in both cases (it reads `pg_cuvs_hnsw_build_info`, so it refuses an index that is not ready with SQLSTATE 55000). `status` is `measured`, `unavailable` (host memory/mapping/check
 failure), `disabled` (the build ran with the setting off) or `not_recorded`
 (historical metadata, built before this snapshot existed). An unavailable check
 does not reject a build or change search policy. Anonymous workspace is bounded
@@ -1253,9 +2034,10 @@ case only.
 | When | Shape | Message |
 |---|---|---|
 | Planning | a `pg_cuvs_hnsw` path that could not run exactly survived the second planning (another planner hook added it) | `an exact query retained an unsupported HNSW index path` |
-| Scan (re)start | the setting was turned on, or row-level security was enabled, after the statement was planned, and this scan is protected (security barrier, row-level security) or uses an index expression or predicate | `cuvs.hnsw_exact_scan is on, but this scan cannot run exactly`, with the reason in `DETAIL`; run the statement again |
+| Scan (re)start | the setting was turned on, or row-level security was enabled, after the statement was planned, and this scan is protected (security barrier, row-level security) | `cuvs.hnsw_exact_scan is on, but this scan cannot run exactly`, with the reason in `DETAIL`; run the statement again |
 | Reading further | more rows were fetched than one pass keeps, and a STABLE ordering function returned different values in between (for example after `SET LOCAL` between two `FETCH`es) | `the ordering function returned different results during one exact scan` |
-| First fetch | a direct caller of the exact scan on a table with row-level security enabled | `RLS exact scans require the PostgreSQL executor path` |
+| Scan start (default setting) | a plan kept an expression or partial index that the exact module serves on a statement with row-level security or a security barrier | `pg_cuvs: index "..." cannot answer this statement`, with the cause in `DETAIL`; run the statement again or set `cuvs.hnsw_exact_scan = on` |
+| First fetch | a direct caller of the exact scan on a table with row-level security enabled (the scan of an index with a descriptor is not a direct caller: it ranks a plain-column index on such a table, see below) | `RLS exact scans require the PostgreSQL executor path` |
 | First fetch | the scan is not a heap MVCC scan with one ordering operator, or the ordering function is not a strict scalar `float8` | `HNSW exact routing requires ...` |
 
 Turning the setting off while a statement runs returns to the delegate access method at
@@ -1286,6 +2068,262 @@ pgvector 0.8.7 on PostgreSQL 16 only. If a pgvector version does not copy the or
 operators, the exact scan stops with the first-fetch error above instead of returning
 rows.
 
-CPU PostgreSQL 16 regressions cover this explicit mode (`make test-hnsw-exact-pg`). Automatic
-recovery of unreachable rows in the default configuration, native/GPU runs and large-scale
-performance qualification are not done (#203 stays open).
+CPU PostgreSQL 16 regressions cover this explicit mode (`make test-hnsw-exact-pg`). The automatic
+recovery described in the next section is a separate mechanism that works without this setting.
+
+### Cover guarantee for pg_cuvs_hnsw (#203, extension 0.9.3)
+
+**Status: current for CPU PostgreSQL 16 with pgvector 0.8.7 (regressions `test/unit/test_cover_*_pg.py`, see
+"Not verified" below). This does not close #203: it bounds which rows a search can lose, it does not make an approximate
+graph exact.**
+
+A `pg_cuvs_hnsw` graph can contain rows that no path from the entry point reaches (#203: a clustered table can lose
+recall almost entirely). An index created under 0.9.3 therefore carries a *cover descriptor* in its metapage and a *ledger*
+of heap TIDs on pages outside the graph chain. A search of a certified index combines the graph's answers with every ledger
+key and ranks the merged set by exact distance over MVCC-visible heap rows.
+
+**What is guaranteed.** Rows the graph could not reach at the last certification are always candidates of a search of that
+index. An inserted row is searched for with its own vector right after pgvector inserts it (`cuvs.cover_verify_inserts`, on by
+default): a row the search finds was reachable at that moment and gets no ledger key; a row it does not find gets a key and is
+always a candidate. A row that was reachable, at the last certification or when its insert was verified, and that a later insert
+or the graph repair of a `VACUUM` cuts off from the graph is outside the guarantee until the next recertification, as a row of a
+plain pgvector index is (which has no ledger that would still return it). With `cuvs.cover_verify_inserts = off` every row
+inserted after the certification gets a key and is always a candidate, at the cost described below. How many rows that is depends on the graph's degree and on the data (measured below:
+none to 1.4 percent of the original rows on a strongly clustered test table); a plain pgvector index loses rows to its inserts in the same way, and has no ledger that would still return them. The next recertification is made by the
+cleanup step of a `VACUUM` (once the keys since the certification pass 5 percent of the rows it covered, and after a `VACUUM` that removed rows took the index off), by `pg_cuvs_cover_recertify()`, or by `REINDEX`.
+"Last certification" means the moment the recertification *started* (the instant it holds the cover lock exclusively and
+no insert is in flight). The walk is not a snapshot: it reads the pages one after the other while inserts go on. Inserts that run while it walks the graph count as
+later inserts, and a row such an insert cuts off from the graph, after the walk counted it as reached, is
+outside the guarantee until the next recertification. `certified_at` in the status function is that instant.
+
+**What the guarantee assumes.** A search reaches what pgvector's search reaches: it descends through the upper layers and walks level 0
+from where the descent ends. An index built with `mode = 'nsw'` before 0.9.3 has no upper layers, and rows inserted into it afterwards can
+hide the rows the build wrote while the index stays `certified`: on 100,000 wiki_all rows built that way, after 2,000 rows of another
+distribution were inserted, 59 of 60 sampled queries missed all ten of their nearest rows with the status `certified` (one A100 host,
+PGDATA on a virtual disk). On a build with upper layers the same inserts left none of the 60 queries with a miss (0 of 600
+nearest rows), also with the status `certified`. `pg_cuvs_hnsw_layer_status()` names the indexes without upper layers, and
+`REINDEX INDEX` rebuilds them with upper layers. The regression `cover_insert_shift` (GPU) checks it.
+
+**What this costs while no recertification runs.** With `cuvs.cover_verify_inserts = off` every insert adds one key to the ledger; with the
+default only an insert that the search for its own vector does not find adds one. Every search of a certified index reads the whole ledger and
+ranks its rows exactly, so the time of a search grows with the number of inserts since the last certification. Measured (100,000 rows of 96 dimensions, warm cache, the
+ledger at 0.03, 0.3 and 3 percent of the rows): the 95th percentile of a search is 1.03, 1.04 and 1.47 times that of an index with no ledger keys. `keys_since_certification`
+and `recertify_recommended` (set once the keys pass 5 percent of the rows the certification covered) in the status function show it.
+How often inserts cut a row off depends on the graph's degree m: a stress graph with m = 4 lost 1 to 85 rows per round of a few thousand inserts; graphs with m of 8 or more lost none in
+89,282 inserts (an independent review, CPU-built graphs); and a 300,000-row table of random 96-dimensional vectors with m = 32 (the m of a graph converted from a CAGRA graph of degree 64) lost 8 rows (0.0027 percent)
+when inserts doubled it, against 6 for the same table built and filled by pgvector alone. Random vectors are not clustered. On a strongly clustered table (20,000 rows of 8 dimensions in 50 clusters, noise 0.05, m = 32,
+ef_construction = 64, four sessions inserting, counted from the state right after the build, without a recertification in between), the product (pgvector's bulk build, the index
+switched to `pg_cuvs_hnsw`, the inserts made through it) and pgvector alone were each run six times with this repository's tool (`test/unit/measure_insert_disconnect.py --case
+clusters:20000x8/50/0.05 --m 32 --ef-construction 64 --writers 4 --switch`, different seeds) and six times by an independent review with its own script (the same table shape and counting, noise from
+`random()`). Twelve runs of each kind: the product cut off 0 to 278 of the 20,000 original rows (0 to 1.4 percent) in about 15,000 inserts and 0 to 278 in about 44,000; pgvector alone cut off 0 to 136 and 0 to 296.
+The tool's six runs gave the product 0, 173, 0, 278, 0, 0 and 22, 173, 24, 278, 62, 0, and pgvector alone 2 to 136 and 14 to 296; the review's six gave the product 0 to 11 and 0 to 50, and pgvector alone 0 to 62 and 0 to 62
+(0 in four of its six runs at 15,000 inserts, the tool's runs in none). The two measurements put the runs in different places of these ranges and why is not established, so no end of a range is a bound. In both, the ranges of
+the two kinds overlap, and the measurements do not tell the two kinds apart: they neither show that the product cuts off as few rows as pgvector alone nor that it cuts off more. An independent review counted per recertification window on the product, same table shape and m, and found 14 cut-off rows in 15,443 inserts and 47 in 44,123 (about 0.1 percent of the inserted rows).
+
+**Graphs built on the GPU, what the ledger costs, and strongly clustered tables (measured 2026-11-20; one A100-SXM4-80GB, the patched SDK 0008
+with `build_algo` left on `auto`, which took the `resident_ivf_pq` route; PostgreSQL 16.16, pgvector 0.8.7; one client, simple protocol, three
+runs of 8 s, median; "pgvector scan" is pgvector's own scan over the same index pages, with the access method switched for the measurement).**
+
+| Table (768 dimensions) | Rows the graph did not reach at the build (`base_unreached`) | Single search of the certified index | pgvector scan | recall@10 (certified search; the pgvector scan where given) |
+|---|---|---|---|---|
+| wiki_all, 100,000 rows | 0 (one weak component) | 1.478 ms | 1.491 ms | 1.0 |
+| wiki_all, 999,000 rows (`ef_construction` 64 and 128) | 0 | 2.241 and 2.214 ms | 2.171 and 2.166 ms | 1.0 |
+| 100,000 random vectors | 0 | 3.059 ms | 3.068 ms | 0.335 (an approximate graph over random 768-dimensional vectors) |
+| 100,000 vectors in 50 tight clusters | 98,000 (50 weak components) | 275.8 ms | 1.08 ms | 1.0 (pgvector scan 0.033) |
+
+On the natural and the random table the graph the GPU builds reaches every row, the ledger is empty, and the certified search equals the pgvector scan
+within the measurement limit (3 percent). On the clustered table the converted graph falls into one component per cluster and a search from the entry
+point sees only its own cluster: the pgvector scan returns 3.3 percent of the true top ten, the certified search returns all of them because the ledger
+holds the 98,000 unreached rows, and pays for that with 2.8 microseconds per key. No setting of `pg_cuvs_hnsw` lowers `base_unreached` today:
+`guarantee_connectivity` of the SDK's CAGRA build (the MST optimization) ended the daemon in `cudaErrorIllegalAddress` on every table listed here.
+
+The cost of a key is the same wherever it comes from. For 768-dimensional vectors, which are stored out of line, ranking one key means a heap page, the TOAST
+chunk and the TOAST index (4.3 buffers per key): 2.5 to 2.9 microseconds, so a certified search takes about `pgvector time + 2.9 microseconds x ledger_keys`.
+Measured on the 100,000-row wiki_all index after inserts that were not recertified: 100 inserted rows 1.87 ms (pgvector 1.41), 1,000 rows 4.25 ms (1.39),
+5,000 rows 15.1 ms (1.32); on the 999,000-row index 1,000 rows 4.95 ms (1.98) and 10,000 rows 32.0 ms (1.93). A recertification empties the ledger of the
+rows that are reachable (after 10,000 inserted rows the keys were 0 and the search equalled the pgvector scan again) and costs 0.18 to 0.21 s at 100,000 rows
+and 1.96 to 1.99 s at 999,000 rows, almost all of it the walk, with the cover lock held exclusively for 6 to 620 microseconds in each of two short phases (the longer ones with 9,000 or more keys to carry over).
+
+To see where an index stands: `pg_cuvs_hnsw_cover_status(index)` gives `base_unreached` (the rows the graph did not reach when the guarantee was last
+established), `ledger_keys` and `keys_since_certification`, and with `cuvs.hnsw_connectivity_check = on` during the build
+`pg_cuvs_hnsw_connectivity_status(index)` records `unreachable` and the number of weak components (`wcc_l0`). `base_unreached` divided by the row count is the share of rows
+that a search of this index has to rank exactly every time. The new rows of a table (rows the table did not hold before, 100,001 to 200,000 of
+wiki_all inserted into the 100,000-row index) were all reachable after the inserts (a recertification counted 0 unreached rows at 110,000, 120,000 and 200,000 rows).
+Copies of existing rows are not a measurement of that: pgvector attaches the heap TID of an exact duplicate to the existing element and builds no new one.
+
+Not measured: other data shapes, a GPU graph that was built with a different `graph_degree` or `m`, inserts from several sessions at once.
+
+**What is not guaranteed.** Recall of the rows the graph does reach is still that of the finite-ef approximate search
+(the merged candidates are ranked exactly, but the graph supplies only part of them). "Reached" means that a path of neighbour slots of any layer leads to the
+row from the entry point, which is what pgvector's search does: it descends through the upper layers and starts layer 0 where the descent ends. Counting layer 0's slots alone would
+list most of a clustered graph as unreachable (measured on 20,000 rows of 16 dimensions: 14,500 of them at m = 16, and an ordered scan by the row's own vector found all 200 sampled). The cost of the
+wider definition: a row that only an upper-layer slot leads to is not in the ledger, and a search finds it only when its descent ends on it. Graphs of m = 8 or more built from random
+vectors had no such row; at m = 4 there were 30 in 20,000 and an ordered scan by their own vectors found one of them (`test/unit/measure_upper_layer_reach.py`). Indexes built before 0.9.3 (class
+`legacy`) keep the old behavior. Indexes whose recertification failed, that a VACUUM changed since, or whose ledger does
+not read are answered from the heap (see the table), not from the graph. The one exception is the time a VACUUM really runs on an index
+whose guarantee it took off: then the graph's answers and the ledger are merged as for a certified index (a user decision; see `lost` below).
+
+**Row-level security, security barriers, index expressions and partial indexes, for an index with a descriptor** (the setting
+`cuvs.hnsw_exact_scan` off). By default no such statement ends in an error because of the index. What answers depends on the shape,
+and the answer is as exact as the state of the index allows:
+
+| Index | Statement without row-level security | Statement with row-level security or a security barrier |
+|---|---|---|
+| plain column | the merge (certified, or lost while its VACUUM runs) or the heap ranking (lost otherwise), as above | the same: the ranking applies the operator class's own distance function to a stored vector, as an index scan does for the rows that are hidden, and the executor applies the policy to the rows that come out, so a hidden row never comes back |
+| expression or partial | the same; the expression and the predicate are evaluated by the scan as the role that reads (no change of user) | the planner does not choose the index, and PostgreSQL's Seq Scan + Sort answers (slower, exact) |
+
+How many rows come back when the policy hides some depends on the state. The heap ranking (a lost index whose VACUUM does not run, or an untrusted one) ranks every
+visible row, so `LIMIT` is filled from the rows the policy shows. The merge of a certified index ranks the graph's own answers
+(about `hnsw.ef_search` of them, as with pgvector alone) and the ledger keys, and the policy is applied to that set afterwards: when it
+hides part of the set, fewer than `LIMIT` rows come back, exactly as with pgvector alone. The guarantee of the merge is the one in the
+table above (rows that the graph cannot reach and rows inserted since are always candidates), not that the candidates are
+sufficient for a given `LIMIT` once rows are hidden. A table where the policy shows half of 4,000 rows, a certified index and
+`LIMIT 100` returned fewer than 100 rows in `test/unit/test_cover_scan_pg.py` (S9).
+
+An index that has no descriptor, or an OFF one, is answered as before in every row of this table.
+
+What runs on the rows. The expression of an index runs only when the statement wrote that expression: the planner makes an ordered
+index path only when the statement's `ORDER BY` expression equals the index expression (`equal()` on the simplified forms, the same
+simplification of both: a SQL-language wrapper function is replaced by its body in both), so the scan evaluates what the statement
+already contains, with the function privileges of the reading role. A predicate is different: the planner chooses a partial index when the
+statement's conditions imply the predicate, which does not make the predicate part of the statement (`id > 7` implies `id > 5 OR f(id)`).
+The scan therefore evaluates a predicate only when every function, operator and type in it is one that the system created (OID below
+`FirstNormalObjectId`; a domain, a user-defined type, a function or operator of an extension, `pgvector` included, and a node kind that is
+not on the list of simple nodes do not count), because a built-in function can still run user code through the type it works on. A
+partial index with a descriptor whose predicate is not built in only is never chosen by planning, whatever its state, and PostgreSQL's
+Seq Scan + Sort answers. The merge of a certified index evaluates a built-in predicate as a check; the candidates are index entries
+and satisfied it when they were inserted.
+
+What still ends in an error (SQLSTATE `0A000`, "index ... cannot answer this statement", with the cause in `DETAIL` and the action in
+`HINT`): a plan that kept an index of the cases above although planning removes it (another planner hook added the path again, a plan
+cache entry made before the index definition changed), and a scan that is asked to evaluate an expression or a predicate while no
+statement is known for it. The scan finds the statement through the executor hooks: `ExecutorStart` (an index scan that has no runtime
+keys starts there), `ExecutorRun` and `ExecutorFinish` (a data-modifying CTE that the main query does not read runs there). A nested
+statement (a function, SPI, a trigger, a cursor) replaces the remembered statement while it runs; a parallel worker has its own. The scan
+recognizes a protected statement by the statement's marker (a security barrier or a plan that depends on the role), by row-level security on
+its own table, or by row-level security on any table of the statement's range table, which includes a partitioned or inheritance parent
+whose policy reaches its children. `test/unit/test_cover_scan_pg.py` (S5 to S5d, S8, S12, S14) found no statement under the default
+settings that reaches the error without a second planner hook. A security barrier cannot enter a statement through an inlined scalar
+function: PostgreSQL inlines a scalar SQL function only when its body has no FROM or WHERE (`inline_function` in `clauses.c`,
+REL_16_STABLE), so it cannot read a table.
+
+When the index is not used, and how to see it. Planning leaves an index with a descriptor out of a statement, and PostgreSQL's Seq Scan +
+Sort answers (exactly, and slower), in two cases only:
+1. the index has an expression or a predicate, and the statement reads a table with row-level security enabled or through a security barrier.
+   The test is the table's flag, not whether a policy applies to the role or implies the predicate: the owner and a role that bypasses
+   row-level security are included, and so is a policy that implies the index predicate. An index without an expression and without a
+   predicate is never left out for this reason;
+2. the index has a predicate that is not built in only (a user function, a user-defined operator or type, a domain, an enum, a type of an
+   extension such as `vector`), whatever the statement.
+An index without a descriptor (built before 0.9.3 and not rebuilt) or an OFF one is not left out in either case. There is no notice and no
+counter for it: `EXPLAIN` shows the Seq Scan, and `pg_cuvs_hnsw_cover_status(index)` shows the state of the index but not that a statement left
+it out. `REINDEX` does not change this; a predicate of built-in functions only, or a statement without row-level security, does.
+
+Planning cost: every statement gets its index paths filtered as they are made. A statement that names a table with an index of the
+access method that has an expression or a predicate, a table that has partitions or inheritance children, or a SQL-language function in `FROM`
+(which may be inlined) is also checked after planning and planned again from a copy, which costs what the setting costs.
+Functions of other languages (`generate_series`, `unnest`) do not. A table with row-level security loses these paths for the owner and
+for a role that bypasses row-level security as well, because the check looks at the table's flag and not at the role.
+
+**Index classes** (`pg_cuvs_hnsw_cover_status(index)->>'class'`) and what a scan does:
+
+| Class | Meaning | Scan |
+|---|---|---|
+| `certified` | the descriptor is valid and its ledger reads | graph answers merged with all ledger keys, ranked exactly; a ledger with no key is scanned as the plain graph |
+| `lost` | the guarantee was withdrawn (reason in `pending`: built without certification, a VACUUM changed the graph, rows inserted by an older library, a recertification gave up, a damaged ledger page, a downgrade, an emergency rollback) | exact ranking over the heap, with a NOTICE that names the reason and what certifies it again. While the VACUUM that took the guarantee off still runs (its transaction, recorded by `ambulkdelete` in the sweeper's shared memory; the leader of a parallel VACUUM), the graph's answers and the ledger are merged as for `certified`, with no NOTICE: rows that the VACUUM's repair cuts off are outside until its recertification at the end. A VACUUM that was cancelled or crashed, or ended with that recertification deferred, skipped or abandoned, leaves the heap ranking. Without `pg_cuvs` in `shared_preload_libraries` nothing is recorded and a VACUUM's lost index is ranked from the heap. A standby cannot see the primary's VACUUM: its scans merge while the reason is `vacuum`, until the WAL of the primary's recertification reaches it (the end of that VACUUM, or the primary's next sweep after a deferred one: about `cuvs.cover_recertify_max_age / 10` plus the recertification) |
+| `untrusted` | the descriptor does not read, or was written by a newer pg_cuvs whose ledger this library cannot judge | exact ranking over the heap |
+| `off`, `legacy` | the descriptor says off, or the index was built before 0.9.3 and has none | as before 0.9.3 (approximate, no NOTICE) |
+| `not_built` | the index has no pages (what a failed `CREATE INDEX CONCURRENTLY` leaves) | not used; `DROP INDEX` or `REINDEX INDEX` it |
+
+**Writes.** An insert takes the index's cover lock in share mode, writes its ledger key (WAL-logged before the pgvector
+insert), runs the pgvector insert, and releases the lock. `VACUUM` takes a certified index to `lost` (reason vacuum) before
+pgvector changes the graph and recertifies it in the cleanup step. `CREATE INDEX` on an empty table starts `certified`; a build over
+rows certifies at its end, and a certification that cannot be made at the end of a build does not fail the build (the
+index stays `lost` with a NOTICE). `CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY` on an empty table leave the index certified (tested on empty tables only).
+
+**Recertification.** `SELECT pg_cuvs_cover_recertify('idx')` (owner of the table) walks the graph without blocking
+inserts, writes a new ledger (rows the walk could not reach, then the keys of inserts that ran meanwhile) and publishes it
+with one WAL record. It waits for the cover lock in the lock manager's queue for at most `min(lock_timeout, 2 s)` and
+answers `deferred` if it cannot get the table and index locks without waiting. VACUUM does the same work; a ledger that
+does not read is rebuilt by it too. The walk's memory limit is taken from `maintenance_work_mem`; beyond it the walk may use an unlinked spill file (at most half of the
+free disk space, none under a finite `temp_file_limit`). A walk that does not fit leaves a `last_recertification_failure` in the
+status, and VACUUM does not retry it at the same relation size and limit. A recertification that is abandoned, deferred or cancelled after it wrote its new ledger pages leaves them as free pages for the next one (`reclaimed_pages` in its answer): repeated attempts do not grow the index. The answer of `pg_cuvs_cover_recertify` also has `reused_pages`, the phase times and the memory it used.
+
+**Settings** (`SIGHUP` unless the table says otherwise):
+
+| GUC | Default | Meaning |
+|---|---|---|
+| `cuvs.cover_auto_recertify` | `on` | recertify in the background (through the sweeper below) an index that is past the threshold, past `cuvs.cover_recertify_max_age`, or `lost`. Needs `pg_cuvs` in `shared_preload_libraries` (the request and candidate tables live in shared memory); without it nothing runs by itself and VACUUM and the function remain |
+| `cuvs.cover_recertify_threshold_percent` | `5` | keys written since the last certification, as a percent of the rows it covered, or pages added to the index since then, as a percent of the pages it had, beyond which VACUUM, the sweeper and the status function recommend a recertification (no minimum number of keys or pages) |
+| `cuvs.cover_recertify_min_interval` | `10 s` | after a background worker that certified nothing (or failed), the next one for the same index starts no sooner than this |
+| `cuvs.cover_recertify_max_workers` | `2` | recertification workers running at once in the whole server; an index never has two |
+| `cuvs.cover_verify_inserts` | `on` | `SUSET`, unlike the others. Search for each inserted row with its own vector right after the insert and write a ledger key only for a row the search does not find. Off writes a key for every row inserted after the certification (the 0.9.3 development default). Measured on one 900,000-row wiki_all index built on the GPU, the settings alternated on the same index (one A100 host, PGDATA on a virtual disk, not NVMe, 8 cores, `perf` not profiled): insert latency p50 4.3 to 4.7 ms on, 4.6 to 4.7 off and 4.7 to 5.6 with pgvector's own insert for one client, 8.9 to 13.5 ms for all three with eight clients; the three were not told apart |
+| `cuvs.cover_recertify_max_age` | `5min` | a certified index with at least one key written or one page added since its certification, however few, is recertified in the background once the certification began this long ago. It also sets the sweep period (a tenth of it). `0` turns this time rule off: the sweep (every 30 s then) still takes an index past the threshold or `lost`. Without the time rule an index that is inserted into below the threshold and then left alone would keep the rows those inserts cut off outside the ledger for good |
+
+No insert starts a worker: the sweeper (below) is the only thing that requests a background recertification. A request starts a worker
+when none runs for the index, its `cuvs.cover_recertify_min_interval` is over and the server runs fewer than
+`cuvs.cover_recertify_max_workers`; the worker recertifies, looks again while requests keep coming, waits up to one second for another
+and ends. It holds no table lock, snapshot or transaction between looks. An index past the threshold therefore waits for the next sweep
+(30 s with the default settings); `recertify_recommended`, `pending` and `recertify_scheduled_at` in the status say so.
+
+A worker is a session of its database. `DROP DATABASE`, `ALTER DATABASE ... SET TABLESPACE` and `CREATE DATABASE ... TEMPLATE` wait up to 5 s for
+the other sessions of the database to end and then fail ("is being accessed by other users"); PostgreSQL ends only autovacuum workers for
+them. A recertification worker steps aside instead: while such a command holds its lock on the database object, the worker leaves its walk and
+ends (it looks every 256 pages of the walk and in each of its waits, at most every 100 ms), the command goes on, and a later sweep starts the
+recertification again; the log says "stepped aside". A worker that cannot look in time still makes the command fail as before: one waiting
+for the cover lock in the lock manager (at most `min(lock_timeout, 2 s)`), or one held in a single read that takes several seconds. Another
+command that takes a conflicting lock on the database object (`ALTER DATABASE ... RENAME`) makes the worker step aside as well.
+
+**Time bound.** Even if an insert cuts a row off from the graph, the row appears in searches again within at most 5 minutes (`cuvs.cover_recertify_max_age`, counted from `certified_at`) plus the check
+period (a tenth of that, 30 s) plus the time of the recertification; `cuvs.cover_recertify_max_age = 0` turns the time bound off. It holds when the background workers can run (`pg_cuvs` in `shared_preload_libraries`,
+`cuvs.cover_auto_recertify` on, the primary server, a free `max_worker_processes` slot) and the recertification is not deferred or failing (a conflicting lock, a memory limit): a deferred one is tried
+again after `cuvs.cover_recertify_min_interval`, a failed one is not tried again at the same relation size and limit. Indexes that are due together share
+`cuvs.cover_recertify_max_workers` (2) workers: an index that waits for one adds the recertification times of the indexes served before it to its bound. The recertification time depends on the size of the index: 0.09 s at 100,000 rows and
+0.71 s at 500,000 rows of 96 dimensions (CPU container, idle); nothing larger was measured.
+
+**The sweeper.** A permanent worker (the *sweeper*, started with the server, not run on a standby) wakes every `cuvs.cover_recertify_max_age / 10`
+(at least 10 s, at most 5 min; 30 s when it is `0`) and sweeps while `cuvs.cover_auto_recertify` is on. It does not look at every database. It
+keeps a table of candidates in shared memory (1,024 entries): an index is written there by the first insert after its certification (which also
+marks the descriptor, see below; once per certification, not once per page or insert), and when a VACUUM or the growth monitor takes its guarantee
+off. A sweep keeps a candidate while a key, a page or that mark is there since its certification. At each sweep a short-lived
+worker of each database that has a candidate looks at its candidates; a database without one is not connected to. Once after the server starts, and once after
+the table overflowed, the sweep looks instead at every connectable database and every index of the access method (found through its operator classes). An
+index is taken when its guarantee was withdrawn (`lost`), when the keys or the pages added since its certification are past the threshold, or when at least
+one key, one page or one insert was added since its certification and the certification began `cuvs.cover_recertify_max_age` ago (not when it is `0`). An
+insert the verification found reachable writes no key and may add no page: the first insert after a certification marks the descriptor instead (one WAL
+record per certification, `inserted_since_certification` in the status), which also survives a restart, so the full sweep after it walks only indexes with a key,
+a page or that mark since their certification. The status shows
+`recertify_scheduled_at` for it. A candidate with nothing added since its certification is taken off the table and never walked. The requests go through
+the same slots, the same server-wide worker limit and the same hand-over between workers; a recertification that fails (for example over its memory limit) is
+not retried at the same relation size and limit, and a worker that ends with an error waits `cuvs.cover_recertify_max_age` (300 s when it is `0`) or until a sweep finds the index grown. The sweep reads the descriptor and the last ledger page of each candidate; the walk of a recertification costs
+about 0.09 s at 100,000 rows. Workers use `max_worker_processes` slots; with none free the request is dropped and the next sweep asks again.
+
+**Functions.** `pg_cuvs_hnsw_cover_status(index regclass) -> jsonb` (needs SELECT on the table): `class`, `writable`,
+`guarantee_in_force`, `guarantee` (only while in force), `certified_at`, `published_at`, `generation`, `base_rows`, `base_unreached`,
+`ledger_keys`, `ledger_ok`, `ledger_problem`, `keys_since_certification`, `pages_since_certification`, `inserted_since_certification`, `recertify_recommended`, `pending`,
+`recertify_scheduled_at`, `last_recertification_failure`, `background_recertification`, `handler_symbol`, `stored_reason`, `breakglass_marker`. `pg_cuvs_cover_recertify(index regclass) -> jsonb`:
+`result` is `done`, `not_applicable`, `deferred`, `failed`, `skipped` or `abandoned`, with `detail`. `pg_cuvs_cover_breakglass()`
+is the emergency action when the package has to go back to the older library while the SQL stays at 0.9.3 (superuser; see
+[rollback-and-cleanup](playbooks/rollback-and-cleanup.md)). `pg_cuvs_cover_invalidate_all()` is called by the
+`0.9.3--0.9.4` and `0.9.4--0.9.3` scripts and is not for direct use.
+
+**Measured cost** (CPU container, PostgreSQL 16.15, pgvector 0.8.7; one sample per cell unless stated):
+
+| What | Value |
+|---|---|
+| Read latency, 100,000 x 96, warm, 200 queries x 7 repeats, same index file merged vs ANN alone, p95 ratio | 1.03 at 30 ledger keys (0.03%), 1.04 at 300 (0.3%), 1.47 at 3,000 (3%, +1.87 ms); an independent run on a loaded host gave 1.11 to 1.42 |
+| One recertification (idle, `pg_cuvs_cover_recertify`) | 0.09 s at 100,000 rows; 0.71 s at 500,000 x 96, m = 32 (the walk is 0.70 s of it; the index file is 434 MiB) |
+| Exclusive cover lock of one recertification, 500,000 x 96 (`phase1_lock_us`, `phase3_lock_us` in the answer) | phase 1 0.14 ms, phase 3 0.01 ms; with a ledger of 25,099 keys (5 percent) 0.89 ms and 0.57 ms, because phase 1 reads the whole chain under the lock; with two sessions inserting in a loop 0.03 and 0.05 ms, and the longest insert statement of that time was 186.6 ms against a median of 174.1 ms before it |
+| Insert, 100,000 x 96, server CPU per row | within measurement noise of the plain pgvector index (ratio 0.97 to 1.00) |
+| Rows cut off by later inserts (not covered until the next recertification), random vectors, 300,000 x 96, product graph (metapage m = 32), +100% inserted | 8 rows (0.0027%); the same size with stock m = 16 on 100,000 rows gave 0.24 to 0.29% |
+| The same on a strongly clustered table (20,000 x 8, 50 clusters, noise 0.05, m = 32, ef_construction = 64, four inserting sessions, six runs of each kind), +75% and +220% inserted | twelve runs of each kind, two measurements (the repository's tool and the review): product 0 to 278 and 0 to 278 rows of the 20,000 (0 to 1.4%); pgvector alone 0 to 136 and 0 to 296; the two kinds are not told apart |
+
+The metapage `m` of a pg_cuvs_hnsw index is 32 (CAGRA `graph_degree` 64 gives `M0` 64); the `m` reloption is informational.
+Inserts prune neighbors with that `m` and with the `ef_construction` reloption (pgvector 0.8.7 `hnswinsert.c`).
+
+**Not verified.** GPU-built indexes over existing rows (the CPU environment has no CAGRA daemon), including
+`certify_after_build` failing and `CREATE/REINDEX INDEX CONCURRENTLY` over rows; read latency at 1M rows and above, at 768
+dimensions and with a cold cache; the exposure to cut-off rows on strongly clustered data of other shapes than the one table measured, and on graphs converted from a CAGRA graph; several databases requesting recertification at once; a server shutdown while a worker runs; `SIGTERM` during a
+walk (the worker looks at it between looks); one backend `SIGBUS` seen once on a table of identical vectors that three
+attempts could not reproduce; a slow start of the server seen now and then under load (not reproduced, cause not established); recertification time above 500,000 rows (a 1,000,000-row build in the 5.9 GB test VM ended
+when the server was shut down immediately during the index build, cause not established, so the walk time at that size is not measured; 0.11 s at 100,000 and 0.70 s at 500,000 rows says it grows about with the row count, which is a trend and not a measurement).

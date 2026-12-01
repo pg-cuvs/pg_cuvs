@@ -97,12 +97,43 @@ test_fault_pread(int fd, void *buffer, size_t length, off_t offset)
 #define pread test_fault_pread
 
 #include "../../src/hnsw_export.c"
+/* Records what the source-less writer reports to pg_stat_progress_create_index. */
+#define TEST_PROGRESS_PARAMS 32
+static int64 test_progress_last[TEST_PROGRESS_PARAMS];
+static unsigned test_progress_updates[TEST_PROGRESS_PARAMS];
+static int64 test_progress_done[256];
+static bool test_progress_record;
+
+void
+pgstat_progress_update_param(int index, int64 val)
+{
+    assert(index >= 0 && index < TEST_PROGRESS_PARAMS);
+    if (index == PROGRESS_CREATEIDX_TUPLES_DONE && test_progress_record)
+    {
+        assert(test_progress_updates[index] < lengthof(test_progress_done));
+        test_progress_done[test_progress_updates[index]] = val;
+    }
+    test_progress_last[index] = val;
+    test_progress_updates[index]++;
+}
+
+static void
+test_progress_reset(void)
+{
+    memset(test_progress_last, 0, sizeof(test_progress_last));
+    memset(test_progress_updates, 0, sizeof(test_progress_updates));
+}
 
 /* Normal-path PG_TRY scaffolding for this standalone fixture. Real PG error
  * propagation and cleanup are tested by test-connectivity-pg-interrupts. */
 sigjmp_buf *PG_exception_stack = NULL;
 ErrorContextCallback *error_context_stack = NULL;
 bool IsUnderPostmaster = false;
+
+/* The index the fixture writes for: no access method routine (rd_indam NULL), so hnsw_cover_enabled() is false and
+ * the writer builds it as an old-symbol index, without a cover descriptor. */
+static RelationData test_old_rel;
+#define TEST_OLD_REL (&test_old_rel)
 sigset_t BlockSig;
 void pg_re_throw(void)
 {
@@ -137,6 +168,13 @@ errmsg(const char *format, ...)
     va_start(args, format);
     vfprintf(stderr, format, args);
     va_end(args);
+    return 0;
+}
+
+int
+errcode(int sqlerrcode)
+{
+    (void)sqlerrcode; /* the ERROR itself fails the fixture in errfinish() */
     return 0;
 }
 
@@ -353,6 +391,20 @@ ReadBuffer(Relation rel, BlockNumber block_num)
     return (Buffer)(++chain_test_nblocks);
 }
 
+/* hnsw_export.c compares an index's ambuildempty with cuvs_cover_buildempty, so that wrapper and the metapage
+ * check it shares are linked; the fixture never reads a page through them. */
+Buffer
+ReadBufferExtended(Relation rel, ForkNumber fork, BlockNumber block_num,
+                   ReadBufferMode mode, BufferAccessStrategy strategy)
+{
+    (void)rel;
+    (void)fork;
+    (void)block_num;
+    (void)mode;
+    (void)strategy;
+    abort();
+}
+
 #if PG_VERSION_NUM >= 160000
 BlockNumber
 ExtendBufferedRelBy(BufferManagerRelation bmr, ForkNumber fork,
@@ -453,7 +505,7 @@ test_batched_data_page_publication(void)
                 for (uint32 block = 1; block <= count; block++)
                 {
                     memset(staged, (int)(block % 251), sizeof(staged));
-                    hnsw_publish_staged_data_page(NULL, staged, skip != 0,
+                    hnsw_publish_staged_data_page(TEST_OLD_REL, staged, skip != 0,
                                                   block, count, &batch);
                     assert(memcmp(chain_test_pages[block], staged, BLCKSZ) == 0);
                     assert(CritSectionCount == 0);
@@ -623,7 +675,7 @@ preflight(Fixture *f, uint64_t n, uint32_t dim, uint32_t metric,
     bool ok;
 
     ok = hnsw_file_preflight(f->hnsw_fd, f->tids_fd, n, dim, metric,
-                             4, packed_nsw, out, &tids_hdr,
+                             4, packed_nsw, 0, out, &tids_hdr,
                              NULL, NULL, NULL, error, sizeof(error));
     if (!ok)
         fprintf(stderr, "preflight rejected fixture: %s\n", error);
@@ -645,6 +697,21 @@ test_valid_flat_and_original_labels(void)
                                    error, sizeof(error)));
     assert(tid == cuvs_tid_encode(8, 3));
     fixture_close(&f);
+}
+
+/* 88M ACE import (87,555,327 x 768 fp32, M 32): the location spill's last
+ * elem_blkno was 43,777,664, i.e. two pairs per page, plus the metapage. */
+static void
+test_index_estimate_matches_the_88m_layout(void)
+{
+    assert(cuvs_hnsw_estimate_index_bytes(87555327, 768, 4, 32) ==
+           (UINT64_C(43777664) + 1) * BLCKSZ);
+    assert(cuvs_hnsw_estimate_index_bytes(1, 768, 4, 32) == 2 * BLCKSZ);
+    assert(cuvs_hnsw_estimate_index_bytes(0, 768, 4, 32) == 0);
+    assert(cuvs_hnsw_estimate_index_bytes(10, 2000, 4, 32) == 21 * BLCKSZ);
+    assert(cuvs_hnsw_estimate_index_bytes(10, 4000, 4, 32) == 0); /* element alone exceeds a page */
+    printf("PASS index estimate matches the 88M layout\n");
+    fflush(stdout);
 }
 
 static void
@@ -733,8 +800,7 @@ test_packed_page_geometry(void)
     assert((uint64_t)pack_k * reserved_pair_bytes <= PGV_USABLE_BYTES);
     assert((uint64_t)(pack_k + 1) * reserved_pair_bytes > PGV_USABLE_BYTES);
     n_nodes = 2 * (uint64_t)pack_k + 1;
-    assert(hnsw_data_page_count(n_nodes, true, pack_k, &page_count));
-    assert(page_count == 3);
+    page_count = 3;
     assert(hnsw_layout_location(n_nodes - 1, n_nodes, 0, true, pack_k,
                                 &location));
     assert(location.elem_blkno == page_count && location.elem_offno == 1);
@@ -754,7 +820,7 @@ test_packed_page_geometry(void)
         elem.elem_offno = elem_off;
         elem.neigh_blkno = 1;
         elem.neigh_offno = neigh_off;
-        write_elem_pair(page, &elem, vector, dim, bytes_per_dim, m,
+        write_elem_pair(page, page, &elem, vector, dim, bytes_per_dim, m,
                         (size_t)n_nodes, hnsw_lookup_elem_array, &elem);
     }
     assert(PageGetMaxOffsetNumber(page) == (OffsetNumber)(2 * pack_k));
@@ -764,15 +830,6 @@ test_packed_page_geometry(void)
     assert(((PageHeader)page)->pd_upper ==
            BLCKSZ - sizeof(PgvHnswPageOpaque) - pack_k * (esize + nsize));
     free(page);
-
-    assert(!hnsw_data_page_count(0, true, pack_k, &page_count));
-    assert(!hnsw_data_page_count(n_nodes, true, 0, &page_count));
-    assert(hnsw_data_page_count((uint64_t)InvalidBlockNumber - 1, false,
-                                1, &page_count));
-    assert(page_count == InvalidBlockNumber - 1);
-    assert(!hnsw_data_page_count((uint64_t)InvalidBlockNumber, false,
-                                 1, &page_count));
-    assert(!hnsw_data_page_count(UINT64_MAX, true, pack_k, &page_count));
 }
 
 static void
@@ -796,7 +853,7 @@ test_legacy_writer_page_chains(void)
 
     chain_test_reset();
     for (size_t node = 0; node < 3; node++)
-        write_elem_page(NULL, (uint32_t)node + 1, &elems[node], vectors[node],
+        write_elem_page(TEST_OLD_REL, (uint32_t)node + 1, &elems[node], vectors[node],
                         2, 4, 1, 3, true, hnsw_lookup_elem_array, elems);
     assert_source_data_page_chain(3);
 
@@ -814,13 +871,55 @@ test_legacy_writer_page_chains(void)
     }
 
     chain_test_reset();
-    write_elem_pages_packed(NULL, elems, &vectors[0][0], 2, 4, 1, 5, 2,
+    write_elem_pages_packed(TEST_OLD_REL, elems, &vectors[0][0], 2, 4, 1, 5,
                             true, hnsw_lookup_elem_array, elems);
     assert_source_data_page_chain(3);
 }
 
+/* pgvector 0.8's names: its CPU build reports subphase 2. */
+static char *
+test_pgvector_phasename(int64 phasenum)
+{
+    return phasenum == 1 ? "pgvector initializing" :
+           phasenum == 2 ? "loading tuples" : NULL;
+}
+
+/* pg_stat_progress_create_index shows "building index: <name>". */
 static void
-test_disk_writer_page_chain_case(bool hierarchical)
+test_build_phase_names(void)
+{
+    assert(strcmp(cuvs_hnsw_build_phase_name(PROGRESS_CREATEIDX_SUBPHASE_INITIALIZE),
+                  "initializing") == 0);
+    assert(strcmp(cuvs_hnsw_build_phase_name(CUVS_HNSW_SUBPHASE_SPOOL),
+                  "spooling heap rows") == 0);
+    assert(strcmp(cuvs_hnsw_build_phase_name(CUVS_HNSW_SUBPHASE_DAEMON),
+                  "building graph in the GPU daemon") == 0);
+    assert(strcmp(cuvs_hnsw_build_phase_name(CUVS_HNSW_SUBPHASE_CHECK),
+                  "checking graph files") == 0);
+    assert(strcmp(cuvs_hnsw_build_phase_name(CUVS_HNSW_SUBPHASE_WRITE),
+                  "writing index pages") == 0);
+    assert(cuvs_hnsw_build_phase_name(0) == NULL);
+    /* pgvector's subphase 2 is unassigned here. */
+    assert(cuvs_hnsw_build_phase_name(2) == NULL);
+    assert(cuvs_hnsw_build_phase_name(CUVS_HNSW_SUBPHASE_WRITE + 1) == NULL);
+    assert(cuvs_hnsw_buildphasename(CUVS_HNSW_SUBPHASE_WRITE) ==
+           (char *)cuvs_hnsw_build_phase_name(CUVS_HNSW_SUBPHASE_WRITE));
+    /* A build handed to pgvector reports pgvector's subphases. */
+    cuvs_hnsw_pgvector_phasename = NULL;
+    assert(cuvs_hnsw_buildphasename(2) == NULL);
+    cuvs_hnsw_pgvector_phasename = test_pgvector_phasename;
+    assert(strcmp(cuvs_hnsw_buildphasename(2), "loading tuples") == 0);
+    assert(strcmp(cuvs_hnsw_buildphasename(PROGRESS_CREATEIDX_SUBPHASE_INITIALIZE),
+                  "initializing") == 0);
+    assert(strcmp(cuvs_hnsw_buildphasename(CUVS_HNSW_SUBPHASE_WRITE),
+                  "writing index pages") == 0);
+    cuvs_hnsw_pgvector_phasename = NULL;
+    printf("PASS build phase names\n");
+    fflush(stdout);
+}
+
+static void
+test_disk_writer_page_chain_case(bool hierarchical, uint16_t heap_m)
 {
     Fixture f = fixture_create(hierarchical);
     struct BufFile table_file = {.fd = make_temp_fd()};
@@ -833,17 +932,32 @@ test_disk_writer_page_chain_case(bool hierarchical)
     locations.file = &table_file;
     locations.n_nodes = 2;
     assert(hnsw_file_preflight(f.hnsw_fd, f.tids_fd, 2, 2,
-                               CUVS_METRIC_COSINE, 4, !hierarchical,
+                               CUVS_METRIC_COSINE, 4, !hierarchical, heap_m,
                                &header, &tids_header,
                                hnsw_location_table_append, &locations, NULL,
                                error, sizeof(error)));
     assert(locations.n_written == 2);
 
+    int layout_m = heap_m ? heap_m : (int)header.M;
     chain_test_reset();
-    hnsw_write_disk_pages(NULL, f.hnsw_fd, f.tids_fd, &header, 2, 2, 4,
-                          1, true, &locations);
+    test_progress_reset();
+    hnsw_write_disk_pages(TEST_OLD_REL, f.hnsw_fd, f.tids_fd, &header, layout_m, 2, 2, 4,
+                          1, true, heap_m != 0, &locations);
+    assert(test_progress_updates[PROGRESS_CREATEIDX_SUBPHASE] == (heap_m != 0));
     assert_source_data_page_chain(1);
-    assert(PageGetMaxOffsetNumber((Page)chain_test_pages[1]) == 4);
+    Page page = (Page)chain_test_pages[1];
+    assert(PageGetMaxOffsetNumber(page) == 4);
+    if (hierarchical)
+    {
+        ItemId iid = PageGetItemId(page, 2);
+        PgvHnswNeighHdr *tuple = (PgvHnswNeighHdr *)PageGetItem(page, iid);
+        PgvItemPointer *neighbors = (PgvItemPointer *)((char *)tuple + sizeof(*tuple));
+
+        assert(tuple->count == 3 * layout_m);
+        assert(ItemPointerGetOffsetNumber((ItemPointer)&neighbors[0]) == 3);
+        assert(ItemPointerGetOffsetNumber((ItemPointer)&neighbors[layout_m]) == 3);
+        assert(!ItemPointerIsValid((ItemPointer)&neighbors[2 * layout_m]));
+    }
 
     BufFileClose(&table_file);
     fixture_close(&f);
@@ -852,8 +966,9 @@ test_disk_writer_page_chain_case(bool hierarchical)
 static void
 test_disk_writer_page_chain(void)
 {
-    test_disk_writer_page_chain_case(true);
-    test_disk_writer_page_chain_case(false);
+    test_disk_writer_page_chain_case(true, 0);
+    test_disk_writer_page_chain_case(false, 0);
+    test_disk_writer_page_chain_case(true, 24);
 }
 
 static void
@@ -871,7 +986,7 @@ test_hierarchical_preflight_packs_locations(void)
     locations.file = &table_file;
     locations.n_nodes = 2;
     assert(hnsw_file_preflight(f.hnsw_fd, f.tids_fd, 2, 2,
-                               CUVS_METRIC_COSINE, 4, false,
+                               CUVS_METRIC_COSINE, 4, false, 0,
                                &header, &tids_header,
                                hnsw_location_table_append, &locations, NULL,
                                error, sizeof(error)));
@@ -907,6 +1022,69 @@ test_hierarchical_packing_cursor_bounds(void)
     assert(!hnsw_pack_location_next(&cursor, 3, 3, 0, 898, 4, 32, &location));
     cursor = (HnswPackingCursor){.block = InvalidBlockNumber - 1};
     assert(!hnsw_pack_location_next(&cursor, 0, 1, 0, 898, 4, 32, &location));
+}
+
+/* a pair too large for one page keeps the element and puts its neighbor tuple first on the next page, pgvector's build
+ * rule (hnswbuild.c); each tuple must still fit a page by itself. */
+static void
+test_packing_cursor_splits_large_pairs(void)
+{
+    HnswPackingCursor cursor = {0};
+    HnswNodeLocation location;
+
+    /* D2000/fp32/M32: even a level-0 pair exceeds a page. */
+    assert(hnsw_pack_location_next(&cursor, 0, 3, 0, 2000, 4, 32, &location));
+    assert(location.elem_blkno == 1 && location.elem_offno == 1 &&
+           location.reserved == HNSW_LOCATION_SPLIT);
+    assert(hnsw_location_neigh_blkno(&location) == 2 &&
+           hnsw_location_neigh_offno(&location) == 1);
+    assert(hnsw_pack_location_next(&cursor, 1, 3, 0, 2000, 4, 32, &location));
+    assert(location.elem_blkno == 3 && location.elem_offno == 1);
+    assert(hnsw_pack_location_next(&cursor, 2, 3, 0, 2000, 4, 32, &location));
+    assert(location.elem_blkno == 5 && cursor.block == 6);
+
+    /* D1900: a level-0 pair fits one page, a level-1 pair does not. */
+    cursor = (HnswPackingCursor){0};
+    assert(hnsw_pack_location_next(&cursor, 0, 3, 0, 1900, 4, 32, &location));
+    assert(location.reserved == 0 && hnsw_location_neigh_blkno(&location) == 1 &&
+           hnsw_location_neigh_offno(&location) == 2);
+    assert(hnsw_pack_location_next(&cursor, 1, 3, 1, 1900, 4, 32, &location));
+    assert(location.elem_blkno == 2 && location.elem_offno == 1 &&
+           location.reserved == HNSW_LOCATION_SPLIT &&
+           hnsw_location_neigh_blkno(&location) == 3);
+    /* An element tuple larger than a page is refused. */
+    assert(!hnsw_pack_location_next(&cursor, 2, 3, 0, 2100, 4, 32, &location));
+}
+
+/* the CAGRA-source writer puts a split pair's neighbor tuple first on the next page and keeps the chain contiguous. */
+static void
+test_packed_writer_split_pairs(void)
+{
+    enum { N = 3, D = 2000 };
+    static float vectors[N][D];
+    ElemDesc elems[N] = {{0}};
+    HnswPackingCursor cursor = {0};
+    HnswNodeLocation location;
+
+    for (size_t node = 0; node < N; node++)
+    {
+        assert(hnsw_pack_location_next(&cursor, node, N, 0, D, 4, 32, &location));
+        elems[node].level = 0;
+        elems[node].tid_encoded = cuvs_tid_encode((uint32_t)node + 1, 1);
+        elems[node].elem_blkno = location.elem_blkno;
+        elems[node].elem_offno = location.elem_offno;
+        elems[node].neigh_blkno = hnsw_location_neigh_blkno(&location);
+        elems[node].neigh_offno = hnsw_location_neigh_offno(&location);
+        vectors[node][0] = (float)node;
+    }
+    assert(elems[0].neigh_blkno == 2 && elems[2].neigh_blkno == 6);
+
+    chain_test_reset();
+    write_elem_pages_packed(TEST_OLD_REL, elems, &vectors[0][0], D, 4, 32, N,
+                            true, hnsw_lookup_elem_array, elems);
+    assert_source_data_page_chain(6);
+    for (uint32_t block = 1; block <= 6; block++)
+        assert(PageGetMaxOffsetNumber((Page)chain_test_pages[block]) == 1);
 }
 
 static uint32_t
@@ -999,14 +1177,21 @@ test_hierarchical_native_packing_case(int dim, int bytes_per_dim, int m)
     assert(write(f.tids_fd, &tids_header, sizeof(tids_header)) == sizeof(tids_header));
     assert(write(f.tids_fd, tids, sizeof(tids)) == sizeof(tids));
     assert(hnsw_file_preflight(f.hnsw_fd, f.tids_fd, N, (uint32_t)dim,
-                               CUVS_METRIC_L2, bytes_per_dim, false,
+                               CUVS_METRIC_L2, bytes_per_dim, false, 0,
                                &parsed, &parsed_tids, hnsw_location_table_append,
                                &table, NULL, error, sizeof(error)));
     assert(hnsw_location_table_rewind(&table, N));
     for (int node = 0; node < N; node++)
         assert(hnsw_location_table_lookup(&table, (uint32_t)node, &locations[node]));
-    n_pages = locations[N - 1].elem_blkno;
-    assert(n_pages > 0 && n_pages <= N);
+    n_pages = hnsw_location_neigh_blkno(&locations[N - 1]);
+    assert(n_pages > 0 && n_pages <= 2 * N);
+    /* The pre-build estimate packs every node as level 0: never above the
+     * real layout, and equal where upper levels still fit two per page. */
+    assert(cuvs_hnsw_estimate_index_bytes(N, dim, bytes_per_dim, m) <=
+           (uint64_t)(n_pages + 1) * BLCKSZ);
+    if (dim == 768 && bytes_per_dim == 4 && m == 32)
+        assert(cuvs_hnsw_estimate_index_bytes(N, dim, bytes_per_dim, m) ==
+               (uint64_t)(n_pages + 1) * BLCKSZ);
     policy.magic = CUVS_HNSW_POLICY_MAGIC;
     policy.version = CUVS_HNSW_POLICY_VERSION;
     policy.bytes = sizeof(policy);
@@ -1016,13 +1201,40 @@ test_hierarchical_native_packing_case(int dim, int bytes_per_dim, int m)
     policy.guard_passed = 1;
     chain_test_reset();
     chain_test_nblocks = 0;
-    hnsw_write_disk_metapage(NULL, &parsed, (uint32_t)dim, n_pages,
+    hnsw_write_disk_metapage(TEST_OLD_REL, &parsed, (uint16_t)parsed.M, (uint32_t)dim, n_pages,
                              false, &table, &policy, NULL, NULL, NULL);
-    hnsw_write_disk_pages(NULL, f.hnsw_fd, f.tids_fd, &parsed, N,
-                          (uint32_t)dim, bytes_per_dim, n_pages, false, &table);
+    test_progress_reset();
+    test_progress_record = true;
+    hnsw_write_disk_pages(TEST_OLD_REL, f.hnsw_fd, f.tids_fd, &parsed, (int)parsed.M, N,
+                          (uint32_t)dim, bytes_per_dim, n_pages, false, true, &table);
+    test_progress_record = false;
+    /* One write phase; total nodes; done starts at 0, then rises once per
+     * published data page and ends at the node count. */
+    assert(test_progress_updates[PROGRESS_CREATEIDX_SUBPHASE] == 1);
+    assert(test_progress_last[PROGRESS_CREATEIDX_SUBPHASE] == CUVS_HNSW_SUBPHASE_WRITE);
+    assert(test_progress_updates[PROGRESS_CREATEIDX_TUPLES_TOTAL] == 1);
+    assert(test_progress_last[PROGRESS_CREATEIDX_TUPLES_TOTAL] == N);
+    assert(test_progress_updates[PROGRESS_CREATEIDX_TUPLES_DONE] == n_pages + 1);
+    assert(test_progress_last[PROGRESS_CREATEIDX_TUPLES_DONE] == N);
+    for (uint32_t block = 0, complete = 0; block <= (uint32_t)n_pages; block++)
+    {
+        while (complete < N && hnsw_location_neigh_blkno(&locations[complete]) <= block)
+            complete++;
+        assert(test_progress_done[block] == (int64)complete);
+    }
+
     assert(chain_test_wal_images == n_pages + 1);
     assert(CritSectionCount == 0);
     assert_source_data_page_chain(n_pages);
+    if (dim == 1900)
+    {
+        /* The level-2 neighbor tuple spills onto the next page. The legacy
+         * reference writer below can render only unsplit pairs. */
+        assert(hnsw_location_neigh_blkno(&locations[1]) > locations[1].elem_blkno);
+        BufFileClose(&table_file);
+        fixture_close(&f);
+        return;
+    }
     {
         PgvHnswMeta *meta = (PgvHnswMeta *)PageGetContents(chain_test_pages[0]);
         assert(meta->entryBlkno == locations[1].elem_blkno &&
@@ -1078,7 +1290,7 @@ test_hierarchical_native_packing_case(int dim, int bytes_per_dim, int m)
         row.elem.elem_blkno = row.elem.neigh_blkno = (uint32_t)node + 1;
         row.elem.elem_offno = 1;
         row.elem.neigh_offno = 2;
-        write_elem_page(NULL, (uint32_t)node + 1, &row.elem, row.vector,
+        write_elem_page(TEST_OLD_REL, (uint32_t)node + 1, &row.elem, row.vector,
                         dim, bytes_per_dim, m, N, true,
                         hnsw_lookup_elem_array, reference_locations);
     }
@@ -1125,6 +1337,7 @@ test_hierarchical_native_packing_shapes(void)
 {
     test_hierarchical_native_packing_case(768, 4, 32);
     test_hierarchical_native_packing_case(1536, 4, 32);
+    test_hierarchical_native_packing_case(1900, 4, 32);
     test_hierarchical_native_packing_case(768, 2, 32);
     test_hierarchical_native_packing_case(1536, 2, 32);
     test_hierarchical_native_packing_case(3072, 2, 32);
@@ -1356,7 +1569,7 @@ test_disk_location_table_roundtrip(void)
     table.file = &fake_file;
     table.n_nodes = 2;
     assert(hnsw_file_preflight(f.hnsw_fd, f.tids_fd, 2, 2,
-                               CUVS_METRIC_COSINE, 4, true,
+                               CUVS_METRIC_COSINE, 4, true, 0,
                                &hnsw_hdr, &tids_hdr,
                                hnsw_location_table_append, &table, NULL,
                                error, sizeof(error)));
@@ -1557,7 +1770,7 @@ test_ace_readback_metapage_roundtrip(void)
     memset(&table, 0, sizeof(table));
     table.file = &fake_file;
     table.n_nodes = 2;
-    assert(hnsw_file_preflight(f.hnsw_fd, f.tids_fd, 2, 2, CUVS_METRIC_COSINE, 4, true,
+    assert(hnsw_file_preflight(f.hnsw_fd, f.tids_fd, 2, 2, CUVS_METRIC_COSINE, 4, true, 0,
                                &hdr, &tids_hdr, hnsw_location_table_append, &table, NULL,
                                error, sizeof(error)));
     p.magic = CUVS_HNSW_POLICY_MAGIC; p.version = CUVS_HNSW_POLICY_VERSION; p.bytes = sizeof(p);
@@ -1574,21 +1787,36 @@ test_ace_readback_metapage_roundtrip(void)
         CuvsConnectivity c={0}, readback;
         c.magic=CUVS_CONNECTIVITY_MAGIC;c.version=1;c.available=1;c.nodes=p.n_rows;c.unreachable=70;c.wcc_all=1;
         chain_test_reset();
-        hnsw_write_disk_metapage(NULL,&hdr,2,1,true,&table,&p,&ace,NULL,&c);
+        hnsw_write_disk_metapage(TEST_OLD_REL,&hdr,(uint16_t)hdr.M,2,1,true,&table,&p,&ace,NULL,&c);
         meta=(Page)chain_test_pages[chain_test_nblocks-1];
         readback=hnsw_read_connectivity(meta);
         assert(readback.magic==c.magic && readback.unreachable==70 && readback.wcc_all==1);
     }
+    /* a graph converted from a CAGRA index carries no build receipt. */
     chain_test_reset();
-    hnsw_write_disk_metapage(NULL, &hdr, 2, 1, true, &table, &p, &ace, NULL, NULL);
+    hnsw_write_disk_metapage(TEST_OLD_REL, &hdr, (uint16_t)hdr.M, 2, 1, true, &table, NULL, NULL, NULL, NULL);
     meta = (Page)chain_test_pages[chain_test_nblocks - 1];
-    assert(((PageHeader)meta)->pd_lower == prefix + sizeof(p) + sizeof(ace));
+    assert(((PageHeader)meta)->pd_lower == prefix);
+    assert(hnsw_read_disk_policy(meta, &out) == CUVS_HNSW_POLICY_NOT_RECORDED);
+    assert(((PgvHnswMeta *)PageGetContents(meta))->dimensions == 2);
+    chain_test_reset();
+    hnsw_write_disk_metapage(TEST_OLD_REL, &hdr, (uint16_t)hdr.M, 2, 1, true, &table, &p, &ace, NULL, NULL);
+    meta = (Page)chain_test_pages[chain_test_nblocks - 1];
+    if (((PageHeader)meta)->pd_lower != prefix + sizeof(p) + sizeof(ace))
+    {
+        fputs("\nFAIL ACE metapage extent omits the readback\n", stderr);
+        exit(1);
+    }
     assert(memcmp((char *)meta + prefix, &p, sizeof(p)) == 0); /* receipt bytes unchanged */
     assert(((PgvHnswMeta *)PageGetContents(meta))->dimensions == 2);
     memcpy(saved_prefix, PageGetContents(meta), sizeof(saved_prefix));
     assert(hnsw_read_disk_policy(meta, &out) == CUVS_HNSW_POLICY_RECORDED);
     assert(memcmp(&out, &p, sizeof(p)) == 0);
-    assert(hnsw_read_disk_ace(meta, &out, &ace_out) == CUVS_HNSW_POLICY_RECORDED);
+    if (hnsw_read_disk_ace(meta, &out, &ace_out) != CUVS_HNSW_POLICY_RECORDED)
+    {
+        fputs("\nFAIL ACE metapage readback could not be decoded\n", stderr);
+        exit(1);
+    }
     assert(memcmp(&ace_out, &ace, sizeof(ace)) == 0);
     assert(ace_out.quality == 15 && ace_out.local_intermediate == 96 && ace_out.local_iterations == 20);
     assert(memcmp(saved_prefix, PageGetContents(meta), sizeof(saved_prefix)) == 0);
@@ -1612,7 +1840,7 @@ test_ace_readback_metapage_roundtrip(void)
         marked.route_flags |= CUVS_HNSW_ROUTE_FLAG_ACE_PARTITIONS_REQUESTED;
         assert(cuvs_hnsw_policy_valid(&marked));
         chain_test_reset();
-        hnsw_write_disk_metapage(NULL, &hdr, 2, 1, true, &table, &marked, &ace, NULL, NULL);
+        hnsw_write_disk_metapage(TEST_OLD_REL, &hdr, (uint16_t)hdr.M, 2, 1, true, &table, &marked, &ace, NULL, NULL);
         meta = (Page)chain_test_pages[chain_test_nblocks - 1];
         assert(((PageHeader)meta)->pd_lower == prefix + sizeof(marked) + sizeof(ace));
         assert(memcmp((char *)meta + prefix, &marked, sizeof(marked)) == 0);
@@ -1623,7 +1851,7 @@ test_ace_readback_metapage_roundtrip(void)
         assert(memcmp(&ace_out, &ace, sizeof(ace)) == 0);
         /* The page bytes of an unmarked receipt are the ones stored before the mark existed. */
         chain_test_reset();
-        hnsw_write_disk_metapage(NULL, &hdr, 2, 1, true, &table, &p, &ace, NULL, NULL);
+        hnsw_write_disk_metapage(TEST_OLD_REL, &hdr, (uint16_t)hdr.M, 2, 1, true, &table, &p, &ace, NULL, NULL);
         meta = (Page)chain_test_pages[chain_test_nblocks - 1];
         assert(hnsw_read_disk_policy(meta, &out) == CUVS_HNSW_POLICY_RECORDED
                && out.route_flags == 0 && !cuvs_hnsw_ace_partitions_unverified(&out));
@@ -1635,7 +1863,7 @@ test_ace_readback_metapage_roundtrip(void)
     resident.requested_algo = CUVS_HNSW_ALGO_IVF_PQ; resident.partitions = 0;
     assert(cuvs_hnsw_policy_valid(&resident));
     chain_test_reset();
-    hnsw_write_disk_metapage(NULL, &hdr, 2, 1, true, &table, &resident, &ace, NULL, NULL);
+    hnsw_write_disk_metapage(TEST_OLD_REL, &hdr, (uint16_t)hdr.M, 2, 1, true, &table, &resident, &ace, NULL, NULL);
     meta = (Page)chain_test_pages[chain_test_nblocks - 1];
     assert(((PageHeader)meta)->pd_lower == prefix + sizeof(resident));
 
@@ -1649,7 +1877,7 @@ test_ace_readback_metapage_roundtrip(void)
         bad.local_intermediate = 128;
         assert(freopen("/dev/null", "w", stderr) != NULL);
         chain_test_reset();
-        hnsw_write_disk_metapage(NULL, &hdr, 2, 1, true, &table, &p, &bad, NULL, NULL);
+        hnsw_write_disk_metapage(TEST_OLD_REL, &hdr, (uint16_t)hdr.M, 2, 1, true, &table, &p, &bad, NULL, NULL);
         _exit(0); /* reaching here means the writer accepted it */
     }
     assert(waitpid(child, &status, 0) == child);
@@ -1665,7 +1893,7 @@ test_ace_readback_metapage_roundtrip(void)
     nn.graph_degree = 128; nn.internal_degree = 192; nn.sdk_default_iterations = 20;
     nn.max_iterations = 20; nn.dtype = CUVS_HNSW_NN_DTYPE_FP32; nn.termination_threshold = 0.0001f;
     chain_test_reset();
-    hnsw_write_disk_metapage(NULL, &hdr, 2, 1, true, &table, &p, &ace, &nn, NULL);
+    hnsw_write_disk_metapage(TEST_OLD_REL, &hdr, (uint16_t)hdr.M, 2, 1, true, &table, &p, &ace, &nn, NULL);
     meta = (Page)chain_test_pages[chain_test_nblocks - 1];
     assert(((PageHeader)meta)->pd_lower == prefix + sizeof(p) + sizeof(nn));
     assert(hnsw_read_disk_policy(meta, &out) == CUVS_HNSW_POLICY_RECORDED);
@@ -1683,7 +1911,7 @@ test_ace_readback_metapage_roundtrip(void)
         for (int i = 0; i < 2; i++)
         {
             chain_test_reset();
-            hnsw_write_disk_metapage(NULL, &hdr, 2, 1, true, &table, &p, &ace, &nn, records[i]);
+            hnsw_write_disk_metapage(TEST_OLD_REL, &hdr, (uint16_t)hdr.M, 2, 1, true, &table, &p, &ace, &nn, records[i]);
             meta = (Page)chain_test_pages[chain_test_nblocks - 1];
             assert(((PageHeader)meta)->pd_lower == prefix + sizeof(p) + sizeof(nn));
             assert(hnsw_read_disk_policy(meta, &out) == CUVS_HNSW_POLICY_RECORDED);
@@ -1778,7 +2006,7 @@ test_row_reader_reserves_records(void)
     write_at(f.tids_fd, &tids_header, sizeof(tids_header), 0);
     write_at(f.tids_fd, tids, sizeof(tids), sizeof(tids_header));
     assert(hnsw_file_preflight(f.hnsw_fd, f.tids_fd, N, DIM, CUVS_METRIC_L2,
-                               4, true, &parsed, &parsed_tids,
+                               4, true, 0, &parsed, &parsed_tids,
                                hnsw_location_table_append, &table, NULL,
                                error, sizeof(error)));
     assert(hnsw_location_table_rewind(&table, N));
@@ -2095,6 +2323,7 @@ main(int argc, char **argv)
     test_stored_policy_versions();
     test_ace_readback_metapage_roundtrip();
     test_valid_flat_and_original_labels();
+    test_index_estimate_matches_the_88m_layout();
     test_valid_hierarchy();
     test_disk_location_layout();
     test_empty_page_images();
@@ -2104,8 +2333,11 @@ main(int argc, char **argv)
     test_disk_writer_page_chain();
     test_batched_data_page_publication();
     test_hierarchical_packing_cursor_bounds();
+    test_packing_cursor_splits_large_pairs();
+    test_packed_writer_split_pairs();
     test_hierarchical_native_packing_shapes();
     test_pgvector_page_version_range();
+    test_build_phase_names();
     test_buffered_location_table_contract();
     test_location_readback_interrupt();
     test_address_formula_independent_of_levels(false);

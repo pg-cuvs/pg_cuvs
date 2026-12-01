@@ -45,6 +45,9 @@ SELECT pg_cuvs_last_rejection() IS NULL AS no_rejection_yet;
 (1 row)
 
 SELECT (current_setting('cuvs.rmm_pool_status')::jsonb->>'scratch_permille')::bigint AS rho \gset
+-- Save the daemon cap before applying the fixture's temporary limits.
+-- The setter broadcasts one cap; with different device limits use the lowest finite cap.
+SELECT coalesce(min(nullif(budget_bytes, 0)), 0) AS ar_saved_budget FROM pg_cuvs_memory_status() \gset
 CREATE TABLE ar_items (id int, embedding vector(8)) WITH (autovacuum_enabled=false);
 INSERT INTO ar_items
 SELECT g, format('[%s,%s,0,0,0,0,0,1]', g, g % 7)::vector FROM generate_series(1, 1000) g;
@@ -83,25 +86,6 @@ SELECT (r->>'index_oid')::oid <> 0 AS has_index_oid FROM pg_cuvs_last_rejection(
  t
 (1 row)
 
-CREATE TABLE ar_shard (id int, embedding vector(8)) WITH (autovacuum_enabled=false);
-INSERT INTO ar_shard
-SELECT g, format('[%s,%s,0,0,0,0,1,0]', g, g % 11)::vector FROM generate_series(1, 4000) g;
-SET cuvs.shard_count = 2;
-SELECT pg_cuvs_set_vram_budget(288000);
- pg_cuvs_set_vram_budget 
--------------------------
- 
-(1 row)
-
-SELECT * FROM pg_temp.ar_expect(
-    'CREATE INDEX ar_sharded ON ar_shard USING cagra (embedding vector_l2_ops)',
-    'AR0','54000','SHARD',(576000::bigint+(576000::bigint*:rho+999)/1000)/1048576,0,0);
-                                                      err_message                                                      |                                                           err_detail                                                            |                                                                                                                                                                             err_hint                                                                                                                                                                             | contract_ok 
------------------------------------------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+-------------
- pg_cuvs: GPU memory is insufficient for this CAGRA build (needs more than the configured limit); CREATE INDEX aborted | shard <n>: needs <n> MiB; the limit for one build is <n> MiB (pool quota, or the logical VRAM budget when the pool is disabled) | For a large table use pg_cuvs_hnsw with build_algo='auto' (it spills to ACE on disk when over budget) or build_algo='ace'. A lower graph_degree slightly lowers the admission estimate. Operators can review --rmm-pool-max-percent, --max-vram-mb and --rmm-scratch-permille. Or make room for one shard, or raise cuvs.shard_count to make the shards smaller. | t
-(1 row)
-
-RESET cuvs.shard_count;
 -- Explicit unload arranges a reload miss without bypassing build scope none.
 SELECT pg_cuvs_set_vram_budget(0);
  pg_cuvs_set_vram_budget 
@@ -193,5 +177,9 @@ SELECT pg_cuvs_set_vram_budget(0);
 (1 row)
 
 DROP TABLE ar_items;
-DROP TABLE ar_shard;
 DROP TABLE ar_a;
+-- The next regression uses the same daemon.
+SELECT pg_cuvs_set_vram_budget(:ar_saved_budget) AS ar_budget_reset \gset
+SELECT coalesce(bool_and(budget_bytes = :ar_saved_budget), false) AS ar_budget_restored FROM pg_cuvs_memory_status() \gset
+\echo budget_restored :ar_budget_restored
+budget_restored t

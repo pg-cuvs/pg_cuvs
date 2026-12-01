@@ -146,6 +146,12 @@ CuvsBfIndex cuvs_bf_build(
     int          device_id
 );
 
+typedef enum CuvsBfBuildStatus {
+    CUVS_BF_BUILD_OK,
+    CUVS_BF_BUILD_FAILED,
+    CUVS_BF_BUILD_CUDA_UNCONFIRMED
+} CuvsBfBuildStatus;
+
 int cuvs_bf_search(
     CuvsBfIndex      index,
     const float     *query_vec,
@@ -187,6 +193,12 @@ int cuvs_bf_search_filtered(
  * All operations are pinned to a specific CUDA device.
  */
 typedef void *CuvsCagraIndex;
+
+/* Build a resident BF copy of the CAGRA dataset in slot order. Set result
+ * only on success. An unconfirmed stream still borrows the source graph. */
+CuvsBfBuildStatus cuvs_bf_build_from_cagra(
+    CuvsCagraIndex source, int64_t n, int dim, uint32_t metric,
+    uint32_t precision, int device_id, CuvsBfIndex *result);
 
 /* I4 / ADR-088: lw_overflow is a CuvsLwOverflow value (cuvs_lw_policy.h).
  * CUVS_LW_OVERFLOW_MANAGED installs a build-only, counted managed resource as
@@ -259,6 +271,34 @@ int cuvs_cagra_search(
     uint32_t         search_width
 );
 
+/* Metadata-only check that ANN IDs and dataset rows share the TID map's shape. */
+int cuvs_cagra_extra_search_supported(CuvsCagraIndex index, int64_t n_vecs, int dim);
+
+#define CUVS_EXTRA_SEARCH_CHUNK_ROWS 1024u
+#define CUVS_EXTRA_SEARCH_CHUNK_COMPONENTS 262144u
+
+typedef int (*CuvsExtraSearchStop)(void *);
+
+typedef struct CuvsExtraSearchProgress {
+    int submitted;
+    int completed;
+} CuvsExtraSearchProgress;
+
+typedef enum CuvsCagraScoreStatus {
+    CUVS_CAGRA_SCORE_OK,
+    CUVS_CAGRA_SCORE_ERROR,
+    CUVS_CAGRA_SCORE_STOPPED
+} CuvsCagraScoreStatus;
+
+/* Score one row range of the attached L2 dataset into distances[rows].
+ * The caller holds the graph stable throughout. The stop callback is required
+ * and checked before GPU work and again before the scoring kernel. Progress
+ * describes that kernel. */
+CuvsCagraScoreStatus cuvs_cagra_score_range(CuvsCagraIndex index, const float *query, int dim,
+                                           uint32_t offset, uint32_t rows, double *distances,
+                                           int device_id, CuvsExtraSearchStop stop, void *stop_arg,
+                                           CuvsExtraSearchProgress *progress);
+
 /*
  * cuvs_cagra_search_filtered — GPU CAGRA search with BITSET prefilter (3O).
  *
@@ -283,7 +323,24 @@ int cuvs_cagra_search_filtered(
     uint32_t          search_width
 );
 
+#define CUVS_RESIDENT_CAGRA_BATCH_MAX 64
+
+typedef enum {
+    CUVS_CAGRA_RESIDENT_SEARCH_OK = 0,
+    CUVS_CAGRA_RESIDENT_SEARCH_FAILED,
+    CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED
+} CuvsCagraResidentSearchStatus;
+
+/* Caller retains the pinned graph and input until completion is confirmed.
+ * CUDA_UNCONFIRMED requires the daemon to terminate without releasing them. */
+CuvsCagraResidentSearchStatus cuvs_cagra_search_resident_batch(
+    CuvsCagraIndex index, const float *queries, int n_queries, int dim, int k,
+    CuvsSearchResult *results, int device, uint32_t itopk_size, uint32_t search_width);
+
 void cuvs_cagra_free(CuvsCagraIndex index, int device_id);
+
+/* Width (graph_degree) of the index's graph; 0 if unknown. Host metadata only. */
+int cuvs_cagra_graph_degree(CuvsCagraIndex index);
 
 /* 3Q: Extend a CAGRA index in-place with n_new additional vectors.
  * new_vecs: row-major float32 [n_new × dim] on host.
@@ -300,12 +357,18 @@ int cuvs_cagra_extend(CuvsCagraIndex index,
  * keep_bits_words: host uint32_t bitset (bit[i]=1 → keep vector i).
  * n_total: total vector count (= bitset width = current index size).
  * metric: CUVS_METRIC_* — preserved in the rebuilt graph.
+ * graph_degree / intermediate_graph_degree: the index's reloptions, with
+ * which the kept rows are rebuilt (#261). graph_degree <= 0 keeps the
+ * resident graph's width; intermediate <= 0 means 128; the intermediate
+ * degree is raised to graph_degree if below it. The builder is cuVS auto.
  * Returns a NEW CuvsCagraIndex; caller must cuvs_cagra_free the old one.
  * Returns NULL on failure. */
 CuvsCagraIndex cuvs_cagra_compact(CuvsCagraIndex  index,
                                    const uint32_t *keep_bits_words,
                                    int64_t         n_total,
                                    uint32_t        metric,
+                                   int             graph_degree,
+                                   int             intermediate_graph_degree,
                                    int             device_id,
                                    int            *ivfpq_retry);
 /* Optional ivfpq_retry output: 0 = no retry selected, 1 = fp16 IVF-PQ retry,
@@ -329,6 +392,8 @@ int            cuvs_ivfpq_search(CuvsIvfPqIndex index, const float *query_vec,
 int            cuvs_ivfpq_serialize(CuvsIvfPqIndex index, const char *path,
                                      int device_id);
 CuvsIvfPqIndex cuvs_ivfpq_deserialize(const char *path, int device_id);
+/* Consume the open index file at its current offset and close it on return. */
+CuvsIvfPqIndex cuvs_ivfpq_deserialize_fd(int fd, int device_id);
 void           cuvs_ivfpq_free(CuvsIvfPqIndex index, int device_id);
 
 /*
@@ -438,6 +503,7 @@ void          cuvs_hnsw_free(CuvsHnswIndex hidx);
  * vecs_out      : [n_vecs * dim] float32 corpus vectors
  * n_vecs_out    : number of vectors
  * graph_degree_out : adjacency list width (CAGRA build parameter)
+ * dim_out       : width of each row of vecs_out (the index's dataset)
  *
  * Returns 0 on success, -1 on failure (logs to stderr).
  */
@@ -447,6 +513,7 @@ int cuvs_cagra_extract_adjacency(
     float         **vecs_out,
     size_t         *n_vecs_out,
     int            *graph_degree_out,
+    int            *dim_out,
     int             device_id
 );
 
@@ -458,6 +525,47 @@ int            cuvs_cagra_serialize(CuvsCagraIndex index, const char *path,
                                     int device_id);
 CuvsCagraIndex cuvs_cagra_deserialize(const char *path, int dim,
                                        int device_id);
+
+/*
+ * Write a .cagra file that is meant to be byte for byte the file
+ * cagra::serialize(include_dataset=true) writes for a float32 strided dataset
+ * (the layout follows the cuVS 26.04 source; the daemon's
+ * PG_CUVS_DIRECT_CAGRA_VERIFY=1 compares the two files), so the daemon can
+ * write the dataset body (most of the file: n*dim*4 bytes against
+ * n*degree*4 for the graph) from host memory while the GPU builds and only
+ * the head, the graph and the middle after the build.
+ *
+ * File: [head][graph body n*degree*4][middle][dataset body n*dim*4].
+ * `head` and `middle` are the numpy-framed scalars and npy headers; their
+ * bytes are produced by the same RAFT serializer calls and C++ types that
+ * cuVS uses (cuvs_wrapper.cu), never spelled out by hand.
+ */
+typedef struct CuvsCagraFileLayout {
+    int64_t  n_rows;
+    uint32_t dim, graph_degree, stride, metric;  /* metric = CUVS_METRIC_* */
+    uint64_t graph_body_off;     /* start of the graph body (= head length) */
+    uint64_t middle_off;         /* content_map scalar = graph_body_off + n*degree*4 */
+    uint64_t dataset_body_off;   /* start of the dataset body */
+    uint64_t total_bytes;
+} CuvsCagraFileLayout;
+
+/* Compute the layout on the host, no GPU. stride = round_up(dim, 4) (the
+ * dataset row stride cuvs_cagra_build_multi attaches). graph_degree <= 0 means
+ * the build default 64. Returns 0, or -1 (bad argument, no cuVS format in this
+ * build). */
+int cuvs_cagra_file_layout(int64_t n_rows, int dim, int graph_degree, uint32_t metric,
+                           CuvsCagraFileLayout *out);
+
+/* After the build: check the index really has the shape `layout` was computed
+ * for (size, dim, graph_degree, metric, a strided float32 dataset of n_rows x
+ * dim with that stride, no source_indices), write the head, the graph body
+ * and the middle at their offsets of `fd` (pwrite) and fsync it. The dataset
+ * body is the caller's.
+ * Must be called with the daemon's g_index_mutex held (it shares one static
+ * pinned staging buffer). Returns 0 on success, 1 when the shape differs (the
+ * caller falls back to cuvs_cagra_serialize), -1 on an I/O or CUDA error. */
+int cuvs_cagra_write_prefix(CuvsCagraIndex index, int fd, const CuvsCagraFileLayout *layout,
+                            int device_id);
 
 /* VRAM query -- returns free VRAM bytes on the specified CUDA device. */
 size_t cuvs_vram_free_bytes_on(int device_id);

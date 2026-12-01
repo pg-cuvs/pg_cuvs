@@ -12,6 +12,7 @@
  * Configured via cuvs.socket_path GUC.
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <sys/types.h>
@@ -39,7 +40,9 @@
  *   make install && make install-server
  * ---------------------------------------------------------------- */
 #define CUVS_PROTO_MAGIC   0x50435556u  /* 'VUCP' LE — "PG CUVS" tag */
-#define CUVS_PROTO_VERSION 5u   /* 5: I3 set (ADR-081, ADR-086): CuvsReplyHeader
+#define CUVS_PROTO_VERSION 7u   /* 7: + index_relfilenode and heap_relfilenode (the build identity), CUVS_STATUS_NOT_CURRENT.
+                                 * 6: + delta_search_mode (the daemon honors cuvs.delta_search).
+                                 * 5: I3 set (ADR-081, ADR-086): CuvsReplyHeader
                                  * + err_out (admission payload) + notice_out.
                                  * 4: + CAGRA itopk_size / search_width.
                                  * 3: daemon replies for EXPORT_ADJACENCY /
@@ -156,6 +159,524 @@ int cuvs_ipc_build_hnsw_file_idle(const char *socket_path, int vectors_fd,
 #define CUVS_OP_HNSW_ROUTE_PREFLIGHT 40 /* hnsw route + disk precheck forecast */
 #define CUVS_OP_CAGRA_AR0_PREFLIGHT  41 /* CAGRA per-GPU admission limit for AR0 */
 
+/* Page-format requests keep the v6 command and reply layouts. BUILD_PAGES
+ * carries this length-prefixed frame before the ordinary corpus handoff. */
+#define CUVS_OP_BUILD_PAGES   45
+#define CUVS_OP_SEARCH_PAGES          46
+#define CUVS_OP_SEARCH_PAGES_BATCH    47
+#define CUVS_OP_SEARCH_PAGES_FILTERED 48
+#define CUVS_OP_MARK_PAGES_EMPTY      49
+#define CUVS_OP_UNLOAD_PAGE_LEGACY    50
+#define CUVS_OP_SUPPLY_PAGES          51
+#define CUVS_OP_DROP_PAGES_INDEX      52 /* fixed index_dir after the v6 command */
+#define CUVS_OP_SEARCH_PAGE_OVERLAY   56
+#define CUVS_OP_SEARCH_PAGE_OVERLAY_BATCH 57
+#define CUVS_OP_FOLD_READY            58
+#define CUVS_OP_FOLD_COMMITTED        59
+#define CUVS_OP_FOLD_DISCARD          60
+
+/* An opt-in legacy CAGRA command. The v6 command and reply headers stay fixed.
+ * The command is followed by CuvsExtraSearchRequest and dim floats.
+ * An OK reply carries CuvsExtraSearchReply followed by n_results CuvsResults. */
+#define CUVS_OP_SEARCH_EXTRA             61
+#define CUVS_OP_SEARCH_PAGE_RESIDENT     62
+#define CUVS_OP_FOLD_RESIDENT_COMMITTED  63
+#define CUVS_OP_FOLD_RESIDENT_READY      66
+#define CUVS_OP_PAGE_HISTORY_PRUNE       68
+/* These use their corresponding BUILD payloads and require publication
+ * approval on the request socket. Distinct operations fail closed against
+ * daemons that only understand the original BUILD protocol. */
+#define CUVS_OP_BUILD_APPROVAL           70
+#define CUVS_OP_BUILD_PAGES_APPROVAL     71
+#define CUVS_OP_BUILD_FLAT_APPROVAL      72
+#define CUVS_OP_BUILD_IVFPQ_APPROVAL     73
+
+/* Page-format HNSW source exports. Each keeps the command frame and the
+ * reply of its legacy opcode: EXPORT_ADJACENCY, EXPORT_HNSW_SHM (always
+ * paired) and EXPORT_HNSW_UPPER. The command carries the index dim and metric.
+ * After it the backend sends one CuvsPageSearchRequest naming the exact
+ * published head (tail == folded, dead_slots == 0, resume fields zero) with one
+ * SCM_RIGHTS descriptor: a CuvsTidsHeader file whose n_vecs == n_slots TIDs are
+ * the heap TIDs of slots [0, n_slots), read by PostgreSQL from the TID pages.
+ * The daemon pins that registered graph and exports it with those TIDs. A
+ * daemon without these opcodes replies "unknown op" (CUVS_STATUS_ERROR).
+ *
+ * Recovery from an older checkpoint registers a graph whose rows end at the
+ * checkpoint's slot count L_g < n_slots, with slots [L_g, n_slots) kept as
+ * proxy vectors. cmd->n_vecs == CUVS_PAGE_EXPORT_PREFIX_OK says the backend
+ * inserts such slots from the heap itself: the daemon then exports the graph
+ * rows [0, L_g) with the first L_g TIDs, and the reply's row count tells the
+ * backend L_g. A backend that leaves n_vecs zero expects every slot, and gets
+ * CUVS_STATUS_PAGE_GRAPH_PARTIAL instead. A daemon older than this flag
+ * ignores n_vecs and answers that status for such a graph. */
+#define CUVS_OP_EXPORT_PAGE_ADJACENCY    76
+#define CUVS_OP_EXPORT_PAGE_HNSW_SHM     77
+#define CUVS_OP_EXPORT_PAGE_HNSW_UPPER   78
+/* Mode hnswlib_file: the reply of EXPORT_HNSW_SHM, carrying the hnswlib file
+ * the head's build serialized (cuvs.cpu_hnsw_fallback) instead of a new one.
+ * Only a base head (graph_nonce == base_nonce, folded == 0) has that file. */
+#define CUVS_OP_EXPORT_PAGE_HNSW_FILE    79
+#define CUVS_PAGE_EXPORT_PREFIX_OK        1
+
+#define CUVS_EXTRA_SEARCH_VERSION         1u
+#define CUVS_EXTRA_SEARCH_MAX_K         512u
+#define CUVS_EXTRA_SEARCH_MAX_DIM      3072u
+#define CUVS_EXTRA_SEARCH_MAX_ROWS    32768u
+#define CUVS_EXTRA_SEARCH_MAX_COMPONENTS (8u * 1024u * 1024u)
+#define CUVS_EXTRA_SEARCH_TIMEOUT_MS   3000
+
+typedef struct CuvsExtraSearchRequest {
+    uint32_t version;
+    uint32_t max_components;  /* zero for the first, ordinary CAGRA search */
+    uint64_t generation;      /* zero for first, exact first-reply token for extra */
+    uint64_t dir_dev;         /* heap backend's sidecar-directory device */
+    uint64_t dir_ino;         /* sidecar-directory inode, nonzero */
+    int64_t  deadline_ms;     /* shared statement CLOCK_MONOTONIC deadline */
+} CuvsExtraSearchRequest;
+
+typedef struct CuvsExtraSearchReply {
+    uint64_t generation;
+    uint32_t scored_rows;     /* extra search only */
+    uint32_t components;      /* completed row × dimension evaluations */
+} CuvsExtraSearchReply;
+#define CUVS_PAGE_INDEX_DIR_SIZE 256 /* fixed path field on the wire */
+#define CUVS_PAGE_SLOT_INVALID UINT64_MAX
+#define CUVS_PAGE_BUILD_DEFER_LEGACY 1U
+#define CUVS_PAGE_SEARCH_MAX_K 4000
+/* The resident cursor can continue pending ranks independently of the
+ * supported cuVS CAGRA kernel output width for its base graph. */
+#define CUVS_PAGE_RESIDENT_BASE_MAX_K 1024U
+#define CUVS_PAGE_BATCH_MAX 4096U
+#define CUVS_PAGE_OVERLAY_MAX 200000U
+
+typedef struct CuvsPageBuildRequest
+{
+    uint32_t length;
+    uint32_t flags;
+    uint64_t index_nonce;
+    uint64_t build_xid;
+    uint64_t system_identifier;
+} CuvsPageBuildRequest;
+
+int cuvs_ipc_mark_pages_empty(const char *socket_path, uint32_t db_oid,
+    uint32_t index_oid, const char *index_dir, const CuvsPageBuildRequest *request);
+
+/* Both requests use the unchanged v6 envelope. This unit serves the base
+ * range only. The resume fields must be zero until continuation is enabled. */
+typedef struct CuvsPageSearchRequest
+{
+    uint32_t length;
+    uint32_t resume_count;
+    uint64_t system_identifier;
+    uint64_t index_nonce;
+    uint64_t base_nonce;
+    uint64_t graph_nonce;
+    uint64_t n_slots;
+    uint64_t folded;
+    uint64_t tail;
+    uint64_t dead_slots;
+    float    resume_distance;
+    uint32_t reserved; /* Fold-enabled SUPPLY_PAGES carries a one-based live base slot hint. */
+} CuvsPageSearchRequest;
+
+/* Only new overlay opcodes use this extended frame. Existing page search
+ * opcodes keep their original request and result layouts. */
+typedef struct CuvsPageOverlayRequest
+{
+    CuvsPageSearchRequest base;
+    uint64_t boot_id;
+    uint64_t from;
+    uint32_t positions;
+    uint32_t vector_rows;
+    char supplement_shm[64];
+} CuvsPageOverlayRequest;
+
+enum CuvsPagePositionState
+{
+    CUVS_PAGE_POSITION_DEAD = 0,
+    CUVS_PAGE_POSITION_VECTOR = 1,
+    CUVS_PAGE_POSITION_INVISIBLE = 2
+};
+
+typedef struct CuvsPagePosition
+{
+    uint32_t block;
+    uint32_t state;
+} CuvsPagePosition;
+
+typedef struct CuvsPageSupplement
+{
+    const CuvsPagePosition *marks;
+    const float *vectors;
+    uint32_t positions;
+    uint32_t vector_rows;
+} CuvsPageSupplement;
+
+typedef struct CuvsPageProgress
+{
+    uint64_t daemon_id;
+    uint64_t covered_upto;
+} CuvsPageProgress;
+
+/* Overlay SEARCH replies use the v6 header's delta_merged field for this
+ * route-local flag. Legacy .delta commands retain their existing meaning. */
+#define CUVS_PAGE_OVERLAY_RECOVERY_PLACEHOLDERS 1U
+
+/* SUPPLY_PAGES requests carry this route-local flag in the frame's
+ * shard_overfetch field, which the opcode otherwise leaves unused and older
+ * daemons ignore. It makes the covered pending range eligible for a fold
+ * without the default policy's minimum size or idle wait. */
+#define CUVS_PAGE_SUPPLY_FOLD_NOW 1U
+
+typedef struct CuvsPageOverlayResult
+{
+    uint64_t slot;
+    float distance;
+    uint32_t block;
+} CuvsPageOverlayResult;
+
+/* Op 62 appends this window and the base and pending arrays after an OK
+ * reply's progress. Each count is bounded by CUVS_PAGE_SEARCH_MAX_K.
+ * The reply header's n_results is the sum of the two counts. */
+typedef struct CuvsPageResidentWindow
+{
+    uint32_t base_count;
+    uint32_t pending_count;
+    uint32_t pending_left;
+    uint32_t base_k;
+} CuvsPageResidentWindow;
+
+/* The first window uses cmd.k for both limits. Later windows take this
+ * frame on the same socket. Zero base_k retains the previous base list. */
+typedef struct CuvsPageResidentAdvance
+{
+    uint32_t base_k;
+    uint32_t pending_limit;
+    uint32_t filter_words; /* optional PG snapshot exclusion bitmap follows */
+    uint32_t reserved;
+} CuvsPageResidentAdvance;
+
+#define CUVS_PAGE_RESIDENT_KEEPALIVE 1u
+
+typedef struct CuvsPageResidentCursor
+{
+    int fd;
+} CuvsPageResidentCursor;
+
+int cuvs_ipc_supply_pages(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, int dim, uint32_t metric,
+    const CuvsPageSupplement *supplement, CuvsPageProgress *progress);
+int cuvs_ipc_query_page_supply(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, int dim, uint32_t metric, CuvsPageProgress *progress);
+/* Supply, or query when supplement is NULL, with an optional FOLD_NOW flag. */
+int cuvs_ipc_fold_supply_pages(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, int dim, uint32_t metric,
+    const CuvsPageSupplement *supplement, bool fold_now, CuvsPageProgress *progress);
+
+/* results must hold nq * k entries. Batch rows pad unused positions with
+ * CUVS_PAGE_SLOT_INVALID; base graph rows use block=0 (no heap block hint). */
+int cuvs_ipc_search_page_overlay(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, const float *queries, int nq, int dim, int k,
+    uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
+    uint32_t search_mode, uint32_t bf_precision, const CuvsPageSupplement *supplement,
+    CuvsPageOverlayResult *results, int *count, uint32_t *latency_us, CuvsPageProgress *progress);
+
+/* Initialize cursor with .fd = -1. It owns the socket after a complete OK
+ * reply. Capacities are counts of elements and must cover the requested
+ * limits. Window and result arrays are usable on OK. */
+int cuvs_ipc_search_page_resident(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, const float *query, int dim, int k,
+    uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
+    uint32_t search_mode, uint32_t bf_precision, uint32_t cagra_batch_wait_us,
+    const CuvsPageSupplement *supplement,
+    CuvsPageResidentCursor *cursor,
+    CuvsPageOverlayResult *base_results, size_t base_capacity,
+    CuvsPageOverlayResult *pending_results, size_t pending_capacity,
+    CuvsPageResidentWindow *window, uint32_t *latency_us, CuvsPageProgress *progress);
+
+/* Pass the window from the previous OK reply. A positive base_k must exceed
+ * the previous base_k and returns a replacement base list. A zero limit
+ * permits a NULL array and returns zero rows for that array. Keep the
+ * preceding base array and its count when base_k is zero. Any non-OK return
+ * closes the cursor. */
+int cuvs_ipc_advance_page_resident(CuvsPageResidentCursor *cursor,
+    uint32_t base_k, uint32_t pending_limit,
+    const uint32_t *excluded, uint32_t filter_words,
+    CuvsPageOverlayResult *base_results, size_t base_capacity,
+    CuvsPageOverlayResult *pending_results, size_t pending_capacity,
+    CuvsPageResidentWindow *window, uint32_t *latency_us, CuvsPageProgress *progress);
+
+/* Idempotent cleanup for normal completion and caller exception paths. */
+void cuvs_ipc_close_page_resident(CuvsPageResidentCursor *cursor);
+/* Extend the idle wait while PostgreSQL is visiting base index slots. */
+bool cuvs_ipc_hold_page_resident(CuvsPageResidentCursor *cursor);
+
+bool cuvs_ipc_page_overlay_used_recovery_placeholders(void);
+
+typedef struct CuvsPageFoldQuery
+{
+    uint32_t length;
+    uint32_t reserved;
+    uint64_t system_identifier;
+    uint64_t boot_id;
+} CuvsPageFoldQuery;
+
+typedef struct CuvsPageResidentFoldQuery
+{
+    CuvsPageFoldQuery query;
+    uint64_t index_nonce;
+    uint64_t boot_started_us;
+} CuvsPageResidentFoldQuery;
+
+typedef struct CuvsPageFoldEvent
+{
+    uint32_t length;
+    uint32_t db_oid;
+    uint32_t index_oid;
+    uint32_t positions;
+    uint64_t system_identifier;
+    uint64_t boot_id;
+    uint64_t daemon_id;
+    uint64_t index_nonce;
+    uint64_t base_nonce;
+    uint64_t parent_graph_nonce;
+    uint64_t graph_nonce;
+    uint64_t parent_n_slots;
+    uint64_t parent_folded;
+} CuvsPageFoldEvent;
+
+typedef struct CuvsPageFoldResult
+{
+    CuvsPageFoldEvent event;
+    uint64_t transition_lsn;
+} CuvsPageFoldResult;
+
+typedef struct CuvsPageResidentFoldResult
+{
+    CuvsPageFoldResult fold;
+    uint32_t transition_xid;
+    uint32_t reserved;
+} CuvsPageResidentFoldResult;
+
+typedef struct CuvsPageHistoryPrune
+{
+    CuvsPageSearchRequest base;
+    uint64_t boot_id;
+    uint64_t boot_started_us;
+} CuvsPageHistoryPrune;
+
+bool cuvs_page_fold_event_valid(const CuvsPageFoldEvent *event);
+
+/* READY returns one fixed event on OK and no payload on NOT_FOUND.
+ * The output is written only after a complete, validated OK reply. */
+int cuvs_ipc_page_fold_ready(const char *socket_path, uint32_t db_oid,
+    uint64_t system_identifier, uint64_t boot_id, CuvsPageFoldEvent *event);
+/* An index-specific consumer receives events only for that incarnation. */
+int cuvs_ipc_page_fold_ready_index(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    uint64_t index_nonce, uint64_t system_identifier, uint64_t boot_id, CuvsPageFoldEvent *event);
+/* A resident READY proves support for the matching resident ACK before WAL publication. */
+int cuvs_ipc_page_fold_resident_ready(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    uint64_t index_nonce, uint64_t system_identifier, uint64_t boot_id,
+    uint64_t boot_started_us, CuvsPageFoldEvent *event);
+
+/* A nonzero LSN sends COMMITTED. Zero sends DISCARD. Both replies are status-only. */
+int cuvs_ipc_page_fold_result(const char *socket_path, const CuvsPageFoldEvent *event,
+    uint64_t transition_lsn);
+int cuvs_ipc_page_fold_resident_result(const char *socket_path, const CuvsPageFoldEvent *event,
+    uint64_t transition_lsn, uint32_t transition_xid);
+int cuvs_ipc_page_history_prune(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, uint32_t horizon, uint64_t boot_started_us);
+
+
+
+/* Recovery uses v6 with a separate length-prefixed request. Only the PG
+ * worker supplies authoritative heads, from the metapage and its fold log. */
+#define CUVS_OP_PAGE_RECOVERY 69
+#define CUVS_PAGE_RECOVERY_BATCH 128U
+
+enum CuvsPageRecoveryOperation
+{
+    CUVS_PAGE_RECOVERY_CHECK = 1,
+    CUVS_PAGE_RECOVERY_FIND,
+    CUVS_PAGE_RECOVERY_INSTALL,
+    CUVS_PAGE_RECOVERY_LIST,
+    CUVS_PAGE_RECOVERY_PRUNE,
+    CUVS_PAGE_RECOVERY_INSTALL_AUTHORIZED,
+    CUVS_PAGE_RECOVERY_RETIRE_AUTHORIZED
+};
+
+typedef struct CuvsPageRecoveryHead
+{
+    uint64_t graph_nonce;
+    uint64_t n_slots;
+    uint64_t folded;
+} CuvsPageRecoveryHead;
+
+/* HNSW export boundary: graph IDs are [0, graph_rows). The consumer reads
+ * slot rows [graph_rows, L) and pending positions [F, T) from PostgreSQL. */
+typedef struct CuvsPageGraphBoundary
+{
+    uint64_t graph_rows;
+} CuvsPageGraphBoundary;
+
+typedef struct CuvsPageRecoveryRequest
+{
+    uint32_t length;
+    uint32_t operation;
+    uint64_t system_identifier;
+    uint64_t index_nonce;
+    uint64_t base_nonce;
+    uint64_t boot_id;
+    uint64_t build_xid;
+    CuvsPageRecoveryHead target;
+    CuvsPageRecoveryHead source;
+    uint32_t count;
+    uint32_t placeholder_rows;
+} CuvsPageRecoveryRequest;
+
+/* Authorized recovery requests carry this frame after the FD handoff.
+ * The daemon waits on the same socket for PG's grant before retiring an
+ * obsolete boot or registering a prepared graph. */
+typedef struct CuvsPageRecoveryAuthority
+{
+    uint64_t wal_lsn;
+    uint32_t tablespace_oid;
+    uint32_t database_oid;
+    uint32_t rel_number;
+    uint32_t physical_dead_slots;
+} CuvsPageRecoveryAuthority;
+
+typedef struct CuvsPageRecoveryOffer
+{
+    uint64_t daemon_id;
+    uint64_t challenge;
+    uint32_t db_oid;
+    uint32_t index_oid;
+    uint64_t system_identifier;
+    uint64_t boot_id;
+    uint64_t index_nonce;
+    uint64_t base_nonce;
+    CuvsPageRecoveryHead target;
+    CuvsPageRecoveryHead source;
+    CuvsPageRecoveryAuthority authority;
+} CuvsPageRecoveryOffer;
+
+enum CuvsPageCheckpointAction
+{
+    CUVS_PAGE_CHECKPOINT_KEEP,
+    CUVS_PAGE_CHECKPOINT_PRUNE_FOREIGN,
+    CUVS_PAGE_CHECKPOINT_PRUNE_ANCESTOR
+};
+
+/* LIST identifies one exact directory version. The PG worker returns only
+ * approved entries to PRUNE and includes its WAL classification. */
+typedef struct CuvsPageCheckpointRef
+{
+    CuvsPageRecoveryHead head;
+    uint64_t build_xid;
+    uint64_t device;
+    uint64_t inode;
+    int64_t change_sec;
+    uint32_t change_nsec;
+    uint32_t manifest_crc;
+    uint32_t action;
+    uint32_t reserved;
+} CuvsPageCheckpointRef;
+
+/* Compaction rebuild of a page-format graph. The command frame carries dim,
+ * metric and the graph_degree and intermediate_graph_degree to build at
+ * (zero keeps the resident width). REBUILD sends this frame and then
+ * (n_slots + 31) / 32 keep words, bit i set for each live slot i. An OK
+ * reply carries CuvsPageRebuildReply. A zero graph_nonce means the graph
+ * already has no dead slots and the requested width. Otherwise the daemon
+ * holds the new graph unpublished until REBUILD_RESULT names it. */
+#define CUVS_OP_PAGE_REBUILD        74
+#define CUVS_OP_PAGE_REBUILD_RESULT 75
+
+typedef struct CuvsPageRebuildRequest
+{
+    uint32_t length;
+    uint32_t flags;
+    uint64_t system_identifier;
+    uint64_t boot_id;
+    uint64_t index_nonce;
+    uint64_t base_nonce;
+    uint64_t graph_nonce;
+    uint64_t n_slots;
+    uint64_t folded;
+    uint64_t live_slots;
+    uint64_t build_xid;
+} CuvsPageRebuildRequest;
+
+typedef struct CuvsPageRebuildReply
+{
+    uint64_t graph_nonce;
+    uint64_t n_slots;
+    uint32_t width_before;
+    uint32_t width_after;
+} CuvsPageRebuildReply;
+
+/* A nonzero LSN reports publication: the daemon retires the graphs of the
+ * replaced parent base. Zero discards the unpublished graph. */
+typedef struct CuvsPageRebuildResult
+{
+    uint32_t length;
+    uint32_t reserved;
+    uint64_t system_identifier;
+    uint64_t index_nonce;
+    uint64_t parent_base_nonce;
+    uint64_t graph_nonce;
+    uint64_t transition_lsn;
+} CuvsPageRebuildResult;
+
+/* The recovery launcher asks before it starts a sweep of one database.
+ * QUERY: the reply's n_results is 1 when the database is due for a sweep, and
+ * a uint64_t generation follows an OK reply. DONE: the worker checked every
+ * CAGRA index it could see with that generation and found no recovery to do;
+ * the daemon then postpones the database's next sweep for at most one quiet
+ * interval, or until it observes a lost graph there. */
+#define CUVS_OP_PAGE_SWEEP 80
+
+enum CuvsPageSweepOperation
+{
+    CUVS_PAGE_SWEEP_QUERY = 1,
+    CUVS_PAGE_SWEEP_DONE
+};
+
+typedef struct CuvsPageSweepRequest
+{
+    uint32_t length;
+    uint32_t operation;
+    uint64_t system_identifier;
+    uint64_t boot_id;
+    uint64_t generation;
+} CuvsPageSweepRequest;
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+int cuvs_ipc_page_rebuild(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
+    const CuvsPageRebuildRequest *request, const uint32_t *keep, CuvsPageRebuildReply *reply);
+int cuvs_ipc_page_rebuild_result(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageRebuildResult *result);
+/* QUERY fills request->generation. Any reply other than OK, including an
+ * older daemon's unknown op, leaves *work true. */
+int cuvs_ipc_page_sweep(const char *socket_path, uint32_t db_oid,
+    CuvsPageSweepRequest *request, bool *work);
+int cuvs_ipc_page_recover(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
+    uint32_t algo, const char *root, const CuvsPageRecoveryRequest *request,
+    const CuvsPageRecoveryHead *lineage, int rows_fd, CuvsPageRecoveryHead *found,
+    bool *reconcile_due);
+int cuvs_ipc_page_install_begin(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
+    uint32_t algo, const char *root, const CuvsPageRecoveryRequest *request, int rows_fd,
+    const CuvsPageRecoveryAuthority *authority, CuvsPageRecoveryOffer *offer, int *connection);
+int cuvs_ipc_page_install_confirm(int connection, const CuvsPageRecoveryOffer *offer);
+int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
+    uint32_t algo, const char *root, const CuvsPageRecoveryRequest *request,
+    CuvsPageCheckpointRef *entries, uint32_t *listed);
+#endif
 
 /* ----------------------------------------------------------------
  * Distance metrics (mirror pgvector operator names)
@@ -187,10 +708,50 @@ int cuvs_ipc_build_hnsw_file_idle(const char *socket_path, int vectors_fd,
 #define CUVS_STATUS_CANCELED      11   /* 3S: backend aborted the wait (statement_timeout / query cancel) */
 #define CUVS_STATUS_PROTO_MISMATCH 12  /* #77: daemon/extension wire-protocol skew (co-deploy both) */
 #define CUVS_STATUS_HNSW_RESIDENT_BUDGET_EXCEEDED 13 /* AUTO/explicit IVF estimate only; not tiny/ACE/OOM */
+#define CUVS_STATUS_NOT_CURRENT    14  /* the build is not the one for the index the request names (its
+                                     * relfilenode, or for an export the table's); not the writes-since-build STALE */
+#define CUVS_STATUS_HNSW_UPPER_SKIPPED 16 /* EXPORT_HNSW_UPPER built no upper layers (the
+                                           * graph degree is below 4, so M < 2); the backend
+                                           * keeps its own level assignment */
+
+#define CUVS_STATUS_INVALID_PAGE_ROOT 17 /* page-format index_dir rejected */
+
+/* 14/15 are reserved by other changes. 17 is INVALID_PAGE_ROOT. */
+#define CUVS_STATUS_PAGE_NEED          18
+#define CUVS_STATUS_PAGE_OVERLAY_FULL  19
+#define CUVS_STATUS_PAGE_OVERLAY_HOST_FULL 20 /* daemon host budget: use exact heap search */
+
+#define CUVS_EXTRA_SEARCH_UNSUPPORTED 21
+#define CUVS_EXTRA_SEARCH_GENERATION  22
+#define CUVS_EXTRA_SEARCH_BUDGET      23
+#define CUVS_EXTRA_SEARCH_DEADLINE    24
+#define CUVS_EXTRA_SEARCH_ANN_FAILED  25 /* initial ANN ran and failed */
+#define CUVS_STATUS_SEARCH_RETRY      26 /* index changed during CAGRA search */
+#define CUVS_STATUS_BUILD_READY       27 /* intermediate reply; approval byte follows from client */
+#define CUVS_STATUS_BUILD_ACCEPTED    28 /* approval-aware command accepted; payload may follow */
+#define CUVS_BUILD_APPROVE_BYTE       1u
+
+/* Page-format HNSW export: the registered graph of that head does not hold
+ * every slot as a graph row with its own vector (recovery proxy or
+ * placeholder rows), and the request did not set CUVS_PAGE_EXPORT_PREFIX_OK. */
+#define CUVS_STATUS_PAGE_GRAPH_PARTIAL 32
+/* EXPORT_PAGE_HNSW_FILE: the head has no build-time hnswlib file, or the
+ * file no longer matches the identity, size and CRC-32 its build recorded. */
+#define CUVS_STATUS_PAGE_HNSW_FILE_ABSENT 29
+/* EXPORT_PAGE_HNSW_FILE: reading or copying that file failed (see the daemon log). */
+#define CUVS_STATUS_PAGE_HNSW_FILE_IO 30
+/* Page-format HNSW export with CUVS_PAGE_EXPORT_PREFIX_OK: recovery rebuilt
+ * graph rows of that head with placeholder vectors for rows it found dead. */
+#define CUVS_STATUS_PAGE_GRAPH_PLACEHOLDERS 31
 
 /* ----------------------------------------------------------------
  * Command frame (sent over UDS, fixed size)
  * ---------------------------------------------------------------- */
+/* cuvs.delta_search, as the GUC and CuvsCmdFrame.delta_search_mode carry it */
+#define CUVS_DELTA_SEARCH_AUTO 0u
+#define CUVS_DELTA_SEARCH_CPU  1u
+#define CUVS_DELTA_SEARCH_GPU  2u
+
 typedef struct CuvsCmdFrame {
     /* #77: must stay the first two fields — the daemon reads and validates them
      * before reading the rest of the frame. Stamped by send_cmd(). */
@@ -216,8 +777,9 @@ typedef struct CuvsCmdFrame {
     uint32_t n_partials;    /* BUILD: ADR-059; 0 = single corpus (shm_key/passed fd),
                              * >0 = N worker partials follow the index_dir frame as a
                              * CuvsPartialDesc list (daemon mmaps each → direct H2D). */
-    uint32_t graph_degree;             /* BUILD: 3R; 0 = cuVS default (64) */
-    uint32_t intermediate_graph_degree;/* BUILD: 3R; 0 = cuVS default (128) */
+    uint32_t graph_degree;             /* BUILD, COMPACT: 3R; 0 = cuVS default (64);
+                                        * COMPACT: 0 = keep the resident width */
+    uint32_t intermediate_graph_degree;/* BUILD, COMPACT: 3R; 0 = cuVS default (128) */
     uint32_t build_algo;               /* BUILD: 3R; CUVS_CAGRA_BUILD_* (0=AUTO) */
     /* D-wedge filter (Option A Custom Scan / Option B Function API).
      * 0 = no filter; >0 = sorted uint64_t TID array in filter_shm_key shm.
@@ -239,9 +801,20 @@ typedef struct CuvsCmdFrame {
      * the backend asked for (ADR-073 forces is_flat indexes there), so a single
      * overloaded field would silently apply the cagra tuning to a BF dispatch.
      * Two fields keep the two gates independently observable and tunable. */
-    uint32_t cagra_batch_wait_us; /* SEARCH: daemon CAGRA micro-batch window (0=off) */
+    uint32_t cagra_batch_wait_us; /* SEARCH and first PAGE_RESIDENT: CAGRA micro-batch window */
     uint32_t itopk_size;    /* SEARCH/SEARCH_BATCH: CAGRA buffer floor; 0=legacy auto */
     uint32_t search_width;  /* SEARCH/SEARCH_BATCH: CAGRA width; 0=SDK default */
+    uint32_t delta_search_mode; /* SEARCH: CUVS_DELTA_SEARCH_*; CPU = the daemon neither refreshes nor
+                                 * merges its GPU delta cache, the backend merges .delta alone */
+    /* 7: the index relfilenode the backend's catalog has now. BUILD*: the build is for it; SEARCH*, EXTEND, COMPACT: the
+     * daemon answers only if its build was made for the same value (0 never matches). Stamped by send_cmd (and by
+     * cuvs_ipc_search_extra, which writes its own frame) from cuvs_ipc_set_index_identity, for the one next frame of that index. */
+    uint32_t index_relfilenode;
+    /* 7: the heap relfilenode of the index's table now. BUILD*: the build is of that heap; requests: a build made
+     * for another heap (the table rewritten by VACUUM FULL, CLUSTER, ALTER TABLE) does not answer, and a build loaded with a record of
+     * an earlier version (heap relfilenode and table oid only) answers only a request for the same heap. Stamped with
+     * index_relfilenode. */
+    uint32_t heap_relfilenode;
     /* shm_key reused: EXTEND payload = [float32 vecs: n_vecs×dim][uint64_t tids: n_vecs]
      * COMPACT has no extra payload — daemon reads .tombstone directly. */
 } CuvsCmdFrame;
@@ -287,9 +860,43 @@ typedef struct CuvsReplyHeader {
 #if defined(__cplusplus)
 static_assert(CUVS_PROTO_VERSION == CUVS_ADMISSION_IPC_VERSION,
               "the I3 wire version is the shared admission contract version");
+static_assert(sizeof(CuvsPageFoldQuery) == 24 && sizeof(CuvsPageFoldEvent) == 88 &&
+              sizeof(CuvsPageFoldResult) == 96, "page fold wire sizes");
+static_assert(sizeof(CuvsPageResidentFoldQuery) == 40 &&
+              sizeof(CuvsPageResidentFoldResult) == 104, "resident page fold wire sizes");
+static_assert(sizeof(CuvsPageResidentWindow) == 16 && sizeof(CuvsPageResidentAdvance) == 16,
+              "page resident search wire sizes");
+static_assert(sizeof(CuvsPageSearchRequest) == 80 &&
+              offsetof(CuvsPageSearchRequest, graph_nonce) == 32 &&
+              offsetof(CuvsPageSearchRequest, n_slots) == 40 &&
+              offsetof(CuvsPageSearchRequest, tail) == 56 &&
+              offsetof(CuvsPageSearchRequest, dead_slots) == 64 &&
+              offsetof(CuvsPageSearchRequest, reserved) == 76,
+              "page search request wire layout");
+static_assert(offsetof(CuvsCmdFrame, n_vecs) == 32,
+              "page HNSW exports carry CUVS_PAGE_EXPORT_PREFIX_OK in n_vecs");
+static_assert(sizeof(CuvsPageSweepRequest) == 32, "page sweep wire size");
 #else
 _Static_assert(CUVS_PROTO_VERSION == CUVS_ADMISSION_IPC_VERSION,
                "the I3 wire version is the shared admission contract version");
+_Static_assert(sizeof(CuvsPageFoldQuery) == 24 && sizeof(CuvsPageFoldEvent) == 88 &&
+               sizeof(CuvsPageFoldResult) == 96, "page fold wire sizes");
+_Static_assert(sizeof(CuvsPageResidentFoldQuery) == 40 &&
+               sizeof(CuvsPageResidentFoldResult) == 104, "resident page fold wire sizes");
+_Static_assert(sizeof(CuvsPageResidentWindow) == 16 && sizeof(CuvsPageResidentAdvance) == 16,
+               "page resident search wire sizes");
+/* Page search and page HNSW export requests share this frame. */
+_Static_assert(sizeof(CuvsPageSearchRequest) == 80 &&
+               offsetof(CuvsPageSearchRequest, graph_nonce) == 32 &&
+               offsetof(CuvsPageSearchRequest, n_slots) == 40 &&
+               offsetof(CuvsPageSearchRequest, tail) == 56 &&
+               offsetof(CuvsPageSearchRequest, dead_slots) == 64 &&
+               offsetof(CuvsPageSearchRequest, reserved) == 76,
+               "page search request wire layout");
+/* A daemon that predates CUVS_PAGE_EXPORT_PREFIX_OK ignores this field. */
+_Static_assert(offsetof(CuvsCmdFrame, n_vecs) == 32,
+               "page HNSW exports carry CUVS_PAGE_EXPORT_PREFIX_OK in n_vecs");
+_Static_assert(sizeof(CuvsPageSweepRequest) == 32, "page sweep wire size");
 #endif
 
 /* err_out / notice_out of the last reply header this thread received through
@@ -333,7 +940,7 @@ typedef struct CuvsHnswPreflightRequest {
     uint32_t dim;
     uint32_t graph_degree;
     uint32_t intermediate_degree;
-    uint32_t after_scan;       /* 0: from reltuples; 1: no statistics, spooled count */
+    uint32_t after_scan;       /* 0: from reltuples; 1: after the heap scan, spooled count */
     uint64_t n_estimate;
     uint64_t host_budget;      /* backend cap, same value the build op sends */
 } CuvsHnswPreflightRequest;
@@ -381,6 +988,21 @@ typedef struct CuvsResult {
     float    distance;
 } CuvsResult;
 
+/* A single absolute monotonic deadline covers both optional-path requests. */
+int64_t cuvs_ipc_extra_search_deadline_ms(void);
+int cuvs_ipc_search_extra(const char *socket_path, uint32_t db_oid,
+                          uint32_t index_oid, const float *query, int dim, int k,
+                          uint64_t generation, uint32_t max_components,
+                          uint64_t dir_dev, uint64_t dir_ino,
+                          int64_t deadline_ms, CuvsResult *results, int *count,
+                          CuvsExtraSearchReply *details, uint32_t *latency_us);
+
+int cuvs_ipc_search_pages(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageSearchRequest *request, const float *queries, int nq, int dim, int k,
+    uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
+    uint32_t search_mode, uint32_t bf_precision, const uint32_t *excluded, uint32_t words,
+    CuvsResult *results, int *count, uint32_t *latency_us);
+
 /* ----------------------------------------------------------------
  * STATS reply payload (CUVS_OP_STATUS).
  *
@@ -427,7 +1049,9 @@ typedef struct CuvsIndexStats {
     uint32_t delta_generation;   /* base_tids_crc32 the delta cache was built on */
     uint64_t delta_vram_bytes;   /* VRAM held by the delta brute-force cache */
     uint64_t delta_merged_count; /* searches where daemon merged delta on GPU */
-    uint32_t delta_search_mode;  /* 0=none, 1=cpu, 2=gpu (what last search used) */
+    uint32_t delta_search_mode;  /* per index, not per session; not CuvsCmdFrame's encoding:
+                                  * 1=cpu (the last CAGRA search asked for cpu; BF/flat/HNSW searches
+                                  * do not change it), else 2=gpu (delta cache resident), else 0=none */
     /* Phase 3D: warmup stats (wire ABI extension — co-deploy daemon+extension) */
     uint32_t warmup_state;       /* WarmupState enum value (0=hot..5=failed) */
     int64_t  last_warmup_at;     /* epoch seconds of last completed warmup; 0 if never */
@@ -440,6 +1064,11 @@ typedef struct CuvsIndexStats {
     uint32_t shard_count;
     /* Phase 3I-1/3L: 0=gpu_cagra, 1=cpu_hnsw, 2=cpu_fallback, 3=gpu_bf */
     uint32_t search_mode;
+    /* 1 for a page-format CAGRA graph row, 0 for a legacy registry row. This
+     * field fills the alignment hole before bf_batch_count, so the struct size
+     * and every other offset are unchanged (asserted below). An older daemon
+     * memsets each row, so its rows read 0; an older extension ignores it. */
+    uint32_t page_format;
     /* Phase 3L-9: coalesced brute_force micro-batch dispatches for this index */
     uint64_t bf_batch_count;
     /* Phase 4C: streaming update and compaction counters */
@@ -460,6 +1089,19 @@ typedef struct CuvsIndexStats {
      * many requests). Appended at the struct TAIL per the convention above. */
     uint64_t cagra_batch_count;
 } CuvsIndexStats;
+
+/* page_format occupies the 4 bytes that alignment left before bf_batch_count. */
+#if defined(__cplusplus)
+static_assert(offsetof(CuvsIndexStats, page_format) % 8 == 4 &&
+              offsetof(CuvsIndexStats, bf_batch_count) ==
+                  offsetof(CuvsIndexStats, page_format) + sizeof(uint32_t),
+              "CuvsIndexStats.page_format must not move later fields");
+#else
+_Static_assert(offsetof(CuvsIndexStats, page_format) % 8 == 4 &&
+               offsetof(CuvsIndexStats, bf_batch_count) ==
+                   offsetof(CuvsIndexStats, page_format) + sizeof(uint32_t),
+               "CuvsIndexStats.page_format must not move later fields");
+#endif
 
 /* ----------------------------------------------------------------
  * Client API (used by pg_cuvs.c)
@@ -494,12 +1136,16 @@ typedef struct CuvsIndexStats {
  * caller raises the interrupt after cuvs_ipc_search returns. NULL = no cancel
  * checking (blocking wait, legacy behavior). */
 void cuvs_ipc_set_wait_callback(int (*cb)(void));
+/* Called after an approved BUILD's complete terminal reply has been read. */
+void cuvs_ipc_set_build_terminal_callback(void (*cb)(void));
 
 /* #119: register the expected owner uid of cuvs.socket_path. Backend refuses
  * to connect() if the socket is owned by a different uid (pre-bind squat —
  * SO_PEERCRED alone can't catch this, since it only verifies the peer after
  * a connection is already made to whoever holds the path). -1 (default) =
  * no check. Set from cuvs.daemon_uid via _PG_init. */
+/* the index relfilenode the next request for index_oid carries (one frame). */
+void cuvs_ipc_set_index_identity(uint32_t index_oid, uint32_t index_relfilenode, uint32_t heap_relfilenode);
 void cuvs_ipc_set_daemon_uid(int uid);
 
 /* Backend-local GUC assign hooks update these values. send_cmd stamps them on
@@ -704,6 +1350,7 @@ int cuvs_ipc_search(
     uint32_t      bf_precision,    /* Phase 3L: 0=float32, 1=float16 (BF only) */
     uint32_t      bf_batch_wait_us,/* Phase 3L: daemon BF micro-batch window μs (0=off) */
     uint32_t      cagra_batch_wait_us,/* #160: daemon CAGRA micro-batch window μs (0=off) */
+    uint32_t      delta_search_mode, /* CUVS_DELTA_SEARCH_*: cpu keeps the daemon out of the delta merge */
     uint64_t     *tids_out,
     float        *dist_out,
     int          *n_out,
@@ -771,7 +1418,9 @@ int cuvs_ipc_build(
     uint32_t       graph_degree,             /* 3R; 0 = cuVS default (64) */
     uint32_t       intermediate_graph_degree,/* 3R; 0 = cuVS default (128) */
     uint32_t       build_algo                /* 3R; CUVS_CAGRA_BUILD_* (0=AUTO) */
-);
+,
+    const CuvsPageBuildRequest *page_build,
+    uint64_t *graph_nonce_out);
 
 /*
  * cuvs_ipc_build_flat — ADR-073: send a BUILD_FLAT command to the daemon.
@@ -850,20 +1499,42 @@ int cuvs_ipc_build_multi(
  * #165: the sidecar is handed over as an SCM_RIGHTS fd with its /dev/shm name
  * already unlinked daemon-side — there is nothing for the caller to unlink, and
  * the caller could not have done so anyway (different uid, sticky /dev/shm).
- * The caller reads through *fd_out and MUST close() it when done. shm_path_out
+ * Requests with k = CUVS_HNSW_EXPORT_PAIRED receive a second, sealed fd for
+ * the matching CAGRA TIDs. The caller closes both returned descriptors.
+ * shm_path_out
  * receives the daemon's former path for diagnostics only — it no longer exists,
  * and a "/proc/self/fd/N" substitute would not work either: reopening that
  * symlink re-checks inode permissions and fails EACCES cross-uid whenever the
  * daemon's umask leaves the segment 0600 (#166 review).
  * Returns CUVS_STATUS_OK on success, NOT_FOUND if index not loaded.
  */
+#define CUVS_HNSW_EXPORT_PAIRED 1
+
+/* A page-format source for the three HNSW exports below (NULL: legacy). The
+ * caller keeps tids_fd open until the call returns and closes it. */
+#define CUVS_PAGE_EXPORT_HNSW_FILE 1u  /* cuvs_ipc_export_hnsw_shm: send op 79 */
+/* The caller inserts the slots past the exported graph rows from the heap:
+ * send CUVS_PAGE_EXPORT_PREFIX_OK. Check the reply's row count against it. */
+#define CUVS_PAGE_EXPORT_GRAPH_PREFIX 2u
+
+typedef struct CuvsPageExportSource
+{
+    CuvsPageSearchRequest head;
+    int      tids_fd;
+    uint32_t dim;
+    uint32_t metric;
+    uint32_t flags;    /* CUVS_PAGE_EXPORT_* */
+} CuvsPageExportSource;
+
 int cuvs_ipc_export_hnsw_shm(
     const char *socket_path,
     uint32_t    db_oid,
     uint32_t    index_oid,
     char       *shm_path_out,  /* caller-allocated, at least 128 chars */
     size_t      shm_path_len,
-    int        *fd_out         /* receives the passed fd; caller closes */
+    int        *fd_out,
+    int        *tids_fd_out,
+    const CuvsPageExportSource *page
 );
 
 int cuvs_ipc_export_adjacency(
@@ -876,7 +1547,22 @@ int cuvs_ipc_export_adjacency(
     size_t      *n_vecs_out,
     int         *graph_degree_out,
     int         *dim_out,
-    uint32_t    *metric_out      /* CUVS_METRIC_* of the source CAGRA index */
+    uint32_t    *metric_out,     /* CUVS_METRIC_* of the source CAGRA index */
+    const CuvsPageExportSource *page
+);
+
+/* CUVS_OP_EXPORT_HNSW_UPPER. On CUVS_STATUS_OK the caller owns and
+ * closes *hnsw_fd_out and *tids_fd_out; on any other status both are -1. */
+int cuvs_ipc_export_hnsw_upper(
+    const char  *socket_path,
+    uint32_t     db_oid,
+    uint32_t     index_oid,
+    int         *hnsw_fd_out,
+    int         *tids_fd_out,
+    size_t      *n_vecs_out,
+    int         *degree_out,
+    int         *dim_out,
+    const CuvsPageExportSource *page
 );
 
 /*
@@ -967,6 +1653,10 @@ int cuvs_ipc_drop(
     uint32_t    index_oid
 );
 
+/* Committed page-format DROP with the index directory resolved by the daemon. */
+int cuvs_ipc_drop_pages(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                        const char *index_dir);
+
 /* 3P: IVF-PQ build — heap-tier corpus (vecs+tids direct pointers). */
 int cuvs_ipc_build_ivfpq(
     const char     *socket_path,
@@ -1021,12 +1711,18 @@ int cuvs_ipc_extend(
 /* 3Q: COMPACT — ask the daemon to compact a loaded CAGRA index by removing
  * tombstoned vectors via cagra::merge. No payload: the daemon reads the
  * .tombstone sidecar directly from index_dir. Returns CUVS_STATUS_OK on
- * success or if there is nothing to compact (no .tombstone file). */
+ * success or if there is nothing to compact (no .tombstone file).
+ * #261: graph_degree / intermediate_graph_degree are the index's reloptions,
+ * sent in the frame's BUILD fields; the merge rebuilds with them. */
 int cuvs_ipc_compact(
     const char *socket_path,
     uint32_t    db_oid,
     uint32_t    index_oid,
-    const char *index_dir
+    const char *index_dir,
+    uint32_t    graph_degree,              /* 0 = keep the resident width */
+    uint32_t    intermediate_graph_degree, /* 0 = 128 */
+    uint32_t   *width_before,              /* out, nullable: graph width before, 0 = none */
+    uint32_t   *width_after                /* out, nullable: graph width after, 0 = none */
 );
 
 int cuvs_ipc_set_vram_budget(
@@ -1088,6 +1784,20 @@ int cuvs_ipc_inject_build_oom(
 #define CUVS_OP_MEMORY_STATUS   35
 #define CUVS_OP_RECLAIM_SET     36
 #define CUVS_OP_RECLAIM_STATUS  37
+
+/* a loaded CAGRA index as an hnswlib file with upper layers. The daemon
+ * copies the graph, vectors and TIDs under the registry lock exactly as
+ * CUVS_OP_EXPORT_ADJACENCY does, releases it, and builds the upper layers on
+ * the host over those copies (cuvs_hnsw_upper.c; one such build at a time,
+ * stopped when the client goes); level 0 is the CAGRA graph cut to
+ * min(graph_degree, 64) rounded down to even, without self links or duplicates.
+ * The client waits for the reply without a receive timeout, asking its wait
+ * callback, and closes the socket on a cancel. Reply: the header with
+ * n_results = rows, latency_us = level-0 degree, delta_merged = dim and the
+ * hnswlib file as an SCM_RIGHTS memfd, then one byte with a second memfd
+ * holding a CuvsTidsHeader (its metric is the source metric) and the TIDs in
+ * hnswlib label order. CUVS_STATUS_HNSW_UPPER_SKIPPED carries no fd. */
+#define CUVS_OP_EXPORT_HNSW_UPPER 38
 
 #define CUVS_IPC_TEXT_MAX (8u * 1024u * 1024u)
 

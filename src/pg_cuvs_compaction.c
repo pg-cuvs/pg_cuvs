@@ -23,6 +23,11 @@
 #include "storage/latch.h"
 #include "storage/ipc.h"
 #include "access/xact.h"
+#include "tcop/tcopprot.h"
+#include "tcop/utility.h"
+#include "tcop/dest.h"
+#include "tcop/pquery.h"
+#include "utils/portal.h"
 
 #include <signal.h>
 
@@ -42,6 +47,84 @@ compaction_sigterm(SIGNAL_ARGS)
     compaction_got_sigterm = true;
     SetLatch(MyLatch);
     errno = save_errno;
+}
+
+/*
+ * Execute one utility statement as a top-level command. SPI never passes
+ * PROCESS_UTILITY_TOPLEVEL (even SPI_OPT_NONATOMIC uses
+ * PROCESS_UTILITY_QUERY_NONATOMIC), so REINDEX CONCURRENTLY inside SPI fails
+ * either as a non-top-level command or for lack of an outer portal. Parse and
+ * wrap the utility exactly as exec_simple_query does, then run ProcessUtility
+ * in the caller's transaction; REINDEX manages the intermediate commits itself.
+ * Returns false after logging the error, with the transaction aborted.
+ */
+static bool
+compaction_exec_toplevel_utility(const char *sql)
+{
+    List       *raw;
+    RawStmt    *rawstmt;
+    List       *queries;
+    List       *stmts;
+    PlannedStmt *stmt;
+    DestReceiver *dest;
+    QueryCompletion qc;
+    Portal      portal;
+    MemoryContext oldcontext;
+    bool        ok = false;
+
+    StartTransactionCommand();
+    PG_TRY();
+    {
+        /* Utility execution and the transactions REINDEX CONCURRENTLY commits
+         * and restarts need the parse/plan tree in portal lifetime, not in the
+         * transaction that is committed underneath it. */
+        portal = CreatePortal("", true, true);
+        portal->visible = false;
+        oldcontext = MemoryContextSwitchTo(portal->portalContext);
+        raw = pg_parse_query(sql);
+        if (list_length(raw) != 1)
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("pg_cuvs compaction: expected one utility statement")));
+        rawstmt = (RawStmt *) linitial(raw);
+        queries = pg_analyze_and_rewrite_fixedparams(rawstmt, sql, NULL, 0, NULL);
+        if (list_length(queries) != 1)
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("pg_cuvs compaction: expected one rewritten statement")));
+        stmts = pg_plan_queries(queries, sql, 0, NULL);
+        stmt = (PlannedStmt *) linitial(stmts);
+        if (stmt->commandType != CMD_UTILITY)
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("pg_cuvs compaction: expected a utility statement")));
+
+        MemoryContextSwitchTo(oldcontext);
+        PortalDefineQuery(portal, NULL, sql, CreateCommandTag(stmt->utilityStmt),
+                          stmts, NULL);
+        PortalStart(portal, NULL, 0, InvalidSnapshot);
+        dest = CreateDestReceiver(DestNone);
+        InitializeQueryCompletion(&qc);
+        (void) PortalRun(portal, FETCH_ALL, true, true, dest, dest, &qc);
+        PortalDrop(portal, false);
+        ok = true;
+    }
+    PG_CATCH();
+    {
+        ErrorData *edata;
+
+        MemoryContextSwitchTo(TopMemoryContext);
+        edata = CopyErrorData();
+        FlushErrorState();
+        AbortCurrentTransaction();
+        elog(WARNING, "pg_cuvs compaction: %s", edata->message);
+        FreeErrorData(edata);
+    }
+    PG_END_TRY();
+
+    if (ok)
+        CommitTransactionCommand();
+    return ok;
 }
 
 /*
@@ -137,27 +220,12 @@ cuvs_compaction_worker_main(Datum main_arg)
 
             elog(LOG, "pg_cuvs compaction: reindexing %s", cands[i]);
 
-            /*
-             * SPI_OPT_NONATOMIC lets SPI execute top-level-only statements
-             * (REINDEX CONCURRENTLY) by passing PROCESS_UTILITY_TOPLEVEL to
-             * ProcessUtility, bypassing PreventInTransactionBlock.
-             */
             SetCurrentStatementStartTimestamp();
-            StartTransactionCommand();
-            SPI_connect_ext(SPI_OPT_NONATOMIC);
+            ret = compaction_exec_toplevel_utility(reindex_sql);
 
-            ret = SPI_execute(reindex_sql, false, 0);
-
-            SPI_finish();
-            CommitTransactionCommand();
-
-            if (ret == SPI_OK_UTILITY)
+            if (ret)
                 elog(LOG, "pg_cuvs compaction: reindex of %s complete",
                      cands[i]);
-            else
-                elog(WARNING,
-                     "pg_cuvs compaction: REINDEX failed for %s (SPI ret %d)",
-                     cands[i], ret);
 
             pfree(cands[i]);
         }

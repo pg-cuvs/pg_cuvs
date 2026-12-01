@@ -23,6 +23,41 @@ on:
 # with OK, and with GNU make 3.81 on macOS it does so with PG_CONFIG pointing at
 # a file that does not exist.
 jobs:
+  # ── Job 0: CI scope ──────────────────────────────────────────────────────
+  # On a pull request whose changed files are all documentation (Markdown at the
+  # top level, under docs/ and under design/, minus files a test reads; see
+  # .github/scripts/ci-scope.sh), tier1-shim and page-format are skipped. A push
+  # always runs every job, so main gets a full run after each merge. The heavy
+  # jobs skip only when this job succeeded and printed docs_only=true: when it
+  # fails, or cannot classify the change, they run.
+  scope:
+    name: CI scope
+    runs-on: ubuntu-22.04
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      # Depth 2: on a pull request the checkout is the merge commit, and its first
+      # parent is the base branch tip.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      # The self-test runs before the classification, so a broken classifier fails
+      # this job and the heavy jobs run instead of being skipped.
+      - name: Classifier self-test
+        run: bash .github/scripts/ci-scope.sh self-test
+
+      - name: Classify the change
+        id: classify
+        run: |
+          docs_only=false
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            docs_only=$(bash .github/scripts/ci-scope.sh diff HEAD^1 HEAD) || docs_only=false
+            echo "Changed files:"; git diff --name-only --no-renames HEAD^1 HEAD || true
+          fi
+          [ "$docs_only" = true ] || docs_only=false
+          echo "docs_only=$docs_only" | tee -a "$GITHUB_OUTPUT"
+
   build-check:
     name: Unit tests (CPU)
     runs-on: ubuntu-22.04
@@ -91,6 +126,10 @@ jobs:
 # real VRAM behavior are Tier 2 only. See design/ci-strategy.md (ADR-067).
   tier1-shim:
     name: Tier 1 — CPU shim (installcheck)
+    needs: scope
+    # Skipped only for a documentation-only pull request (job 0). !cancelled()
+    # keeps the job running when the scope job failed.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.docs_only != 'true') }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -204,6 +243,15 @@ jobs:
           make installcheck-isolation || { echo "===== isolation diffs ====="; cat test/output_iso/regression.diffs 2>/dev/null; cat test/regression.diffs 2>/dev/null; false; }
           make installcheck-shortlist || { echo "===== short candidate lists: regression.diffs ====="; cat test/regression.diffs; false; }
 
+      - name: Linux source and mutation checks
+        timeout-minutes: 35
+        env:
+          PGCUVS_CUVS_GIT: ${{ runner.temp }}/pgcuvs-sdk-check.git
+          PGCUVS_MANUAL_CHECKS_OUTPUT: ${{ runner.temp }}/pgcuvs-manual-checks
+        run: |
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          scripts/check-sdk-patch-path.sh --manual-checks
+
       # The ACE receipt / readback mutations (Makefile: test-hnsw-ace-quality-mutations)
       # build test-hnsw-converter, which needs the PostgreSQL server headers and Linux libc
       # (posix_fallocate, mkdtemp): it is red on macOS and the CPU-only job above has no
@@ -287,6 +335,14 @@ jobs:
             test/*.diffs
             /tmp/shim_daemon.log
             /tmp/pg_cuvs_fault_daemon.log
+            ${{ runner.temp }}/pgcuvs-manual-checks/*.log
+            ${{ runner.temp }}/pgcuvs-manual-checks/summary.tsv
+            ${{ runner.temp }}/pgcuvs-manual-checks/**/COMMANDS.jsonl
+            ${{ runner.temp }}/pgcuvs-manual-checks/**/compile.log
+            ${{ runner.temp }}/pgcuvs-manual-checks/**/result.json
+            ${{ runner.temp }}/pgcuvs-manual-checks/**/server.log
+            ${{ runner.temp }}/pgcuvs-manual-checks/**/initdb.log
+            ${{ runner.temp }}/pgcuvs-manual-checks/**/postgres.log
           retention-days: 7
 
       - name: Stale scan integration (fresh shim daemon)
@@ -325,6 +381,70 @@ jobs:
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           make test-k3-digest
+
+      - name: pg_cuvs_hnsw build progress view (live backend, fake daemon)
+        timeout-minutes: 10
+        env:
+          PGDATABASE: postgres
+        shell: bash
+        if: ${{ !cancelled() && steps.shim-setup.outcome == 'success' }}
+        run: |
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          make test-hnsw-progress
+
+      - name: pg_cuvs_hnsw local disk plan (live backend, 1 MiB tmpfs tablespace)
+        timeout-minutes: 10
+        env:
+          PGDATABASE: postgres
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:print_stacktrace=1
+        shell: bash
+        if: ${{ !cancelled() && steps.shim-setup.outcome == 'success' }}
+        run: |
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          make test-hnsw-disk-plan-live
+
+  page-format:
+    name: CAGRA page format (CPU shim)
+    needs: scope
+    # Skipped only for a documentation-only pull request (job 0). !cancelled()
+    # keeps the job running when the scope job failed.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 16 and test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-16 postgresql-server-dev-16 \
+              postgresql-16-pgvector gcc make strace libcurl4-openssl-dev libssl-dev
+
+      - name: Page format, WAL mutations and mixed-build regression
+        timeout-minutes: 25
+        env:
+          PAGE_TEST_OUTPUT: ${{ runner.temp }}/pgcuvs-pages-logs
+          PAGE_TEST_LEGACY_SOURCE: ${{ runner.temp }}/pgcuvs-v7-reference
+          PAGE_TEST_HISTORICAL_SOURCE: ${{ runner.temp }}/pgcuvs-pre-page-reference
+        run: |
+          # reference: IPC protocol 7 (#258), for the mixed builds. historical: before the page format (#268), for the
+          # page-format extension against a daemon without it.
+          reference=7650bcb281b278e6a69a77d1fe0d1ef7a8f9a4f5
+          historical=0d3a4c9090983f2dd9d7a563e694b8cdf482a68d
+          git fetch --no-tags --depth=1 origin "$reference" "$historical"
+          mkdir "$PAGE_TEST_LEGACY_SOURCE" "$PAGE_TEST_HISTORICAL_SOURCE"
+          git archive "$reference" | tar -x -C "$PAGE_TEST_LEGACY_SOURCE"
+          git archive "$historical" | tar -x -C "$PAGE_TEST_HISTORICAL_SOURCE"
+          make PG_CONFIG=/usr/lib/postgresql/16/bin/pg_config test-page-format
+
+      - name: Upload page-format test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cagra-page-format-logs
+          path: ${{ runner.temp }}/pgcuvs-pages-logs
+          retention-days: 7
 
 # ── Tier 2 (real A100 regression) lives in .github/workflows/gpu.yml ───────
 # Run on demand from the Actions UI ("Run workflow"); a hosted runner starts the

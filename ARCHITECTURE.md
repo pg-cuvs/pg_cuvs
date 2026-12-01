@@ -113,8 +113,26 @@ Key differences from cagra:
   they reload from `.vectors` on next use.
 - On daemon restart: `startup_load_indexes` detects `.vectors` present without `.cagra`/`.ivfpq`
   and registers the entry as `is_flat=1` (restart-durable).
-- DROP: `cuvs_object_access` matches the flat index OID and calls `free_main_bf_cache` to release
-  the resident BF VRAM before removing artifacts.
+- DROP: `cuvs_object_access` notifies the daemon of the drop of an index whose access method keeps
+  daemon state (`cuvs_daemon_entry_ams`: `cagra`, `ivfpq`, `flat`) when the transaction that drops
+  it commits; `DROP INDEX CONCURRENTLY` commits several times and the notice goes at the commit
+  that deletes the index's `pg_class` row (a drop whose row is still visible at `PRE_COMMIT` is
+  kept past that commit). If DIC fails after its first internal commit, the abort discards the
+  kept drop and the entry and files stay until a later `DROP INDEX`; `cuvs_filtered_knn`,
+  `pg_cuvs_build_hnsw` and a `pg_cuvs_hnsw` `source` refuse an index that is no longer maintained
+  (`cuvs_require_maintained_index`). A DROP inside a transaction that is prepared
+  (`PREPARE TRANSACTION`) is not notified. For legacy indexes `handle_drop` releases the
+  entry and removes files in the daemon's `index_dir` (`--index-dir`) whose names start with
+  `<db>_<index>.`. Page-format CAGRA sends its index directory for targeted cleanup.
+- Release in one place: `entry_release` frees everything an entry owns (the CAGRA graph or the
+  shards with their BF caches, the delta and main BF caches, the IVF-PQ handle, the CPU HNSW
+  structure, the TID array, the reverse TID map). Eviction and DROP call it and then
+  `registry_remove`, which compacts the registry and zeroes the slot that falls off the end. A
+  rebuild that replaces an entry in place (`finish_build_commit`, `build_sharded`,
+  `handle_build_flat`, `handle_build_ivfpq`) first takes the old build off with `entry_detach`,
+  installs the new one, and releases the old unit with `entry_release`, at the same point under the
+  registry lock as before. A rebuild removes the artifacts the other index kinds left for the OID
+  from one table (`remove_other_kind_artifacts`); only DROP removes by prefix.
 
 ### 3.1b GPU-built CPU HNSW (`USING pg_cuvs_hnsw`)
 
@@ -232,20 +250,54 @@ in `pg_stat_gpu_fallback`; daemon replies are recorded in `pg_stat_gpu_search`.
   AM — no graph), **SEARCH_BF_TRANSIENT** (op 22, transient no-index corpus BF — no IndexEntry,
   non-evicting VRAM admission, handler `handle_search_bf_transient`), private
   **BUILD_HNSW_FILE** (23), server/pool settings (24/25), load/unload/pin and
-  status/reclaim operations (30–37), and HNSW/CAGRA preflight (40/41).
+  status/reclaim operations (30–37), **EXPORT_HNSW_UPPER** (38: the graph, vectors and TIDs
+  of a CAGRA index copied under the registry lock as EXPORT_ADJACENCY copies them, then
+  the daemon builds the upper layers on the host over the copies outside the lock
+  (`cuvs_hnsw_upper.c`: no GPU memory, one build at a time, stopped when the client
+  goes) and two sealed memfds
+  carry the hnswlib file and the TIDs to the `pg_cuvs_hnsw` source conversion),
+  HNSW/CAGRA preflight (40/41), and the page-format source exports
+  **EXPORT_PAGE_ADJACENCY/HNSW_SHM/HNSW_UPPER/HNSW_FILE** (76–79: the backend
+  names the published head and passes its slot TIDs as an `SCM_RIGHTS` file;
+  the daemon pins that page graph, exports it outside the registry lock and
+  replies as the matching legacy op; HNSW_FILE sends a CRC-checked copy of the
+  hnswlib file the head's build wrote instead of a new serialization, without
+  counting as GPU work. A graph that recovery restored from an older
+  checkpoint exports its graph rows only, and the backend inserts the
+  remaining slots from the heap).
   See `src/cuvs_ipc.h` for the full list. Synthetic build/extend OOM injection
   dispatch is compiled only with `CUVS_TEST_HOOKS`; use the separate test daemon.
 - **Reply status** (`CUVS_STATUS_*`): OK, ERROR, OOM_FALLBACK, NOT_FOUND, UNAVAILABLE,
   BUILD_FAILED, PERSIST_FAILED, DIM_MISMATCH, METRIC_MISMATCH, STALE, NO_VECTORS,
-  CANCELED, PROTO_MISMATCH, and HNSW_RESIDENT_BUDGET_EXCEEDED. Admission replies
-  also carry structured rejection/NOTICE fields. The caller determines the reaction:
+  CANCELED, PROTO_MISMATCH, HNSW_RESIDENT_BUDGET_EXCEEDED, HNSW_UPPER_SKIPPED (no
+  upper layers from EXPORT_HNSW_UPPER: graph degree below 4), and for the page-format
+  source exports PAGE_GRAPH_PARTIAL (32: the head's graph was restored with proxy or
+  placeholder rows, to a backend that does not insert the slots past the graph rows
+  itself), PAGE_HNSW_FILE_ABSENT (29: no build-time hnswlib file, or it no
+  longer matches its recorded identity and CRC-32), PAGE_HNSW_FILE_IO (30: reading
+  that file failed) and PAGE_GRAPH_PLACEHOLDERS (31: recovery rebuilt the head's
+  graph rows with placeholder vectors). Admission replies also carry structured rejection/NOTICE fields. The caller determines the reaction:
   scan-time STALE/OOM/connection failures raise errors, while future plans can
   choose CPU paths. Deploy both binaries together; HNSW op 23 additionally checks
   its own payload v6 and returns a stored build-policy receipt with the ACE or
   NN-descent readback of the route it used.
-- **Interruptibility (Phase 3S):** the backend's reply wait is a `poll()` loop with a wait
+- **Search interruptibility (Phase 3S):** the backend's reply wait is a `poll()` loop with a wait
   callback, so `statement_timeout` / query-cancel break a long GPU search (~sub-second) instead
   of blocking indefinitely. The daemon ignores `SIGPIPE` to survive mid-reply client disconnect.
+- **BUILD replies:** CAGRA (including page format and parallel builds), flat and IVF-PQ
+  keep their 600-second connect and send budgets. The daemon acknowledges the
+  approval-aware command before the backend sends any build payload. If an older
+  daemon explicitly rejects the command as unknown, the backend reconnects with
+  the original BUILD command and uses its original blocking reply wait.
+  Approval-aware BUILD requests wait
+  interruptibly without a fixed build receive deadline. Once the build is ready to publish,
+  the daemon sends an intermediate reply and publishes only after the owner approves on the
+  same socket. The backend takes the final cancel snapshot with cancel, timeout and
+  termination signals masked across its nonblocking approval write. A cancel seen at or
+  before that decision closes the socket and releases the DDL locks. After approval
+  the backend reads the complete
+  terminal result, including any page graph nonce, before servicing further work. An
+  explicit PostgreSQL rollback after approval can leave the published artifacts on disk.
 - **Connect (#224):** each request opens its own connection. A `connect()` that waits for
   room in the daemon's listen backlog waits in 250 ms slices and is retried after a signal
   or an expired slice, within the call's timeout (30 s for SEARCH). The wait callback is
@@ -270,7 +322,10 @@ states (stale / delta / tombstone). All artifacts live under `index_dir` named
 | `.tids` | versioned header (`TIDS` magic, version, n_vecs, dim, metric, body CRC32) + `uint64_t[]` TID map | build | validated on every load; headerless files are rejected (REINDEX) |
 | `.vectors` | full corpus `float32[n][dim]` (+ `VECS` header) | build (optional for `cagra`; **required** for `flat`) | required by `flat` AM, brute-force mode, and stream-BF; `flat` indexes reload from this file on daemon restart |
 | `.delta` | pending inserts: `DELT` header + `(tid, vec[dim])` rows | `aminsert` (append) | lazily loaded into a GPU BF delta cache; generation tied to `.tids` CRC; cleared by REINDEX |
-| `.tombstone` | deleted TIDs: `TOMB` header + records | `ambulkdelete` (append) | snapshot-aware filter at search; cleared by REINDEX |
+| `.tombstone` | deleted TIDs: `TOMB` header + `(tid, xid and bound)` records | `ambulkdelete` (append) | snapshot-aware filter at search; removed by the compaction after its save (one left behind that the `.absorbed` names as absorbed is dropped at the next load, VACUUM or compaction); cleared by REINDEX |
+| `.absorbed` | `ABSB` record with the checksum of the `.tids` a compaction is saving | daemon compaction, before its save (tmp, fsync, rename) | a tombstone is absorbed when this names the `.tids` on disk and no journal row continues it; removed after the tombstone by the compaction, by whoever drops such a tombstone, by VACUUM when no tombstone is there, and by a build and DROP; unreadable ⇒ no mark |
+| `.xlog` | extend journal: `XJRN` header naming the base `.tids`, saved graph inode and synced row count, followed by `(item_id, tid, durable, vec[dim], crc32)` records | daemon `EXTEND` (append under the global lock, release it, `fdatasync`, publish the count under the journal's lock, then reply OK) | replayed for the matching base at load; `ambulkdelete` bounds compaction by the confirmed durable prefix; removed by a save, a build and DROP |
+| `.pair` | `PAIR` record naming the `.tids` (row count, checksum) and the `.cagra` (size, mtime, inode) that belong together | daemon save and unsharded `cagra` build, after both renames | a `cagra` index whose files do not match it is not loaded and is marked stale; absent ⇒ loaded unchecked (older versions); removed by DROP |
 | `.stale` | empty marker | `aminsert`/`ambulkdelete` fallback | read by the planner cost hook; cleared by REINDEX |
 | `.shards` | shard manifest (`SHRS` header + per-shard records) | sharded build | written **last** = commit marker; absent ⇒ fail-closed |
 | `.sNNN.cagra` | one CAGRA artifact per shard | sharded build | loaded together with the manifest |
@@ -284,6 +339,14 @@ states (stale / delta / tombstone). All artifacts live under `index_dir` named
 **Startup load** scans `index_dir`, validates `.tids` headers and `.shards` geometry, and loads
 only complete, valid pairs — everything else is skipped (fail-closed). Phase 3D registers
 cold indexes (those with a `.relfilenode` marker but no local `.cagra`) for background GCS warmup.
+
+With native page-format folding enabled, PostgreSQL's WAL-published head
+remains authoritative. The daemon checkpoints folded GPU graphs and can
+restore a matching graph or rebuild from the PostgreSQL heap. During
+shutdown it rejects new recovery GPU claims and drains existing ones,
+including GPU frees delegated to the final holder of a retired graph.
+If recovery still owns GPU resources after a 10-second drain, the daemon
+exits with failure without running normal CUDA resource teardown.
 
 ---
 
@@ -378,8 +441,10 @@ forwarded to this standalone process: configure `--snapshot-uri`, `--cluster-id`
 
 Write behavior depends on the access method:
 
-- **CAGRA INSERT/UPDATE** first attempts daemon `EXTEND`. If that fails, the
-  backend appends `(tid, vector)` to `.delta`. A scan merges base candidates with
+- **CAGRA INSERT/UPDATE** first attempts daemon `EXTEND`. For a journaled
+  unsharded CAGRA index, the daemon records the row before updating the graph,
+  syncs it before acknowledging it, and replays the journal on restart. If
+  EXTEND fails, the backend appends `(tid, vector)` to `.delta`. A scan merges base candidates with
   exact delta search on the GPU when a generation-matching cache is available,
   otherwise on the CPU, according to `cuvs.delta_search`.
 - **Flat INSERT/UPDATE** uses the delta append/merge path; it does not extend a
@@ -406,6 +471,91 @@ REINDEX normally rebuilds the index and clears `.stale` / `.delta` / `.tombstone
 IVF-PQ is an exception: `ivfpq_ambuild` does not remove an old tombstone sidecar,
 so ordinary REINDEX can leave the reader blocked. #202 observed recovery with
 REINDEX CONCURRENTLY; verify the resulting plan and sidecar state.
+
+### 9.1 `pg_cuvs_hnsw`: cover descriptor, ledger, recertification (#203)
+
+**Status: current for CPU PostgreSQL 16 with pgvector 0.8.7; GPU-built indexes over existing rows are not verified.** User-facing
+contract, settings and measurements: [docs/reference.md](docs/reference.md#cover-guarantee-for-pg_cuvs_hnsw-203-extension-093).
+
+A `pg_cuvs_hnsw` index is pgvector's HNSW page layout. Index creation under 0.9.3 additionally writes, without changing pgvector's
+prefix bytes:
+
+- a **cover descriptor** (184 bytes at `pd_upper` of the metapage, in the space that pgvector leaves free): state (`OFF`,
+  `CERTIFIED`, `LOST`), reason, generation, graph epoch, ledger head/tail, the rows the last certification covered and the unreachable
+  ones among them, free-list head, the time of the last certification, the keys of inserts that the walk of that certification listed itself
+  (`cert_dropped_keys`: they are inserts since the certification but their keys are BASE keys), the first block of a new chain that a
+  recertification has written and not published (`pending_head`, with its generation), and the memory of the last failed recertification.
+  The bytes of the descriptor that this version does not name belong to one certification: the publication of a certification writes zeros
+  there and every other rewrite of the descriptor keeps them as they are, so that a later library version that keeps a value of its own in
+  them (published_at) never reads the one of the certification before;
+- **ledger pages** (page id `0xC0E1`, outside pgvector's graph chain, 338 keys per page): a chain of `BASE` pages (TIDs of rows the walk
+  could not reach) followed by `KEYS` pages (one key per insert after certification: ordinal, CRC-16, creator xid, heap TID). Replaced chains
+  go to a free list and are reused.
+
+The access method handler wraps pgvector's. **Insert**: share cover lock, append the ledger key (WAL-logged first), delegate to the pgvector
+insert, release; with `cuvs.cover_verify_inserts` off an insert never leaves a row in the graph without a key, and with it on (the default) a row that
+the search for its own vector finds right after the insert gets none (it is reachable then; the first such insert after a certification marks
+the descriptor, so the time rule takes the index). **Scan** (`cuvs_hnsw_scan.c`): a certified index merges the
+graph's answers with all ledger keys, removes repeated TIDs and ranks the set exactly through the exact-scan module; any class that cannot
+promise the merge (lost, untrusted, unreadable ledger, newer format) is answered exactly from the heap with a NOTICE, except a lost index while
+the VACUUM that took it off runs, which is merged (a standby merges while the stored reason is vacuum). **VACUUM**: `ambulkdelete`
+moves a certified index to `LOST` and bumps the graph epoch (WAL-logged) before pgvector changes the graph, and records its transaction (pid,
+backend id and local transaction id of the VACUUM's leader) in the sweeper's candidate slot, which is what the scan and the sweep ask whether it
+still runs; the sweep does not request a worker for such an index while it does; `amvacuumcleanup` recertifies lost
+indexes, indexes whose ledger outgrew the threshold and indexes whose ledger does not read.
+
+**Recertification** (`cuvs_cover_recertify`): phase 1 takes the cover lock exclusively (a short poll, then a queued request bounded by
+`lock_timeout` so that continuous writers cannot starve it), reads the old chain and records `t_start`, the number of keys it holds; no insert
+is in flight at that instant. Phase 2 releases the lock and walks the graph page by page under share buffer locks only, without pgvector's
+update lock, so inserts continue; it writes a private new chain (unreachable rows, then the keys written since `t_start`, minus those the walk
+already listed) and copies later keys in unlocked passes. Phase 3 retakes the lock, copies the last keys, compare-and-swaps the descriptor
+(generation, graph epoch, flags, state) and publishes it in one WAL record that also puts the replaced chain on the free list. The walk is
+therefore not a snapshot: an insert that runs during it can cut off an old row the walk had already counted as reached (`certified_at` is the instant of phase 1 and `published_at` the publication; keys written after `t_start`, the walk's own inserts included, count toward the recertification threshold). Such a row is
+outside the guarantee (it counts as inserted after the certification, which is the start of phase 1) and appears in the next recertification;
+a row inserted during the walk is always covered by its own key.
+
+**Background worker and request table.** Requests live in a shared-memory table (256 slots, one per database and index; it exists when
+`pg_cuvs` is in `shared_preload_libraries`). No insert requests a worker: the sweeper below is the only requester. A request sets the slot's
+"wanted" flag and, when no worker runs for that index, its `cuvs.cover_recertify_min_interval` is over and fewer than
+`cuvs.cover_recertify_max_workers` run in the server, registers a dynamic background worker. The worker looks (a transaction of its own, table
+and index locks taken without queueing, 2 s), recertifies when due, releases everything and waits up to 1 s for another request; the decision to
+end is taken under the same mutex where requests set the flag. A worker that certified nothing delays the next start for that index by
+`cuvs.cover_recertify_min_interval`. A request nobody can serve stays wanted until the next sweep asks again, except that a worker that ends
+starts a worker for an index whose request is waiting.
+A **sweeper** (a permanent background worker with no database, restarted by the postmaster, not started on a standby) is the trigger. It keeps a
+second shared-memory table of candidates (1,024 entries): an index is written there by the first insert after its certification and when a VACUUM
+or the growth monitor takes its guarantee off; a sweep keeps it while a key, a page or that insert's mark is there since the certification. That first insert also sets a flag in the
+descriptor (`CUVS_COVER_FLAG_INSERTED`, with `INSERTED_SINCE_START` for the inserts after phase 1 of a recertification that runs, which publication
+copies into it), so that an insert that writes no key and adds no page still makes the index due by time, after a restart too. Every
+`cuvs.cover_recertify_max_age / 10` seconds (10 s to 5 min, 30 s when the setting is `0`, which turns only the time rule off; nothing while `cuvs.cover_auto_recertify` is off)
+it asks a short-lived worker of each database that has a candidate to read the descriptor and the last ledger page of its candidates; a database
+without one is not connected to. An index that is `lost`, is past the threshold in keys or pages, or has at least one key, page or insert since a
+certification that began `cuvs.cover_recertify_max_age` ago gets a request; a candidate with nothing added since its certification is taken off the
+table and nothing is walked for it. The candidate table is empty after a restart and may overflow, so the first sweep after the start, and the
+first after an overflow, looks at every connectable database and every index of the access method (found through its operator classes) instead.
+
+The pages of the new chain come from the free list, then from the extension of the index, which is done in steps of 64 blocks while the tail page of
+the old chain is locked, and the size that page remembers is raised by the step: the growth monitor of an insert (the index grew by more than 256 pages since the
+last key: somebody wrote rows without keys, so the guarantee is taken off) would otherwise take the new chain of a large index for such growth at the first insert after the
+extension. Once the pages are written the descriptor names the first one (`pending_head`). A recertification that does not publish (abandoned,
+deferred, failed, cancelled, or lost to a crash after that point) leaves them there, in no chain; the next recertification makes them free pages
+before it does anything else (`reclaimed_pages` in its answer), so repeated attempts do not grow the index. Pages of a crash between the extension and the
+record are lost to the free list and come back with REINDEX. The recertification is one transaction that has not committed while it runs, and the extension of the file
+is not WAL, so the records that say what the extension did (the size the tail page remembers, after each step) and `pending_head` are flushed to disk as they are
+written (`flush_wal_so_far`): otherwise a `kill -9` of the backend or a crash restart replays neither, the index comes back larger than its pages say, and the next insert
+takes the growth for rows written without keys (`test_cover_orphan_pg` O9 and O10).
+
+**Emergency rollback and upgrade.** `0.9.3--0.9.4` calls `pg_cuvs_cover_invalidate_all()` first (a certified index becomes lost with reason
+downgrade) and drops the rollback marker; `0.9.4--0.9.3` does the same before moving the handler back. `pg_cuvs_cover_breakglass()` points the
+handler at the older symbol and creates an extension-member marker function; while it exists the 0.9.4 library reads every certified index as
+lost (reason break-glass) on either symbol, so that no search answers approximately from a guarantee the older library cannot maintain. Only the
+update scripts remove the marker.
+
+**Boundaries.** The guarantee is about candidates, not recall of reachable rows. The ledger grows with writes between recertifications and
+each key costs one exact distance per search (measured at 100,000 x 96: 3,000 keys add 1.87 ms p95). An index with a descriptor is
+answered on a table with row-level security or through a security barrier: a plain-column index as on any table, an index with an expression or
+a predicate by PostgreSQL's own Seq Scan + Sort (planning does not choose it for such a statement; `docs/reference.md` has the table and the one error that is left). Standby servers read the ledger like any page; recertification
+and the worker run on the primary only.
 
 ---
 

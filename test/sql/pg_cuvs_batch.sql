@@ -23,6 +23,9 @@ CREATE EXTENSION IF NOT EXISTS pg_cuvs;
 RESET client_min_messages;
 
 SET cuvs.index_dir = '/tmp/cuvs_indexes';
+-- A page-format build (CUVS_PAGE_FORMAT=1) defines cuvs.page_resident_search and refuses
+-- cuvs.shard_count > 1 ("the experimental CAGRA page format is not sharded").
+SELECT current_setting('cuvs.page_resident_search', true) IS NOT NULL AS page_build \gset
 
 -- Same deterministic 200-vector, 8-dim corpus as brute_force.sql.
 CREATE TABLE pcb_test (id int, embedding vector(8));
@@ -78,8 +81,13 @@ FROM pg_cuvs_batch_search('pcb_test',
                '[0.2,0.9,0.4,0.1,0.5,0.3,0.7,0.6]']::vector[], 10);
 
 -- ── sharded brute_force batch (criterion 4: works for sharded) ──
+-- A page-format build is not sharded: there the same recall check runs on an
+-- unsharded index.
 SET client_min_messages = 'warning';
+\if :page_build
+\else
 SET cuvs.shard_count = 2;
+\endif
 CREATE INDEX pcb_sh ON pcb_test USING cagra (embedding vector_l2_ops);
 RESET cuvs.shard_count;
 SET client_min_messages = 'notice';

@@ -16,6 +16,8 @@ import shlex
 import subprocess
 import threading
 import sys
+
+import hnsw_exact_cover_hold as cover_hold
 from test_connectivity_pg_interrupts import Session
 
 
@@ -69,12 +71,17 @@ def main():
         text = '\n'.join(ask(x, 'EXPLAIN(FORMAT JSON,COSTS OFF) ' + query + ';'))
         return json.loads(text)[0]['Plan']
 
+    barriers = iter(range(1, 1 << 30))
+
     def expect_error(x, sql, *fragments):
         start = len(x.errors)
         ask(x, sql)
         ask(x, 'ROLLBACK;')  # the failed statement left the transaction aborted
-        ask(x, "DO $$BEGIN RAISE NOTICE 'PROTECTED_BARRIER'; END$$;")
-        assert x.wait_error('PROTECTED_BARRIER', 10), x.errors
+        # A tag of its own for each call: wait_error looks at every stderr line read so far, so a tag an earlier call
+        # raised would end the wait before this statement's error reached the stderr reader thread.
+        tag = f'PROTECTED_BARRIER_{next(barriers)}'
+        ask(x, f"DO $$BEGIN RAISE NOTICE '{tag}'; END$$;")
+        assert x.wait_error(tag, 10), x.errors
         got = '\n'.join(x.errors[start:])
         for f in fragments:
             assert f in got, (f, got)
@@ -82,12 +89,28 @@ def main():
 
     q20 = "SELECT id FROM {t} ORDER BY v <-> '[0,0]'::vector LIMIT 20"
     a = u = None
+    cover_mode = False
+    held = False
     try:
         actual_dir = subprocess.check_output(base[:-2] + ['-U', args.user, '-d', args.database, '-c', 'SHOW data_directory;'], text=True).strip()
         assert actual_dir == args.expected_data_directory, (actual_dir, args.expected_data_directory)
         a = session(args.user, 'SET client_min_messages=notice;')
         ask(a, f"CREATE SCHEMA {s}; CREATE ROLE {role} LOGIN; GRANT USAGE ON SCHEMA {s} TO {role}; GRANT USAGE ON SCHEMA public TO {role};")
         ask(a, f"SET search_path={s},public;")
+        # Which access method handler the cluster has. A cluster at 0.9.3 (pg_cuvs_hnsw_handler_c1p) gives its indexes a cover descriptor: they
+        # are certified, so an ordinary scan merges the graph's answers with every ledger key and is as exact as the sequential oracle; the cases
+        # below that proved the protection by an approximate scan that differs from the oracle then prove it by the exact answer (the policy
+        # is applied, no hidden row is evaluated) instead. A cluster at 0.9.2 (the older symbol) keeps the approximate scan: its indexes are what a
+        # cluster that has not been updated has.
+        cover_mode = ask(a, "SELECT prosrc FROM pg_proc WHERE proname='pg_cuvs_hnsw_handler';")[-1].endswith('_c1p')
+        result['handler'] = 'cover (pg_cuvs_hnsw_handler_c1p)' if cover_mode else 'older symbol (pg_cuvs_hnsw_handler)'
+        if cover_mode:
+            # the exact answers below rest on every inserted row being a ledger key: no background recertification during the run
+            cover_hold.hold(lambda q: ask(a, q))
+            held = True
+            # and no verification of the inserts, which is on by default and leaves a row it finds out of the ledger (the session that
+            # inserts the rows is this superuser one)
+            ask(a, 'SET cuvs.cover_verify_inserts = off;')
 
         def table(name, extra='', parent=None, owner=None, rows=True):
             cols = '(id int, v vector(2), g int, h int)'
@@ -155,6 +178,8 @@ def main():
             compare(name, q20.format(t='fx.' + table_name), who, hnsw_indexes)
 
         def compare(name, q, who, hnsw_indexes):
+            if cover_mode:
+                cover_hold.assert_not_recertified(lambda x: ask(a, x), s, hnsw_indexes, name)
             ask(who, 'SET cuvs.hnsw_exact_scan=off;')
             approximate = ids(who, q + ';')
             ask(who, 'SET cuvs.hnsw_exact_scan=on;')
@@ -165,7 +190,10 @@ def main():
             ask(who, 'SET enable_indexscan=on; SET enable_bitmapscan=on; SET enable_seqscan=off;')
             assert oracle, (name, 'empty oracle')
             assert exact == oracle, (name, 'exact on differs from the sequential oracle', exact, oracle)
-            assert approximate != oracle, (name, 'approximate scan equals the oracle: the case would prove nothing', approximate)
+            if cover_mode:
+                assert approximate == oracle, (name, 'an index with a cover descriptor answers a protected statement exactly', approximate, oracle)
+            else:
+                assert approximate != oracle, (name, 'approximate scan equals the oracle: the case would prove nothing', approximate)
             hit = [n.get('Index Name') for n in nodes(plan) if n.get('Index Name') in hnsw_indexes]
             assert not hit, (name, 'a protected statement kept an HNSW index path', hit, plan)
             result['cases'].append({'name': name, 'verdict': 'PASS', 'rows': len(exact), 'approximate_rows': len(approximate)})
@@ -293,9 +321,15 @@ def main():
         exact_ids = ids(u, "SELECT id FROM fx.pl ORDER BY v <-> '[0,0]'::vector LIMIT 20;")
         ask(u, "SET cuvs.hnsw_exact_scan=off;")
         approx_ids = ids(u, "SELECT id FROM fx.pl ORDER BY v <-> '[0,0]'::vector LIMIT 20;")
-        assert exact_ids != approx_ids, 'exact and approximate agree: switch test would prove nothing'
-        assert both['1'] == exact_ids, (both, exact_ids)
-        assert both['2'] == approx_ids, ('second loop kept exact mode after the setting went off', both, approx_ids)
+        if cover_mode:
+            # pl_i was built on an empty table and filled by inserts, so its ledger holds every row: the ordinary scan (merge) is as exact as the
+            # explicit mode, and the switch cannot be told apart here. The run on a cluster at 0.9.2 (older symbol) proves the switch; this one
+            # proves that the answers stay exact on both sides of it.
+            assert both['1'] == exact_ids and both['2'] == approx_ids and exact_ids == approx_ids, (both, exact_ids, approx_ids)
+        else:
+            assert exact_ids != approx_ids, 'exact and approximate agree: switch test would prove nothing'
+            assert both['1'] == exact_ids, (both, exact_ids)
+            assert both['2'] == approx_ids, ('second loop kept exact mode after the setting went off', both, approx_ids)
         result['cases'].append({'name': 'mid_statement_on_to_off_returns_to_delegate', 'verdict': 'PASS'})
 
         # Tie order: equal distances come back in heap order, with three groups interleaved
@@ -418,6 +452,8 @@ def main():
         try:
             if a:
                 ask(a, f"RESET ALL; DROP SCHEMA IF EXISTS {s} CASCADE; DROP OWNED BY {role}; DROP ROLE IF EXISTS {role};")
+                if held:
+                    cover_hold.release(lambda q: ask(a, q))
         except Exception as e:
             result['cleanup_error'] = repr(e)
         (out / 'transcript.json').write_text(json.dumps(transcript, indent=1))
