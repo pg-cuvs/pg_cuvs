@@ -31,6 +31,7 @@
 #   fault_replay            the replay fails three times: the index is marked stale
 #                           (a CUVS_TEST_HOOKS server)
 #   vacuum_tentative_tail   VACUUM rejects a bound covering an unconfirmed append
+#   unreadable_journal      VACUUM with the daemon down refuses to free unseen journal TIDs
 #   reindex_same_tids       a leftover journal cannot replay onto a rebuilt graph
 #   saved_tombstone_plan    a cached plan cannot skip a tombstone after a save
 #   publish_order          a later sync can finish first, without acknowledging the stalled INSERT
@@ -52,7 +53,7 @@ REPS=${REPS:-3}
 ALL="sigkill sigterm race retry after again again_no_daemon died_unsaved failed_save slash own_dir"
 ALL="$ALL reindex_old_cagra failed_save_twice compact_left_tombstone between_renames"
 EXTRA="torn damaged replay_batch fault_fsync fault_replay fault_count"
-EXTRA="$EXTRA vacuum_tentative_tail reindex_same_tids saved_tombstone_plan"
+EXTRA="$EXTRA vacuum_tentative_tail unreadable_journal reindex_same_tids saved_tombstone_plan"
 EXTRA="$EXTRA publish_order publish_retired publish_unrelated"
 CASES=${CASES:-$ALL}
 DAEMON_ENV=          # VAR=value words for the next start_daemon (test-hook faults)
@@ -704,6 +705,43 @@ case_between_renames() {
     start_daemon
     refused_stale
     for x in 2400 2500 2600; do expect9 "$x" any; done
+}
+
+case_unreadable_journal() {
+    local j s got want err
+
+    make_table
+    q -c "INSERT INTO $T VALUES (901,'[2400,1,0,0]')"
+    s=$(slot_of 901)
+    delete 901
+    j=$(journal_of)
+    need "the row was not journaled" [ -s "$j" ]
+    stop_daemon KILL
+    chmod 000 "$j"
+    err="$R/$T.vacuum.err"
+    if "$BIN/psql" -qAtX -v ON_ERROR_STOP=1 \
+        -c "VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) $T" >"$err" 2>&1; then
+        SEEN="$SEEN vacuum_with_unreadable_journal=succeeded"
+        WRONG=1
+        chmod 644 "$j"
+        start_daemon
+        if reuse "$s" 951 7000; then
+            got=$(index_top 2400)
+            want=$(heap_top 2400)
+            SEEN="$SEEN reused_slot=$s index=$got heap=$want"
+        fi
+    else
+        need "unexpected VACUUM failure" grep -Fq "cannot read the extend journal for VACUUM" "$err"
+        SEEN="$SEEN vacuum_with_unreadable_journal=refused"
+        chmod 644 "$j"
+        start_daemon
+        index_top 300 > /dev/null
+        vacuum
+        if reuse "$s" 951 7000; then
+            expect 2400
+            expect "$NEW_X"
+        fi
+    fi
 }
 
 case_vacuum_tentative_tail() {

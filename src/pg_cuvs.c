@@ -8343,7 +8343,7 @@ cuvs_xlog_tids(const char *dir, Oid index_oid, const CuvsTidsHeader *thdr,
     if (fsize <= 0)
     {
         CloseTransientFile(fd);
-        return fsize == 0 ? 0 : -1;
+        return -1;
     }
     buf = (unsigned char *) MemoryContextAllocHuge(CurrentMemoryContext, (Size) fsize);
     if (cuvs_pread_all(fd, 0, buf, (size_t) fsize) != 0)
@@ -8616,7 +8616,7 @@ cuvs_ambulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
         CuvsTidsHeader  thdr;
         uint64_t       *base_tids = NULL;
         uint64_t       *xlog_tids = NULL;
-        int64_t         n_xlog = -1;
+        int64_t         n_xlog = 0;
         int64_t         n_durable = 0;
         int64_t         n_total_vecs = 0;
         bool            have = false;
@@ -8700,6 +8700,14 @@ cuvs_ambulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
         else
         {
             free(base_tids);
+            /* A stale notification requires the daemon. If this journal
+             * becomes readable again on restart, its unseen TIDs can still
+             * be replayed. Leave the heap slots unavailable for reuse. */
+            if (n_xlog < 0)
+                ereport(ERROR,
+                        (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                         errmsg("pg_cuvs: cannot read the extend journal for VACUUM"),
+                         errhint("Restore access to the journal or rebuild the index.")));
             all_ok = false;
         }
         if (f) FreeFile(f);

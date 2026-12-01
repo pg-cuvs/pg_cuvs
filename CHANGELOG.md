@@ -49,8 +49,9 @@ exists for 0.9.0.
   graph and could be returned for the next row in their slot. For an index in the
   daemon's index directory, VACUUM now reads the TIDs of the journal after those of the
   `.tids` file. A tombstone bounds compaction by the confirmed durable prefix.
-  If VACUUM finds a dead row in the still-unconfirmed tail, it errors before letting
-  PostgreSQL reuse that slot. Compaction keeps the established save-retry guard if
+  If VACUUM cannot read the journal or finds a dead row in the unconfirmed tail,
+  it errors before PostgreSQL can reuse an unchecked slot. Compaction keeps the
+  established save-retry guard if
   publication fails (#241). A tombstone written by an
   older version is applied by TID as before. An index with its own `index_dir` is still
   compacted by TID and can still lose a new row this way, and VACUUM does not see its
