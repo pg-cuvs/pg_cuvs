@@ -105,9 +105,9 @@ MUTATIONS = {
         'uint64_t now = live.fetch_add(bytes, std::memory_order_relaxed) + bytes;',
         'live.fetch_add(bytes, std::memory_order_relaxed); uint64_t now = bytes;')], {'guard'}),
     'sharded_passes_policy': (SERVER, [(
-        '                                            cmd->build_algo, dev,\n'
+        '                                            knn_algo, dev,\n'
         '                                            CUVS_LW_OVERFLOW_ERROR, NULL);',
-        '                                            cmd->build_algo, dev,\n'
+        '                                            knn_algo, dev,\n'
         '                                            g_cagra_build_overflow, NULL);')], {'daemon'}),
     'build_drops_policy': (SERVER, [(
         '    uint32_t lw_policy = g_cagra_build_overflow;\n    uint64_t lw_ub = al.workspace.lw_ub;',

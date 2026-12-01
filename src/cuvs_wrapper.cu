@@ -328,7 +328,7 @@ static void cagra_knn_precision(raft::device_resources &res, const float *rows_d
 {
     namespace gbp = cuvs::neighbors::cagra::graph_build_params;
     const bool may_use_ivf_pq = build_algo == CUVS_CAGRA_BUILD_IVF_PQ
-        || build_algo == CUVS_CAGRA_BUILD_AUTO;
+        || build_algo == CUVS_CAGRA_BUILD_AUTO || build_algo == CUVS_CAGRA_BUILD_AUTO_IVF_PQ;
     const double max_sq = may_use_ivf_pq
         ? device_max_sq_norm(res, rows_data, rows, dim, ld) : 0.0;
     const bool fp32 = may_use_ivf_pq && cuvs_hnsw_ivfpq_needs_fp32(max_sq, metric);
@@ -339,7 +339,17 @@ static void cagra_knn_precision(raft::device_resources &res, const float *rows_d
         return pq;
     };
     const char *knn = "auto";
-    if (build_algo == CUVS_CAGRA_BUILD_IVF_PQ)
+    if (build_algo == CUVS_CAGRA_BUILD_AUTO_IVF_PQ)
+    {
+        /* ADR-091: the daemon resolved AUTO to IVF-PQ because NN-descent would
+         * not fit; same parameters as cuVS's own AUTO fallback. */
+        auto pq = gbp::ivf_pq_params(shape, params.metric);
+        if (fp32)
+            pq = fp32_ivf_pq(pq);
+        params.graph_build_params = pq;
+        knn = "ivf_pq(auto)";
+    }
+    else if (build_algo == CUVS_CAGRA_BUILD_IVF_PQ)
     {
         auto pq = gbp::ivf_pq_params(shape);
         params.graph_build_params = fp32 ? fp32_ivf_pq(pq) : pq;

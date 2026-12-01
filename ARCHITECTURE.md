@@ -358,11 +358,16 @@ number as a complete capacity estimate:
 - The logical index budget defaults to **90% of device VRAM** and can be set with
   `--max-vram-mb`; resident indexes and pending builds contribute to accounting.
 - The RMM pool defaults to an initial **512 MiB per usable GPU**, with a maximum
-  of **50% of device VRAM**. `--rmm-pool-mb=0` disables the pool. Pool quota and
-  logical index budget are distinct controls.
-- Build admission includes estimated final/scratch needs. The current
-  `--rmm-scratch-permille` default is **9593**, from the recorded Q1 maximum;
-  `--rmm-build-headroom-permille` defaults to **150**. AR8 refuses an insufficient
+  of **90% of device VRAM** (ADR-091; 50% before). `--rmm-pool-mb=0` disables the
+  pool. Pool quota and logical index budget are distinct controls.
+- Build admission includes estimated final/scratch needs. The C3 term
+  `final + ceil(final × ρ / 1000)` uses ρ (`--rmm-scratch-permille`, default **9593**,
+  from the recorded Q1 maximum); ADR-091 bounds it per kNN algorithm with measured
+  peaks: an IVF-PQ cap (`--rmm-scratch-cap-permille` **200**, `--rmm-scratch-cap-mb`
+  **12288**) and a per-row floor for small IVF-PQ builds, and a per-row cap for
+  NN-descent. A
+  CAGRA `auto` build whose NN-descent footprint would not fit is resolved to IVF-PQ
+  before admission. `--rmm-build-headroom-permille` defaults to **150**. AR8 refuses an insufficient
   pool-capacity premise before eviction while another pool allocator is active.
 - A physical-free preflight runs before CAGRA single/multi/shard builds,
   IVF-PQ, HNSW-file builds, and compaction. It refuses when raw physical free

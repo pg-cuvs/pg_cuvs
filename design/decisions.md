@@ -4012,3 +4012,101 @@ A100 한 대, PGDATA는 가상 디스크, `perf` 미측정).
 10행을 모두 놓침). 위층이 있는 빌드에서는 같은 삽입 뒤에도 놓침이 0이었다(600행 가운데 0, 상태 `certified`). 그런 인덱스는
 `pg_cuvs_hnsw_layer_status()`가 가리키고 `REINDEX INDEX`가 위층과 함께 다시 만든다. 위층을 만드는 수정이 이 보증의 전제이고,
 회귀 시험 `cover_insert_shift`(GPU)가 이것을 묶는다.
+
+## ADR-091 — CAGRA 빌드 승인을 kNN 알고리즘별 실측 경계로 바꾸고, 풀 quota 기본값을 90%로 올린다
+
+**상태:** 채택(2026-12-02, 다중 GPU 개선 브리프 1단계 "VRAM 승인 모델", conch 전달). supersedes: ADR-086의
+기본 scratch 모델(모든 CAGRA 빌드에 `ceil(final × ρ / 1000)`만 쓰던 것)과 ADR-085의 풀 quota 기본값 50%. ρ 기본값
+9593과 AR8(ADR-089)의 판정식·headroom은 그대로다. 현행 SSOT: `src/cuvs_admission_contract.h`
+(`cuvs_admission_cagra_build_needed_bytes`, `cuvs_admission_resolve_auto_knn`), `docs/reference.md`
+"RMM quota and memory accounting"·"Daemon CLI flags". 측정 기록: 문서 저장소 `bench-prep/mgpu-scaling-20261201/`
+(`RESULTS.md`, `results/admission_sweep.jsonl`).
+
+**맥락:**
+
+- ADR-086의 기본값 ρ = 9593은 Q1(A100-SXM4-80GB 한 대, n = 999,000, `auto`)에서 정했고, 승인 값을 `final`의
+  10.6배로 만든다. 2026-12-01 다중 GPU 측정에서 기본 설정은 10M × 768 빌드를 GPU 한 장에서 AR0(54000)로 거절했다.
+  한도를 행당 요구량으로 나누면 기본 768차원 CAGRA는 약 120만 행까지만 승인된다(계산).
+- 단일 A100 80GB PCIe(stock cuVS 26.04.00, `--cagra-build-overflow managed`, 측정 플래그 풀 95%·ρ 0·headroom 0)에서
+  빌드 한 번의 RMM 풀 사용 최고치(`[build_peak] peak_used`)를 53번 쟀다. 범위는 10k–15M행, 128·384·768·1536차원,
+  `graph_degree` 32–128, `intermediate_graph_degree` 32–1024다. 8 GPU 서버(같은 GPU, `error` 정책)의 샤드 최고치 7개를
+  더했다.
+- IVF-PQ kNN 빌드의 scratch(`peak − final`)는 n에 대해 오목했다. 약 250k행까지는 행에 비례해 늘었고(768차원, igd 128:
+  10k 0.64 GB, 100k 3.2–3.4 GB; igd 1024의 100k는 6.5 GB), 차원의 영향은 작았다(100k: 128차원 2.75 GB, 1536차원
+  3.8 GB). 그래서 ρ 항은 작은 n과 작은 차원에서 모자랐다(100k × 128: 예약 0.74 GB). 약 1M행부터는 `final`과 무관한
+  6–12.5 GB의 작업 공간이었고, ρ 항은 이 구간의 모든 빌드를 과대 추정했다.
+- NN-descent의 scratch는 행에 비례했다. `auto`가 NN-descent를 고르면 행당 `2 × ld + 408` B, 명시한 `nn_descent`는
+  `2 × ld + 24` B였다(128·768차원). cuVS 26.04는 `auto`일 때 NN-descent의 첫 버퍼가 할당되기만 하면 NN-descent를
+  고른다(`nn_descent::has_enough_device_memory`). 측정 플래그에서 10M × 768 `auto` 빌드는 GPU 메모리 81,155 MiB를 채운
+  채 25분 넘게 끝나지 않아 취소했다. 같은 행을 IVF-PQ는 73초에 빌드했다.
+- 풀 quota 50%(42.9 GB)에서 ρ를 0으로 둔 10M × 768 IVF-PQ 빌드는 풀 사용 35.6 GB에서 OOM으로 중단됐다. 같은 빌드의
+  풀 95% 최고치는 41.0 GB였다.
+- 20M × 768은 측정 플래그에서도 managed large_workspace 추정(75,195 MiB)이 호스트 메모리 한도를 넘어 거절됐다(AR7).
+
+**결정:**
+
+1. 승인 값. `C3 = final + ceil(final × ρ / 1000)`(ADR-086), `cap_ivf = final + ceil(final × 200 / 1000) + 12 GiB`
+   (`--rmm-scratch-cap-permille`, `--rmm-scratch-cap-mb`)일 때:
+   - `ivf_pq`: `N = min(cap_ivf, max(C3, final + 1 GiB + n × 64 KiB))`. 하한은 작은 n의 행당 증가를, 상한은 큰 n의
+     작업 공간을 덮는다. C3가 둘 사이에 있으면 C3를 쓴다(고차원의 작은 빌드).
+   - `nn_descent`: `N = min(C3, final + ceil(n × (2 × ld + 512) × 1.35) + 1 GiB)`. 1 GiB는 작은 빌드에서 이 상한을
+     C3보다 크게 만들어 작은 빌드의 승인 값을 바꾸지 않는다.
+   - `auto`: `N = min(C3, max(cap_ivf, nn_descent 상한))`. 빌드 전에는 cuVS의 선택을 알 수 없다. 작은 `auto`는 C3를
+     그대로 쓰며, 측정한 NN-descent 최고치는 C3의 15–18%였다.
+   - ρ = 0이면 `N = final`(모델을 끄는 운영자 설정)이다.
+2. `auto` 해석: `final` + NN-descent 상한 + 정렬 large workspace 추정(`L_shape × margin`)이 쓸 수 있는 GPU의 승인 한도
+   (`min(논리 예산, 풀 quota)`) 가운데 최댓값을 넘으면, 데몬이 빌드 전에 `auto`를 IVF-PQ로 해석한다. 매개변수는 cuVS
+   자신의 `auto` fallback과 같은 `ivf_pq_params(shape, metric)`이다. 승인, 로그(`algo=auto>ivf_pq`), 빌드 호출이 같은
+   값을 쓴다. 명시한 `nn_descent`와 `ivf_pq`는 바꾸지 않는다. 압축은 자체 IVF-PQ 재시도가 있어 `auto` 값으로 승인만 한다.
+3. 풀 quota 기본값은 90%다. 기본 논리 예산(전체의 90%)과 같아 한 한도가 승인을 지배한다. `infra/brev/bootstrap.sh`가
+   쓰는 유닛과 `Makefile`의 기본값도 90으로 바꾼다.
+4. page-format BF claim(`page_bf_claim_locked`)은 빌드가 아니므로 ρ 항을 그대로 쓴다.
+
+**검증:** 모든 측정 점은 `test/unit/admission_measured_peaks.inc`에 있고, `test_cap_defaults_cover_measured_peaks`가
+기본값에서 `peak ≤ 0.9 × N`을 검사한다. 구간별 `peak / N`:
+
+| 구간 | 점 | n | dim | 새 N | 이전 N(C3) |
+|---|---:|---|---|---|---|
+| `ivf_pq`, n ≤ 250k | 18 | 10,000–250,000 | 128, 384, 768, 1536 | 0.129–0.857 | 0.303–3.473 |
+| `ivf_pq`, n ≥ 500k | 22 | 500,000–15,000,000 | 128, 384, 768, 1536 | 0.474–0.868 | 0.104–0.805 |
+| `auto`(NN-descent 선택) | 9 | 10,000–5,000,000 | 128, 768 | 0.150–0.802 | 0.150–0.176 |
+| `nn_descent` | 4 | 999,000–5,000,000 | 768 | 0.682–0.775 | 0.139 |
+| 8 GPU 서버 샤드, `ivf_pq`, `error` | 7 | 1,250,000–15,000,000 | 768 | 0.626–0.845 | 0.111–0.254 |
+
+새 모델의 최댓값은 1536차원 5M `ivf_pq`의 0.868이다. 이전 모델에서는 60개 가운데 11개가 1을 넘었고 모두 n ≤ 250k의
+`ivf_pq`였다. 기본값의 `graph_degree` 64 승인 최대는 A100 80GB(CUDA 메모리 81,155 MiB)에서 768차원 약 1,340만 행,
+1536차원 약 700만 행이다(계산).
+
+수용 기준은 브리프의 예시를 그대로 쓴다. 결과를 보기 전에 따로 선언하지 않았으므로, 측정 뒤에 기준을 고르지 않았다는
+것을 이 문장으로 밝힌다.
+
+1. 10M × 768 gd64가 기본값으로 80 GiB GPU 한 장에 승인되고 OOM 없이 빌드된다: 단위 시험
+   `test_defaults_admit_10m_on_a100_80gb`. GPU 칸(기본 플래그, 같은 A100 80GB PCIe): 10M `auto`는 `auto>ivf_pq`로
+   승인되어 76.0초에 빌드됐고(`peak / N` 0.791), 10M `ivf_pq`는 73.7초에 빌드됐다(0.775).
+2. 측정한 최대 단일 GPU 크기가 기본값으로 승인된다: 2026-12-01 측정의 최대는 10M(1과 같다). 이 스윕은 측정 플래그로
+   15M을 빌드했지만, 기본값에서는 거절된다. GPU 칸: 기본 플래그의 13M `auto`는 승인되어 95.6초에 빌드됐다(0.778).
+   AR7이 끼지 않는 `error` 정책에서 13.5M·14M·15M은 AR8(53200)로 거절됐다. 기본 플래그의 13.5M–15M은 RAM 117 GB
+   호스트에서 AR7(53200)로 거절됐고, 20M은 AR0(54000)으로 거절됐다. 그 밖에 5M `auto`는 NN-descent를 유지했고(0.802),
+   100k × 128 `ivf_pq`는 하한으로 승인됐다(0.380).
+3. 모든 측정 점에서 `peak / N ≤ 0.9`: 최댓값 0.868.
+4. 승인 시험과 변이 시험이 통과한다: `make test-admission-contract-mutations`에서 54건 모두 RED(이 ADR의 변이 15건 포함).
+
+**대안:**
+
+| 대안 | 선택하지 않은 이유 |
+|---|---|
+| ρ만 낮춘다(예: 300) | 고정 작업 공간을 비례항으로 표현할 수 없고, 이미 모자란 작은 `ivf_pq`를 더 모자라게 한다 |
+| 상한을 고정항만 둔다(`12 GiB`) | 88M 8샤드 점(error 정책, 샤드당 10.94M행)에서 `peak / N`이 0.97이 된다 |
+| 비례 계수를 150으로 둔다 | 1536차원 5M이 0.896으로 0.9 기준에 붙는다. 768차원 승인 최대는 약 1,400만 행으로 늘지만 여유가 없다 |
+| `ivf_pq` 하한을 igd에 비례시킨다 | 측정에서 igd 64→128에서 크게 뛰고 그 위에서는 완만해 단순 비례로 맞지 않았다. 측정한 igd 32–1024 전체를 덮는 상수 하나를 썼다 |
+| 측정 점 사이를 표로 보간한다 | 측정하지 않은 모양에는 근거가 없다 |
+| `auto`를 항상 IVF-PQ로 바꾼다 | NN-descent가 빌드하는 작은 그래프를 바꾼다. 재현율과 빌드 시간 영향을 재지 않았다 |
+| 큰 빌드의 AR8 headroom을 줄여 15M을 승인한다 | ADR-089의 결정이다. 이 ADR에서 바꾸지 않고 사용자 결정으로 올린다 |
+
+**한계:** A100 80GB PCIe와 cuVS 26.04.00 한 조합에서만 쟀다. 다른 GPU와 SDK에서는 다시 재야 한다. L2 거리만 쟀다.
+128차원 1,000만 행 위, 1536차원 500만 행 위, igd 1024의 250k 위는 측정 밖이다. 명시한 `nn_descent`의 큰 빌드는
+상한으로 승인되며, 기본 `managed` 정책과 `--managed-overcommit on`에서는 정렬 작업 공간이 호스트 메모리로 넘쳐 매우
+느릴 수 있다. 빌드별 `scratch model unvalidated` 경고와 `shape_class`는 여전히 ρ의 Q1 측정 범위를 기준으로 한다.
+기본 `managed` 정책의 AR7은 large_workspace를 모든 kNN 알고리즘에 정렬 항 `4 × n × (ld + igd)`로 추정하지만, 측정한
+IVF-PQ의 large_workspace는 prune 항 `n × (5 × igd + 4)`였다(768차원 igd 128에서 행당 3,942 B 추정, 644 B 측정). 그래서
+RAM 117 GB 호스트에서는 768차원 1,350만 행부터 AR7이 AR8보다 먼저 거절했다. 이 추정은 ADR-088의 결정이라 바꾸지 않았다.

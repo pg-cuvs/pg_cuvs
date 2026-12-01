@@ -316,6 +316,22 @@ test_parse_scratch_permille(void)
     CHECK("huge", cuvs_parse_scratch_permille("99999999999999999999", &v) != 0);
 }
 
+/* ADR-091: --rmm-scratch-cap-mb, 0..CUVS_ADMISSION_SCRATCH_CAP_MB_MAX MiB. */
+static void
+test_parse_scratch_cap_mb(void)
+{
+    uint32_t v = 5;
+    CHECK("cap 0", cuvs_parse_scratch_cap_mb("0", &v) == 0 && v == 0);
+    CHECK("cap default", cuvs_parse_scratch_cap_mb("12288", &v) == 0 && v == 12288);
+    CHECK("cap max", cuvs_parse_scratch_cap_mb("1048576", &v) == 0 && v == 1048576);
+    v = 5;
+    CHECK("cap max+1", cuvs_parse_scratch_cap_mb("1048577", &v) != 0 && v == 5);
+    CHECK("cap negative", cuvs_parse_scratch_cap_mb("-1", &v) != 0);
+    CHECK("cap junk", cuvs_parse_scratch_cap_mb("12g", &v) != 0);
+    CHECK("cap empty", cuvs_parse_scratch_cap_mb("", &v) != 0);
+    CHECK("cap NULL", cuvs_parse_scratch_cap_mb(NULL, &v) != 0);
+}
+
 static void
 test_shape_class(void)
 {
@@ -351,6 +367,7 @@ main(void)
 {
     test_shape_class();
     test_parse_scratch_permille();
+    test_parse_scratch_cap_mb();
     test_mib_saturates();
     test_reason_names_and_sqlstate();
     test_encode_order_and_subset();

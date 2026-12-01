@@ -172,6 +172,144 @@ cuvs_admission_needed_bytes(uint64_t final_bytes, uint64_t corpus_h2d,
     return cuvs_admission_sat_add(needed, margin);
 }
 
+/* CAGRA build admission with measured per-algorithm bounds (ADR-091).
+ * Pure, header-only, C and C++. All terms are bytes; ld = dim rounded up to 4.
+ *
+ *   legacy    = final + ceil(final * rho / 1000)                   (C3, ADR-086)
+ *   cap_ivf   = final + ceil(final * cap_rho / 1000) + cap_fixed
+ *   floor_ivf = final + 1 GiB + n * 64 KiB
+ *   cap_nnd   = final + ceil(n * (2 * ld + 512) * 1350 / 1000) + 1 GiB
+ *
+ *   ivf_pq (and auto resolved to it): needed = min(cap_ivf, max(legacy, floor_ivf))
+ *   nn_descent:                       needed = min(legacy, cap_nnd)
+ *   auto:                             needed = min(legacy, max(cap_ivf, cap_nnd))
+ *
+ * Measured on one A100 80GB PCIe, stock cuVS 26.04 (RMM pool peak of one
+ * build; test_admission_contract.c holds every point):
+ * - IVF-PQ kNN scratch is concave in n. Up to about 250k rows it grows per
+ *   row (0.64 GB at 10k, 3.4 GB at 100k x 768 with intermediate degree 128;
+ *   up to 6.5 GB at 100k with intermediate degree 1024), far above the C3
+ *   term at small n or small dim (100k x 128: 2.75 GB against C3 0.74 GB);
+ *   floor_ivf covers that ramp. From about 1M rows it is a workspace of
+ *   6-12.5 GB that no longer follows final; cap_ivf covers it and replaces the
+ *   proportional C3 term, which overstates every large build.
+ * - NN-descent scratch is per row: an fp16 dataset copy plus norm, graph,
+ *   distance, lock and list buffers (nn_descent.cu has_enough_device_memory),
+ *   measured as 2 * ld + 408 B/row for auto and 2 * ld + 24 B/row explicit.
+ *   Its 1 GiB keeps cap_nnd above C3 for small builds.
+ * - auto takes the larger cap because cuVS picks NN-descent whenever those
+ *   buffers allocate, before the rest of its peak is known. Small auto builds
+ *   keep C3, which NN-descent stays well under.
+ * rho = 0 disables the scratch model (needed = final). Saturation and invalid
+ * inputs follow cuvs_admission_needed_bytes(); an invalid build_algo is
+ * treated as auto.
+ */
+#define CUVS_ADMISSION_SCRATCH_CAP_MB_MAX UINT32_C(1048576) /* 1 TiB */
+#define CUVS_ADMISSION_NND_ROW_EXTRA_BYTES 512u   /* 408 measured at dim 128 and 768 */
+#define CUVS_ADMISSION_NND_MARGIN_PERMILLE 1350u
+#define CUVS_ADMISSION_NND_FIXED_BYTES (UINT64_C(1) << 30)
+#define CUVS_ADMISSION_IVF_FLOOR_ROW_BYTES 65536u
+#define CUVS_ADMISSION_IVF_FLOOR_FIXED_BYTES (UINT64_C(1) << 30)
+#define CUVS_ADMISSION_KNN_AUTO 0u       /* = CUVS_CAGRA_BUILD_AUTO */
+#define CUVS_ADMISSION_KNN_IVF_PQ 1u     /* = CUVS_CAGRA_BUILD_IVF_PQ */
+#define CUVS_ADMISSION_KNN_NN_DESCENT 2u /* = CUVS_CAGRA_BUILD_NN_DESCENT */
+#define CUVS_ADMISSION_KNN_AUTO_IVF_PQ 3u /* = CUVS_CAGRA_BUILD_AUTO_IVF_PQ */
+/* Defaults (ADR-091). Measured on one A100 80GB PCIe with stock cuVS 26.04;
+ * test_admission_contract.c holds every measured point and checks that the
+ * defaults keep each measured peak at or below 90% of N. */
+#define CUVS_RMM_SCRATCH_CAP_PERMILLE_DEFAULT 200u
+#define CUVS_RMM_SCRATCH_CAP_MB_DEFAULT 12288u
+/* Default RMM pool quota, percent of total CUDA memory per GPU (ADR-091; was
+ * 50 under ADR-085). 90 equals the default logical budget (0.9 x total), so
+ * one limit governs admission. 50 left the default CAGRA ceiling at the pool,
+ * below a 10M x 768 build (final 33.3 GB, measured peak 41.0 GB). */
+#define CUVS_RMM_POOL_MAX_PERCENT_DEFAULT 90u
+
+static inline uint64_t
+cuvs_admission_nnd_scratch_bytes(int64_t n, int32_t dim)
+{
+    uint64_t ld, row;
+
+    if (dim <= 0 || n < 0)   /* invalid shape: never admit */
+        return CUVS_ADMISSION_BYTES_SATURATED;
+    ld = ((uint64_t)dim + 3u) / 4u * 4u;   /* the final-size row stride */
+    row = 2u * ld + CUVS_ADMISSION_NND_ROW_EXTRA_BYTES;
+    /* ceil(n * row * margin / 1000) through the saturating C3 helper. */
+    return cuvs_admission_needed_bytes(cuvs_admission_sat_mul((uint64_t)n, row), 0,
+                                       CUVS_ADMISSION_NND_MARGIN_PERMILLE - 1000u, 0);
+}
+
+static inline uint64_t
+cuvs_admission_ivf_floor_bytes(int64_t n)
+{
+    if (n < 0)
+        return CUVS_ADMISSION_BYTES_SATURATED;
+    return cuvs_admission_sat_add(
+        cuvs_admission_sat_mul((uint64_t)n, CUVS_ADMISSION_IVF_FLOOR_ROW_BYTES),
+        CUVS_ADMISSION_IVF_FLOOR_FIXED_BYTES);
+}
+
+static inline uint64_t
+cuvs_admission_cagra_build_needed_bytes(uint64_t final_bytes, int64_t n, int32_t dim,
+                                        uint32_t build_algo, uint32_t rho_permille,
+                                        uint32_t cap_rho_permille, uint64_t cap_fixed)
+{
+    uint64_t legacy, cap_ivf, cap_nnd, cap, lo;
+
+    legacy = cuvs_admission_needed_bytes(final_bytes, 0, rho_permille, 0);
+    if (rho_permille == 0)
+        return legacy;
+    cap_ivf = cuvs_admission_needed_bytes(final_bytes, 0, cap_rho_permille, cap_fixed);
+    cap_nnd = cuvs_admission_needed_bytes(
+        final_bytes, 0, 0,
+        cuvs_admission_sat_add(cuvs_admission_nnd_scratch_bytes(n, dim),
+                               CUVS_ADMISSION_NND_FIXED_BYTES));
+    if (build_algo == CUVS_ADMISSION_KNN_IVF_PQ || build_algo == CUVS_ADMISSION_KNN_AUTO_IVF_PQ)
+    {
+        lo = cuvs_admission_needed_bytes(final_bytes, 0, 0, cuvs_admission_ivf_floor_bytes(n));
+        if (legacy > lo)
+            lo = legacy;
+        return lo < cap_ivf ? lo : cap_ivf;
+    }
+    if (build_algo == CUVS_ADMISSION_KNN_NN_DESCENT)
+        cap = cap_nnd;
+    else
+        cap = cap_ivf > cap_nnd ? cap_ivf : cap_nnd;
+    return legacy < cap ? legacy : cap;
+}
+
+/* ADR-091: resolve a CAGRA AUTO build to IVF-PQ when NN-descent would not fit.
+ * cuVS 26.04 picks NN-descent for AUTO as soon as its first buffers allocate
+ * (nn_descent::has_enough_device_memory), before the rest of its footprint is
+ * known: the per-row pool scratch (cuvs_admission_nnd_scratch_bytes) and the
+ * sort large workspace (lw_bytes, the caller's L_shape x margin). When final
+ * plus both exceeds limit_bytes, the build is resolved to IVF-PQ with the
+ * parameters cuVS itself falls back to. On one A100 80GB a 10M x 768 AUTO build
+ * filled the device and was still running after 25 minutes under managed
+ * memory, where IVF-PQ built the same rows in 73 s. Builds whose admission keeps
+ * the C3 term (small final) and explicit algorithms pass through unchanged;
+ * limit_bytes 0 means no limit is known. */
+static inline uint32_t
+cuvs_admission_resolve_auto_knn(uint32_t build_algo, uint64_t final_bytes, int64_t n,
+                                int32_t dim, uint32_t rho_permille, uint32_t cap_rho_permille,
+                                uint64_t cap_fixed, uint64_t lw_bytes, uint64_t limit_bytes)
+{
+    uint64_t legacy, capped, nnd;
+
+    if (build_algo != CUVS_ADMISSION_KNN_AUTO || limit_bytes == 0)
+        return build_algo;
+    legacy = cuvs_admission_needed_bytes(final_bytes, 0, rho_permille, 0);
+    capped = cuvs_admission_cagra_build_needed_bytes(final_bytes, n, dim, build_algo, rho_permille,
+                                                     cap_rho_permille, cap_fixed);
+    if (capped >= legacy)
+        return build_algo;
+    nnd = cuvs_admission_sat_add(final_bytes,
+                                 cuvs_admission_sat_add(cuvs_admission_nnd_scratch_bytes(n, dim),
+                                                        CUVS_ADMISSION_NND_FIXED_BYTES));
+    return cuvs_admission_sat_add(nnd, lw_bytes) > limit_bytes ? CUVS_ADMISSION_KNN_AUTO_IVF_PQ
+                                                                : build_algo;
+}
+
 /* AR8 pool-capacity premise (ADR-089). Pure, header-only, C and C++.
  *
  *   pending   = g_pending_rmm_build_vram + g_lw_pending (admitted builds)

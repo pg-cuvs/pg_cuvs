@@ -430,8 +430,10 @@ daemon-only ones have no session equivalent.
 | `--index-dir DIR` | `cuvs.index_dir` | — | Artifact dir the daemon serves from; must match the backend's `index_dir` or searches fall back to seqscan |
 | `--max-vram-mb N` | — (daemon-only) | 90% of total VRAM | Logical index-residency budget, enforced by self-accounting (ADR-065). Excludes unused pool reservation and temporary workspace; it is separate from the RMM quota |
 | `--rmm-pool-mb N` | `cuvs.rmm_pool_mb` (read-only status) | `512` MiB | Initial RMM pool reservation per allowed GPU, installed before probes/load/warmup. Explicit `0` disables the pool and keeps the legacy allocator. CPU shim builds default to `0`. Init failure aborts startup |
-| `--rmm-pool-max-percent N` | `cuvs.rmm_pool_max_percent` (read-only status) | `50` | Hard upstream quota: total CUDA memory × N%, rounded down to 256 bytes, on each allowed GPU. Range 1–100; initial reservation must fit. Preserves the pool's doubling/backoff growth policy |
-| `--rmm-scratch-permille N` | — (daemon-only, `scratch_permille` in `cuvs.rmm_pool_status`) | `9593` (Q1 qualification on one NVIDIA A100-SXM4-80GB host with `--cagra-build-overflow managed`; recalibrate for other GPUs or overflow policies) | CAGRA build scratch coefficient ρ. Admission, reservation and GPU choice use `N = final + ceil(final × ρ / 1000)`; residency accounting keeps `final`. Range 0–100000. Restart to change |
+| `--rmm-pool-max-percent N` | `cuvs.rmm_pool_max_percent` (read-only status) | `90` (ADR-091; `50` before) | Hard upstream quota: total CUDA memory × N%, rounded down to 256 bytes, on each allowed GPU. Range 1–100; initial reservation must fit. Preserves the pool's doubling/backoff growth policy |
+| `--rmm-scratch-permille N` | — (daemon-only, `scratch_permille` in `cuvs.rmm_pool_status`) | `9593` (Q1 qualification on one NVIDIA A100-SXM4-80GB host with `--cagra-build-overflow managed`; recalibrate for other GPUs or overflow policies) | CAGRA build scratch coefficient ρ. Admission, reservation and GPU choice use `N = final + min(ceil(final × ρ / 1000), cap)`, where `cap` is the measured per-algorithm cap below (ADR-091); residency accounting keeps `final`. `0` makes `N = final`. Range 0–100000. Restart to change |
+| `--rmm-scratch-cap-permille N` | — (daemon-only, `scratch_cap_permille` in `cuvs.rmm_pool_status`) | `200` (A100 80GB PCIe, cuVS 26.04, 10k–15M rows; ADR-091) | Proportional part of the IVF-PQ cap: `ceil(final × N / 1000)` plus `--rmm-scratch-cap-mb`. Range 0–100000. Restart to change |
+| `--rmm-scratch-cap-mb N` | — (daemon-only, `scratch_cap_mb` in `cuvs.rmm_pool_status`) | `12288` (same measurement) | Fixed part of the IVF-PQ cap, MiB. Range 0–1048576. Restart to change |
 | `--max-indexes N` | — (daemon-only) | `1024` | **Soft** LRU working-set cap (ADR-068), not a hard wall (was 64). At the cap, a reload or `pg_cuvs_load` frees a slot under the § 8 rules (cold first, then soft eviction; reason `slot`); a build over the cap does not evict (with the default `--build-evict-scope none`): its files are saved and the first query reloads it |
 | `--page-overlay-host-bytes N` | — (daemon-only) | `0` | Host budget for page-overlay chunks during receive, residency and active searches, plus fold staging, mirrors and retained host graph buffers when folding is enabled. A zero budget disables chunk allocation. Overlay IPC returns `PAGE_OVERLAY_HOST_FULL` to the caller on budget exhaustion. The per-index row limit also applies. |
 | `--build-evict-scope …` and the other cache flags | — (daemon-only) | see § 8 | Cache, eviction and reclaim knobs (§ 8.2) |
@@ -501,13 +503,51 @@ Admission uses **unused pool bytes + min(reclaimable physical memory, remaining
 upstream quota)**. An index estimate larger than an empty pool's quota is rejected
 before evicting resident indexes. The logical index budget still applies separately.
 
-A CAGRA build (single, parallel or per shard) is admitted on
-`N = final + ceil(final × ρ / 1000)`, where `final = n × (4 × ld + 4 × graph_degree)`
-and `ld` is the dimension rounded up to a multiple of 4; ρ is
-`--rmm-scratch-permille`. The registry records `final`. A build that still runs
-out of GPU memory after admission fails with SQLSTATE 53200 and evicts no resident
-index (there is no evict-and-retry); raise `--rmm-scratch-permille` to reserve
-more. IVF-PQ builds and index reloads keep their own estimates.
+A CAGRA build (single, parallel, per shard, or a page-format graph rebuild) is
+admitted on a value `N` that depends on the kNN graph algorithm (ADR-091). With
+`final = n × (4 × ld + 4 × graph_degree)`, `ld` the dimension rounded up to a multiple
+of 4, ρ `--rmm-scratch-permille`, `C3 = final + ceil(final × ρ / 1000)` and
+`cap_ivf = final + ceil(final × cap_permille / 1000) + cap_mb`
+(`--rmm-scratch-cap-permille`, `--rmm-scratch-cap-mb`):
+
+| `build_algo` | `N` |
+|---|---|
+| `ivf_pq` | `min(cap_ivf, max(C3, final + 1 GiB + n × 64 KiB))` |
+| `nn_descent` | `min(C3, final + ceil(n × (2 × ld + 512) × 1.35) + 1 GiB)` |
+| `auto` | `min(C3, max(cap_ivf, the nn_descent bound))` |
+
+The bounds come from the RMM pool peak of single builds on one A100 80GB with cuVS
+26.04 (10k–15M rows, 128–1536 dimensions, `intermediate_graph_degree` 32–1024). IVF-PQ
+scratch grows per row up to about 250k rows (3.4 GB for 100k × 768; 2.75 GB for
+100k × 128, where C3 reserved 0.74 GB), then stays at a 6–12.5 GB workspace that no
+longer follows `final`, so C3 alone under-reserved small IVF-PQ builds and
+over-reserved every large one. NN-descent scratch grows per row (1,944 bytes per row
+at 768 dimensions under `auto`). Small `auto` and `nn_descent` builds keep C3. ρ = 0
+makes `N = final`. With the defaults, an A100 80GB (81,155 MiB of CUDA memory)
+admits an IVF-PQ (or resolved `auto`) build with `graph_degree` 64 of up to about
+13.4M rows at 768 dimensions and 7.0M rows at 1536 dimensions; AR8 refuses larger
+ones. Under the default `managed` policy AR7 can refuse earlier, depending on host
+memory: its large_workspace estimate is `4 × n × (ld + intermediate_graph_degree)`
+times the margin for every kNN algorithm, while the IVF-PQ builds measured only
+`n × (5 × intermediate_graph_degree + 4)`. On a host with 117 GB of RAM, `auto` builds
+of 13.5M–15M × 768 were refused by AR7 and a 13M build was admitted and built.
+
+`auto` hands the choice to cuVS, which picks NN-descent whenever NN-descent's first
+buffers allocate, before the rest of its footprint is known. The daemon therefore
+resolves `auto` to IVF-PQ (the parameters cuVS itself falls back to) when `final`, the
+NN-descent cap and the sort workspace estimate together exceed the largest admission
+limit of any usable GPU. The admission log then shows `algo=auto>ivf_pq`. On one A100
+80GB a 10M × 768 `auto` build without this filled the GPU and was still running after
+25 minutes, where IVF-PQ built the same rows in 73 s. An explicit `nn_descent` is not
+resolved: a large one is admitted on its cap and, under the default `managed` policy
+with `--managed-overcommit on`, its sort workspace can spill to host memory and run
+that slowly.
+
+The registry records `final`. A build that still runs out of GPU memory after
+admission fails with SQLSTATE 53200 and evicts no resident index (there is no
+evict-and-retry); raise `--rmm-scratch-cap-mb` (or `--rmm-scratch-permille` for
+builds that keep C3) to reserve more. IVF-PQ index builds and index reloads
+keep their own estimates.
 
 While a request holds a GPU stream, host buffers that cuVS frees are released only
 after that stream's queued work has completed, including when a failed build unwinds.
@@ -559,7 +599,7 @@ SHOW cuvs.rmm_pool_status;
 
 The JSON has `initial_mb`, `maximum_percent`, and a `devices` array containing
 `device_id`, `maximum_bytes`, `reserved_bytes`, and `used_bytes`, followed by
-`version` (3) and `scratch_permille`. New keys are only appended after these. A disabled pool
+`version` (4), `scratch_permille`, `scratch_cap_permille` and `scratch_cap_mb`. New keys are only appended after these. A disabled pool
 reports initial/percentage zero and an empty device array. An absent or incompatible
 daemon reports `unavailable`, not a fabricated zero. These are read-only settings;
 changing them with SQL SET cannot replace a live allocator. See ADR-085 for the
@@ -1403,12 +1443,12 @@ reloading an index on a query, the error names the reason and the numbers instea
 
 | Reason | SQLSTATE | Meaning | What to do |
 |---|---|---|---|
-| AR0 | 54000 | The build needs more than one build may ever get (pool quota, or the logical VRAM budget when the pool is disabled) | Use `pg_cuvs_hnsw` with `build_algo='auto'` or `'ace'`; lower `graph_degree`; operators review `--rmm-pool-max-percent`, `--max-vram-mb`, `--rmm-scratch-permille`. Retrying does not help |
+| AR0 | 54000 | The build needs more than one build may ever get (pool quota, or the logical VRAM budget when the pool is disabled) | Use `pg_cuvs_hnsw` with `build_algo='auto'` or `'ace'`; lower `graph_degree`; operators review `--rmm-pool-max-percent`, `--max-vram-mb`, `--rmm-scratch-permille`, `--rmm-scratch-cap-permille`, `--rmm-scratch-cap-mb`. Retrying does not help |
 | AR1, AR2 | 53200 | Another CREATE INDEX holds GPU memory | Retry after it finishes |
 | PHYS | 53200 | Raw physical GPU free memory is below the 32 MiB backing floor, or the query failed; the build/compaction was deferred before cuVS | Retry after other GPU users release physical memory; inspect the NOTICE and `SHOW cuvs.rmm_pool_status` |
 | AR3, AR4 | 53200 | Not enough even after evicting what may be evicted | Unload an idle index (HINT names one), then retry |
 | AR8 | 53200 | A CAGRA build does not fit the GPU memory pool with headroom: `pending + pool_used + N + headroom` exceeds the pool quota (DETAIL `need … MiB + headroom … MiB > pool quota … MiB (pending … MiB, pool used … MiB)`) and no permitted eviction frees enough; nothing was reserved, and nothing was evicted unless the pool was still short after an eviction (`pool used` is then the value read after it) | Lower the index size or `graph_degree` (`ALTER INDEX … SET (graph_degree = …)` and `REINDEX`); an operator can raise `--rmm-pool-max-percent`. A retry helps when `pending` or the resident pool use goes down |
-| OOM (after admission) | 53200 | The build ran out of GPU memory although admitted; nothing was evicted | Raise `--rmm-scratch-permille`, or retry when memory is free |
+| OOM (after admission) | 53200 | The build ran out of GPU memory although admitted; nothing was evicted | Raise `--rmm-scratch-cap-mb` (or `--rmm-scratch-permille` for small builds), or retry when memory is free |
 | reload (AR0–AR5 on a query) | 53200 | `GPU memory is unavailable to load index "<name>"` | As the HINT says; a query retried later may load |
 
 AR5–AR7 and ATT are reserved for the eviction-scope, managed large_workspace and

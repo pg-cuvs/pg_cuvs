@@ -655,7 +655,8 @@ test-ivfpq-resident-format: test/unit/test_ivfpq_resident_format.c src/cuvs_ivfp
 EXTRA_CLEAN += test-ivfpq-resident-format
 .PHONY: test-ivfpq-resident-format
 
-test-admission-contract: test/unit/test_admission_contract.c src/cuvs_admission_contract.h \
+test-admission-contract: test/unit/test_admission_contract.c test/unit/admission_measured_peaks.inc \
+                         src/cuvs_admission_contract.h \
                          src/cuvs_util.c src/cuvs_util.h src/cuvs_ipc.h
 	$(CC) -std=c11 -Wall -Wextra -Werror -I src -o $@ test/unit/test_admission_contract.c \
 		src/cuvs_util.c $(TEST_RT_LIB)
@@ -1222,7 +1223,7 @@ export
 # fallback so an existing config file still resolves.
 VM_SSH_HOST ?= $(GCP_VM)
 RMM_POOL_MB ?= 512
-RMM_POOL_MAX_PERCENT ?= 50
+RMM_POOL_MAX_PERCENT ?= 90
 GCP_USER ?= ubuntu
 VM_IP = $(if $(USE_GCP_IP),$(shell gcloud compute instances describe $(GCP_INSTANCE) --zone $(GCP_ZONE) $(if $(GCP_PROJECT),--project $(GCP_PROJECT)) --format='value(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null),)
 VM_HOST = $(if $(VM_IP),$(GCP_USER)@$(VM_IP),$(VM_SSH_HOST))

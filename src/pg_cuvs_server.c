@@ -1512,7 +1512,7 @@ static uint32_t g_rmm_pool_mb     = 0;   /* CPU fixture has no GPU allocator */
 #else
 static uint32_t g_rmm_pool_mb     = 512; /* initial reservation per usable GPU */
 #endif
-static uint32_t g_rmm_pool_max_percent = 50;
+static uint32_t g_rmm_pool_max_percent = CUVS_RMM_POOL_MAX_PERCENT_DEFAULT;
 /* C3 coefficient rho. Released default = Q1 rho* (A100-SXM4-80GB, overflow
  * managed), changed only on this line (C6); the only numeric default. */
 #define CUVS_RMM_SCRATCH_PERMILLE_DEFAULT 9593
@@ -1520,6 +1520,10 @@ static uint32_t g_rmm_pool_max_percent = 50;
  * --cagra-build-overflow logs "scratch model unvalidated" at startup. */
 #define CUVS_RMM_SCRATCH_VALIDATED_OVERFLOW_POLICY CUVS_LW_OVERFLOW_MANAGED
 static uint32_t g_scratch_permille = CUVS_RMM_SCRATCH_PERMILLE_DEFAULT;
+/* ADR-091: the measured large-build cap on the C3 scratch term; the defaults
+ * and their measurement live in cuvs_admission_contract.h. */
+static uint32_t g_scratch_cap_permille = CUVS_RMM_SCRATCH_CAP_PERMILLE_DEFAULT;
+static uint32_t g_scratch_cap_mb = CUVS_RMM_SCRATCH_CAP_MB_DEFAULT;
 /* ADR-087 (UC-5): build_algo=auto over the resident budget spills to ACE
  * (default) or fails with status 13. Startup-only; explicit ivf_pq/ace
  * never read it. */
@@ -1905,12 +1909,18 @@ estimate_vram_bytes(int64_t n_vecs, int dim, int graph_degree)
     return (size_t) cuvs_admission_estimate_final_bytes(n_vecs, dim, graph_degree);
 }
 
-/* C3 admission value N = final + ceil(final x rho / 1000). Use it for
- * admission, reservation, release and GPU choice; residency uses final. */
+/* CAGRA build admission value (C3, capped per kNN algorithm by ADR-091):
+ * N = final + min(ceil(final x rho / 1000), cap(build_algo)); see
+ * cuvs_admission_cagra_build_needed_bytes(). Use it for admission,
+ * reservation, release and GPU choice of a CAGRA build; residency uses final.
+ * build_algo is CUVS_CAGRA_BUILD_* (AUTO when the caller has none). */
 static size_t
-admission_needed_bytes(size_t final)
+admission_needed_bytes(size_t final, int64_t n, int dim, uint32_t build_algo)
 {
-    return (size_t) cuvs_admission_needed_bytes(final, 0, g_scratch_permille, 0);
+    return (size_t) cuvs_admission_cagra_build_needed_bytes(final, n, dim, build_algo,
+                                                            g_scratch_permille,
+                                                            g_scratch_cap_permille,
+                                                            (uint64_t) g_scratch_cap_mb << 20);
 }
 
 static size_t
@@ -5819,6 +5829,27 @@ budget_eff_bytes(int device_id)
     return b;
 }
 
+/* ADR-091: AUTO resolved against the largest admission limit of any usable
+ * GPU (cuvs_admission_resolve_auto_knn). lw is the sort large workspace
+ * whichever policy holds it: managed spills it, error puts it in the pool. */
+static uint32_t
+cagra_resolve_auto_knn(uint32_t build_algo, int64_t n, int dim, int igd, size_t final)
+{
+    size_t limit = 0;
+
+    for (int i = 0; i < n_usable_gpus(); i++)
+    {
+        size_t b = budget_eff_bytes(usable_gpu(i));
+        if (b > limit)
+            limit = b;
+    }
+    return cuvs_admission_resolve_auto_knn(
+        build_algo, final, n, dim, g_scratch_permille, g_scratch_cap_permille,
+        (uint64_t) g_scratch_cap_mb << 20,
+        cuvs_lw_ub_bytes(cuvs_lw_shape_bytes(n, (uint32_t) dim, igd), g_managed_lw_margin_permille),
+        limit);
+}
+
 static int
 entry_is_cagra_single(const IndexEntry *e)
 {
@@ -7448,7 +7479,8 @@ static const char *
 admission_algo_name(uint32_t build_algo)
 {
     return build_algo == CUVS_CAGRA_BUILD_IVF_PQ ? "ivf_pq"
-         : build_algo == CUVS_CAGRA_BUILD_NN_DESCENT ? "nn_descent" : "auto";
+         : build_algo == CUVS_CAGRA_BUILD_NN_DESCENT ? "nn_descent"
+         : build_algo == CUVS_CAGRA_BUILD_AUTO_IVF_PQ ? "auto>ivf_pq" : "auto";
 }
 
 /* [release] (9 fields), after both reservations have been released. */
@@ -10328,7 +10360,10 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
         int64_t shard_n = base + (i < rem ? 1 : 0);
         /* C3: shards have no reservation; only their admission value is N. */
         size_t  final   = estimate_vram_bytes(shard_n, (int)dim, (int)cmd->graph_degree);
-        size_t  needed  = admission_needed_bytes(final);
+        /* ADR-091: one kNN choice for this shard's admission, logs and build. */
+        uint32_t knn_algo = cagra_resolve_auto_knn(cmd->build_algo, shard_n, (int)dim,
+                                                   (int)cmd->intermediate_graph_degree, final);
+        size_t  needed  = admission_needed_bytes(final, shard_n, (int)dim, knn_algo);
         int     dev     = usable_gpu(i % n_gpus);   /* round-robin spread */
 
         shard_cagra_path(shard_final[i], 512, save_dir,
@@ -10346,7 +10381,7 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
 
         g_cur_requester_idx = cmd->index_oid;
         AdmitLine al = {.op = "BUILD", .path = "sharded",
-                        .algo = admission_algo_name(cmd->build_algo), .gpu = dev,
+                        .algo = admission_algo_name(knn_algo), .gpu = dev,
                         .db = cmd->db_oid, .idx = cmd->index_oid, .dim = dim,
                         .gd = cmd->graph_degree ? cmd->graph_degree : 64,
                         .igd = cmd->intermediate_graph_degree
@@ -10355,7 +10390,7 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
                         .shape = cuvs_build_shape_class(shard_n, dim, metric,
                                                         cmd->graph_degree,
                                                         cmd->intermediate_graph_degree,
-                                                        cmd->build_algo)};
+                                                        knn_algo)};
         al.pending_before = g_pending_rmm_build_vram[dev];
         al.evictions_before = g_cache_evictions[dev];
         if (ensure_vram(needed, dev, CUVS_RQ_BUILD_SHARD, NULL, &al) != 0)
@@ -10404,7 +10439,7 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
                                             (int)dim, metric,
                                             (int)cmd->graph_degree,
                                             (int)cmd->intermediate_graph_degree,
-                                            cmd->build_algo, dev,
+                                            knn_algo, dev,
                                             CUVS_LW_OVERFLOW_ERROR, NULL);
         al.build_finished_us = admission_mono_us();
         log_build_end(&al, NULL, h != NULL,
@@ -10795,9 +10830,11 @@ admission_auto_shard_rejection(const CuvsCmdFrame *cmd, const char *path,
 {
     size_t final = estimate_vram_bytes(cmd->n_vecs, (int)cmd->dim,
                                        (int)cmd->graph_degree);
-    size_t needed = admission_needed_bytes(final);
+    uint32_t knn_algo = cagra_resolve_auto_knn(cmd->build_algo, cmd->n_vecs, (int)cmd->dim,
+                                               (int)cmd->intermediate_graph_degree, final);
+    size_t needed = admission_needed_bytes(final, cmd->n_vecs, (int)cmd->dim, knn_algo);
     AdmitLine al = {.op = "BUILD", .path = path,
-        .algo = admission_algo_name(cmd->build_algo), .gpu = -1,
+        .algo = admission_algo_name(knn_algo), .gpu = -1,
         .db = cmd->db_oid, .idx = cmd->index_oid, .dim = cmd->dim,
         .gd = cmd->graph_degree ? cmd->graph_degree : 64,
         .igd = cmd->intermediate_graph_degree ? cmd->intermediate_graph_degree : 128,
@@ -11700,10 +11737,13 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
     /* I3 (C3): admit, reserve and release N = final + scratch; the registry
      * records final (finish_build_commit). */
     size_t final  = estimate_vram_bytes(cmd->n_vecs, (int)cmd->dim, (int)cmd->graph_degree);
-    size_t needed = admission_needed_bytes(final);
+    /* ADR-091: one kNN choice for admission, logs and the build call. */
+    uint32_t knn_algo = cagra_resolve_auto_knn(cmd->build_algo, cmd->n_vecs, (int)cmd->dim,
+                                               (int)cmd->intermediate_graph_degree, final);
+    size_t needed = admission_needed_bytes(final, cmd->n_vecs, (int)cmd->dim, knn_algo);
     CuvsAdmissionFields rej, oom_rej;
     AdmitLine al = {.op = "BUILD", .path = "single",
-                    .algo = admission_algo_name(cmd->build_algo), .gpu = -1,
+                    .algo = admission_algo_name(knn_algo), .gpu = -1,
                     .db = cmd->db_oid, .idx = cmd->index_oid, .dim = cmd->dim,
                     .gd = cmd->graph_degree ? cmd->graph_degree : 64,
                     .igd = cmd->intermediate_graph_degree ? cmd->intermediate_graph_degree : 128,
@@ -11711,7 +11751,7 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
                     .shape = cuvs_build_shape_class(cmd->n_vecs, cmd->dim, cmd->metric,
                                                     cmd->graph_degree,
                                                     cmd->intermediate_graph_degree,
-                                                    cmd->build_algo)};
+                                                    knn_algo)};
     if (!page_wait_before_build_locked(client_fd, cmd, "BUILD"))
     {
         pthread_mutex_unlock(&g_index_mutex);
@@ -11845,7 +11885,7 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
     CuvsCagraIndex new_handle = cuvs_cagra_build(vecs, cmd->n_vecs, (int)cmd->dim, cmd->metric,
                                                  (int)cmd->graph_degree,
                                                  (int)cmd->intermediate_graph_degree,
-                                                 cmd->build_algo, target_gpu, lw_policy, &lw_stats);
+                                                 knn_algo, target_gpu, lw_policy, &lw_stats);
     al.build_finished_us = admission_mono_us();
     bool force_no_dataset = false;
 #ifdef CUVS_TEST_HOOKS
@@ -13158,7 +13198,10 @@ handle_build_multi(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir
     pthread_mutex_lock(&g_index_mutex);
     {
         size_t final  = estimate_vram_bytes(total, (int)cmd->dim, (int)cmd->graph_degree);
-        size_t needed = admission_needed_bytes(final);
+        /* ADR-091: one kNN choice for admission, logs and the build call. */
+        uint32_t knn_algo = cagra_resolve_auto_knn(cmd->build_algo, total, (int)cmd->dim,
+                                                   (int)cmd->intermediate_graph_degree, final);
+        size_t needed = admission_needed_bytes(final, total, (int)cmd->dim, knn_algo);
         if (!page_wait_before_build_locked(client_fd, cmd, "BUILD_MULTI"))
         {
             pthread_mutex_unlock(&g_index_mutex);
@@ -13174,7 +13217,7 @@ handle_build_multi(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir
         int  vectors_committed = 0;
         int  build_oom, build_att;
         AdmitLine al = {.op = "BUILD", .path = "multi",
-                        .algo = admission_algo_name(cmd->build_algo), .gpu = target_gpu,
+                        .algo = admission_algo_name(knn_algo), .gpu = target_gpu,
                         .db = cmd->db_oid, .idx = cmd->index_oid, .dim = cmd->dim,
                         .gd = cmd->graph_degree ? cmd->graph_degree : 64,
                         .igd = cmd->intermediate_graph_degree ? cmd->intermediate_graph_degree : 128,
@@ -13182,7 +13225,7 @@ handle_build_multi(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir
                         .shape = cuvs_build_shape_class(total, cmd->dim, cmd->metric,
                                                         cmd->graph_degree,
                                                         cmd->intermediate_graph_degree,
-                                                        cmd->build_algo)};
+                                                        knn_algo)};
 
         if (target_gpu < 0)
         {
@@ -13339,7 +13382,7 @@ handle_build_multi(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir
                                             (int)cmd->dim, cmd->metric,
                                             (int)cmd->graph_degree,
                                             (int)cmd->intermediate_graph_degree,
-                                            cmd->build_algo, target_gpu, lw_policy, &lw_stats);
+                                            knn_algo, target_gpu, lw_policy, &lw_stats);
     al.build_finished_us = admission_mono_us();
         /* Join before relocking and before any path below can munmap the
          * partials the helper reads. The join also waits when the GPU build
@@ -18631,7 +18674,9 @@ page_bf_claim_locked(PageCagraGraph *graph, uint32_t precision, PageBfBuild *bui
 #endif
     graph->bf_retry_after[precision] = now + UINT64_C(1000000);
     resident = (size_t) graph->n_slots * row_bytes;
-    peak = admission_needed_bytes(resident);
+    /* A brute-force claim, not a CAGRA build: ADR-091's cap was measured on
+     * CAGRA builds only, so this claim keeps the C3 proportional term. */
+    peak = (size_t) cuvs_admission_needed_bytes(resident, 0, g_scratch_permille, 0);
     limit = budget_eff_bytes(gpu);
     used = total_vram_used(gpu);
     if (peak >= CUVS_ADMISSION_BYTES_SATURATED ||
@@ -22007,7 +22052,13 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
     const uint64_t input_rows = restore ? request->target.n_slots - graph_rows : graph_rows;
     const size_t row_bytes = (size_t) cmd->dim * sizeof(float);
     size_t final = estimate_vram_bytes(graph_rows, cmd->dim, cmd->graph_degree);
-    size_t needed = restore ? final : admission_needed_bytes(final);
+    /* ADR-091: one kNN choice for admission and the build call. */
+    const uint32_t knn_algo = cagra_resolve_auto_knn(cmd->build_algo, (int64_t) graph_rows,
+                                                     (int) cmd->dim,
+                                                     (int) cmd->intermediate_graph_degree, final);
+    size_t needed = restore ? final
+                            : admission_needed_bytes(final, (int64_t) graph_rows, (int) cmd->dim,
+                                                     knn_algo);
     CuvsPageManifest manifest;
     char artifact[64];
     CuvsPageOverlayChunk *proxy = NULL;
@@ -22120,7 +22171,7 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
     else
         handle = cuvs_cagra_build(rows, graph_rows, cmd->dim, cmd->metric,
                                   cmd->graph_degree, cmd->intermediate_graph_degree,
-                                  cmd->build_algo, device, CUVS_LW_OVERFLOW_ERROR, NULL);
+                                  knn_algo, device, CUVS_LW_OVERFLOW_ERROR, NULL);
 
     CuvsCagraFoldShape shape;
     bool usable = handle && cuvs_cagra_fold_shape(handle, &shape) == 0 &&
@@ -22547,7 +22598,8 @@ handle_page_rebuild(int client_fd, const CuvsCmdFrame *cmd)
         goto done;
     }
     final = estimate_vram_bytes((int64_t) kept, (int) cmd->dim, (int) degree);
-    needed = admission_needed_bytes(final);
+    /* cuvs_cagra_compact leaves the kNN choice to cuVS: admit as auto. */
+    needed = admission_needed_bytes(final, (int64_t) kept, (int) cmd->dim, CUVS_CAGRA_BUILD_AUTO);
     size_t limit = budget_eff_bytes(device);
     size_t used = total_vram_used(device);
 
@@ -22958,7 +23010,9 @@ connection_thread(void *arg)
                 .initial_mb = g_rmm_pool_mb,
                 .maximum_percent = g_rmm_pool_mb > 0 ? g_rmm_pool_max_percent : 0,
                 .scratch_permille = g_scratch_permille,
-                .hnsw_auto_overflow = g_hnsw_auto_overflow
+                .hnsw_auto_overflow = g_hnsw_auto_overflow,
+                .scratch_cap_permille = g_scratch_cap_permille,
+                .scratch_cap_mb = g_scratch_cap_mb
             };
             if (g_rmm_pool_mb > 0)
                 for (int i = 0; i < n_usable_gpus(); i++)
@@ -23948,6 +24002,26 @@ main(int argc, char **argv)
                 return 1;
             }
         }
+        else if (strcmp(argv[i], "--rmm-scratch-cap-permille") == 0)
+        {
+            if (i + 1 >= argc ||
+                cuvs_parse_scratch_permille(argv[++i], &g_scratch_cap_permille) != 0)
+            {
+                LOG_ERROR("--rmm-scratch-cap-permille requires an integer from 0 to %u\n",
+                          CUVS_ADMISSION_RHO_PERMILLE_MAX);
+                return 1;
+            }
+        }
+        else if (strcmp(argv[i], "--rmm-scratch-cap-mb") == 0)
+        {
+            if (i + 1 >= argc ||
+                cuvs_parse_scratch_cap_mb(argv[++i], &g_scratch_cap_mb) != 0)
+            {
+                LOG_ERROR("--rmm-scratch-cap-mb requires an integer from 0 to %u\n",
+                          CUVS_ADMISSION_SCRATCH_CAP_MB_MAX);
+                return 1;
+            }
+        }
         else if (strcmp(argv[i], "--rmm-build-headroom-permille") == 0)
         {
             if (i + 1 >= argc ||
@@ -24216,8 +24290,10 @@ main(int argc, char **argv)
 #endif
     LOG_INFO("RMM maximum pool quota: %u%% of total device memory\n",
              g_rmm_pool_mb > 0 ? g_rmm_pool_max_percent : 0);
-    LOG_INFO("CAGRA build scratch: rmm_scratch_permille=%u (admission N = final + "
-             "ceil(final x %u / 1000))\n", g_scratch_permille, g_scratch_permille);
+    LOG_INFO("CAGRA build scratch: rmm_scratch_permille=%u rmm_scratch_cap_permille=%u "
+             "rmm_scratch_cap_mb=%u (ADR-091: IVF-PQ cap ceil(final x %u / 1000) + %u MiB; "
+             "see cuvs_admission_contract.h for the per-algorithm model)\n", g_scratch_permille,
+             g_scratch_cap_permille, g_scratch_cap_mb, g_scratch_cap_permille, g_scratch_cap_mb);
     LOG_INFO("CAGRA build pool headroom: rmm_build_headroom_permille=%u (%s)\n",
              g_rmm_build_headroom_permille, cuvs_ar8_startup_rule);
     LOG_INFO("HNSW auto overflow: %s (--hnsw-auto-overflow; default %s)\n",
@@ -24281,7 +24357,10 @@ main(int argc, char **argv)
                 i ? "," : "", g_max_vram_per_gpu[usable_gpu(i)] / (1024u * 1024u));
         LOG_INFO("build admission model: scratch_permille=%u validated_overflow_policy=%s "
                  "validated_rows=999000 validated_dim=768 validated_gpu=\"NVIDIA A100-SXM4-80GB\" "
-                 "validated_quota_percent=50 overflow=%s overcommit=%s lw_margin_permille=%u "
+                 "validated_quota_percent=50 scratch_cap_permille=%u scratch_cap_mb=%u "
+                 "cap_validated_gpu=\"NVIDIA A100 80GB PCIe\" cap_validated_rows=10000-15000000 "
+                 "cap_validated_dim=128-1536 cap_validated_igd=32-1024 "
+                 "overflow=%s overcommit=%s lw_margin_permille=%u "
                  "evict_scope=%s hnsw_auto_overflow=%s dedicated_stream=%s peak_meter=%s "
                  "rmm_pool_mb=%u rmm_pool_max_percent=%u evict_min_idle_s=%lld "
                  "evict_hit_bonus_s=%lld evict_hit_cap=%u reclaim_high_pct=%u "
@@ -24290,6 +24369,7 @@ main(int argc, char **argv)
                  "load_soft_evict=%s reindex_self_replace=%s usage_stats_file=%s pin_max_pct=%u "
                  "max_vram_mb=%s max_indexes=%d\n",
                  g_scratch_permille, cuvs_lw_overflow_name(CUVS_RMM_SCRATCH_VALIDATED_OVERFLOW_POLICY),
+                 g_scratch_cap_permille, g_scratch_cap_mb,
                  cuvs_lw_overflow_name(g_cagra_build_overflow), g_managed_overcommit ? "on" : "off",
                  g_managed_lw_margin_permille, scope, cuvs_hnsw_overflow_name(g_hnsw_auto_overflow),
                  g_rmm_dedicated_stream ? "on" : "off", g_reclaim.peak_meter ? "on" : "off",

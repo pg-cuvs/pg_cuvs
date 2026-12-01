@@ -74,7 +74,7 @@ CONDA=/opt/miniforge3
 DEV=$CONDA/envs/cuvs_dev            # C/C++ build toolchain (nvcc, libcuvs)
 BENCH=$CONDA/envs/cuvs_bench        # python bench stack (separate: python 3.12)
 RMM_POOL_MB=${RMM_POOL_MB:-512}     # initial reservation per GPU, MiB; 0 disables
-RMM_POOL_MAX_PERCENT=${RMM_POOL_MAX_PERCENT:-50}
+RMM_POOL_MAX_PERCENT=${RMM_POOL_MAX_PERCENT:-90}
 case "$RMM_POOL_MB" in
   ''|*[!0-9]*) echo "FATAL: RMM_POOL_MB must be a nonnegative integer" >&2; exit 1 ;;
 esac
@@ -335,7 +335,7 @@ Type=simple
 User=$(id -un)
 Group=$(id -gn)
 Environment=RMM_POOL_MB=512
-Environment=RMM_POOL_MAX_PERCENT=50
+Environment=RMM_POOL_MAX_PERCENT=90
 EnvironmentFile=-/etc/default/pg-cuvs-server
 ExecStartPre=/bin/mkdir -p $IDX
 ExecStartPre=-/bin/rm -f /tmp/.s.pg_cuvs

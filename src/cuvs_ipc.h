@@ -702,6 +702,10 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
 #define CUVS_CAGRA_BUILD_AUTO        0
 #define CUVS_CAGRA_BUILD_IVF_PQ      1
 #define CUVS_CAGRA_BUILD_NN_DESCENT  2
+/* Daemon-internal (ADR-091), never sent by the backend: an AUTO build whose
+ * NN-descent footprint would not fit the GPU, resolved before admission to the
+ * IVF-PQ parameters cuVS itself falls back to (ivf_pq_params(shape, metric)). */
+#define CUVS_CAGRA_BUILD_AUTO_IVF_PQ 3
 
 /* ----------------------------------------------------------------
  * Reply status codes
@@ -1189,7 +1193,7 @@ typedef struct CuvsRmmPoolStats {
 
 /* 2 (I3): + scratch_permille. Fields are append-only, I3-A first, then
  * I3-B, I3-C, I4, each PR appending its own after the previous PR's. */
-#define CUVS_RMM_POOL_STATUS_VERSION 3u   /* 3: rejects_no_gpu gained AR8 (ADR-089) */
+#define CUVS_RMM_POOL_STATUS_VERSION 4u   /* 3: rejects_no_gpu gained AR8 (ADR-089); 4: scratch cap (ADR-091) */
 /* I4 / ADR-088 per-GPU managed large_workspace counters (C8). */
 typedef struct CuvsLwDeviceStatus {
     uint32_t device_id;
@@ -1249,6 +1253,9 @@ typedef struct CuvsRmmPoolStatus {
     uint64_t builds_unlisted;          /* builds not listed: table full */
     uint64_t rejects_no_gpu[CUVS_I3E_N_REJECT_REASONS]; /* AR0..AR8, gpu = -1 */
     CuvsBuildStatusRow builds[CUVS_MAX_ACTIVE_BUILDS];
+    /* ADR-091 (append-only, v4): the measured large-build cap on the C3 term. */
+    uint32_t scratch_cap_permille;     /* --rmm-scratch-cap-permille */
+    uint32_t scratch_cap_mb;           /* --rmm-scratch-cap-mb */
 } CuvsRmmPoolStatus;
 
 int cuvs_ipc_rmm_pool_status(const char *socket_path, CuvsRmmPoolStatus *out);
