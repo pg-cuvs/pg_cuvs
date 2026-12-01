@@ -143,13 +143,13 @@ MUTATIONS = {
         '    apply_oom_score_adj("/proc/self/oom_score_adj");\n',
         '    apply_oom_score_adj("/proc/self/oom_adj");\n')], {'startup'}),
     # review C-6: cgroup v1 and read failure give a zero guard
-    'cgroup_v1_accepted': (SERVER, [(
+    'cgroup_v1_accepted': (UTIL, [(
         '"HNSW capacity: cgroup v1 memory controller is unsupported; use verified cgroup v2");\n'
-        '                            fclose(f); return 0;',
+        '                            fclose(f); return -1;',
         '"HNSW capacity: cgroup v1 memory controller is unsupported; use verified cgroup v2");\n'
         '                            break;')], {'daemon'}),
-    'cgroup_current_unreadable_ignored': (SERVER, [(
-        '                        if (!m) { fclose(f); return 0; }',
+    'cgroup_current_unreadable_ignored': (UTIL, [(
+        '                        if (!m) { fclose(f); return -1; }',
         '                        if (!m) break;')], {'daemon'}),
     # review C-9 subset: pool status values
     'pool_status_pending_zero': (SERVER, [(
