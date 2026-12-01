@@ -464,6 +464,52 @@ test_checkpoint_crc_blocks(void)
 
 #endif
 
+static void
+test_resident_batch_membership_and_delivery(void)
+{
+    PageCagraGraph graph = {0}, other = {0};
+    const PageResidentBatchKey key = {.graph = &graph, .boot = 11,
+        .owner_order = 12, .overlay_generation = 13, .k = 2, .itopk_size = 128,
+        .search_width = 2, .wait_us = 50};
+    CuvsSearchResult first[2] = {{.item_id = -1}, {.item_id = -1}};
+    CuvsSearchResult second[2] = {{.item_id = -1}, {.item_id = -1}};
+    CuvsSearchResult output[4] = {{.item_id = 1}, {.item_id = 2},
+                                  {.item_id = 90}, {.item_id = 91}};
+    PageResidentBatchRequest a = {.out = first}, b = {.out = second};
+    PageResidentBatch batch = {.key = key, .deadline = 100, .count = 2, .members = {&a, &b}};
+
+    CHECK(page_resident_batch_accepts(&batch, &key, 99), "matching first search before deadline");
+    CHECK(!page_resident_batch_accepts(&batch, &key, 100), "expired cohort accepted a reader");
+    batch.count = CUVS_RESIDENT_CAGRA_BATCH_MAX;
+    CHECK(!page_resident_batch_accepts(&batch, &key, 99), "full cohort accepted a reader");
+    batch.count = 2;
+    const PageResidentBatchKey different[] = {
+        {.graph = &other, .boot = 11, .owner_order = 12, .overlay_generation = 13,
+         .k = 2, .itopk_size = 128, .search_width = 2, .wait_us = 50},
+        key, key, key, key, key, key, key,
+    };
+    PageResidentBatchKey changed[sizeof(different) / sizeof(*different)];
+    memcpy(changed, different, sizeof(changed));
+    ++changed[1].boot;
+    ++changed[2].owner_order;
+    ++changed[3].overlay_generation;
+    ++changed[4].k;
+    ++changed[5].itopk_size;
+    ++changed[6].search_width;
+    ++changed[7].wait_us;
+    for (size_t i = 0; i < sizeof(changed) / sizeof(*changed); i++)
+        CHECK(!page_resident_batch_accepts(&batch, &changed[i], 99), "mismatched cohort key accepted");
+
+    page_resident_batch_deliver(&batch, 1, NULL);
+    CHECK(a.done && b.done && a.status == 1 && b.status == 1 &&
+          first[0].item_id == -1 && second[0].item_id == -1, "failed batch overwrote a caller row");
+    page_resident_batch_deliver(&batch, 0, output);
+    CHECK(a.done && b.done && !a.status && !b.status &&
+          first[0].item_id == 1 && first[1].item_id == 2 &&
+          second[0].item_id == 90 && second[1].item_id == 91, "resident batch result lanes differ");
+    puts("PASS resident batch cohort and result lanes");
+}
+
 int
 main(void)
 {
@@ -477,6 +523,7 @@ main(void)
     test_page_drop_waits_for_legacy_export();
     test_checkpoint_crc_blocks();
 #endif
+    test_resident_batch_membership_and_delivery();
     alarm(0);
     return 0;
 }

@@ -2081,6 +2081,84 @@ cuvs_cagra_search(
     }
 }
 
+/* Keep both staging and device allocations live across exception handling. */
+struct ResidentCagraBatchStorage {
+    std::optional<PooledRes> resources;
+    std::optional<SearchHostIo<uint32_t>> io;
+    std::optional<raft::device_matrix<float, int64_t>> query, distances;
+    std::optional<raft::device_matrix<uint32_t, int64_t>> indices;
+};
+
+extern "C" CuvsCagraResidentSearchStatus
+cuvs_cagra_search_resident_batch(CuvsCagraIndex index, const float *queries, int n_queries,
+                                 int dim, int k, CuvsSearchResult *results, int device,
+                                 uint32_t itopk_size, uint32_t search_width)
+{
+    if (!index || !queries || !results || n_queries < 1 ||
+        n_queries > CUVS_RESIDENT_CAGRA_BATCH_MAX || dim <= 0 || k <= 0)
+        return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+    const auto &impl = *static_cast<const CuvsCagraIndexImpl *>(index);
+    if (impl.idx.dim() != dim)
+        return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+    const int bk = static_cast<int>(std::min<int64_t>(k, impl.idx.size()));
+    if (bk <= 0) {
+        for (int q = 0; q < n_queries; ++q)
+            pad_results(results + (size_t) q * k, 0, k, impl.metric);
+        return CUVS_CAGRA_RESIDENT_SEARCH_OK;
+    }
+
+    std::unique_ptr<ResidentCagraBatchStorage> storage;
+    try {
+        storage = std::make_unique<ResidentCagraBatchStorage>();
+        auto &res = storage->resources.emplace(device).get();
+        auto &io = storage->io.emplace(res, device, (size_t) n_queries * dim,
+                                       (size_t) n_queries * bk);
+        if (!io)
+            return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+
+        storage->query.emplace(raft::make_device_matrix<float, int64_t>(res, n_queries, dim));
+        io.upload_query(storage->query->data_handle(), queries);
+        storage->indices.emplace(raft::make_device_matrix<uint32_t, int64_t>(res, n_queries, bk));
+        storage->distances.emplace(raft::make_device_matrix<float, int64_t>(res, n_queries, bk));
+
+        cuvs::neighbors::cagra::search_params params;
+        params.itopk_size = cuvs_cagra_itopk_size(itopk_size, (uint32_t) bk);
+        if (search_width)
+            params.search_width = search_width;
+        cuvs::neighbors::cagra::search(res, params, impl.idx,
+            raft::make_const_mdspan(storage->query->view()), storage->indices->view(),
+            storage->distances->view());
+        io.sync();
+        io.download(storage->indices->data_handle(), storage->distances->data_handle());
+        storage->resources->fence_check();
+
+        for (int q = 0; q < n_queries; ++q) {
+            auto *row = results + (size_t) q * k;
+            const size_t offset = (size_t) q * bk;
+            for (int i = 0; i < bk; ++i)
+                row[i] = {(int64_t) io.indices()[offset + i], io.distances()[offset + i]};
+            pad_results(row, bk, k, impl.metric);
+        }
+        return CUVS_CAGRA_RESIDENT_SEARCH_OK;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "[cuvs_cagra_search_resident_batch] exception: %s\n", e.what());
+    } catch (...) {
+        fprintf(stderr, "[cuvs_cagra_search_resident_batch] unknown exception\n");
+    }
+    if (storage && storage->resources) {
+        auto &resources = *storage->resources;
+        const cudaError_t sync = cudaStreamSynchronize(resources.get().get_stream().value());
+        const cudaError_t last = cudaGetLastError();
+        if (sync != cudaSuccess || (last != cudaSuccess && last != cudaErrorMemoryAllocation) ||
+            (resources.fence && resources.fence->failures() > 0)) {
+            (void) storage.release();
+            return CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED;
+        }
+        resources.poison();
+    }
+    return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+}
+
 extern "C" int
 cuvs_cagra_extra_search_supported(CuvsCagraIndex index, int64_t n_vecs, int dim)
 {

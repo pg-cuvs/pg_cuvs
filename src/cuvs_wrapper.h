@@ -319,6 +319,20 @@ int cuvs_cagra_search_filtered(
     uint32_t          search_width
 );
 
+#define CUVS_RESIDENT_CAGRA_BATCH_MAX 64
+
+typedef enum {
+    CUVS_CAGRA_RESIDENT_SEARCH_OK = 0,
+    CUVS_CAGRA_RESIDENT_SEARCH_FAILED,
+    CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED
+} CuvsCagraResidentSearchStatus;
+
+/* Caller retains the pinned graph and input until completion is confirmed.
+ * CUDA_UNCONFIRMED requires the daemon to terminate without releasing them. */
+CuvsCagraResidentSearchStatus cuvs_cagra_search_resident_batch(
+    CuvsCagraIndex index, const float *queries, int n_queries, int dim, int k,
+    CuvsSearchResult *results, int device, uint32_t itopk_size, uint32_t search_width);
+
 void cuvs_cagra_free(CuvsCagraIndex index, int device_id);
 
 /* Width (graph_degree) of the index's graph; 0 if unknown. Host metadata only. */

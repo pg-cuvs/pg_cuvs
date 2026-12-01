@@ -294,7 +294,7 @@ workspace allocations can still produce a genuine allocation failure.
 | `cuvs.gpu_bruteforce_max_mb` | int | `2048` | 1–INT_MAX | USERSET | Host-side hard cap (MiB) on the per-query corpus materialized before the GPU handoff. Queries whose corpus exceeds this limit fail closed with an ERROR |
 | `cuvs.bf_precision` | enum | `float32` | `float32`, `float16` | USERSET | BF precision fallback; float16 halves corpus VRAM but quantizes vectors and queries |
 | `cuvs.bf_batch_wait_us` | int | `0` (off) | 0–10000 | USERSET | Daemon BF micro-batch coalescing window (µs) |
-| `cuvs.cagra_batch_wait_us` | int | `0` (off) | 0–10000 | USERSET | Daemon CAGRA micro-batch coalescing window (µs) |
+| `cuvs.cagra_batch_wait_us` | int | `0` (off) | 0–10000 | USERSET | Daemon CAGRA micro-batch coalescing window (µs), including compatible initial resident GPU CAGRA searches |
 | `cuvs.itopk_size` | int | `0` (auto) | 0–2147483616, multiples of 32 | USERSET | CAGRA intermediate search buffer floor. Auto preserves `max(64, ceil(actual_k/32)*32)`; an explicit value is raised to cover actual k, including shard/tombstone overfetch. Does not change the number of returned candidates |
 | `cuvs.search_width` | int | `0` (SDK default) | 0–INT_MAX | USERSET | CAGRA vertices expanded per iteration. Applies to single, filtered, sharded and batched CAGRA search; ignored by exact BF |
 | `cuvs.cpu_hnsw_fallback` | bool | `off` | — | USERSET | Serve from the `.hnsw` sidecar instead of GPU CAGRA |
@@ -1332,14 +1332,11 @@ above — its cost scales with corpus size (N), not with `1/selectivity` like D-
 quietly paying `gpu_bf_prefilter` latency on some filter shapes even though
 `cuvs.filter_auto_threshold` routes it to 3O.
 
-`cagra_batch_count` (#160) counts coalesced CAGRA micro-batch dispatches — the cagra twin of
-`bf_batch_count`. It stays 0 unless `cuvs.cagra_batch_wait_us > 0`, and is the only SQL-visible
-confirmation that the window is actually routing single-query cagra scans through the daemon's
-batch worker. One dispatch can serve many concurrent requests, so `search_count /
-cagra_batch_count` is the average coalesced batch width. Coalesced requests run the multi-CTA
-batch kernel rather than the single-query kernel; measured recall between the two differs by
-around 0.003 in either direction depending on the graph (#144), the same order as a one-step
-`ef_search` change or graph-build nondeterminism.
+`cagra_batch_count` (#160) counts legacy CAGRA micro-batch dispatches. For resident page
+searches, each `[page_resident_batch]` daemon record reports the dispatch size and graph
+generation. A compatible resident batch shares the initial unfiltered GPU CAGRA call.
+Each cursor independently checks visibility and ranks pending rows and continuations.
+Batch dispatch can change ANN candidates. Validate recall for the chosen window.
 
 ### `pg_stat_gpu_cache` — per-GPU VRAM cache counters (daemon-sourced)
 
