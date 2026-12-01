@@ -391,6 +391,17 @@ jobs:
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           make test-hnsw-progress
 
+      - name: pg_cuvs_hnsw local disk plan (live backend, 1 MiB tmpfs tablespace)
+        timeout-minutes: 10
+        env:
+          PGDATABASE: postgres
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:print_stacktrace=1
+        shell: bash
+        if: ${{ !cancelled() && steps.shim-setup.outcome == 'success' }}
+        run: |
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          make test-hnsw-disk-plan-live
+
   page-format:
     name: CAGRA page format (CPU shim)
     needs: scope
