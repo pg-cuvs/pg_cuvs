@@ -751,6 +751,53 @@ def fold(cluster, trace, daemon, phase):
                "repopulated suffix changed daemon or PostgreSQL identity")
 
 
+def held_fold(cluster, trace):
+    """Keep the graph used by an idle RR reader through two acknowledged folds."""
+    log = cluster.logs / "daemon-resident.log"
+
+    def fallback_stats(reader, label):
+        result = reader.sql(f"""
+            SELECT COALESCE(json_agg(json_build_object('count', fallback_count, 'last_reason', last_reason)), '[]')
+            FROM pg_stat_gpu_fallback WHERE index_oid = '{INDEX}'::regclass
+        """)
+        emit(gate="pg_stat_gpu_fallback", probe=label, rows=json.loads(result))
+
+    with (session(cluster, "held-fold-writer") as writer,
+          session(cluster, "held-fold-reader") as reader):
+        writer.sql("SET cuvs.test_page_rebuild=off")
+        index_oid = int(writer.sql(f"SELECT '{INDEX}'::regclass::oid"))
+        base = state(writer)
+        snapshot = begin(reader)
+        require(int(reader.sql(f"SELECT count(*) FROM {TABLE}")) == BASE_ROWS,
+                "held snapshot did not capture the base before the writer")
+        fallback_stats(reader, "before-folds")
+        head = base
+        for ordinal, row_id, distance in ((1, 40000, 1), (2, 41000, 0.5)):
+            insert_range(writer, row_id, 128, distance)
+            writer.sql(f"SELECT pg_cuvs_compact('{INDEX}')")
+            published = state(writer)
+            require(published["folded"] == published["tail"] == ordinal * 128 and
+                    published["graph_nonce"] != head["graph_nonce"] and
+                    published["base_nonce"] == base["base_nonce"],
+                    f"wrong fold {ordinal}: {published}")
+            ack = rf"\[page_fold_commit\].*\bindex={index_oid}\b.*\bgraph_nonce={published['graph_nonce']}\b"
+            poll_for(lambda: re.search(ack, log.read_text()), f"fold {ordinal} lacked daemon ACK")
+            emit(gate="held-fold-ack", ordinal=ordinal, physical=published, snapshot=snapshot)
+            check_heap_visibility(reader, row_id, False)
+            head = published
+
+        recent = fresh(cluster, "fresh-after-two-folds", [41000, 40000, 41001], trace)
+        expect(recent["graph_nonce"] == head["graph_nonce"], "fresh reader did not use the published head")
+        try:
+            held = probe(reader, "held-after-two-folds", [1, 2, 3], trace)
+            expect(held["graph_nonce"] == base["graph_nonce"] and held["folded"] == 0 and
+                   held["tail"] == head["tail"], f"held reader did not use the original graph: {held}")
+            require(reader.sql("SELECT pg_current_snapshot()") == snapshot, "held snapshot changed")
+        finally:
+            fallback_stats(reader, "after-held-query")
+        reader.sql("ROLLBACK")
+
+
 def resident_batch(cluster, trace):
     log = cluster.logs / "daemon-resident.log"
 
@@ -808,6 +855,7 @@ CASES = {
     "base-filter-hold": base_filter_hold,
     "mixed-fold-ready": mixed_fold_ready,
     "short-fold-ack": short_fold_ack,
+    "held-fold": held_fold,
     "rank-red": rank_red,
     "cold-boundary": cold_boundary,
     "covered-boundary": covered_boundary,
@@ -839,8 +887,10 @@ def main():
         name, value = setting.split("=")
         settings[name] = value
 
-    if args.case == "batch":
+    if args.case in ("batch", "held-fold"):
         settings["cuvs.page_resident_search"] = "on"
+    if args.case == "held-fold":
+        settings["cuvs.resident_supply"] = "off"
     trace = args.trace or args.case not in ("rank-red", "cold-boundary")
     logs = args.logs.resolve()
     logs.mkdir(parents=True, exist_ok=True)
@@ -851,6 +901,8 @@ def main():
             with (cluster.data / "postgresql.conf").open("a") as config:
                 for name, value in settings.items():
                     config.write(f"{name} = '{value}'\n")
+            if args.case == "held-fold":
+                cluster.env["CUVS_PAGE_FOLD_BATCH_ROWS"] = "128"
             gate_dir = None
             phase = FOLD_PHASES.get(args.case)
             next_fifo = "CUVS_TEST_PAGE_OVERLAY_NEXT_FIFO"
