@@ -179,6 +179,12 @@ exists for 0.9.0.
 
 ### Fixed
 
+- `pg_stat_gpu_search` reported `compact_count` 0 and `last_compact_at` NULL
+  for every experimental page-format CAGRA index, although VACUUM and
+  `pg_cuvs_compact` rebuild page graphs. It now reports the rebuilds the
+  metapage counts and the time of the last one. An index rebuilt before this
+  release reports NULL until its next rebuild. `DROP INDEX` of a page-format
+  index now counts in `pg_cuvs_memory_status().drops`, as a legacy index does.
 - With experimental page-format CAGRA builds with native folding, the recovery
   worker, which checks each CAGRA index with the daemon and which the launcher
   started again in each database as soon as the previous sweep ended, held a

@@ -322,15 +322,6 @@ cuvs_cagra_reindex_required(Relation index)
     return required;
 }
 
-uint64
-cuvs_cagra_compact_count(Relation index)
-{
-    CuvsCagraMeta meta;
-
-    return cuvs_cagra_has_pages(index) && cuvs_cagra_read_meta(index, &meta) ?
-        meta.compact_count : 0;
-}
-
 static Buffer
 extend_page(Relation index, ForkNumber fork)
 {
@@ -1628,6 +1619,7 @@ cuvs_cagra_publish_rebuild(Relation index, const CuvsCagraMeta *parent, uint64 g
     meta->last_fold_xid = xid;
     meta->last_fold_time = finished;
     ++meta->compact_count;
+    meta->last_compact_time = finished;
     /* Scans that read the replaced base predate this XID. */
     meta->retire_xid = xid;
     /* A metapage written before pending_origin existed ends at extents[]. */
