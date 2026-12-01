@@ -1776,13 +1776,10 @@ _PG_init(void)
     DefineCustomIntVariable(
         "cuvs.cagra_batch_wait_us",
         "Daemon CAGRA micro-batch window in microseconds (0 = disabled).",
-        "#160. The cagra-path twin of cuvs.bf_batch_wait_us: when > 0, the daemon "
-        "coalesces concurrent single-query cagra searches arriving within this window "
-        "into one batched GPU dispatch. Under concurrency this improves throughput AND "
-        "p50 together, because queuing on the daemon's index mutex costs more than the "
-        "window; with a single client it is pure added latency, which is why the default "
-        "is 0. Coalesced requests run the multi-CTA batch kernel, whose recall can differ "
-        "from the single-query kernel by around 0.003 depending on the graph (issue #144).",
+        "When > 0, the daemon can coalesce compatible single-query CAGRA searches "
+        "arriving within this window into one GPU dispatch. A resident cursor batches "
+        "only its initial unfiltered GPU CAGRA search. The window adds latency when "
+        "there are no compatible requests. Batch dispatch can change ANN candidates.",
         &cuvs_cagra_batch_wait_us,
         0, 0, 10000,
         PGC_USERSET,
@@ -7002,6 +6999,7 @@ page_start_resident(IndexScanDesc scan, CuvsScanState *ss, const CuvsCagraMeta *
                                           query->x, query->dim, *search_k, meta->metric,
                                           cuvs_itopk_size, cuvs_search_width, cuvs_cpu_hnsw_fallback,
                                           cuvs_search_mode, cuvs_bf_precision,
+                                          (uint32) cuvs_cagra_batch_wait_us,
                                           supplement.positions ? &supplement : NULL, cursor, base,
                                           CUVS_PAGE_SEARCH_MAX_K, pending, CUVS_PAGE_SEARCH_MAX_K,
                                           &window, latency, &progress);

@@ -476,6 +476,18 @@ cuvs_cagra_search_filtered(CuvsCagraIndex index, const float *query_vec, int dim
                                   bitset_words, bitset_bits, results, device_id);
 }
 
+CuvsCagraResidentSearchStatus
+cuvs_cagra_search_resident_batch(CuvsCagraIndex index, const float *queries, int n_queries,
+                                 int dim, int k, CuvsSearchResult *results, int device,
+                                 uint32_t itopk_size, uint32_t search_width)
+{
+    if (n_queries < 1 || n_queries > CUVS_RESIDENT_CAGRA_BATCH_MAX)
+        return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+    int rc = cuvs_cagra_search_batch(index, queries, n_queries, dim, k, results, device,
+                                    itopk_size, search_width);
+    return rc == 0 ? CUVS_CAGRA_RESIDENT_SEARCH_OK : CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+}
+
 static int
 shim_search_batch(ShimIndex *ix, const float *queries, int n_queries, int dim,
                   int top_k, CuvsSearchResult *results)

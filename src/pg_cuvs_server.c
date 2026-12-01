@@ -19284,6 +19284,199 @@ page_resident_descending(const void *a, const void *b)
     return page_resident_compare(a, b, true);
 }
 
+/* The pointer stays pinned by every producer. It denotes one immutable
+ * database/index incarnation, graph generation, device and metric. READY
+ * can borrow its parent's overlay, so also bind the actual overlay owner. */
+typedef struct PageResidentBatchKey
+{
+    PageCagraGraph *graph;
+    uint64_t boot;
+    uint64_t owner_order;
+    uint64_t overlay_generation;
+    uint32_t k;
+    uint32_t itopk_size;
+    uint32_t search_width;
+    uint32_t wait_us;
+} PageResidentBatchKey;
+
+typedef struct PageResidentBatchRequest
+{
+    const float *query;
+    CuvsSearchResult *out;
+    int status;
+    bool done;
+} PageResidentBatchRequest;
+
+typedef struct PageResidentBatch
+{
+    struct PageResidentBatch *next;
+    PageResidentBatchKey key;
+    uint64_t deadline;
+    unsigned count;
+    PageResidentBatchRequest *members[CUVS_RESIDENT_CAGRA_BATCH_MAX];
+} PageResidentBatch;
+
+/* The first connection owns each group on its stack. Joining readers remain
+ * parked until their result is stable, even after the group is unlinked. */
+static pthread_mutex_t g_page_resident_batch_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_page_resident_batch_done = PTHREAD_COND_INITIALIZER;
+static PageResidentBatch *g_page_resident_batches;
+static unsigned g_page_resident_batch_groups;
+
+enum { PAGE_RESIDENT_BATCH_DECLINED = -1 };
+
+static bool
+page_resident_batch_same_key(const PageResidentBatchKey *a, const PageResidentBatchKey *b)
+{
+    return a->graph == b->graph && a->boot == b->boot && a->owner_order == b->owner_order &&
+        a->overlay_generation == b->overlay_generation && a->k == b->k &&
+        a->itopk_size == b->itopk_size && a->search_width == b->search_width && a->wait_us == b->wait_us;
+}
+
+/* Under the batch mutex, only the first reader still within its deadline
+ * can accept another member. No CUDA or registry work runs under this lock. */
+static bool
+page_resident_batch_accepts(const PageResidentBatch *batch, const PageResidentBatchKey *key, uint64_t now)
+{
+    return now < batch->deadline && batch->count < CUVS_RESIDENT_CAGRA_BATCH_MAX &&
+        page_resident_batch_same_key(&batch->key, key);
+}
+
+static void
+page_resident_batch_deliver(PageResidentBatch *batch, int status, const CuvsSearchResult *out)
+{
+    size_t stride = batch->key.k;
+
+    for (unsigned i = 0; i < batch->count; i++)
+    {
+        PageResidentBatchRequest *member = batch->members[i];
+
+        if (status == 0)
+            memcpy(member->out, out + i * stride, stride * sizeof(*out));
+        member->status = status;
+        member->done = true;
+    }
+}
+
+/* Released queue lock and live producer pins. Returning DECLINED hands each
+ * producer back to its existing individual cursor path. */
+static int
+page_resident_batch_dispatch(const PageResidentBatch *batch, const CuvsCmdFrame *cmd,
+                             const CuvsPageOverlayRequest *request, CuvsSearchResult *out)
+{
+    const PageResidentBatchKey *key = &batch->key;
+    PageCagraGraph *graph = key->graph, *owner = NULL;
+    size_t dim = graph->dim;
+    float *queries;
+    bool valid;
+
+    if (g_shutdown)
+        return 1;
+    if (dim > SIZE_MAX / sizeof(*queries) / batch->count)
+        return PAGE_RESIDENT_BATCH_DECLINED;
+    queries = malloc(batch->count * dim * sizeof(*queries));
+    if (!queries)
+        return PAGE_RESIDENT_BATCH_DECLINED;
+    for (unsigned i = 0; i < batch->count; i++)
+        memcpy(queries + i * dim, batch->members[i]->query, dim * sizeof(*queries));
+
+    pthread_mutex_lock(&g_index_mutex);
+    valid = !g_shutdown && !graph->search_invalidated && graph->fold_pins >= batch->count &&
+        find_page_overlay_graph(cmd, request, &owner, false) == graph && owner &&
+        owner->registered_order == key->owner_order &&
+        owner->overlay.generation == key->overlay_generation && owner->overlay.boot_id == key->boot;
+    if (valid)
+        ++g_unlocked_gpu_jobs;
+    pthread_mutex_unlock(&g_index_mutex);
+    if (!valid)
+    {
+        free(queries);
+        return g_shutdown ? 1 : PAGE_RESIDENT_BATCH_DECLINED;
+    }
+
+    CuvsCagraResidentSearchStatus status =
+        cuvs_cagra_search_resident_batch(graph->handle, queries, (int)batch->count, graph->dim,
+                                        key->k, out, graph->gpu, key->itopk_size, key->search_width);
+    if (status == CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED)
+    {
+        LOG_ERROR("[page_resident_batch] CUDA completion unconfirmed gpu=%d db=%u index=%u"
+                  " graph_nonce=%llu size=%u\n", graph->gpu, graph->db_oid, graph->index_oid,
+                  (unsigned long long)graph->graph_nonce, batch->count);
+        _Exit(EXIT_FAILURE); /* Keep pins, inputs, staging and the GPU job live. */
+    }
+    pthread_mutex_lock(&g_index_mutex);
+    --g_unlocked_gpu_jobs;
+    pthread_mutex_unlock(&g_index_mutex);
+    LOG_INFO("[page_resident_batch] gpu=%d db=%u index=%u index_nonce=%llu graph_nonce=%llu"
+             " overlay_generation=%llu size=%u k=%u itopk=%u width=%u wait_us=%u status=%d mono_us=%llu\n",
+             graph->gpu, graph->db_oid, graph->index_oid, (unsigned long long)graph->index_nonce,
+             (unsigned long long)graph->graph_nonce, (unsigned long long)key->overlay_generation,
+             batch->count, key->k, key->itopk_size, key->search_width, key->wait_us, status,
+             (unsigned long long)admission_mono_us());
+    free(queries);
+    return status == CUVS_CAGRA_RESIDENT_SEARCH_OK ? 0 : 1;
+}
+
+static int
+page_resident_batch_search(const PageResidentBatchKey *key, const CuvsCmdFrame *cmd,
+                           const CuvsPageOverlayRequest *request, const float *query, CuvsSearchResult *raw)
+{
+    PageResidentBatchRequest member = {.query = query, .out = raw};
+    PageResidentBatch leader;
+    CuvsSearchResult *out = NULL;
+    int status = PAGE_RESIDENT_BATCH_DECLINED;
+    uint64_t now;
+
+    pthread_mutex_lock(&g_page_resident_batch_mutex);
+    now = admission_mono_us();
+    for (PageResidentBatch *batch = g_page_resident_batches; batch; batch = batch->next)
+        if (page_resident_batch_accepts(batch, key, now))
+        {
+            batch->members[batch->count++] = &member;
+            while (!member.done)
+                pthread_cond_wait(&g_page_resident_batch_done, &g_page_resident_batch_mutex);
+            pthread_mutex_unlock(&g_page_resident_batch_mutex);
+            return member.status;
+        }
+    if (g_page_resident_batch_groups >= CUVS_BATCH_MAX || g_shutdown)
+    {
+        pthread_mutex_unlock(&g_page_resident_batch_mutex);
+        return g_shutdown ? 1 : PAGE_RESIDENT_BATCH_DECLINED;
+    }
+    leader = (PageResidentBatch) {.next = g_page_resident_batches, .key = *key,
+        .deadline = now + key->wait_us, .count = 1, .members = {&member}};
+    g_page_resident_batches = &leader;
+    ++g_page_resident_batch_groups;
+    pthread_mutex_unlock(&g_page_resident_batch_mutex);
+
+    while (!g_shutdown && (now = admission_mono_us()) < leader.deadline)
+    {
+        const struct timespec delay = {.tv_nsec = (long)(leader.deadline - now) * 1000};
+
+        nanosleep(&delay, NULL);
+    }
+    pthread_mutex_lock(&g_page_resident_batch_mutex);
+    PageResidentBatch **link = &g_page_resident_batches;
+    while (*link != &leader)
+        link = &(*link)->next;
+    *link = leader.next;
+    pthread_mutex_unlock(&g_page_resident_batch_mutex);
+
+    if (g_shutdown)
+        status = 1;
+    else if (leader.count > 1 &&
+             (out = malloc((size_t)leader.count * key->k * sizeof(*out))) != NULL)
+        status = page_resident_batch_dispatch(&leader, cmd, request, out);
+    pthread_mutex_lock(&g_page_resident_batch_mutex);
+    page_resident_batch_deliver(&leader, status, out);
+    --g_page_resident_batch_groups;
+    if (leader.count > 1)
+        pthread_cond_broadcast(&g_page_resident_batch_done);
+    pthread_mutex_unlock(&g_page_resident_batch_mutex);
+    free(out);
+    return status;
+}
+
 /* The graph pin protects its storage. The admission counter protects the
  * separate lifetime of temporary GPU allocations made by this call. */
 static int
@@ -19632,6 +19825,7 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
 #endif
     uint64_t started;
     uint64_t registered_order = 0, generation = 0;
+    uint64_t resident_owner_order = 0;
     int k = 0;
     const float *vectors;
     PageCagraGraph *graph, *owner;
@@ -19663,6 +19857,8 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
                 report_missing_bf = page_bf_miss_locked(graph, cmd->bf_precision, &bf_build);
             if (resident && reply.status == CUVS_STATUS_OK)
             {
+                if (cmd->cagra_batch_wait_us)
+                    resident_owner_order = owner->registered_order;
                 if (!page_graph_fold_pin_locked(graph, &search_ref))
                     reply.status = CUVS_STATUS_NOT_FOUND;
                 else if (request.from > request.base.folded)
@@ -19731,6 +19927,11 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
                 reply.status = CUVS_STATUS_NOT_FOUND;
                 goto unlock;
             }
+            if (cmd->cagra_batch_wait_us)
+            {
+                resident_owner_order = owner->registered_order;
+                generation = owner->overlay.generation;
+            }
             if (request.from > request.base.folded)
             {
                 snapshot = owner->overlay.head;
@@ -19749,7 +19950,20 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
         int rc;
 
         pthread_mutex_unlock(&g_index_mutex);
-        rc = page_resident_graph_search(graph, cmd, vectors, k, NULL, raw);
+        if (resident_owner_order && k > 0 && cmd->search_mode == 0 &&
+            (!cmd->use_cpu_hnsw || !graph->cpu_hnsw))
+        {
+            const PageResidentBatchKey key = {.graph = graph, .boot = request.boot_id,
+                .owner_order = resident_owner_order, .overlay_generation = generation, .k = (uint32_t)k,
+                .itopk_size = cmd->itopk_size, .search_width = cmd->search_width,
+                .wait_us = cmd->cagra_batch_wait_us > 10000 ? 10000 : cmd->cagra_batch_wait_us};
+
+            rc = page_resident_batch_search(&key, cmd, &request, vectors, raw);
+            if (rc == PAGE_RESIDENT_BATCH_DECLINED)
+                rc = page_resident_graph_search(graph, cmd, vectors, k, NULL, raw);
+        }
+        else
+            rc = page_resident_graph_search(graph, cmd, vectors, k, NULL, raw);
         pthread_mutex_lock(&g_index_mutex);
         if (rc != 0)
         {
