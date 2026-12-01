@@ -201,7 +201,6 @@ void cuvs_cagra_compact_width_params(Relation index, int *degree, int *intermedi
 void cuvs_cagra_report_compact_width(Relation index, bool keep_width, int degree,
                                      int intermediate, uint32 width_before, uint32 width_after);
 #endif
-/* Published page-format compaction rebuilds, 0 for an unreadable metapage. */
 CuvsCagraSlotResult cuvs_cagra_pending_tid(Relation index, const CuvsCagraMeta *meta,
                                          BlockNumber nblocks, BlockNumber block,
                                          uint64 position, ItemPointer tid);
