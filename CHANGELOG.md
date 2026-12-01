@@ -123,6 +123,18 @@ build with `CUVS_PAGE_FORMAT=1`.
   with `cuvs.page_resident_search=on`. `cuvs.resident_supply=on` enables
   background supply on builds with native page-format folding. Both settings
   default to `off`.
+- `cuvs.search_more` (experimental, default `off`) and `cuvs.search_more_max_components`
+  (default 8,388,608): when the first candidates of an eligible CAGRA L2 query do not fill
+  the requested `LIMIT`, one additional bounded GPU pass scores up to 32,768 rows of the
+  resident dataset under the same statement snapshot and graph generation, and the rows
+  are sorted by SQL distance before they are returned. Eligible queries are forward L2
+  scans of a clean, resident, unsharded legacy CAGRA index in the daemon's default index
+  directory, on a single heap table with a constant query vector and a constant
+  `LIMIT <= cuvs.k <= 512`; other plans keep their route. See `docs/reference.md`.
+  Measured once on an A100 80GB (PostgreSQL 16.16, 10,000 rows, 100 deleted, one insert,
+  `LIMIT 100`): 1 row with the option off and 100 with it on, all matching a sequential
+  scan; median total execution time over 24 `EXPLAIN ANALYZE` samples 0.575 ms off and
+  5.572 ms on (#284).
 
 ### Changed
 
