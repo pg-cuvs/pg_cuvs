@@ -117,11 +117,15 @@ checkpoint_timeout = '30min'
 
     @contextmanager
     def daemon(self, binary, label, *, seed_bf=False, fault=None, vram_mib=None, max_indexes=None,
-               overlay_host_bytes=None, overlay_gate_dir=None, syscall_trace=None, bf_unpin_fifo=None):
+               overlay_host_bytes=None, overlay_gate_dir=None, syscall_trace=None, bf_unpin_fifo=None,
+               rebuild_register_fifo=None):
         env = self.env.copy()
         env.pop("CUVS_TEST_PAGE_BF_UNPIN_FIFO", None)
         if bf_unpin_fifo is not None:
             env["CUVS_TEST_PAGE_BF_UNPIN_FIFO"] = str(bf_unpin_fifo)
+        env.pop("CUVS_TEST_PAGE_REBUILD_REGISTER_FIFO", None)
+        if rebuild_register_fifo is not None:
+            env["CUVS_TEST_PAGE_REBUILD_REGISTER_FIFO"] = str(rebuild_register_fifo)
         for gate in ("score", "receive"):
             key = f"CUVS_TEST_PAGE_OVERLAY_{gate.upper()}_FIFO"
             env.pop(key, None)

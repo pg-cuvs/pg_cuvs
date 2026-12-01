@@ -23122,6 +23122,9 @@ handle_page_rebuild(int client_fd, const CuvsCmdFrame *cmd)
                      cmd->db_oid, cmd->index_oid, (unsigned long long) nonce);
     }
 
+#ifdef CUVS_TEST_HOOKS
+    page_overlay_test_gate("CUVS_TEST_PAGE_REBUILD_REGISTER_FIFO");
+#endif
     rebuilt = calloc(1, sizeof(*rebuilt));
     pthread_mutex_lock(&g_index_mutex);
     release_build_vram(needed, device);
