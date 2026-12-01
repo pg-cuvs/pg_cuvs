@@ -881,7 +881,7 @@ force exact heap search.
 
 | Reloption | Type | Default | Values | Notes |
 |-----------|------|---------|--------|-------|
-| `source` | string | `` | a legacy `cagra` index name on the same table | empty = private direct HNSW file build from the heap (op23), without a persistent CAGRA index |
+| `source` | string | `` | a `cagra` index name on the same table, legacy or experimental page format | empty = private direct HNSW file build from the heap (op23), without a persistent CAGRA index |
 | `mode` | string | `nsw` | `nsw`, `hnswlib`, `hnsw`, `hnswlib_file` | `nsw` and `hnswlib` are recommended. With `source`, `nsw` and `hnsw` give the same graph: level 0 from the CAGRA graph and upper layers built by the daemon on the host. Since 0.9.3 this path checks the pgvector version as the heap build does (outside the supported range is an error, not a warning) |
 | `m` | int | `32` | 2–100 | Heap builds use `m` as the HNSW neighbor capacity, including the pgvector maintenance fallback of a source index. With `source`, the converted graph supplies M. A differing explicit value produces a warning. |
 | `ef_construction` | int | `64` | 4–1000 | Sets construction effort for direct heap builds. The build records the configured value in the index metapage. A conversion from a legacy CAGRA index uses the option only for that metapage value during the build. pgvector maintenance fallback uses at least `2 * m`. |
@@ -959,14 +959,68 @@ may differ from the source graph. It uses the stored `m` and raises
 `ef_construction` to at least `2 * m` for the build if needed. When it raises
 that value, the build runs serially and leaves the catalog options unchanged.
 
+**Experimental page-format sources (`CUVS_PAGE_FORMAT=1`).** A page-format
+CAGRA index can be a source in every mode and for `pg_cuvs_build_hnsw()`.
+The conversion reads the index's published head and the heap TIDs of its
+slots, and the daemon exports the GPU graph of exactly that head (IPC opcodes
+76–79). A source is refused with SQLSTATE `55000` and
+a hint when it
+
+- has pending inserts (`has pending inserts`). With native page-format
+  folding the hint names `pg_cuvs_compact`: repeat it until the pending rows
+  are folded, or `REINDEX` the source.
+- has slots that VACUUM removed (`has rows removed by VACUUM`). Page format
+  has no compaction, so only a `REINDEX` of the source removes them.
+- has no GPU graph (`has no GPU graph`), which a build of fewer than two rows
+  leaves.
+- is not resident in the daemon with that head (`is not resident in
+  pg_cuvs_server`), for example while the daemon restores it after a restart,
+  or was restored from an older checkpoint without all of its rows as graph
+  rows (`was restored without all of its rows`).
+
+These messages differ from the legacy messages about `.delta`, `.tombstone`
+and `.stale` files. Without a running daemon the conversion fails with
+`pg_cuvs_server is unavailable`. A daemon older than the extension answers
+the new opcodes with `unknown op`; the error reports status 1 and the hint
+asks to restart `pg_cuvs_server` after installing the extension.
+For `mode = 'hnswlib_file'` the daemon passes the hnswlib file that a build
+with `cuvs.cpu_hnsw_fallback = on` wrote into the index's storage directory.
+The build syncs the file and records its size and CRC-32 in
+`index.hnsw.crc` before it returns, and each export checks the file's
+identity and the CRC-32 of the copy it sends. On builds with native folding
+the file is also used after a daemon restart, when recovery restores that
+build's graph from its checkpoint. Only the head that build published has
+that file. A head with folded rows, a build without the setting, a build of
+fewer than 16 rows (which serializes no hnswlib file even with the setting)
+or a file that no longer matches its record fails as a legacy source without
+a binding does (`hnswlib_file sidecar has no matching CAGRA generation
+binding`, SQLSTATE `55000`). `REINDEX` the source with the setting on to write
+a new file, except below 16 rows, where only modes `nsw` and `hnsw` or a heap
+build apply: mode `hnswlib` serializes no stream there either and fails with
+the not-resident error. A failure to read the file reports
+`could not read the hnswlib file` (SQLSTATE `58030`).
+During a regular `REINDEX` or table maintenance of an existing target, the
+conditions that PostgreSQL finds in the index and heap before it asks the
+daemon (pending inserts, slots removed by VACUUM, no GPU graph, a different
+heap generation, an unreadable index page) rebuild the target from the heap
+as for a legacy source, and so does a `hnswlib_file` head without its file.
+`VACUUM FULL` and `CLUSTER` also rebuild it from the heap while the source
+still waits for its own rebuild. Errors that the daemon reports (`is not
+resident in pg_cuvs_server`, `was restored without all of its rows`,
+`pg_cuvs_server is unavailable`, `unknown op`, `could not read the hnswlib
+file`) fail the `REINDEX` or maintenance command, as a legacy source fails
+when its daemon cannot export it. Retry once the daemon holds the head,
+`REINDEX` the source first, or drop and recreate the target without a
+source.
+
 Source-based `CREATE INDEX CONCURRENTLY` and `REINDEX INDEX CONCURRENTLY`
 require a source without pending changes. Rebuild that source before retrying,
 or use an ordinary rebuild of the existing HNSW index. A heap tablespace move
 changes the heap generation and requires a new source build for explicit
 conversion.
 
-The `hnswlib_file` mode opens files in the source index directory and
-requires a build-time binding between the HNSW graph and the source CAGRA's
+For a legacy source, the `hnswlib_file` mode opens files in the source index
+directory and requires a build-time binding between the HNSW graph and the source CAGRA's
 TID file. The binding records each file's device, inode, size and SHA-256.
 Verification reads both files to compute their digests.
 A failed CAGRA rebuild preserves the binding when it restores the same files

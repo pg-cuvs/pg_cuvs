@@ -76,6 +76,7 @@
 #include <poll.h>
 #include <sys/statvfs.h>
 #include <sys/file.h>
+#include <sys/sendfile.h>
 
 /* CSPRNG fill for reply-shm key suffixes (#87). getrandom(2) is Linux-only;
  * fall back to arc4random_buf() on macOS/BSD (never fails) so this file still
@@ -428,6 +429,33 @@ typedef struct PageCagraRetiredBoot
     uint64_t boot_id;
 } PageCagraRetiredBoot;
 
+/* The hnswlib file a page-format base build serialized next to its
+ * checkpoint (cuvs.cpu_hnsw_fallback), for mode hnswlib_file. The graph keeps
+ * no descriptor: an export opens the path and requires the recorded file
+ * identity and content. An empty path means the head has no such file. */
+typedef struct PageHnswFile
+{
+    char path[512];
+    uint64_t device;
+    uint64_t inode;
+    uint64_t bytes;
+    uint32_t crc;
+} PageHnswFile;
+
+/* index.hnsw.crc: the size and CRC-32 of index.hnsw, written and synced
+ * with the file before the BUILD reply so recovery can trust it. */
+#define PAGE_HNSW_FILE_MAGIC   0x43534e48u /* 'HNSC' LE */
+#define PAGE_HNSW_FILE_VERSION 1u
+typedef struct PageHnswFileRecord
+{
+    uint32_t magic;
+    uint32_t version;
+    uint64_t bytes;
+    uint32_t crc;
+    uint32_t record_crc;  /* of the fields above */
+} PageHnswFileRecord;
+_Static_assert(sizeof(PageHnswFileRecord) == 24, "page hnswlib file record layout");
+
 /* Page-format graphs never participate in the OID-only legacy registry. */
 typedef struct PageCagraGraph
 {
@@ -446,6 +474,8 @@ typedef struct PageCagraGraph
     int gpu;
     CuvsCagraIndex handle;
     CuvsHnswIndex cpu_hnsw;
+    /* Only a base head (no folded rows) built with the CPU HNSW has one. */
+    PageHnswFile hnsw_file;
     CuvsBfIndex bf[2];
     size_t bf_bytes[2];
     uint32_t bf_miss_reported;
@@ -10152,11 +10182,123 @@ done:
 }
 #endif
 
+static int write_all_fd(int fd, const void *buf, size_t len);
+
+static bool
+page_hnsw_file_paths(const char *graph, char path[512], char record[512])
+{
+    return snprintf(path, 512, "%s/index.hnsw", graph) < 512 &&
+        snprintf(record, 512, "%s/index.hnsw.crc", graph) < 512;
+}
+
+/* Sync the build's hnswlib file, record its size and CRC-32 beside it and
+ * sync the graph directory. Records the file's identity on success. */
+static bool
+page_hnsw_file_seal(const char *graph, PageHnswFile *out)
+{
+    char path[512], record_path[512], temporary[528];
+    PageHnswFileRecord record = {.magic = PAGE_HNSW_FILE_MAGIC, .version = PAGE_HNSW_FILE_VERSION};
+    unsigned char buffer[65536];
+    uint32_t crc = cuvs_crc32_stream_begin();
+    struct stat st;
+    off_t offset = 0;
+    bool ok;
+    int fd;
+
+    memset(out, 0, sizeof(*out));
+    if (!page_hnsw_file_paths(graph, path, record_path) ||
+        snprintf(temporary, sizeof(temporary), "%s.tmp", record_path) >= (int) sizeof(temporary))
+        return false;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    ok = fsync(fd) == 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    while (ok && offset < st.st_size)
+    {
+        size_t want = (size_t) (st.st_size - offset) < sizeof(buffer) ?
+            (size_t) (st.st_size - offset) : sizeof(buffer);
+        ssize_t n = pread(fd, buffer, want, offset);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            ok = false;
+        else
+        {
+            crc = cuvs_crc32_stream_update(crc, buffer, (size_t) n);
+            offset += n;
+        }
+    }
+    close(fd);
+    if (!ok)
+        return false;
+    record.bytes = (uint64_t) st.st_size;
+    record.crc = cuvs_crc32_stream_end(crc);
+    record.record_crc = cuvs_crc32(&record, offsetof(PageHnswFileRecord, record_crc));
+    fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    ok = fd >= 0 && write_all_fd(fd, &record, sizeof(record)) == 0 && fsync(fd) == 0;
+    if (fd >= 0 && close(fd) != 0)
+        ok = false;
+    if (!ok || rename(temporary, record_path) != 0 || sync_build_path(graph, O_DIRECTORY) != 0)
+    {
+        unlink(temporary);
+        return false;
+    }
+    memcpy(out->path, path, sizeof(out->path));
+    out->device = (uint64_t) st.st_dev;
+    out->inode = (uint64_t) st.st_ino;
+    out->bytes = record.bytes;
+    out->crc = record.crc;
+    return true;
+}
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+/* Recovery: accept the restored base's hnswlib file only with a valid
+ * record of the same size. Its content is checked when it is exported. */
+static bool
+page_hnsw_file_load(const char *graph, PageHnswFile *out)
+{
+    char path[512], record_path[512];
+    PageHnswFileRecord record;
+    struct stat st;
+    bool ok;
+    int fd;
+
+    memset(out, 0, sizeof(*out));
+    if (!page_hnsw_file_paths(graph, path, record_path))
+        return false;
+    fd = open(record_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    ok = pread(fd, &record, sizeof(record), 0) == (ssize_t) sizeof(record) &&
+        fstat(fd, &st) == 0 && st.st_size == (off_t) sizeof(record) &&
+        record.magic == PAGE_HNSW_FILE_MAGIC && record.version == PAGE_HNSW_FILE_VERSION &&
+        record.bytes > 0 &&
+        record.record_crc == cuvs_crc32(&record, offsetof(PageHnswFileRecord, record_crc));
+    close(fd);
+    if (!ok)
+        return false;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t) st.st_size == record.bytes;
+    close(fd);
+    if (!ok)
+        return false;
+    memcpy(out->path, path, sizeof(out->path));
+    out->device = (uint64_t) st.st_dev;
+    out->inode = (uint64_t) st.st_ino;
+    out->bytes = record.bytes;
+    out->crc = record.crc;
+    return true;
+}
+#endif
+
 /* An unregistered page-format graph is identified by both nonces. */
 static int
 persist_page_build(const CuvsCmdFrame *cmd, const CuvsPageBuildRequest *request,
                    const char *root, CuvsCagraIndex handle, int gpu, uint64_t *graph_nonce,
-                   CuvsHnswIndex *cpu_hnsw)
+                   CuvsHnswIndex *cpu_hnsw, PageHnswFile *hnsw_file)
 {
     char index_path[512], incarnation[512], graph[512], filename[512];
 #ifndef CUVS_CAGRA_FOLD_ENABLED
@@ -10209,10 +10351,18 @@ persist_page_build(const CuvsCmdFrame *cmd, const CuvsPageBuildRequest *request,
         sync_page_incarnation(root, index_path, incarnation) != 0)
         goto failed;
 #endif
+    memset(hnsw_file, 0, sizeof(*hnsw_file));
     if (cmd->use_cpu_hnsw &&
         snprintf(filename, sizeof(filename), "%s/index.hnsw", graph) < (int) sizeof(filename) &&
         cuvs_hnsw_serialize(handle, filename, gpu) == CUVS_HNSW_SERIALIZE_OK)
+    {
         *cpu_hnsw = cuvs_hnsw_deserialize(filename, (int) cmd->dim, cmd->metric, gpu);
+        /* Offer the file to mode hnswlib_file only when it loaded, and only
+         * once it and its record are durable. */
+        if (*cpu_hnsw && !page_hnsw_file_seal(graph, hnsw_file))
+            LOG_WARN("pg_cuvs_server: cannot record the page-format hnswlib file of %u/%u; "
+                     "mode hnswlib_file is unavailable for it\n", cmd->db_oid, cmd->index_oid);
+    }
     if (cmd->use_cpu_hnsw && !*cpu_hnsw)
         LOG_WARN("pg_cuvs_server: page-format CPU HNSW unavailable for %u/%u; using CAGRA\n",
                  cmd->db_oid, cmd->index_oid);
@@ -10646,11 +10796,12 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
         (force_no_dataset || cuvs_last_build_attach_failed());
     uint64_t page_graph_nonce = 0;
     CuvsHnswIndex page_cpu_hnsw = NULL;
+    PageHnswFile page_hnsw_file = {{0}};
     bool page_denied = page_build && (new_handle || build_att) &&
         !build_publish_allowed(client_fd);
     int page_status = page_build && new_handle && !page_denied ?
         persist_page_build(cmd, page_build, page_root, new_handle, target_gpu,
-                           &page_graph_nonce, &page_cpu_hnsw) : 0;
+                           &page_graph_nonce, &page_cpu_hnsw, &page_hnsw_file) : 0;
     if (page_build && build_att && !page_denied)
         page_status = persist_empty_page_build(cmd, page_build, page_root);
 #ifdef CUVS_TEST_HOOKS
@@ -10766,6 +10917,7 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
             entry->loaded_at = time(NULL);
             entry->registered_order = ++g_page_access;
             entry->cpu_hnsw = page_cpu_hnsw;
+            entry->hnsw_file = page_hnsw_file;
             entry->bytes = final;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
             entry->boundary.graph_rows = entry->n_slots;
@@ -12650,62 +12802,13 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
  *   delta_merged = dim
  *   error[]    = shm_key (null-terminated)
  * ---------------------------------------------------------------- */
+/* Pack an extracted graph, its vectors and its TIDs into a sealed segment and
+ * reply. Takes ownership of adj, vecs and tids. */
 static void
-handle_export_adjacency(int client_fd, const CuvsCmdFrame *cmd)
+export_adjacency_send(int client_fd, uint32_t db, uint32_t idx, uint32_t *adj, float *vecs,
+                      uint64_t *tids, size_t n_vecs, int graph_degree, uint32_t dim,
+                      uint32_t metric, uint64_t lock_held_us)
 {
-    uint32_t db  = cmd->db_oid;
-    uint32_t idx = cmd->index_oid;
-
-    pthread_mutex_lock(&g_index_mutex);
-    uint64_t lock_t0 = cuvs_hnsw_monotonic_us();
-    IndexEntry *e = find_index(db, idx);
-    if (!e || !e->valid || !e->handle || e->shard_count >= 2)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
-                        "index not loaded or sharded (call after CREATE INDEX USING cagra)");
-        return;
-    }
-    if (!entry_current_as(e, cmd, 1))   /* never export a build of another index or heap state */
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        send_error_code(client_fd, CUVS_STATUS_NOT_CURRENT, ENTRY_NOT_CURRENT_TEXT);
-        return;
-    }
-
-    /* Hold the mutex while extracting from VRAM to prevent eviction. */
-    uint32_t *adj  = NULL;
-    float    *vecs = NULL;
-    size_t    n_vecs;
-    int       graph_degree;
-    int       gpu  = (int)e->gpu_device_id;
-
-    int       vec_dim = 0;
-    if (cuvs_cagra_extract_adjacency(e->handle, &adj, &vecs, &n_vecs,
-                                      &graph_degree, &vec_dim, gpu) != 0)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "cuvs_cagra_extract_adjacency failed");
-        return;
-    }
-
-    uint32_t dim     = e->dim;
-    int64_t   n_vecs_i = e->n_vecs;
-    /* I3-B: copy the TIDs under the lock; the registry's array can be freed
-     * by an eviction (e.g. the reclaim thread) once the lock is released. */
-    uint64_t *tids   = malloc((size_t)n_vecs_i * sizeof(uint64_t));
-    if (!tids)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "out of memory for export");
-        return;
-    }
-    memcpy(tids, e->tids, (size_t)n_vecs_i * sizeof(uint64_t));
-    uint64_t lock_held_us = cuvs_hnsw_monotonic_us() - lock_t0;
-    pthread_mutex_unlock(&g_index_mutex);
-
     /* Pack into shared memory:
      *   [uint32_t n_vecs][uint32_t graph_degree][uint32_t dim][uint32_t pad]
      *   [uint32_t adj[n_vecs * graph_degree]]
@@ -12789,7 +12892,7 @@ handle_export_adjacency(int client_fd, const CuvsCmdFrame *cmd)
     hp[0] = (uint32_t)n_vecs;
     hp[1] = (uint32_t)graph_degree;
     hp[2] = (uint32_t)dim;
-    hp[3] = e->metric;  /* CUVS_METRIC_* for source metric validation */
+    hp[3] = metric;  /* CUVS_METRIC_* for source metric validation */
 
     char *dp = (char *)mem + hdr_bytes;
     memcpy(dp, adj,  adj_bytes);   dp += adj_bytes;
@@ -12816,7 +12919,66 @@ handle_export_adjacency(int client_fd, const CuvsCmdFrame *cmd)
     if (cuvs_fd_send(client_fd, pass_fd, &reply, sizeof(reply)) != 0)
         LOG_ERROR("[handle_export_adjacency] fd handoff failed for %u/%u\n", db, idx);
     close(pass_fd);
-    (void)n_vecs_i;
+}
+
+static void
+handle_export_adjacency(int client_fd, const CuvsCmdFrame *cmd)
+{
+    uint32_t db  = cmd->db_oid;
+    uint32_t idx = cmd->index_oid;
+
+    pthread_mutex_lock(&g_index_mutex);
+    uint64_t lock_t0 = cuvs_hnsw_monotonic_us();
+    IndexEntry *e = find_index(db, idx);
+    if (!e || !e->valid || !e->handle || e->shard_count >= 2)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
+                        "index not loaded or sharded (call after CREATE INDEX USING cagra)");
+        return;
+    }
+    if (!entry_current_as(e, cmd, 1))   /* never export a build of another index or heap state */
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_NOT_CURRENT, ENTRY_NOT_CURRENT_TEXT);
+        return;
+    }
+
+    /* Hold the mutex while extracting from VRAM to prevent eviction. */
+    uint32_t *adj  = NULL;
+    float    *vecs = NULL;
+    size_t    n_vecs;
+    int       graph_degree;
+    int       gpu  = (int)e->gpu_device_id;
+
+    int       vec_dim = 0;
+    if (cuvs_cagra_extract_adjacency(e->handle, &adj, &vecs, &n_vecs,
+                                      &graph_degree, &vec_dim, gpu) != 0)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "cuvs_cagra_extract_adjacency failed");
+        return;
+    }
+
+    uint32_t dim     = e->dim;
+    int64_t   n_vecs_i = e->n_vecs;
+    /* I3-B: copy the TIDs under the lock; the registry's array can be freed
+     * by an eviction (e.g. the reclaim thread) once the lock is released. */
+    uint64_t *tids   = malloc((size_t)n_vecs_i * sizeof(uint64_t));
+    if (!tids)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "out of memory for export");
+        return;
+    }
+    memcpy(tids, e->tids, (size_t)n_vecs_i * sizeof(uint64_t));
+    uint32_t metric = e->metric;
+    uint64_t lock_held_us = cuvs_hnsw_monotonic_us() - lock_t0;
+    pthread_mutex_unlock(&g_index_mutex);
+    export_adjacency_send(client_fd, db, idx, adj, vecs, tids, n_vecs, graph_degree, dim,
+                          metric, lock_held_us);
 }
 
 /* ----------------------------------------------------------------
@@ -12855,6 +13017,84 @@ hnsw_export_tids_fd(int64_t n, uint32_t dim, uint32_t metric, const uint64_t *ti
         return -1;
     }
     return fd;
+}
+
+/* Reply to a serialization of one CAGRA graph into mfd, with its paired TID
+ * file when requested. Takes ownership of mfd and tids_fd. */
+static void
+export_hnsw_shm_send(int client_fd, uint32_t db, uint32_t idx, int mfd, int hrc,
+                     bool paired, int tids_fd)
+{
+    if (hrc != CUVS_HNSW_SERIALIZE_OK)
+    {
+        /*
+         * A failed serialize may have written into the memfd — the CPU shim
+         * opens before it can fail on write or close, and the GPU wrapper
+         * catches serialization exceptions after the stream exists. There is
+         * nothing to unlink: closing the descriptor frees the inode.
+         */
+        close(mfd);
+        if (hrc == CUVS_HNSW_SERIALIZE_SKIPPED)
+            send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
+                            "index too small for an HNSW sidecar");
+        else
+            send_error(client_fd, "from_cagra/serialize failed");
+        return;
+    }
+    if (paired && tids_fd < 0)
+    {
+        close(mfd);
+        send_error(client_fd, "cannot export matching HNSW TIDs");
+        return;
+    }
+
+    /*
+     * Seal the sidecar read-only before it leaves this process.
+     *
+     * memfd_create returns an O_RDWR description, and SCM_RIGHTS hands the
+     * receiver that same description — so without this the PG backend (a
+     * different uid) would gain write access the previous scheme never gave
+     * it: the old code passed a descriptor from open(path, O_RDONLY). Sealing
+     * is stronger than restoring O_RDONLY, because it makes the bytes
+     * immutable for *every* holder rather than for one descriptor, so neither
+     * side can mutate the buffer between the importer's two read passes.
+     *
+     * F_SEAL_WRITE can only fail with EBUSY if a writable mapping exists; the
+     * serializers write through stdio/ofstream, never mmap. Treat a failure as
+     * fatal rather than shipping a writable descriptor.
+     */
+    if (fcntl(mfd, F_ADD_SEALS,
+              F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) != 0)
+    {
+        LOG_ERROR("[handle_export_hnsw_shm] F_ADD_SEALS failed errno=%d\n", errno);
+        close(mfd);
+        if (tids_fd >= 0) close(tids_fd);
+        send_error(client_fd, "cannot seal hnsw sidecar");
+        return;
+    }
+
+    LOG_INFO("[handle_export_hnsw_shm] %u/%u → memfd (sealed, fd-passed)\n", db, idx);
+
+    /*
+     * #165: hand the serialized sidecar over as an SCM_RIGHTS fd. There is no
+     * path to unlink and no reopen to fail — the memfd created above *is* what
+     * gets passed. The serializers write through their own file description,
+     * but the page hnswlib_file copy writes through this one and leaves its
+     * offset at the end. The consumer dup()s it and rewind()s the dup
+     * (hnsw_open_stream), and the preflight reads with pread.
+     */
+    CuvsReplyHeader reply = {0};
+    reply.status = CUVS_STATUS_OK;
+    reply.n_results = paired ? 2 : 0;
+    /* error[] carries a label for log correlation only (#165); there is no
+     * longer a filesystem path to report. */
+    snprintf(reply.error, sizeof(reply.error), "memfd:pg_cuvs_hnsw %u/%u", db, idx);
+    if (cuvs_fd_send(client_fd, mfd, &reply, sizeof(reply)) != 0)
+        LOG_ERROR("[handle_export_hnsw_shm] fd handoff failed for %u/%u\n", db, idx);
+    else if (paired && cuvs_fd_send(client_fd, tids_fd, "", 1) != 0)
+        LOG_ERROR("[handle_export_hnsw_shm] TID handoff failed for %u/%u\n", db, idx);
+    close(mfd);
+    if (tids_fd >= 0) close(tids_fd);
 }
 
 static void
@@ -12963,75 +13203,7 @@ handle_export_hnsw_shm(int client_fd, const CuvsCmdFrame *cmd)
     if (e && e->handle == handle && e->inflight > 0)
         e->inflight--;
     pthread_mutex_unlock(&g_index_mutex);
-    if (hrc != CUVS_HNSW_SERIALIZE_OK)
-    {
-        /*
-         * A failed serialize may have written into the memfd — the CPU shim
-         * opens before it can fail on write or close, and the GPU wrapper
-         * catches serialization exceptions after the stream exists. There is
-         * nothing to unlink: closing the descriptor frees the inode.
-         */
-        close(mfd);
-        if (hrc == CUVS_HNSW_SERIALIZE_SKIPPED)
-            send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
-                            "index too small for an HNSW sidecar");
-        else
-            send_error(client_fd, "from_cagra/serialize failed");
-        return;
-    }
-    if (paired && tids_fd < 0)
-    {
-        close(mfd);
-        send_error(client_fd, "cannot export matching HNSW TIDs");
-        return;
-    }
-
-    /*
-     * Seal the sidecar read-only before it leaves this process.
-     *
-     * memfd_create returns an O_RDWR description, and SCM_RIGHTS hands the
-     * receiver that same description — so without this the PG backend (a
-     * different uid) would gain write access the previous scheme never gave
-     * it: the old code passed a descriptor from open(path, O_RDONLY). Sealing
-     * is stronger than restoring O_RDONLY, because it makes the bytes
-     * immutable for *every* holder rather than for one descriptor, so neither
-     * side can mutate the buffer between the importer's two read passes.
-     *
-     * F_SEAL_WRITE can only fail with EBUSY if a writable mapping exists; the
-     * serializers write through stdio/ofstream, never mmap. Treat a failure as
-     * fatal rather than shipping a writable descriptor.
-     */
-    if (fcntl(mfd, F_ADD_SEALS,
-              F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) != 0)
-    {
-        LOG_ERROR("[handle_export_hnsw_shm] F_ADD_SEALS failed errno=%d\n", errno);
-        close(mfd);
-        if (tids_fd >= 0) close(tids_fd);
-        send_error(client_fd, "cannot seal hnsw sidecar");
-        return;
-    }
-
-    LOG_INFO("[handle_export_hnsw_shm] %u/%u → memfd (sealed, fd-passed)\n", db, idx);
-
-    /*
-     * #165: hand the serialized sidecar over as an SCM_RIGHTS fd. There is no
-     * path to unlink and no reopen to fail — the memfd created above *is* what
-     * gets passed. The serializer wrote through its own file description, so
-     * this descriptor's offset is untouched; the consumer dup()s it and
-     * rewind()s the dup anyway (hnsw_open_stream).
-     */
-    CuvsReplyHeader reply = {0};
-    reply.status = CUVS_STATUS_OK;
-    reply.n_results = paired ? 2 : 0;
-    /* error[] carries a label for log correlation only (#165); there is no
-     * longer a filesystem path to report. */
-    snprintf(reply.error, sizeof(reply.error), "memfd:pg_cuvs_hnsw %u/%u", db, idx);
-    if (cuvs_fd_send(client_fd, mfd, &reply, sizeof(reply)) != 0)
-        LOG_ERROR("[handle_export_hnsw_shm] fd handoff failed for %u/%u\n", db, idx);
-    else if (paired && cuvs_fd_send(client_fd, tids_fd, "", 1) != 0)
-        LOG_ERROR("[handle_export_hnsw_shm] TID handoff failed for %u/%u\n", db, idx);
-    close(mfd);
-    if (tids_fd >= 0) close(tids_fd);
+    export_hnsw_shm_send(client_fd, db, idx, mfd, hrc, paired, tids_fd);
 }
 
 static int
@@ -13549,68 +13721,16 @@ done:
  * over those copies (cuvs_hnsw_upper.c: no GPU memory, several threads,
  * stopped when the client goes) and written as the hnswlib file.
  * ---------------------------------------------------------------- */
+/* Build the upper layers over an extracted graph on the host, then reply with
+ * the hnswlib file and its TID file. Takes ownership of adj, vecs and tids. */
 static void
-export_hnsw_upper_locked_out(int client_fd, const CuvsCmdFrame *cmd)
+export_hnsw_upper_send(int client_fd, uint32_t db, uint32_t idx, uint32_t *adj, float *vecs,
+                       uint64_t *tids, size_t n_vecs, int graph_degree, uint32_t dim,
+                       uint32_t metric, uint64_t lock_held_us)
 {
-    uint32_t  db  = cmd->db_oid;
-    uint32_t  idx = cmd->index_oid;
-    uint32_t *adj  = NULL;
-    float    *vecs = NULL;
-    uint64_t *tids = NULL;
-    size_t    n_vecs = 0;
-    int       graph_degree = 0, vec_dim = 0;
     int       hfd = -1, tfd = -1;
     char      err[160];
     CuvsHnswUpperStats st;
-
-    pthread_mutex_lock(&g_index_mutex);
-    uint64_t lock_t0 = cuvs_hnsw_monotonic_us();
-    IndexEntry *e = find_index(db, idx);
-    if (!e || !e->valid || !e->handle || e->shard_count >= 2)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
-                        "index not loaded or sharded (call after CREATE INDEX USING cagra)");
-        return;
-    }
-    if (!entry_current_as(e, cmd, 1))   /* never export a build of another index or heap state */
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        send_error_code(client_fd, CUVS_STATUS_NOT_CURRENT, ENTRY_NOT_CURRENT_TEXT);
-        return;
-    }
-    int      gpu    = (int)e->gpu_device_id;
-    uint32_t dim    = e->dim;
-    uint32_t metric = e->metric;
-    int64_t  n_reg  = e->n_vecs;
-    if (cuvs_cagra_extract_adjacency(e->handle, &adj, &vecs, &n_vecs,
-                                      &graph_degree, &vec_dim, gpu) != 0)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "cuvs_cagra_extract_adjacency failed");
-        return;
-    }
-    if ((int64_t)n_vecs != n_reg || n_vecs > UINT32_MAX || vec_dim != (int)dim)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "graph rows or vector width do not match the registered index");
-        return;
-    }
-    tids = malloc(n_vecs * sizeof(uint64_t));
-    if (!tids)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "out of memory for export");
-        return;
-    }
-    memcpy(tids, e->tids, n_vecs * sizeof(uint64_t));
-    uint64_t lock_held_us = cuvs_hnsw_monotonic_us() - lock_t0;
-    pthread_mutex_unlock(&g_index_mutex);
-    e = NULL;   /* not read again */
-    (void)gpu;
 
     /* Level 0 as the backend's own conversion takes it: the first
      * min(graph_degree, 64) CAGRA neighbors, rounded down to even. */
@@ -13710,19 +13830,91 @@ export_hnsw_upper_locked_out(int client_fd, const CuvsCmdFrame *cmd)
 }
 
 static void
-handle_export_hnsw_upper(int client_fd, const CuvsCmdFrame *cmd)
+export_hnsw_upper_locked_out(int client_fd, const CuvsCmdFrame *cmd)
 {
-    /* Wait for the one running build, as long as the client still waits. */
+    uint32_t  db  = cmd->db_oid;
+    uint32_t  idx = cmd->index_oid;
+    uint32_t *adj  = NULL;
+    float    *vecs = NULL;
+    uint64_t *tids = NULL;
+    size_t    n_vecs = 0;
+    int       graph_degree = 0, vec_dim = 0;
+
+    pthread_mutex_lock(&g_index_mutex);
+    uint64_t lock_t0 = cuvs_hnsw_monotonic_us();
+    IndexEntry *e = find_index(db, idx);
+    if (!e || !e->valid || !e->handle || e->shard_count >= 2)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
+                        "index not loaded or sharded (call after CREATE INDEX USING cagra)");
+        return;
+    }
+    if (!entry_current_as(e, cmd, 1))   /* never export a build of another index or heap state */
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_NOT_CURRENT, ENTRY_NOT_CURRENT_TEXT);
+        return;
+    }
+    int      gpu    = (int)e->gpu_device_id;
+    uint32_t dim    = e->dim;
+    uint32_t metric = e->metric;
+    int64_t  n_reg  = e->n_vecs;
+    if (cuvs_cagra_extract_adjacency(e->handle, &adj, &vecs, &n_vecs,
+                                      &graph_degree, &vec_dim, gpu) != 0)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "cuvs_cagra_extract_adjacency failed");
+        return;
+    }
+    if ((int64_t)n_vecs != n_reg || n_vecs > UINT32_MAX || vec_dim != (int)dim)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "graph rows or vector width do not match the registered index");
+        return;
+    }
+    tids = malloc(n_vecs * sizeof(uint64_t));
+    if (!tids)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "out of memory for export");
+        return;
+    }
+    memcpy(tids, e->tids, n_vecs * sizeof(uint64_t));
+    uint64_t lock_held_us = cuvs_hnsw_monotonic_us() - lock_t0;
+    pthread_mutex_unlock(&g_index_mutex);
+    e = NULL;   /* not read again */
+    (void)gpu;
+    export_hnsw_upper_send(client_fd, db, idx, adj, vecs, tids, n_vecs, graph_degree, dim,
+                           metric, lock_held_us);
+}
+
+/* Wait for the one running build, as long as the client still waits. False
+ * when the client went away; true with g_upper_mutex held. */
+static bool
+export_hnsw_upper_enter(int client_fd, const CuvsCmdFrame *cmd)
+{
     while (pthread_mutex_trylock(&g_upper_mutex) != 0)
     {
         if (client_gone(&client_fd))
         {
             LOG_INFO("[handle_export_hnsw_upper] %u/%u: client gone while queued\n",
                      cmd->db_oid, cmd->index_oid);
-            return;
+            return false;
         }
         (void)poll(NULL, 0, 50);
     }
+    return true;
+}
+
+static void
+handle_export_hnsw_upper(int client_fd, const CuvsCmdFrame *cmd)
+{
+    if (!export_hnsw_upper_enter(client_fd, cmd))
+        return;
     export_hnsw_upper_locked_out(client_fd, cmd);
     pthread_mutex_unlock(&g_upper_mutex);
 }
@@ -13740,6 +13932,382 @@ page_cache_stats_bf(CuvsCacheStats *cs, const PageCagraGraph *page, int dev)
             cs->bf_precision = precision;
         }
 }
+
+#ifdef CUVS_PAGE_FORMAT
+/* ----------------------------------------------------------------
+ * Page-format HNSW source exports (CUVS_OP_EXPORT_PAGE_*, cuvs_ipc.h).
+ *
+ * A page graph keeps no TID array, so the backend names the exact published
+ * head and supplies the heap TIDs of its slots. It holds AccessShareLock on
+ * the source index and has checked that the head has no pending position and
+ * no dead slot. The export pins the registered graph of that head, reads it
+ * without the registry lock and replies as the legacy opcode does.
+ * ---------------------------------------------------------------- */
+typedef struct PageExport
+{
+    CuvsPageSearchRequest request;
+    uint64_t *tids;
+    PageGraphFoldRef ref;
+    CuvsCagraIndex handle;
+    int gpu;
+    PageHnswFile hnsw_file;  /* EXPORT_PAGE_HNSW_FILE: copied under the registry lock */
+    bool gpu_job;
+} PageExport;
+
+static const char *
+page_export_name(uint32_t op)
+{
+    return op == CUVS_OP_EXPORT_PAGE_ADJACENCY ? "adjacency" :
+        op == CUVS_OP_EXPORT_PAGE_HNSW_SHM ? "hnswlib" :
+        op == CUVS_OP_EXPORT_PAGE_HNSW_FILE ? "hnswlib_file" : "upper";
+}
+
+/* Read the head and its slot TIDs. On failure the reply has been sent. */
+static bool
+page_export_read(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex)
+{
+    CuvsTidsHeader header = {0};
+    int tids_fd = -1, reader;
+    FILE *file;
+    bool valid;
+
+    memset(ex, 0, sizeof(*ex));
+    valid = cuvs_fd_recv(client_fd, &ex->request, sizeof(ex->request), &tids_fd) == 0 &&
+        tids_fd >= 0 && ex->request.length == sizeof(ex->request) &&
+        ex->request.resume_count == 0 && ex->request.resume_distance == 0 &&
+        ex->request.reserved == 0 && ex->request.system_identifier &&
+        ex->request.index_nonce && ex->request.base_nonce && ex->request.graph_nonce &&
+        ex->request.n_slots > 0 && ex->request.n_slots <= INT32_MAX &&
+        ex->request.tail == ex->request.folded && ex->request.dead_slots == 0 &&
+        cmd->dim > 0 && cmd->dim <= 65535 && cmd->metric <= CUVS_METRIC_IP;
+    /* Read the file only for a valid head. The duplicate shares the file
+     * offset with the backend's descriptor, so read from the start. */
+    reader = valid ? dup(tids_fd) : -1;
+    if (tids_fd >= 0)
+        close(tids_fd);
+    file = reader >= 0 ? fdopen(reader, "rb") : NULL;
+    if (file == NULL && reader >= 0)
+        close(reader);
+    valid = file != NULL && fseek(file, 0, SEEK_SET) == 0 &&
+        cuvs_tids_read(file, &header, &ex->tids) == 0 &&
+        (uint64_t) header.n_vecs == ex->request.n_slots &&
+        header.dim == cmd->dim && header.metric == cmd->metric;
+    if (file != NULL)
+        fclose(file);
+    if (!valid)
+    {
+        free(ex->tids);
+        ex->tids = NULL;
+        send_error(client_fd, "invalid page HNSW export request or TID file");
+    }
+    return valid;
+}
+
+/* Pin the registered graph of exactly that head and count the unlocked GPU
+ * work that follows. On failure the TIDs are freed and the reply is sent. */
+static bool
+page_export_pin(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex)
+{
+    uint32_t status = CUVS_STATUS_NOT_FOUND;
+    const char *why = "the page graph of this head is not resident";
+
+    pthread_mutex_lock(&g_index_mutex);
+    PageCagraGraph *graph = find_page_graph(cmd, &ex->request);
+    if (graph && (graph->dim != cmd->dim || graph->metric != cmd->metric))
+        graph = NULL;
+    if (!graph)
+        status = CUVS_STATUS_NOT_FOUND;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    else if (graph->boundary.graph_rows != graph->n_slots || graph->proxy_rows ||
+             graph->placeholder_boot || graph->recovery_placeholders)
+    {
+        status = CUVS_STATUS_PAGE_GRAPH_PARTIAL;
+        why = "the page graph of this head was restored without every slot as a graph row";
+    }
+#endif
+    else if (cmd->op == CUVS_OP_EXPORT_PAGE_HNSW_FILE &&
+             (graph->folded != 0 || graph->graph_nonce != graph->base_nonce ||
+              !graph->hnsw_file.path[0]))
+    {
+        status = CUVS_STATUS_PAGE_HNSW_FILE_ABSENT;
+        why = "the page graph of this head has no hnswlib file from its build";
+    }
+    else if ((ex->handle = page_graph_fold_pin_locked(graph, &ex->ref)) != NULL)
+    {
+        ex->gpu = graph->gpu;
+        ex->hnsw_file = graph->hnsw_file;
+        /* A file copy uses no GPU. Counting it would hold admission, folds
+         * and BF allocation on every device for the duration of the copy. */
+        ex->gpu_job = cmd->op != CUVS_OP_EXPORT_PAGE_HNSW_FILE;
+        if (ex->gpu_job)
+            ++g_unlocked_gpu_jobs;
+        status = CUVS_STATUS_OK;
+    }
+    pthread_mutex_unlock(&g_index_mutex);
+    if (status == CUVS_STATUS_OK)
+    {
+        LOG_INFO("[page_hnsw_export] op=%s db=%u index=%u graph_nonce=%016llx slots=%llu pinned\n",
+                 page_export_name(cmd->op), cmd->db_oid, cmd->index_oid,
+                 (unsigned long long) ex->request.graph_nonce,
+                 (unsigned long long) ex->request.n_slots);
+        return true;
+    }
+    LOG_INFO("[page_hnsw_export] op=%s db=%u index=%u graph_nonce=%016llx status=%u: %s\n",
+             page_export_name(cmd->op), cmd->db_oid, cmd->index_oid,
+             (unsigned long long) ex->request.graph_nonce, status, why);
+    free(ex->tids);
+    ex->tids = NULL;
+    send_error_code(client_fd, status, why);
+    return false;
+}
+
+/* End the GPU work on the pinned graph. Unpin can dispose a retired graph. */
+static void
+page_export_unpin(PageExport *ex)
+{
+    if (ex->gpu_job)
+    {
+        pthread_mutex_lock(&g_index_mutex);
+        --g_unlocked_gpu_jobs;
+        pthread_mutex_unlock(&g_index_mutex);
+        ex->gpu_job = false;
+    }
+    page_graph_fold_unpin(&ex->ref);
+    ex->handle = NULL;
+}
+
+/* Copy the pinned graph and its vectors. Every slot must be a graph row. */
+static bool
+page_export_extract(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex, uint32_t **adj,
+                    float **vecs, int *graph_degree)
+{
+    size_t n_vecs = 0;
+    int vec_dim = 0;
+    int rc;
+
+    *adj = NULL;
+    *vecs = NULL;
+    rc = cuvs_cagra_extract_adjacency(ex->handle, adj, vecs, &n_vecs, graph_degree, &vec_dim,
+                                      ex->gpu);
+    page_export_unpin(ex);
+    if (rc == 0 && n_vecs == ex->request.n_slots && vec_dim == (int) cmd->dim)
+        return true;
+    free(*adj);
+    free(*vecs);
+    free(ex->tids);
+    *adj = NULL;
+    *vecs = NULL;
+    ex->tids = NULL;
+    send_error(client_fd, rc != 0 ? "cuvs_cagra_extract_adjacency failed"
+                                  : "page graph rows or vector width do not match its head");
+    return false;
+}
+
+static void
+handle_export_page_adjacency(int client_fd, const CuvsCmdFrame *cmd)
+{
+    PageExport ex;
+    uint32_t *adj = NULL;
+    float *vecs = NULL;
+    int graph_degree = 0;
+
+    if (!page_export_read(client_fd, cmd, &ex) || !page_export_pin(client_fd, cmd, &ex) ||
+        !page_export_extract(client_fd, cmd, &ex, &adj, &vecs, &graph_degree))
+        return;
+    export_adjacency_send(client_fd, cmd->db_oid, cmd->index_oid, adj, vecs, ex.tids,
+                          (size_t) ex.request.n_slots, graph_degree, cmd->dim, cmd->metric, 0);
+}
+
+static void
+handle_export_page_hnsw_shm(int client_fd, const CuvsCmdFrame *cmd)
+{
+    PageExport ex;
+    char path[64];
+    int mfd, hrc, tids_fd = -1;
+
+    if (cmd->k != CUVS_HNSW_EXPORT_PAIRED)
+    {
+        send_error(client_fd, "a page HNSW export always pairs its TID file");
+        return;
+    }
+    if (!page_export_read(client_fd, cmd, &ex))
+        return;
+    /* An anonymous sealed memfd, as in handle_export_hnsw_shm. */
+    mfd = memfd_create("pg_cuvs_hnsw", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (mfd < 0)
+    {
+        LOG_ERROR("[page_hnsw_export] memfd_create failed errno=%d\n", errno);
+        free(ex.tids);
+        send_error(client_fd, "memfd_create failed for hnsw sidecar");
+        return;
+    }
+    if (!page_export_pin(client_fd, cmd, &ex))
+    {
+        close(mfd);
+        return;
+    }
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", mfd);
+    hrc = cuvs_hnsw_serialize(ex.handle, path, ex.gpu);
+    page_export_unpin(&ex);
+    if (hrc == CUVS_HNSW_SERIALIZE_OK)
+        tids_fd = hnsw_export_tids_fd((int64_t) ex.request.n_slots, cmd->dim, cmd->metric, ex.tids);
+    free(ex.tids);
+    export_hnsw_shm_send(client_fd, cmd->db_oid, cmd->index_oid, mfd, hrc, true, tids_fd);
+}
+
+/* Copy the recorded hnswlib file into a memfd that export_hnsw_shm_send
+ * seals, and verify the copy against the build's CRC-32. Returns OK, FILE_ABSENT
+ * when the file is gone or is not the recorded one, or FILE_IO with *error_number. */
+static uint32_t
+page_export_copy_hnsw_file(const PageHnswFile *file, int target, int *error_number)
+{
+    struct stat st;
+    off_t offset = 0;
+    void *map;
+    uint32_t crc;
+    int source;
+
+    *error_number = 0;
+    source = open(file->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (source < 0)
+    {
+        *error_number = errno;
+        return errno == ENOENT ? CUVS_STATUS_PAGE_HNSW_FILE_ABSENT : CUVS_STATUS_PAGE_HNSW_FILE_IO;
+    }
+    if (fstat(source, &st) != 0)
+    {
+        *error_number = errno;
+        close(source);
+        return CUVS_STATUS_PAGE_HNSW_FILE_IO;
+    }
+    if (!S_ISREG(st.st_mode) || (uint64_t) st.st_dev != file->device ||
+        (uint64_t) st.st_ino != file->inode || (uint64_t) st.st_size != file->bytes)
+    {
+        close(source);
+        return CUVS_STATUS_PAGE_HNSW_FILE_ABSENT;
+    }
+    while ((uint64_t) offset < file->bytes)
+    {
+        ssize_t n = sendfile(target, source, &offset, (size_t) (file->bytes - (uint64_t) offset));
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n > 0)
+            continue;
+        if (n < 0 && (errno == EINVAL || errno == ENOSYS))
+        {
+            /* No in-kernel copy for this pair: read and write. */
+            char buffer[1 << 16];
+            ssize_t got = pread(source, buffer, sizeof(buffer), offset);
+
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got > 0)
+            {
+                if (write_all_fd(target, buffer, (size_t) got) == 0)
+                {
+                    offset += got;
+                    continue;
+                }
+                n = -1;
+            }
+            else
+                n = got;
+        }
+        /* A short source (n == 0) changed after its identity was checked. */
+        *error_number = n < 0 ? errno : EIO;
+        close(source);
+        return CUVS_STATUS_PAGE_HNSW_FILE_IO;
+    }
+    close(source);
+    map = mmap(NULL, (size_t) file->bytes, PROT_READ, MAP_SHARED, target, 0);
+    if (map == MAP_FAILED)
+    {
+        *error_number = errno;
+        return CUVS_STATUS_PAGE_HNSW_FILE_IO;
+    }
+    crc = cuvs_crc32(map, (size_t) file->bytes);
+    munmap(map, (size_t) file->bytes);
+    return crc == file->crc ? CUVS_STATUS_OK : CUVS_STATUS_PAGE_HNSW_FILE_ABSENT;
+}
+
+/* Mode hnswlib_file: the reply of handle_export_page_hnsw_shm, with the file
+ * that this head's build serialized instead of a new serialization. */
+static void
+handle_export_page_hnsw_file(int client_fd, const CuvsCmdFrame *cmd)
+{
+    PageExport ex;
+    int mfd, tids_fd = -1, error_number;
+    uint32_t status;
+
+    if (cmd->k != CUVS_HNSW_EXPORT_PAIRED)
+    {
+        send_error(client_fd, "a page HNSW export always pairs its TID file");
+        return;
+    }
+    if (!page_export_read(client_fd, cmd, &ex))
+        return;
+    mfd = memfd_create("pg_cuvs_hnsw", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (mfd < 0)
+    {
+        LOG_ERROR("[page_hnsw_export] memfd_create failed errno=%d\n", errno);
+        free(ex.tids);
+        send_error(client_fd, "memfd_create failed for hnsw sidecar");
+        return;
+    }
+    if (!page_export_pin(client_fd, cmd, &ex))
+    {
+        close(mfd);
+        return;
+    }
+    status = page_export_copy_hnsw_file(&ex.hnsw_file, mfd, &error_number);
+    page_export_unpin(&ex);
+    if (status != CUVS_STATUS_OK)
+    {
+        LOG_ERROR("[page_hnsw_export] %u/%u hnswlib file %s: %s errno=%d\n",
+                  cmd->db_oid, cmd->index_oid, ex.hnsw_file.path,
+                  status == CUVS_STATUS_PAGE_HNSW_FILE_ABSENT ? "does not match its build record"
+                                                               : "cannot be copied",
+                  error_number);
+        close(mfd);
+        free(ex.tids);
+        send_error_code(client_fd, (int) status,
+                        status == CUVS_STATUS_PAGE_HNSW_FILE_ABSENT
+                        ? "the build's hnswlib file does not match its record"
+                        : "cannot copy the build's hnswlib file");
+        return;
+    }
+    tids_fd = hnsw_export_tids_fd((int64_t) ex.request.n_slots, cmd->dim, cmd->metric, ex.tids);
+    free(ex.tids);
+    export_hnsw_shm_send(client_fd, cmd->db_oid, cmd->index_oid, mfd, CUVS_HNSW_SERIALIZE_OK,
+                         true, tids_fd);
+}
+
+static void
+handle_export_page_hnsw_upper(int client_fd, const CuvsCmdFrame *cmd)
+{
+    PageExport ex;
+    uint32_t *adj = NULL;
+    float *vecs = NULL;
+    int graph_degree = 0;
+
+    /* Queue without a pin: a waiting export must not hold a graph or count
+     * as unlocked GPU work. */
+    if (!page_export_read(client_fd, cmd, &ex))
+        return;
+    if (!export_hnsw_upper_enter(client_fd, cmd))
+    {
+        free(ex.tids);
+        return;
+    }
+    if (page_export_pin(client_fd, cmd, &ex) &&
+        page_export_extract(client_fd, cmd, &ex, &adj, &vecs, &graph_degree))
+        export_hnsw_upper_send(client_fd, cmd->db_oid, cmd->index_oid, adj, vecs, ex.tids,
+                               (size_t) ex.request.n_slots, graph_degree, cmd->dim,
+                               cmd->metric, 0);
+    pthread_mutex_unlock(&g_upper_mutex);
+}
+#endif
 
 /* ----------------------------------------------------------------
  * Handle CACHE_STATS command (CUVS_OP_CACHE_STATS): per-GPU counters.
@@ -19400,7 +19968,9 @@ page_checkpoint_in_use_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryReq
     return false;
 }
 
-static const char *const page_checkpoint_files[] = {"index.cagra", "index.hnsw", "build.xid", "manifest"};
+/* index.hnsw.crc.tmp: a build that stopped while recording index.hnsw. */
+static const char *const page_checkpoint_files[] = {"index.cagra", "index.hnsw", "index.hnsw.crc",
+                                                    "index.hnsw.crc.tmp", "build.xid", "manifest"};
 
 static bool
 page_checkpoint_has_only_owned_files(int dir)
@@ -19973,6 +20543,7 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
     PageCagraGraph *entry = NULL;
     void *rows = MAP_FAILED;
     int device, artifact_fd = -1;
+    PageHnswFile hnsw_file = {{0}};
     uint64_t authority_epoch;
     uint32_t status = CUVS_STATUS_ERROR;
     bool registered = false, owns_gpu = false;
@@ -20015,6 +20586,17 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
         }
         final = estimate_vram_bytes(graph_rows, cmd->dim, manifest.graph_degree);
         needed = final;
+        /* A restored base head keeps the hnswlib file its build wrote. */
+        if (!input_rows && request->source.folded == 0 &&
+            request->source.graph_nonce == request->base_nonce)
+        {
+            char graph[512], unused_artifact[512], unused_manifest[512];
+
+            if (page_checkpoint_paths(root, cmd->db_oid, cmd->index_oid, request->index_nonce,
+                                      request->source.graph_nonce, graph, unused_artifact,
+                                      unused_manifest))
+                (void) page_hnsw_file_load(graph, &hnsw_file);
+        }
         if (input_rows)
         {
             status = cuvs_page_overlay_alloc(&g_page_overlay_budget, &(CuvsPageOverlayRequest) {0},
@@ -20110,6 +20692,7 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
                 .next = g_page_graphs,
             };
             strcpy(entry->storage_root, root);
+            entry->hnsw_file = hnsw_file;
             (void) cuvs_page_overlay_start_boot(&entry->overlay, request->boot_id, entry->folded);
             g_page_graphs = entry;
             ++g_n_page_graphs;
@@ -20856,6 +21439,20 @@ connection_thread(void *arg)
         case CUVS_OP_EXPORT_HNSW_UPPER:
             handle_export_hnsw_upper(client_fd, &cmd);
             break;
+#ifdef CUVS_PAGE_FORMAT
+        case CUVS_OP_EXPORT_PAGE_ADJACENCY:
+            handle_export_page_adjacency(client_fd, &cmd);
+            break;
+        case CUVS_OP_EXPORT_PAGE_HNSW_SHM:
+            handle_export_page_hnsw_shm(client_fd, &cmd);
+            break;
+        case CUVS_OP_EXPORT_PAGE_HNSW_UPPER:
+            handle_export_page_hnsw_upper(client_fd, &cmd);
+            break;
+        case CUVS_OP_EXPORT_PAGE_HNSW_FILE:
+            handle_export_page_hnsw_file(client_fd, &cmd);
+            break;
+#endif
         case CUVS_OP_BUILD_IVFPQ:
             handle_build_ivfpq(client_fd, &cmd);
             break;

@@ -2933,6 +2933,24 @@ cleanup:
     return rc;   /* caller owns the partials' lifetime */
 }
 
+/* A page-format source turns a legacy HNSW export into its page opcode, which
+ * names the exact head after the command and passes the slot TIDs with it. */
+static int
+send_export_cmd(int sock, CuvsCmdFrame *cmd, uint32_t page_op, const CuvsPageExportSource *page)
+{
+    if (page != NULL)
+    {
+        if (page->head.length != sizeof(page->head) || page->tids_fd < 0)
+            return -1;
+        cmd->op = page_op;
+        cmd->dim = page->dim;
+        cmd->metric = page->metric;
+    }
+    if (send_cmd(sock, cmd) < 0)
+        return -1;
+    return page == NULL ? 0 : cuvs_fd_send(sock, page->tids_fd, &page->head, sizeof(page->head));
+}
+
 /* ----------------------------------------------------------------
  * Phase 3J: export CAGRA adjacency list + corpus vectors from daemon.
  *
@@ -2950,7 +2968,8 @@ cuvs_ipc_export_adjacency(
     size_t      *n_vecs_out,
     int         *graph_degree_out,
     int         *dim_out,
-    uint32_t    *metric_out)
+    uint32_t    *metric_out,
+    const CuvsPageExportSource *page)
 {
     int  sock = -1;
     int  shm_fd = -1;
@@ -2967,7 +2986,7 @@ cuvs_ipc_export_adjacency(
         .db_oid    = db_oid,
         .index_oid = index_oid,
     };
-    if (send_cmd(sock, &cmd) < 0)
+    if (send_export_cmd(sock, &cmd, CUVS_OP_EXPORT_PAGE_ADJACENCY, page) < 0)
         goto cleanup;
 
     /* #165: the segment arrives as an SCM_RIGHTS fd. The daemon unlinks the
@@ -3068,7 +3087,8 @@ cuvs_ipc_export_hnsw_shm(
     char       *shm_path_out,
     size_t      shm_path_len,
     int        *fd_out,
-    int        *tids_fd_out)
+    int        *tids_fd_out,
+    const CuvsPageExportSource *page)
 {
     int sock    = -1;
     int rc      = CUVS_STATUS_ERROR;
@@ -3088,7 +3108,8 @@ cuvs_ipc_export_hnsw_shm(
         .index_oid = index_oid,
         .k         = CUVS_HNSW_EXPORT_PAIRED,
     };
-    if (send_cmd(sock, &cmd) < 0)
+    if (send_export_cmd(sock, &cmd, page && (page->flags & CUVS_PAGE_EXPORT_HNSW_FILE) ?
+                        CUVS_OP_EXPORT_PAGE_HNSW_FILE : CUVS_OP_EXPORT_PAGE_HNSW_SHM, page) < 0)
         goto cleanup;
 
     /* #165: the sidecar arrives as an SCM_RIGHTS fd, already unlinked daemon-side. */
@@ -3155,7 +3176,8 @@ cuvs_ipc_export_hnsw_upper(
     int         *tids_fd_out,
     size_t      *n_vecs_out,
     int         *degree_out,
-    int         *dim_out)
+    int         *dim_out,
+    const CuvsPageExportSource *page)
 {
     int  sock = -1, hnsw_fd = -1, tids_fd = -1;
     int  rc = CUVS_STATUS_ERROR;
@@ -3171,7 +3193,7 @@ cuvs_ipc_export_hnsw_upper(
         .db_oid    = db_oid,
         .index_oid = index_oid,
     };
-    if (send_cmd(sock, &cmd) < 0)
+    if (send_export_cmd(sock, &cmd, CUVS_OP_EXPORT_PAGE_HNSW_UPPER, page) < 0)
         goto cleanup;
 
     /* The daemon replies only after building the upper layers, which grows

@@ -1249,7 +1249,7 @@ def check_admission_fallback(cluster, source):
     print("Page BUILD admission report, plan-time fallback reasons and daemon-down plan gate: PASS", flush=True)
 
 
-def old_daemon_search(cluster):
+def old_daemon_search(cluster, same_protocol):
     cluster.sql("beta1a", "old-daemon-search", "-c", """
         SET enable_seqscan=off;
         DO $$
@@ -1261,6 +1261,17 @@ def old_daemon_search(cluster):
             END IF;
         END $$;
     """)
+    # A daemon of the same IPC protocol without the page-format HNSW export opcodes answers
+    # "unknown op". A daemon of an older protocol rejects the frame before the opcode.
+    if same_protocol:
+        expect = ['could not export source CAGRA index "g14_idx" (status 1)',
+                  "status 1 (unknown op): restart pg_cuvs_server"]
+    else:
+        expect = ["IPC protocol mismatch between the extension and the GPU daemon"]
+    cluster.sql("beta1a", "old-daemon-hnsw-source", "-c",
+                "CREATE INDEX g14_hnsw ON g14_pages USING pg_cuvs_hnsw (v vector_l2_ops) "
+                "WITH (source = g14_idx)",
+                expect=expect)
     cluster.run("createdb", ["old_build"], "createdb-old-build")
     cluster.file("old_build", "old_daemon")
 
@@ -1931,7 +1942,7 @@ def run(work, logs, *, u12_only=False):
         try:
             for case in ("alpha1", "alpha2_basic", "truncate", "relcache", "beta1a", "page_bf",
                          "page_bf_scan", "beta1b_expression", "beta3a_fold_prepare", "plan_gates",
-                         "search_stats"):
+                         "search_stats", "hnsw_source"):
                 cluster.run("createdb", [case], f"createdb-{case}")
                 cluster.file(case, case)
                 print(f"{case}: PASS", flush=True)
@@ -1985,7 +1996,7 @@ def run(work, logs, *, u12_only=False):
         with cluster.daemon(source_historical / "pg_cuvs_server", "historical"):
             cluster.start("historical")
             try:
-                old_daemon_search(cluster)
+                old_daemon_search(cluster, protocol_version(source_historical) == protocol_version(source_off))
             finally:
                 cluster.stop()
         old, new = protocol_version(source_historical), protocol_version(source_off)

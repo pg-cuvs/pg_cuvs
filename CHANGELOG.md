@@ -28,6 +28,33 @@ exists for 0.9.0.
 - Experimental page-format CAGRA builds with native folding save GPU graph
   checkpoints and recover committed indexes after daemon or PostgreSQL restart.
   Searches can use exact heap results while the GPU graph is unavailable.
+- An experimental page-format CAGRA index can be the source of a `pg_cuvs_hnsw`
+  index (`WITH (source = ...)`, every mode) and of `pg_cuvs_build_hnsw()`.
+  The daemon exports the GPU graph of the index's
+  published head with new IPC opcodes 76–79, and PostgreSQL supplies the heap
+  TIDs of its slots. Install the daemon with the extension: an older daemon
+  answers `unknown op`, and the conversion fails with
+  `pg_cuvs_server could not export source CAGRA index "..." (status 1)` and a
+  hint to restart it. A page-format source is refused with SQLSTATE `55000`
+  when it has pending inserts (`has pending inserts`; with native folding the
+  hint names `pg_cuvs_compact`), slots that VACUUM removed
+  (`has rows removed by VACUUM`; only a `REINDEX` of the source removes them),
+  no GPU graph (`has no GPU graph`), or when the daemon does not hold the graph
+  of that head (`is not resident in pg_cuvs_server`, `was restored without all
+  of its rows`). These messages differ from the legacy `.delta`, `.tombstone`
+  and `.stale` messages. `mode = 'hnswlib_file'` imports the hnswlib file
+  that a build with `cuvs.cpu_hnsw_fallback = on` wrote and recorded with its
+  CRC-32, also after a daemon restart on builds with native folding; a head
+  with folded rows, a build without the setting or of fewer than 16 rows, or
+  a file that no longer matches its record fails with the legacy
+  `hnswlib_file sidecar has no matching CAGRA generation binding`.
+  REINDEX and table maintenance of an existing target rebuild it from the
+  heap, as for a legacy source, when PostgreSQL finds the problem before the
+  export (pending inserts, removed slots, no GPU graph, a new heap
+  generation) or the head has no hnswlib file. Errors that the daemon
+  reports (`is not resident in pg_cuvs_server`, `was restored without all of
+  its rows`, an unavailable or older daemon, an unreadable hnswlib file)
+  fail that command, as for a legacy source whose daemon cannot export it.
 - Experimental page-format CAGRA scans can reuse the daemon's pending rows
   with `cuvs.page_resident_search=on`. `cuvs.resident_supply=on` enables
   background supply on builds with native page-format folding. Both settings
