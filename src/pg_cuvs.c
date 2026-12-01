@@ -10011,6 +10011,7 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
             rc = cuvs_ipc_search(
                 cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
                 sub, dim, kreq, metric, 1, 0, 0, 1, (uint32_t) cuvs_bf_precision, 0, 0,
+                (uint32_t) cuvs_delta_search_mode,
                 cand, cdist, &n_results, &latency_us, &delta_merged);
             kout = (uint32_t) kreq;               /* one query: row stride = kreq */
             for (int j = n_results; rc == CUVS_STATUS_OK && j < kreq; j++)
