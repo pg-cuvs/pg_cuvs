@@ -21,7 +21,7 @@ pg_cuvs registers four index AMs. All reuse pgvector's `vector` type and operato
 
 | AM | Create | Tuning (reloptions) | Served by | Storage / sidecars |
 |----|--------|---------------------|-----------|---------------|
-| `cagra` | `CREATE INDEX i ON t USING cagra (col vector_l2_ops)` | `graph_degree`, `intermediate_graph_degree`, `build_algo`, `index_dir` | GPU daemon | `.cagra`, `.tids`, (`.vectors`, `.delta`, `.tombstone`, `.stale`, `.shards`, `.sNNN.cagra`, `.relfilenode`) |
+| `cagra` | `CREATE INDEX i ON t USING cagra (col vector_l2_ops)` | `graph_degree`, `intermediate_graph_degree`, `build_algo`, `index_dir` | GPU daemon | `.cagra`, `.tids`, (`.vectors`, `.delta`, `.tombstone`, `.xlog`, `.pair`, `.absorbed`, `.stale`, `.shards`, `.sNNN.cagra`, `.relfilenode`) |
 | `flat` | `CREATE INDEX i ON t USING flat (col vector_l2_ops) WITH (precision='float16')` | `precision`, `index_dir` | GPU daemon | `.tids`, `.vectors` (no `.cagra` graph) |
 | `ivfpq` | `CREATE INDEX i ON t USING ivfpq (col vector_l2_ops)` | `n_lists`, `pq_bits`, `pq_dim`, `index_dir` | GPU daemon | `.ivfpq`, `.tids` |
 | `pg_cuvs_hnsw` | `CREATE INDEX i ON t USING pg_cuvs_hnsw (col vector_l2_ops) WITH (source='my_cagra', mode='nsw')` | `source`, `mode`, `m`, `ef_construction`, `build_algo` | **pgvector** (CPU) | pgvector-format pages in this index's PostgreSQL relation; optional `.hnsw` hnswlib conversion sidecar, not the index storage |
@@ -1435,9 +1435,16 @@ input digest that the backend finishes after the reply.
 
 ## 7. On-disk artifacts
 
-The sidecar file suffixes (`.cagra`, `.tids`, `.vectors`, `.delta`, `.tombstone`, `.stale`,
+The sidecar file suffixes (`.cagra`, `.tids`, `.vectors`, `.delta`, `.tombstone`, `.xlog`, `.pair`, `.absorbed`, `.stale`,
 `.shards`, `.sNNN.cagra`, `.relfilenode`, `.hnsw`) and their formats/lifecycle are documented in
 [ARCHITECTURE.md §5](../ARCHITECTURE.md#5-index-lifecycle-and-on-disk-artifacts). The `.hnsw` file is an optional hnswlib conversion/fallback artifact; `pg_cuvs_hnsw` stores its searchable pgvector pages in the PostgreSQL index relation.
+
+A journaled, unsharded CAGRA index replays acknowledged EXTEND rows on restart.
+If a downgrade saves the graph and leaves a mismatched `.pair`, upgrading again
+routes queries to the CPU until `REINDEX`. Backups restored with new file inodes
+can require the same rebuild. The first save without a `.pair` still has a crash
+window between publishing the TIDs and the graph. [Issue #295](https://github.com/pg-cuvs/pg_cuvs/issues/295)
+tracks journal-related insert latency.
 
 ---
 

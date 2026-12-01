@@ -1793,3 +1793,15 @@ test-connectivity-pg-interrupts:
 .PHONY: test-connectivity-pg-workspace
 test-connectivity-pg-workspace:
 	python3 test/unit/test_connectivity_pg_workspace.py --tmpfs $(or $(CONNECTIVITY_TEST_TMPFS),/pgtmp) --output $(or $(CONNECTIVITY_TEST_OUTPUT),/tmp/pgcuvs-connectivity-workspace-results)
+
+# EXTENDed rows across a daemon stop and a compaction. Needs a GPU and the installed
+# extension; runs its own cluster and daemon in a temporary directory.
+.PHONY: test-extend-restart
+test-extend-restart: server
+	PG_CONFIG=$(PG_CONFIG) bash infra/scripts/tests/extend-restart-e2e.sh ./pg_cuvs_server
+
+# The extend journal's damage and fault orders, on the test-hooks daemon.
+.PHONY: test-extend-restart-journal
+test-extend-restart-journal: server-test
+	PG_CONFIG=$(PG_CONFIG) CASES="torn damaged replay_batch fault_fsync fault_replay" \
+	    bash infra/scripts/tests/extend-restart-e2e.sh ./$(SERVER_TEST_BIN)

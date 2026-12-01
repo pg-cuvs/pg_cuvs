@@ -452,6 +452,23 @@ int cuvs_delta_read_header(FILE *f, CuvsDeltaHeader *out);
  * filtered before merge. The backend does snapshot-aware filtering using
  * delete_xid (the daemon has no MVCC knowledge). Tied to a base build via
  * base_tids_crc32, like .delta.
+ *
+ * A heap slot is reused after VACUUM, so a TID alone does not name a graph
+ * item. A record also carries a bound h: the rows of the index on disk (the
+ * .tids plus the extend journal) when VACUUM read them. The dead items of that
+ * TID are at positions below h; a row EXTEND adds later is at h or above. EXTEND
+ * and a save only append to the positions; a compaction renumbers them, and so
+ * does a build. The header records the .tids the file was started on
+ * (base_tids_crc32, base_n_vecs): while the first base_n_vecs positions still
+ * have that crc32, the bounds are positions of the current numbering. Files
+ * written by older versions have zeros there; their records are applied by TID.
+ *
+ * A compaction absorbs the records into the files it saves, then removes the
+ * file. The backend writes this file and the daemon may run as another user, so
+ * the compaction does not write into it: before its save it writes
+ * "<db>_<idx>.absorbed" (see below), and a file left behind by an end of the
+ * daemon between the save and the unlink can be told from one whose save never
+ * happened.
  * ---------------------------------------------------------------- */
 #define CUVS_TOMBSTONE_MAGIC   0x424D4F54u  /* 'TOMB' little-endian */
 #define CUVS_TOMBSTONE_VERSION 1u
@@ -462,17 +479,185 @@ typedef struct CuvsTombstoneHeader {
     int64_t  n_entries;
     uint32_t base_tids_crc32;
     uint32_t reserved;          /* must be 0 */
-    uint64_t _pad0;             /* pad to 32 bytes */
+    uint64_t base_n_vecs;       /* rows of the .tids under base_tids_crc32; 0 = not recorded */
 } CuvsTombstoneHeader;          /* 32 bytes */
 
 typedef struct CuvsTombstoneRecord {
     uint64_t tid;               /* heap TID of the dead tuple */
-    uint64_t delete_xid;        /* xact ID that deleted/updated this tuple */
+    uint64_t delete_xid;        /* low 32 bits: xact ID that deleted/updated this tuple;
+                                 * high 32 bits: the bound h (0 = none, remove by TID) */
 } CuvsTombstoneRecord;          /* 16 bytes */
 
 void cuvs_tombstone_header_init(CuvsTombstoneHeader *h, uint32_t base_tids_crc32);
 int  cuvs_tombstone_validate(const CuvsTombstoneHeader *h, int64_t body_bytes);
 int  cuvs_tombstone_read_header(FILE *f, CuvsTombstoneHeader *out);
+
+/* A record's delete_xid word: the xid and the bound h (h <= CUVS_TIDS_MAX_VECS fits in 32 bits). */
+static inline uint64_t
+cuvs_tombstone_xid_word(uint32_t xid, int64_t bound)
+{
+    return ((uint64_t) bound << 32) | xid;
+}
+
+/* The position below which a record's TID is dead; INT64_MAX (every position) for a record without one. */
+static inline int64_t
+cuvs_tombstone_bound(const CuvsTombstoneRecord *r)
+{
+    uint32_t h = (uint32_t) (r->delete_xid >> 32);
+
+    return h ? (int64_t) h : INT64_MAX;
+}
+
+/* Are the records' bounds positions of tids[0..n_vecs)? 1 when the header records no base (an older
+ * file: its records carry no bounds either) or when the first base_n_vecs entries still have
+ * base_tids_crc32; 0 when the numbering was renumbered since (a compaction or a build). Pure. */
+int  cuvs_tombstone_positions_hold(const CuvsTombstoneHeader *h, const uint64_t *tids, int64_t n_vecs);
+
+/* ----------------------------------------------------------------
+ * Absorbed mark "<db>_<idx>.absorbed" (daemon-written, read by the backend too).
+ *
+ * Before a compaction's save the daemon writes this file (tmp + fsync + rename +
+ * directory fsync) with the body_crc32 of the .tids it is about to save; after
+ * the save it removes the tombstone and then this file. A tombstone is absorbed
+ * (its records are in no file any more and it is dropped) when this file names
+ * the .tids on disk and no journal row continues that .tids. While the journal
+ * still holds rows for that .tids the save did not happen (a compaction that
+ * removed only rows no save had written leaves the .tids as it was) and the
+ * records stand. Whoever drops a tombstone as absorbed removes this file after
+ * it; VACUUM removes one it finds with no tombstone before it starts a new
+ * tombstone. A file that cannot be read is no mark. Older versions ignore it.
+ * Only indexes in the daemon's index_dir are marked. LITTLE-ENDIAN ONLY.
+ * ---------------------------------------------------------------- */
+#define CUVS_ABSORBED_MAGIC   0x42534241u   /* 'ABSB' little-endian */
+#define CUVS_ABSORBED_VERSION 1u
+
+typedef struct CuvsAbsorbed {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t tids_body_crc32;   /* body_crc32 of the .tids the compaction saves */
+    uint32_t crc;               /* crc32 of the bytes above */
+} CuvsAbsorbed;                 /* 16 bytes */
+
+void     cuvs_absorbed_init(CuvsAbsorbed *a, uint32_t tids_body_crc32);
+/* The tids_body_crc32 of an intact .absorbed in buf[0..len) (magic, version, crc), or 0 (no mark). Pure. */
+uint32_t cuvs_absorbed_tids_crc(const void *buf, size_t len);
+
+/* Did a compaction save its files and leave the tombstone behind? 1 when absorbed_crc32 (from the
+ * .absorbed; 0 = none) equals tids_crc32 (the .tids on disk) and journal_rows (records of the journal
+ * that continue that .tids) is 0. A crc32 of 0 cannot be told from "none" and is never absorbed. Pure. */
+int      cuvs_tombstone_absorbed(uint32_t absorbed_crc32, uint32_t tids_crc32, int64_t journal_rows);
+
+/* ----------------------------------------------------------------
+ * Pair file "<db>_<idx>.pair" (daemon-written).
+ *
+ * A save and a build rename the .tids and then the .cagra; an end of the daemon
+ * between the two, or a .cagra put back from another copy, leaves files that do
+ * not belong together, and the graph's item ids then name other TIDs. After
+ * both renames and the directory fsync the daemon writes this file (tmp + fsync
+ * + rename) naming the pair: the .tids n_vecs and body_crc32, and the size,
+ * nanosecond mtime and inode of the .cagra. load_index refuses a single CAGRA
+ * index whose .pair does not match the files (it is marked stale; REINDEX
+ * rebuilds it) and loads one without a .pair as before (files written by older
+ * versions). An end of the daemon after the renames and before the new .pair
+ * also leaves a mismatch, so a good pair can be marked stale too. Sharded,
+ * IVF-PQ and flat indexes have no .pair. LITTLE-ENDIAN ONLY, like .tids.
+ * ---------------------------------------------------------------- */
+#define CUVS_PAIR_MAGIC   0x52494150u   /* 'PAIR' little-endian */
+#define CUVS_PAIR_VERSION 1u
+
+typedef struct CuvsPair {
+    uint32_t magic;
+    uint32_t version;
+    int64_t  tids_n_vecs;
+    uint32_t tids_body_crc32;
+    uint32_t reserved;          /* 0 */
+    uint64_t cagra_size;
+    int64_t  cagra_mtime_sec;
+    int64_t  cagra_mtime_nsec;
+    uint64_t cagra_ino;
+    uint32_t crc;               /* crc32 of the bytes above */
+    uint32_t pad;               /* 0 */
+} CuvsPair;                     /* 64 bytes */
+
+void cuvs_pair_init(CuvsPair *p, int64_t tids_n_vecs, uint32_t tids_body_crc32, uint64_t cagra_size,
+                    int64_t cagra_mtime_sec, int64_t cagra_mtime_nsec, uint64_t cagra_ino);
+/* 1 when buf[0..len) is an intact .pair (magic, version, crc) naming exactly the files described by
+ * *now (built with cuvs_pair_init); 0 otherwise. Pure. */
+int  cuvs_pair_matches(const void *buf, size_t len, const CuvsPair *now);
+
+/* ----------------------------------------------------------------
+ * Extend journal "<db>_<idx>.xlog" (daemon-written, read by VACUUM too).
+ *
+ * handle_extend adds rows to the resident graph only; the journal makes an
+ * acknowledged EXTEND survive any end of the daemon: one record per row is
+ * appended and fdatasynced before the OK reply, and the next load replays the
+ * records onto the graph read from disk. A save writes every row to the
+ * .cagra/.tids and then removes the journal.
+ *
+ * Layout: [CuvsXlogHeader, 48 bytes] [record]*, record = { u64 item_id; u64 tid;
+ * u64 durable; float vec[dim]; u32 crc32 } (crc over the preceding bytes of the
+ * record). The header names the .tids the journal continues (its n_vecs and
+ * body_crc32) and its saved .cagra inode. Builds replace the inode even
+ * when the new .tids is byte-for-byte identical. Replay requires both. The
+ * first record's item_id is base_n_vecs and the ids are contiguous. `durable` =
+ * records of the journal already fsynced when this one was written: it tells a
+ * torn tail (rows never acknowledged) from damage in the middle (a later intact
+ * record declares the damaged one durable). The header's checksummed count is
+ * updated after syncing the records; VACUUM uses the proven durable prefix
+ * so it cannot tombstone a position that may still disappear. A missing file
+ * is an empty journal.
+ * LITTLE-ENDIAN ONLY, like .tids.
+ * ---------------------------------------------------------------- */
+#define CUVS_XLOG_MAGIC   0x4E524A58u   /* 'XJRN' little-endian */
+#define CUVS_XLOG_VERSION 2u
+
+typedef struct CuvsXlogHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t dim;
+    uint32_t metric;
+    int64_t  base_n_vecs;       /* n_vecs of the .tids this journal continues */
+    uint64_t base_graph_inode; /* saved .cagra generation */
+    uint32_t base_tids_crc32;   /* body_crc32 of that .tids */
+    uint32_t hdr_crc;           /* crc32 of the immutable fields above */
+    uint32_t synced_rows;
+    uint32_t synced_rows_crc;
+} CuvsXlogHeader;               /* 48 bytes */
+
+#define CUVS_XLOG_NONE     0    /* empty file: nothing to replay */
+#define CUVS_XLOG_REPLAY   1    /* n_rows valid records (a torn tail is dropped) */
+#define CUVS_XLOG_OTHER    2    /* an intact header for another .tids: absorbed by a save, or another build's */
+#define CUVS_XLOG_CORRUPT  3    /* unreadable header, another dim/metric, a first row that is not base_n_vecs,
+                                 * or damage in the middle: acknowledged rows cannot be restored */
+
+typedef struct CuvsXlogScan {
+    int      cls;               /* CUVS_XLOG_* */
+    int64_t  n_rows;            /* REPLAY: records at sizeof(CuvsXlogHeader) + i * record bytes, i < n_rows */
+    int64_t  n_dropped;         /* bytes after the last valid record */
+    int64_t  n_durable;         /* valid prefix independently confirmed synced */
+    uint64_t base_graph_inode; /* REPLAY: match against the saved .cagra */
+} CuvsXlogScan;
+
+size_t cuvs_xlog_record_bytes(uint32_t dim);
+void   cuvs_xlog_header_init(CuvsXlogHeader *h, uint32_t dim, uint32_t metric,
+                             int64_t base_n_vecs, uint32_t base_tids_crc32,
+                             uint64_t base_graph_inode);
+int    cuvs_xlog_header_ok(const CuvsXlogHeader *h);   /* magic, version and hdr_crc */
+void   cuvs_xlog_record_encode(unsigned char *buf, uint32_t dim, uint64_t item, uint64_t tid,
+                               uint64_t durable, const float *vec);
+/* 0 when the record's crc fits (vec may be NULL). */
+int    cuvs_xlog_record_decode(const unsigned char *buf, uint32_t dim, uint64_t *item, uint64_t *tid,
+                               uint64_t *durable, float *vec);
+/* Classify a whole journal file held in buf[0..len) against the .tids on disk (n_vecs, body_crc32,
+ * dim, metric). Pure. */
+void   cuvs_xlog_scan(const unsigned char *buf, size_t len, uint32_t dim, uint32_t metric,
+                      int64_t tids_n_vecs, uint32_t tids_crc32, CuvsXlogScan *out);
+
+/* The first k distinct TIDs of a candidate list sorted best-first: idx_out gets the indices (into the
+ * list, ascending) of the first occurrence of each tid, at most k. `base` + i*stride + tid_off points at
+ * a uint64_t tid. Returns the count. A row can be both in the graph and in .delta (its EXTEND was applied
+ * but not acknowledged, so the backend also wrote it to .delta) and would otherwise be returned twice. */
+int    cuvs_first_unique_tids(const void *base, size_t stride, size_t tid_off, int n, int k, int *idx_out);
 
 /* ----------------------------------------------------------------
  * I3 admission rejection payload codec (v6 r18 C5, UC-2; CK-29).

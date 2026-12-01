@@ -178,6 +178,17 @@ typedef struct ShardEntry {
     size_t          bf_vram_bytes; /* estimated VRAM held by bf_idx */
 } ShardEntry;
 
+/* Stable across registry shifts. The entry and each syncing request own a
+ * reference. mutex serializes count writes with retirement; append snapshots
+ * synced_rows and sync_failed atomically without holding this mutex. */
+typedef struct XlogPublish {
+    pthread_mutex_t mutex;
+    unsigned int    refs;
+    int64_t         synced_rows;
+    bool            sync_failed;
+    bool            retired;
+} XlogPublish;
+
 typedef struct DeltaRows {
     unsigned refs;                 /* atomic: a search releases its tail without g_index_mutex */
     int64_t capacity;
@@ -339,7 +350,42 @@ typedef struct IndexEntry {
     int             extra_search_default_dir;
     dev_t           extra_search_dir_dev;
     ino_t           extra_search_dir_ino;
+    /* Extend journal "<db>_<idx>.xlog" in g_index_dir. xlog_base_n == 0 means
+     * this entry does not journal. The first append creates xlog from the
+     * replayed count; search-only entries need no publishing state. */
+    int64_t         xlog_base_n;
+    uint32_t        xlog_base_crc;
+    int64_t         xlog_rows;
+    int64_t         xlog_replayed_synced;
+    bool            xlog_broken;      /* replay or append failure, under g_index_mutex */
+    XlogPublish    *xlog;
 } IndexEntry;
+
+static void
+xlog_unref(XlogPublish *xlog)
+{
+    if (__atomic_sub_fetch(&xlog->refs, 1, __ATOMIC_ACQ_REL) == 0)
+    {
+        pthread_mutex_destroy(&xlog->mutex);
+        free(xlog);
+    }
+}
+
+/* Caller holds g_index_mutex. A publisher never takes g_index_mutex, so
+ * retirement may wait for its current count write, but not for its data sync. */
+static void
+xlog_retire(IndexEntry *e)
+{
+    XlogPublish *xlog = e->xlog;
+
+    if (!xlog)
+        return;
+    pthread_mutex_lock(&xlog->mutex);
+    xlog->retired = true;
+    pthread_mutex_unlock(&xlog->mutex);
+    e->xlog = NULL;
+    xlog_unref(xlog);
+}
 
 /* Zero just the stat counters of a (re)initialized entry. The slot may carry
  * stale stats from a previously evicted index, and a rebuild starts fresh. */
@@ -383,6 +429,13 @@ reset_entry_stats(IndexEntry *e)
     e->legacy_vectors_stale = false;
     e->extra_search_generation = 0;
     e->extra_search_default_dir = 0;
+    /* A fresh instance journals nothing until its load, build or save names the .tids on disk. */
+    xlog_retire(e);
+    e->xlog_base_n        = 0;
+    e->xlog_base_crc      = 0;
+    e->xlog_rows          = 0;
+    e->xlog_replayed_synced = 0;
+    e->xlog_broken        = false;
 }
 
 /* Count one completed search. Caller MUST hold g_index_mutex. */
@@ -1624,6 +1677,8 @@ warmup_dequeue(WarmupJob *out)
 
 /* Forward declarations for warmup worker. */
 static int  load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq);
+static void pair_file_path(char *out, size_t outlen,
+                           const char *dir, uint32_t db_oid, uint32_t index_oid);
 static void build_rev_tid_map(IndexEntry *e);  /* 3O: TID→item_id reverse map */
 /* Release in one place: every path that lets go of what an entry holds goes through these (defined after free_index_shards). */
 static void entry_release(IndexEntry *e);
@@ -1725,6 +1780,13 @@ warmup_worker_thread(void *arg)
         {
             pthread_mutex_unlock(&g_index_mutex);
             continue;
+        }
+
+        /* The downloaded copy supersedes the local pair marker. */
+        {
+            char pp[512];
+            pair_file_path(pp, sizeof(pp), g_index_dir, job.db_oid, job.index_oid);
+            unlink(pp);
         }
 
         if (load_index(job.db_oid, job.index_oid, CUVS_RQ_LOAD_WARMUP) != 0)
@@ -2479,6 +2541,14 @@ invalidate_hnsw_source(const char *dir, uint32_t db, uint32_t index)
     return rc;
 }
 
+/* The pair file naming the .tids and .cagra that belong together (format in cuvs_util.h). */
+static void
+pair_file_path(char *out, size_t outlen,
+               const char *dir, uint32_t db_oid, uint32_t index_oid)
+{
+    snprintf(out, outlen, "%s/%u_%u.pair", dir, db_oid, index_oid);
+}
+
 /* 3P: IVF-PQ serialized index. */
 static void
 ivfpq_file_path(char *out, size_t outlen,
@@ -2651,7 +2721,17 @@ remove_other_kind_artifacts(const char *dir, uint32_t db, uint32_t idx, unsigned
                 break;   /* contiguous ids: first miss => no more shards */
         }
     }
-    if (what & ART_CAGRA)  { index_file_path(p, sizeof(p), dir, db, idx); unlink(p); }
+    if (what & ART_CAGRA)
+    {
+        index_file_path(p, sizeof(p), dir, db, idx);
+        unlink(p);
+        pair_file_path(p, sizeof(p), dir, db, idx);
+        unlink(p);
+        snprintf(p, sizeof(p), "%s/%u_%u.xlog", dir, db, idx);
+        unlink(p);
+        snprintf(p, sizeof(p), "%s/%u_%u.absorbed", dir, db, idx);
+        unlink(p);
+    }
     if (what & ART_IVFPQ)  { ivfpq_file_path(p, sizeof(p), dir, db, idx); unlink(p); }
     if (what & ART_HNSW)
     {
@@ -2732,6 +2812,588 @@ entry_current_as(IndexEntry *e, const CuvsCmdFrame *cmd, int strict)
 #define entry_current(e, cmd) entry_current_as((e), (cmd), 0)
 
 #define ENTRY_NOT_CURRENT_TEXT "the build does not match the index's current relfilenode (rebuilt, truncated or rolled back since)"
+
+/* 1 when two directory names are the same directory (st_dev and st_ino), so a trailing slash or
+ * another spelling of g_index_dir still counts as it. A name that cannot be stat'ed is another one. */
+static int
+same_dir(const char *a, const char *b)
+{
+    struct stat sa, sb;
+
+    return stat(a, &sa) == 0 && stat(b, &sb) == 0
+           && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+/* ----------------------------------------------------------------
+ * Extend journal "<db>_<idx>.xlog" (format in cuvs_util.h). Only the daemon
+ * writes it, always in g_index_dir, where save_index and load_index keep the
+ * files. VACUUM reads it to see the TIDs of rows no save has written yet.
+ * ---------------------------------------------------------------- */
+static int pwrite_all(int fd, const void *buf, size_t len, uint64_t off);
+
+static void
+xlog_file_path(char *out, size_t outlen,
+               const char *dir, uint32_t db_oid, uint32_t index_oid)
+{
+    snprintf(out, outlen, "%s/%u_%u.xlog", dir, db_oid, index_oid);
+}
+
+/* Lazily allocate stable publishing state. Caller holds g_index_mutex. */
+static int
+xlog_start_publishing(IndexEntry *e)
+{
+    XlogPublish *xlog = calloc(1, sizeof(*xlog));
+    int rc;
+
+    if (!xlog)
+        return -1;
+    rc = pthread_mutex_init(&xlog->mutex, NULL);
+    if (rc != 0)
+    {
+        free(xlog);
+        errno = rc;
+        return -1;
+    }
+    xlog->refs        = 1;
+    xlog->synced_rows = e->xlog_replayed_synced;
+    e->xlog           = xlog;
+    return 0;
+}
+
+/* The whole journal in memory; NULL with errno (ENOENT when there is none). *len = its size. */
+static unsigned char *
+xlog_slurp(const char *path, size_t *len)
+{
+    int            fd = open(path, O_RDONLY);
+    struct stat    st;
+    unsigned char *buf;
+    size_t         got = 0;
+    int            e;
+
+    *len = 0;
+    if (fd < 0)
+        return NULL;
+    if (fstat(fd, &st) != 0)
+    {
+        e = errno;
+        close(fd);
+        errno = e;
+        return NULL;
+    }
+    buf = malloc((size_t) st.st_size + 1);
+    if (!buf)
+    {
+        close(fd);
+        errno = ENOMEM;
+        return NULL;
+    }
+    while (got < (size_t) st.st_size)
+    {
+        ssize_t r = read(fd, buf + got, (size_t) st.st_size - got);
+
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r < 0)
+        {
+            e = errno;
+            free(buf);
+            close(fd);
+            errno = e;
+            return NULL;
+        }
+        if (r == 0)
+            break;
+        got += (size_t) r;
+    }
+    close(fd);
+    *len = got;
+    return buf;
+}
+
+/* A journal with only its header for the .tids of e, in place of whatever has the name: tmp + fsync +
+ * rename + directory fsync, so the name is durable before the first row is acknowledged. */
+static int
+xlog_create(const IndexEntry *e, const char *path, uint64_t graph_inode)
+{
+    char           tmp[600];
+    CuvsXlogHeader h;
+    int            fd, ok, err;
+
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    cuvs_xlog_header_init(&h, e->dim, e->metric, e->xlog_base_n, e->xlog_base_crc, graph_inode);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return -1;
+    (void) fchmod(fd, 0644);        /* VACUUM reads it as another user, like the other sidecars */
+    ok = write(fd, &h, sizeof(h)) == (ssize_t) sizeof(h) && fsync(fd) == 0;
+    err = errno;
+    close(fd);
+    if (!ok || rename(tmp, path) != 0)
+    {
+        err = ok ? errno : err;
+        unlink(tmp);
+        errno = err ? err : EIO;
+        return -1;
+    }
+    fd = open(g_index_dir, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ok = fsync(fd) == 0;
+    err = errno;
+    close(fd);
+    errno = err;
+    return ok ? 0 : -1;
+}
+
+/* Append rows first_item .. first_item + n - 1 to the journal of e (the caller checked that first_item
+ * follows its records). Drops a torn tail first; refuses (EIO) a journal whose records are not the ones
+ * e counts, so a replay never skips an acknowledged row. Returns an fd for xlog_sync, or -1 with errno.
+ * Caller holds g_index_mutex (journal order = graph order). */
+static int
+xlog_append(IndexEntry *e, uint64_t first_item, int64_t n,
+            const uint64_t *tids, const float *vecs)
+{
+    char            path[512];
+    size_t          rb = cuvs_xlog_record_bytes(e->dim);
+    CuvsXlogHeader  h;
+    struct stat     st;
+    off_t           end = (off_t) sizeof(h) + (off_t) e->xlog_rows * (off_t) rb;
+    unsigned char  *buf;
+    uint64_t        graph_inode = 0;
+    int             fd, err;
+
+    /* The durable prefix must fit the on-disk synced_rows field. */
+    if (n > (int64_t) UINT32_MAX - e->xlog_rows)
+    {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    if (!e->xlog && xlog_start_publishing(e) != 0)
+        return -1;
+    xlog_file_path(path, sizeof(path), g_index_dir, e->db_oid, e->index_oid);
+#ifdef CUVS_TEST_HOOKS
+    if (cuvs_fault("CUVS_FAULT_XLOG_WRITE"))
+    {
+        errno = ENOSPC;
+        return -1;
+    }
+#endif
+    if (e->xlog_rows == 0)
+    {
+        char graph[512];
+
+        index_file_path(graph, sizeof(graph), g_index_dir, e->db_oid, e->index_oid);
+        if (stat(graph, &st) != 0)
+            return -1;
+        graph_inode = (uint64_t) st.st_ino;
+    }
+    fd = open(path, O_RDWR);
+    if (fd >= 0 && e->xlog_rows == 0
+        && (pread(fd, &h, sizeof(h), 0) != (ssize_t) sizeof(h) || !cuvs_xlog_header_ok(&h)
+            || h.base_graph_inode != graph_inode
+            || h.base_n_vecs != e->xlog_base_n || h.base_tids_crc32 != e->xlog_base_crc))
+    {
+        close(fd);                  /* a journal a save absorbed, or another build's: start a new one */
+        fd = -1;
+        errno = ENOENT;
+    }
+    if (fd < 0 && errno == ENOENT && e->xlog_rows == 0)
+    {
+        if (xlog_create(e, path, graph_inode) != 0)
+            return -1;
+        fd = open(path, O_RDWR);
+    }
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, &st) != 0 || st.st_size < end
+        || pread(fd, &h, sizeof(h), 0) != (ssize_t) sizeof(h) || !cuvs_xlog_header_ok(&h)
+        || h.base_n_vecs != e->xlog_base_n || h.base_tids_crc32 != e->xlog_base_crc
+        || h.dim != e->dim || h.metric != e->metric)
+    {
+        close(fd);
+        errno = EIO;
+        return -1;
+    }
+    if (e->xlog_rows > 0)
+    {
+        uint64_t item, tid, dur;
+        unsigned char *last = malloc(rb);
+        int ok = last && pread(fd, last, rb, end - (off_t) rb) == (ssize_t) rb
+                 && cuvs_xlog_record_decode(last, e->dim, &item, &tid, &dur, NULL) == 0
+                 && item + 1 == first_item;
+
+        free(last);
+        if (!ok)
+        {
+            close(fd);
+            errno = EIO;
+            return -1;
+        }
+    }
+    if (st.st_size != end && ftruncate(fd, end) != 0)
+    {
+        err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+    buf = malloc((size_t) n * rb);
+    if (!buf)
+    {
+        close(fd);
+        errno = ENOMEM;
+        return -1;
+    }
+    int64_t synced_rows = __atomic_load_n(&e->xlog->synced_rows, __ATOMIC_ACQUIRE);
+    for (int64_t i = 0; i < n; i++)
+        cuvs_xlog_record_encode(buf + (size_t) i * rb, e->dim, first_item + (uint64_t) i, tids[i],
+                                (uint64_t) synced_rows, vecs + (size_t) i * e->dim);
+    for (size_t done = 0, total = (size_t) n * rb; done < total; )
+    {
+        ssize_t w = pwrite(fd, buf + done, total - done, end + (off_t) done);
+
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+        {
+            err = errno ? errno : EIO;
+            if (ftruncate(fd, end) != 0)    /* best effort; the next append drops the tail anyway */
+                LOG_WARN("xlog: truncating %s after a failed write failed errno=%d\n", path, errno);
+            free(buf);
+            close(fd);
+            errno = err;
+            return -1;
+        }
+        done += (size_t) w;
+    }
+    free(buf);
+    return fd;
+}
+
+/* Take back the records an xlog_append just wrote (the graph refused the rows) and close its fd
+ * (-1: nothing was appended). A journal that cannot be cut back stops taking rows. Caller holds
+ * g_index_mutex. */
+static void
+xlog_unappend(IndexEntry *e, int fd)
+{
+    if (fd < 0)
+        return;
+    if (ftruncate(fd, (off_t) sizeof(CuvsXlogHeader)
+                      + (off_t) e->xlog_rows * (off_t) cuvs_xlog_record_bytes(e->dim)) != 0)
+    {
+        LOG_ERROR("xlog: %u/%u: cannot take back refused rows errno=%d; EXTEND is refused until the "
+                  "next save\n", e->db_oid, e->index_oid, errno);
+        e->xlog_broken = true;
+    }
+    close(fd);
+}
+
+#ifdef CUVS_TEST_HOOKS
+/* Announce arrival at a boundary once per daemon; wait for the test to release it. */
+static void
+xlog_test_gate(const char *name)
+{
+    const char *ready = getenv(name);
+    char go[512];
+    int fd;
+
+    if (!ready || snprintf(go, sizeof(go), "%s.go", ready) >= (int) sizeof(go))
+        return;
+    fd = open(ready, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0)
+        return;
+    close(fd);
+    for (int i = 0; i < 2500; i++)
+    {
+        if (access(go, F_OK) == 0)
+            return;
+        usleep(10000);
+    }
+    LOG_ERROR("xlog: timed out waiting for test gate %s\n", name);
+}
+#endif
+
+/* Sync the data without holding g_index_mutex. The caller keeps the fd
+ * until it has published the count for VACUUM on this same journal inode. */
+static int
+xlog_sync(int fd)
+{
+#ifdef CUVS_TEST_HOOKS
+    xlog_test_gate("CUVS_TEST_XLOG_BEFORE_SYNC");
+    if (cuvs_fault("CUVS_FAULT_XLOG_FSYNC"))
+    {
+        errno = EIO;
+        return -1;
+    }
+#endif
+#ifdef __APPLE__
+    return fsync(fd);
+#else
+    return fdatasync(fd);
+#endif
+}
+
+/* The count only proves a completed data sync. If power loss drops this write,
+ * VACUUM can still treat the tail as unconfirmed even when it can be replayed. */
+static int
+xlog_write_count(int fd, uint32_t rows)
+{
+    uint32_t count[] = {rows, cuvs_crc32(&rows, sizeof(rows))};
+
+#ifdef CUVS_TEST_HOOKS
+    xlog_test_gate("CUVS_TEST_XLOG_BEFORE_PUBLISH");
+    if (cuvs_fault("CUVS_FAULT_XLOG_COUNT_WRITE"))
+    {
+        errno = EIO;
+        return -1;
+    }
+#endif
+    return pwrite_all(fd, count, sizeof(count), offsetof(CuvsXlogHeader, synced_rows));
+}
+
+/* The journal no longer continues e: every row is in the files (a save) or a build replaced them.
+ * A journal left behind by a crash before this unlink names the old graph inode.
+ * tids_crc = body_crc32 of the .tids now on disk for e (0 with base_n 0: no journal). */
+static void
+xlog_reset(IndexEntry *e, int64_t base_n, uint32_t tids_crc)
+{
+    char path[512];
+
+    xlog_retire(e);
+    xlog_file_path(path, sizeof(path), g_index_dir, e->db_oid, e->index_oid);
+    if (unlink(path) != 0 && errno != ENOENT)
+        LOG_WARN("xlog: unlink %s failed errno=%d (%s)\n", path, errno, strerror(errno));
+    e->xlog_base_n         = base_n;
+    e->xlog_base_crc       = tids_crc;
+    e->xlog_rows           = 0;
+    e->xlog_replayed_synced = 0;
+    e->xlog_broken         = false;
+}
+
+/* Failed replays of a journal, per index, for the .tids it continues. A replay that fails three times
+ * in a row marks the index stale (REINDEX rebuilds it from the heap). Caller holds g_index_mutex. */
+#define XLOG_REPLAY_TRIES 3
+static struct { uint32_t db_oid, index_oid, tids_crc; int fails; } g_xlog_replay_fails[64];
+
+static int
+xlog_replay_failed(uint32_t db_oid, uint32_t index_oid, uint32_t tids_crc)
+{
+    int free_slot = -1;
+
+    for (int i = 0; i < 64; i++)
+    {
+        if (g_xlog_replay_fails[i].fails > 0 && g_xlog_replay_fails[i].db_oid == db_oid
+            && g_xlog_replay_fails[i].index_oid == index_oid)
+        {
+            if (g_xlog_replay_fails[i].tids_crc != tids_crc)
+            {
+                g_xlog_replay_fails[i].tids_crc = tids_crc;
+                g_xlog_replay_fails[i].fails = 0;
+            }
+            return ++g_xlog_replay_fails[i].fails;
+        }
+        if (g_xlog_replay_fails[i].fails == 0)
+            free_slot = i;
+    }
+    if (free_slot < 0)
+        return 1;       /* every slot counts another index: this one is not counted (it stays unloaded) */
+    g_xlog_replay_fails[free_slot].db_oid    = db_oid;
+    g_xlog_replay_fails[free_slot].index_oid = index_oid;
+    g_xlog_replay_fails[free_slot].tids_crc  = tids_crc;
+    g_xlog_replay_fails[free_slot].fails     = 1;
+    return 1;
+}
+
+static void
+xlog_replay_done(uint32_t db_oid, uint32_t index_oid)
+{
+    for (int i = 0; i < 64; i++)
+        if (g_xlog_replay_fails[i].db_oid == db_oid && g_xlog_replay_fails[i].index_oid == index_oid)
+            g_xlog_replay_fails[i].fails = 0;
+}
+
+/* Persist a stale marker for an index (as handle_mark_stale does), so the backend takes the CPU path. */
+static void
+touch_stale_file(uint32_t db_oid, uint32_t index_oid)
+{
+    char path[512];
+    int  fd;
+
+    stale_file_path(path, sizeof(path), g_index_dir, db_oid, index_oid);
+    fd = open(path, O_WRONLY | O_CREAT, 0600);
+    if (fd >= 0)
+        close(fd);
+}
+
+/* The .pair for the .cagra at cagra_path as it is now and a .tids of (n_vecs, tids_crc). -1 when the
+ * .cagra cannot be stat'ed. */
+static int
+pair_describe(const char *cagra_path, int64_t n_vecs, uint32_t tids_crc, CuvsPair *out)
+{
+    struct stat st;
+
+    if (stat(cagra_path, &st) != 0)
+        return -1;
+    cuvs_pair_init(out, n_vecs, tids_crc, (uint64_t) st.st_size, (int64_t) st.st_mtim.tv_sec,
+                   (int64_t) st.st_mtim.tv_nsec, (uint64_t) st.st_ino);
+    return 0;
+}
+
+/* Write "<dir>/<db>_<idx>.pair" for the .tids (n_vecs, tids_crc) and the .cagra now in dir: tmp, fsync,
+ * rename, directory fsync. Called after both renames and the directory fsync of a save or a build. On
+ * failure the previous .pair is removed (it names the files that were replaced), so the index loads
+ * unchecked, as one written by an older version. */
+static void
+pair_write(const char *dir, uint32_t db_oid, uint32_t index_oid, int64_t n_vecs, uint32_t tids_crc)
+{
+    char     cagra[512], path[512], tmp[576];
+    CuvsPair p;
+    int      fd, ok = 0;
+
+    index_file_path(cagra, sizeof(cagra), dir, db_oid, index_oid);
+    pair_file_path(path, sizeof(path), dir, db_oid, index_oid);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (pair_describe(cagra, n_vecs, tids_crc, &p) == 0
+        && (fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644)) >= 0)
+    {
+        ok = write(fd, &p, sizeof(p)) == (ssize_t) sizeof(p) && fsync(fd) == 0;
+        ok &= close(fd) == 0;
+        ok = ok && rename(tmp, path) == 0;
+    }
+    if (!ok)
+    {
+        LOG_WARN("pg_cuvs_server: %u/%u: writing %s failed errno=%d (%s); the pair is not checked at load\n",
+                 db_oid, index_oid, path, errno, strerror(errno));
+        unlink(tmp);
+        unlink(path);
+    }
+    fd = open(dir, O_RDONLY);
+    if (fd >= 0) { fsync(fd); close(fd); }
+}
+
+/* "<g_index_dir>/<db>_<idx>.absorbed": the mark a compaction writes before its save (cuvs_util.h). */
+static void
+absorbed_file_path(char *out, size_t outlen, uint32_t db_oid, uint32_t index_oid)
+{
+    snprintf(out, outlen, "%s/%u_%u.absorbed", g_index_dir, db_oid, index_oid);
+}
+
+/* Before a compaction's save: write the .absorbed naming the .tids it is about to save (body_crc32
+ * new_tids_crc): tmp, fsync, rename, directory fsync. The tombstone is the backend's file and is not
+ * written. -1 on any failure. */
+static int
+absorbed_write(uint32_t db_oid, uint32_t index_oid, uint32_t new_tids_crc)
+{
+    char         path[512], tmp[576];
+    CuvsAbsorbed a;
+    int          fd, ok;
+
+    absorbed_file_path(path, sizeof(path), db_oid, index_oid);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    cuvs_absorbed_init(&a, new_tids_crc);
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return -1;
+    ok = write(fd, &a, sizeof(a)) == (ssize_t) sizeof(a) && fsync(fd) == 0;
+    ok &= close(fd) == 0;
+    ok = ok && rename(tmp, path) == 0;
+    if (!ok)
+    {
+        unlink(tmp);
+        return -1;
+    }
+    fd = open(g_index_dir, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ok = fsync(fd) == 0;
+    close(fd);
+    return ok ? 0 : -1;
+}
+
+/* The tids_body_crc32 the .absorbed names, or 0 when there is none or it cannot be read (no mark). */
+static uint32_t
+absorbed_read(uint32_t db_oid, uint32_t index_oid)
+{
+    char          path[512];
+    unsigned char buf[sizeof(CuvsAbsorbed) + 1];
+    ssize_t       got;
+    int           fd;
+
+    absorbed_file_path(path, sizeof(path), db_oid, index_oid);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return 0;
+    got = read(fd, buf, sizeof(buf));
+    close(fd);
+    return got < 0 ? 0 : cuvs_absorbed_tids_crc(buf, (size_t) got);
+}
+
+static void
+absorbed_unlink(uint32_t db_oid, uint32_t index_oid)
+{
+    char path[512];
+
+    absorbed_file_path(path, sizeof(path), db_oid, index_oid);
+    if (unlink(path) != 0 && errno != ENOENT)
+        LOG_WARN("pg_cuvs_server: unlink %s failed errno=%d (%s)\n", path, errno, strerror(errno));
+}
+
+/* Drop the tombstone in g_index_dir, and then the .absorbed, when a compaction saved its records away
+ * and the tombstone stayed behind (cuvs_tombstone_absorbed): tids_crc is the .tids on disk,
+ * journal_rows the journal records that continue it. The mark is read under the flock VACUUM takes,
+ * and only while the path still names the locked file, so a tombstone VACUUM has just started stays. */
+static void
+tombstone_drop_absorbed(uint32_t db_oid, uint32_t index_oid, uint32_t tids_crc, int64_t journal_rows)
+{
+    char        path[512];
+    struct stat st_fd, st_path;
+    int         fd;
+
+    snprintf(path, sizeof(path), "%s/%u_%u.tombstone", g_index_dir, db_oid, index_oid);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return;
+    if (flock(fd, LOCK_EX) == 0)
+    {
+        if (fstat(fd, &st_fd) == 0 && stat(path, &st_path) == 0
+            && st_fd.st_dev == st_path.st_dev && st_fd.st_ino == st_path.st_ino
+            && cuvs_tombstone_absorbed(absorbed_read(db_oid, index_oid), tids_crc, journal_rows)
+            && unlink(path) == 0)
+        {
+            absorbed_unlink(db_oid, index_oid);
+            LOG_INFO("pg_cuvs_server: %u/%u: dropped a tombstone a saved compaction left behind\n",
+                     db_oid, index_oid);
+        }
+        flock(fd, LOCK_UN);
+    }
+    close(fd);
+}
+
+/* Does the .pair in dir name the .tids (n_vecs, tids_crc) and the .cagra on disk? 1 yes or no
+ * .pair (an index written by an older version), 0 no, -1 cannot tell (the .pair cannot be read). */
+static int
+pair_check(const char *dir, uint32_t db_oid, uint32_t index_oid, int64_t n_vecs,
+           uint32_t tids_crc, const struct stat *graph)
+{
+    char          path[512];
+    unsigned char buf[sizeof(CuvsPair) + 1];
+    CuvsPair      now;
+    ssize_t       got;
+    int           fd;
+
+    pair_file_path(path, sizeof(path), dir, db_oid, index_oid);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return errno == ENOENT ? 1 : -1;
+    got = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (got < 0)
+        return -1;
+    cuvs_pair_init(&now, n_vecs, tids_crc, (uint64_t) graph->st_size,
+                   (int64_t) graph->st_mtim.tv_sec, (int64_t) graph->st_mtim.tv_nsec,
+                   (uint64_t) graph->st_ino);
+    return cuvs_pair_matches(buf, (size_t) got, &now);
+}
 
 /* ----------------------------------------------------------------
  * Phase 3B delta cache: resident GPU brute-force over the pending `.delta`.
@@ -3784,7 +4446,7 @@ static bool page_bf_reload_short_locked(int device_id, size_t needed);
 enum { SAVE_INDEX_PUBLISH_FAILED = -2 };
 
 static int
-save_index(IndexEntry *e)
+save_index_files(const IndexEntry *e)
 {
     /* Only COMPACT may publish a candidate while its tombstones are pending. */
     if (e->compact_save_pending)
@@ -3882,22 +4544,44 @@ save_index(IndexEntry *e)
     if (preserve_binding &&
         bind_hnsw_source(g_index_dir, hnsw_final, tids_final, &old_binding.graph) != 0)
         LOG_WARN("save_index: cannot renew the HNSW binding for %u/%u\n", e->db_oid, e->index_oid);
-    e->file_current = 1;   /* I-FC (iii) */
+
+    /* Every row is in the files now: the journal goes. An end of the daemon between the two renames
+     * leaves the new .tids with the old .cagra (and the journal of the old .tids, which no longer
+     * matches); the .pair, written last, names the new pair, so load_index refuses the mixed one and
+     * marks the index stale. Files without a .pair (an older version wrote them) are not checked. */
+    uint32_t saved_crc = cuvs_crc32(e->tids, (size_t) e->n_vecs * sizeof(uint64_t));
+    pair_write(g_index_dir, e->db_oid, e->index_oid, e->n_vecs, saved_crc);
     LOG_INFO("pg_cuvs_server: saved index %u/%u (%lld vecs)\n",
             e->db_oid, e->index_oid, (long long)e->n_vecs);
     return 0;
 }
 
-/* Save the resident graph without clearing the tombstone guard. COMPACT
- * controls when EXTEND may resume. Shutdown needs only to persist the rows. */
+/* Update the owning registry entry only after publishing the graph and TIDs. */
+static void
+finish_saved_index(IndexEntry *e)
+{
+    xlog_reset(e, e->n_vecs, cuvs_crc32(e->tids, (size_t) e->n_vecs * sizeof(uint64_t)));
+    e->file_current = 1;
+}
+
+static int
+save_index(IndexEntry *e)
+{
+    int rc = save_index_files(e);
+    if (rc == 0)
+        finish_saved_index(e);
+    return rc;
+}
+
+/* Save the resident graph without clearing the tombstone guard. */
 static int
 save_pending_compact(IndexEntry *e)
 {
     IndexEntry resident = *e;
     resident.compact_save_pending = false;
-    int rc = save_index(&resident);
+    int rc = save_index_files(&resident);
     if (rc == 0)
-        e->file_current = 1;
+        finish_saved_index(e);
     return rc;
 }
 
@@ -4368,6 +5052,81 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
         }
     }
 
+    /* The extend journal: rows EXTEND added after the last save (the daemon ended before the next
+     * one). It continues this .tids only if its header names it; then its rows are replayed onto the
+     * graph before the entry is registered. Damage that loses acknowledged rows marks the index stale. */
+    char           xlog_path[512];
+    size_t         xlog_len = 0;
+    CuvsXlogScan   xs;
+    unsigned char *xbuf;
+    int64_t        xl_replay = 0;
+
+    memset(&xs, 0, sizeof(xs));
+
+    /* A single CAGRA index whose .pair does not name these files: a save or a build ended between its
+     * renames, or a file was put back from another copy. Its graph's item ids would name other TIDs. */
+    struct stat graph_stat;
+    bool have_graph = stat(idx_path, &graph_stat) == 0;
+    if (have_graph)
+    {
+        int pc = pair_check(io_dir, db_oid, index_oid, n_vecs, thdr.body_crc32, &graph_stat);
+
+        if (pc < 0)
+        {
+            LOG_WARN("pg_cuvs_server: %u/%u: cannot read the .pair errno=%d (%s); not loaded\n",
+                     db_oid, index_oid, errno, strerror(errno));
+            free(tids);
+            goto done;
+        }
+        if (pc == 0)
+        {
+            LOG_ERROR("pg_cuvs_server: %u/%u: the .cagra and .tids on disk are not the pair the last save "
+                      "or build wrote; not loaded, the index is marked stale (REINDEX it)\n",
+                      db_oid, index_oid);
+            touch_stale_file(db_oid, index_oid);
+            free(tids);
+            goto done;
+        }
+    }
+
+    xlog_file_path(xlog_path, sizeof(xlog_path), io_dir, db_oid, index_oid);
+    xbuf = have_graph ? xlog_slurp(xlog_path, &xlog_len) : NULL;
+    int xlog_err = xbuf ? 0 : (have_graph ? errno : ENOENT);
+    if (!xbuf && xlog_err != ENOENT)
+    {
+        /* says nothing about the journal: not loaded now, never as "no journal" */
+        LOG_WARN("pg_cuvs_server: %u/%u: cannot read the extend journal errno=%d (%s); not loaded\n",
+                 db_oid, index_oid, xlog_err, strerror(xlog_err));
+        free(tids);
+        goto done;
+    }
+    if (xbuf)
+        cuvs_xlog_scan(xbuf, xlog_len, dim, metric, n_vecs, thdr.body_crc32, &xs);
+    if (xs.cls == CUVS_XLOG_REPLAY && xs.n_rows > 0 && have_graph
+        && xs.base_graph_inode != (uint64_t) graph_stat.st_ino)
+    {
+        LOG_ERROR("pg_cuvs_server: %u/%u: the extend journal names a different saved graph; "
+                  "the index is marked stale (REINDEX it)\n", db_oid, index_oid);
+        touch_stale_file(db_oid, index_oid);
+        free(xbuf);
+        free(tids);
+        goto done;
+    }
+    if (xs.cls == CUVS_XLOG_REPLAY)
+    {
+        xl_replay = xs.n_rows;
+        if (xs.n_dropped > 0)
+            LOG_INFO("pg_cuvs_server: %u/%u: dropped %lld bytes of a torn extend journal record\n",
+                     db_oid, index_oid, (long long) xs.n_dropped);
+    }
+    else if (xs.cls == CUVS_XLOG_CORRUPT)
+    {
+        LOG_ERROR("pg_cuvs_server: %u/%u: the extend journal is damaged; rows added since the last "
+                  "save cannot be restored, the index is marked stale (REINDEX it)\n",
+                  db_oid, index_oid);
+        touch_stale_file(db_oid, index_oid);
+    }
+
     /* VRAM make-room: evict LRU resident indexes to fit (tiered cache). Same
      * path as build, so a search miss on a non-resident index reloads it by
      * evicting the least-recently-used one. If it still won't fit after full
@@ -4384,6 +5143,7 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
         if (ivfpq_fd < 0 || fstat(ivfpq_fd, &st) != 0 ||
             !S_ISREG(st.st_mode) || st.st_size <= 0)
         {
+            free(xbuf);
             free(tids);
             goto done;
         }
@@ -4397,6 +5157,7 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
         {
             LOG_WARN("pg_cuvs_server: could not parse IVF-PQ metadata for %u/%u; refusing load\n",
                      db_oid, index_oid);
+            free(xbuf);
             free(tids);
             goto done;
         }
@@ -4405,7 +5166,7 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
     }
     else
         /* CAGRA graph_degree is not persisted in .tids: use the default. */
-        reload_bytes = estimate_vram_bytes(n_vecs, (int)dim, 64);
+        reload_bytes = estimate_vram_bytes(n_vecs + xl_replay, (int)dim, 64);
 
     bool ivfpq_reload = ivfpq_fd >= 0;
     size_t needed = reload_bytes > SIZE_MAX ? SIZE_MAX : (size_t) reload_bytes;
@@ -4416,13 +5177,14 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
                     .algo = ivfpq_reload ? "ivf_pq" : "cagra", .gpu = target_gpu,
                     .db = db_oid, .idx = index_oid, .dim = dim,
                     .gd = ivfpq_reload ? 0 : 64, .igd = ivfpq_reload ? 0 : 128,
-                    .n = n_vecs, .final = needed, .needed = needed};
+                    .n = n_vecs + xl_replay, .final = needed, .needed = needed};
     if (target_gpu < 0)
     {
         admission_fill(&t_reload_rej, CUVS_ADMISSION_AR0, needed, -1);
         log_admit(&al, CUVS_ADMISSION_AR0);
         LOG_WARN("pg_cuvs_server: no GPU can fit %u/%u (%zu bytes), skip\n",
                  db_oid, index_oid, needed);
+        free(xbuf);
         free(tids);
         rc = -2;  /* VRAM: index too large for any GPU budget */
         goto done;
@@ -4438,6 +5200,7 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
                  g_max_vram_per_gpu[target_gpu] / (1024*1024),
                  total_vram_used(target_gpu) / (1024*1024),
                  needed / (1024*1024));
+        free(xbuf);
         free(tids);
         rc = -2;  /* VRAM: exhausted after eviction */
         goto done;
@@ -4460,10 +5223,62 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
             ivfpq_handle = cuvs_ivfpq_deserialize(ivfpq_path, target_gpu);
         if (!ivfpq_handle)
         {
+            free(xbuf);
             free(tids);
             goto done;
         }
     }
+
+    /* Replay the journal's rows in one call (cuVS copies the dataset on every extend call), with
+     * max_chunk_size 64: cuVS links them to the graph 64 at a time. The result is not the graph the
+     * acknowledged EXTENDs built (their batches differ), only one that holds the same rows. */
+    if (handle && xl_replay > 0)
+    {
+        size_t    rb    = cuvs_xlog_record_bytes(dim);
+        uint64_t *grown = realloc(tids, (size_t) (n_vecs + xl_replay) * sizeof(uint64_t));
+        float    *xv    = malloc((size_t) xl_replay * dim * sizeof(float));
+        int       xr    = (grown && xv) ? 0 : -1;
+
+        if (grown)
+            tids = grown;
+        for (int64_t i = 0; xr == 0 && i < xl_replay; i++)
+        {
+            uint64_t item, dur;
+
+            xr = cuvs_xlog_record_decode(xbuf + sizeof(CuvsXlogHeader) + (size_t) i * rb, dim, &item,
+                                         &tids[n_vecs + i], &dur, xv + (size_t) i * dim);
+        }
+        if (xr == 0)
+            xr = cuvs_cagra_extend(handle, xv, xl_replay, (int) dim, 64, target_gpu);
+#ifdef CUVS_TEST_HOOKS
+        if (xr == 0 && cuvs_fault("CUVS_FAULT_XLOG_REPLAY"))
+            xr = -1;
+#endif
+        free(xv);
+        if (xr != 0)
+        {
+            int nfail = xlog_replay_failed(db_oid, index_oid, thdr.body_crc32);
+
+            LOG_ERROR("pg_cuvs_server: %u/%u: replaying %lld extend journal rows failed (%d of %d)\n",
+                      db_oid, index_oid, (long long) xl_replay, nfail, XLOG_REPLAY_TRIES);
+            if (nfail >= XLOG_REPLAY_TRIES)
+            {
+                LOG_ERROR("pg_cuvs_server: %u/%u: the extend journal cannot be replayed; the index is "
+                          "marked stale (REINDEX it)\n", db_oid, index_oid);
+                touch_stale_file(db_oid, index_oid);
+                xlog_replay_done(db_oid, index_oid);
+            }
+            cuvs_cagra_free(handle, target_gpu);
+            free(xbuf);
+            free(tids);
+            goto done;
+        }
+        xlog_replay_done(db_oid, index_oid);
+        LOG_INFO("pg_cuvs_server: %u/%u: replayed %lld extended rows from the journal\n",
+                 db_oid, index_oid, (long long) xl_replay);
+        n_vecs += xl_replay;
+    }
+    free(xbuf);
 
     /* Soft cap: if the registry is full, evict the LRU to free a slot so this
      * reload (search-miss auto-reload) succeeds. ensure_vram above only evicts
@@ -4520,6 +5335,24 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
     e->file_current = handle != NULL;
     if (handle && metric == CUVS_METRIC_L2)
         extra_search_attest_directory(e, root);
+    if (handle)
+    {
+        /* the journal continues this .tids; a damaged one takes no rows (the index is stale).
+         * Replayed rows are not in the files. */
+        if (xl_replay > 0)
+            e->file_current = 0;
+        e->n_extended    = xl_replay;
+        e->xlog_base_n         = thdr.n_vecs;
+        e->xlog_base_crc       = thdr.body_crc32;
+        e->xlog_rows           = xl_replay;
+        e->xlog_replayed_synced = xs.n_durable;
+        e->xlog_broken         = xs.cls == CUVS_XLOG_CORRUPT;
+
+        /* A tombstone a compaction left behind after its save (the daemon ended before the unlink): drop
+         * it now, before an EXTEND can journal a row that reuses a slot it names. */
+        if (xs.cls != CUVS_XLOG_CORRUPT)
+            tombstone_drop_absorbed(db_oid, index_oid, thdr.body_crc32, xl_replay);
+    }
 
     /* Restore staleness from the .stale sidecar so a daemon restart does not
      * silently resurrect a write-stale index as fresh. */
@@ -4899,6 +5732,7 @@ registry_new_slot(void)
     e->hnsw_idx     = NULL;
     e->rev_tids     = NULL;
     e->rev_item_ids = NULL;
+    e->xlog         = NULL;
     e->pinned       = 0;
     e->inflight     = 0;
     e->file_current = 0;
@@ -7243,7 +8077,17 @@ delta_finish_candidates(const DeltaTail *tail, const float *query,
     }
     delta_sort_candidates(cand, n, tail->metric);
     int kept = n < k ? n : k;
-    memcpy(out, cand, (size_t) kept * sizeof(*cand));
+    int *unique = kept > 0 ? malloc((size_t) kept * sizeof(*unique)) : NULL;
+    if (unique)
+    {
+        kept = cuvs_first_unique_tids(cand, sizeof(*cand), offsetof(CuvsResult, tid),
+                                      n, kept, unique);
+        for (int i = 0; i < kept; i++)
+            out[i] = cand[unique[i]];
+        free(unique);
+    }
+    else
+        memcpy(out, cand, (size_t) kept * sizeof(*cand));
     return kept;
 }
 
@@ -9173,6 +10017,7 @@ free_index_shards(IndexEntry *e)
 static void
 entry_release(IndexEntry *e)
 {
+    xlog_retire(e);
     free_delta_cache(e);
     free_main_bf_cache(e);
     if (e->shard_count >= 2 || e->shards)
@@ -9197,6 +10042,7 @@ static void
 entry_detach(IndexEntry *e, IndexEntry *old)
 {
     *old = *e;
+    e->xlog = NULL;
     e->handle = NULL;          e->tids = NULL;
     e->shards = NULL;          e->shard_count = 0;
     e->delta_idx = NULL;       e->delta_rows = NULL;    e->n_delta = 0;
@@ -11649,17 +12495,23 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
     if (!extra_search_build_root_matches(root, save_dir))
         goto root_changed;
 
+    /* The new build supersedes the previous generation's extend journal. */
+    {
+        char xlog_path[512];
+        if (existing)
+            xlog_retire(existing);
+        xlog_file_path(xlog_path, sizeof(xlog_path), g_index_dir, cmd->db_oid, cmd->index_oid);
+        unlink(xlog_path);
+    }
+    /* and so does a compaction's absorbed mark, which named a .tids of the previous one */
+    absorbed_unlink(cmd->db_oid, cmd->index_oid);
+    /* Name the new pair (see save_index). Sharded, IVF-PQ and flat builds write no .pair. */
+    pair_write(io_dir, cmd->db_oid, cmd->index_oid, cmd->n_vecs,
+               cuvs_crc32(new_tids, (size_t) cmd->n_vecs * sizeof(uint64_t)));
+
     /* BF reads the daemon directory. A different spelling of the same
      * directory still publishes the vectors where BF can find them. */
-    bool vectors_in_daemon_dir = strcmp(save_dir, g_index_dir) == 0;
-    if (!vectors_in_daemon_dir)
-    {
-        struct stat build_dir, daemon_dir;
-        vectors_in_daemon_dir = stat(io_dir, &build_dir) == 0 &&
-                                stat(g_index_dir, &daemon_dir) == 0 &&
-                                build_dir.st_dev == daemon_dir.st_dev &&
-                                build_dir.st_ino == daemon_dir.st_ino;
-    }
+    bool vectors_in_daemon_dir = same_dir(io_dir, g_index_dir);
 
     /* A failed or missing .vectors stage leaves BF unavailable for this
      * newly committed base. The old final name is already absent. */
@@ -11748,8 +12600,12 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
         existing->n_extended = 0;      /* REINDEX resets the extend counter */
         /* I-FC (i): build saved its files first, but eviction saves/reloads
          * through g_index_dir only, so a per-index index_dir is never current. */
-        existing->file_current = strcmp(save_dir, g_index_dir) == 0;
+        existing->file_current = same_dir(save_dir, g_index_dir);
         extra_search_attest_directory(existing, attested_root);
+        /* EXTEND journals the rows only when the files are where load_index reads them */
+        if (same_dir(save_dir, g_index_dir))
+            xlog_reset(existing, cmd->n_vecs,
+                       cuvs_crc32(new_tids, (size_t) cmd->n_vecs * sizeof(uint64_t)));
         existing->compact_count++;     /* every rebuild counts as a compaction */
         existing->last_compact_at = time(NULL);
         build_rev_tid_map(existing);   /* rebuild map for new tids/n_vecs */
@@ -11824,8 +12680,10 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
         reset_entry_stats(e);
         e->legacy_vectors_stale = !vectors_in_daemon_dir;
         e->graph_degree = (int)cmd->graph_degree;  /* for extend/compact VRAM est */
-        e->file_current = strcmp(save_dir, g_index_dir) == 0;   /* I-FC (i), as above */
+        e->file_current = same_dir(save_dir, g_index_dir);   /* I-FC (i), as above */
         extra_search_attest_directory(e, attested_root);
+        if (same_dir(save_dir, g_index_dir))   /* the journal, as above */
+            xlog_reset(e, cmd->n_vecs, cuvs_crc32(new_tids, (size_t) cmd->n_vecs * sizeof(uint64_t)));
     }
 
     pthread_mutex_unlock(&g_index_mutex);
@@ -15475,8 +16333,9 @@ handle_search_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
  * 3Q: handle_extend — extend a loaded CAGRA index in-place with new vectors.
  *
  * shm layout: same as BUILD — [float32 vecs: n_vecs×dim][uint64_t tids: n_vecs].
- * After cuvs_cagra_extend, VRAM graph includes the new vectors; no disk write
- * (extend_sync=false default). Rev_tids rebuilt so 3O prefilter stays correct.
+ * After cuvs_cagra_extend, VRAM graph includes the new vectors; the graph files
+ * are not rewritten, the rows are appended to the extend journal and flushed
+ * before the OK reply. Rev_tids rebuilt so 3O prefilter stays correct.
  * ---------------------------------------------------------------- */
 static void
 handle_extend(int client_fd, const CuvsCmdFrame *cmd)
@@ -15586,6 +16445,18 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
         return;
     }
 
+    /* A row the journal cannot take would live in memory only: refuse it, so it goes to .delta. */
+    if (e->xlog_base_n > 0
+        && (e->xlog_broken || (e->xlog && __atomic_load_n(&e->xlog->sync_failed, __ATOMIC_ACQUIRE))
+            || cmd->dim != e->dim || old_n != e->xlog_base_n + e->xlog_rows))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        munmap(mem, total);
+        send_error_code(client_fd, CUVS_STATUS_BUILD_FAILED,
+                        "extend journal unavailable until the next save");
+        return;
+    }
+
     /* Pre-flight VRAM budget check.
      * Cannot call ensure_vram here: evict_lru shifts g_indexes[], invalidating
      * this IndexEntry *e pointer.  A budget-only check is sufficient — the
@@ -15633,10 +16504,30 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
         return;
     }
 
+    /* Journal the rows before the graph takes them (journal order = graph order, under the mutex):
+     * a row the journal refused is never in the graph, and VACUUM sees every row the graph has
+     * (the file, flushed or not). A graph that then refuses the rows takes them out again. */
+    int xfd = -1;
+    if (e->xlog_base_n > 0)
+    {
+        xfd = xlog_append(e, (uint64_t) old_n, n_new, new_tids_src, new_vecs);
+        if (xfd < 0)
+        {
+            e->xlog_broken = true;
+            LOG_ERROR("[handle_extend] %u/%u: extend journal append failed errno=%d (%s); EXTEND is "
+                      "refused until the next save\n", cmd->db_oid, cmd->index_oid, errno, strerror(errno));
+            pthread_mutex_unlock(&g_index_mutex);
+            munmap(mem, total);
+            send_error_code(client_fd, CUVS_STATUS_BUILD_FAILED, "extend journal write failed");
+            return;
+        }
+    }
+
     /* Grow TIDs array before the GPU call; failure here is cheap to handle. */
     uint64_t *grown = realloc(e->tids, (size_t)(old_n + n_new) * sizeof(uint64_t));
     if (!grown)
     {
+        xlog_unappend(e, xfd);
         pthread_mutex_unlock(&g_index_mutex);
         munmap(mem, total);
         send_error_code(client_fd, CUVS_STATUS_ERROR, "realloc tids failed");
@@ -15660,6 +16551,7 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
             if (shrunk)
                 e->tids = shrunk;
         }
+        xlog_unappend(e, xfd);
         pthread_mutex_unlock(&g_index_mutex);
         munmap(mem, total);
         send_error_code(client_fd, CUVS_STATUS_BUILD_FAILED, "cuvs_cagra_extend failed");
@@ -15678,28 +16570,93 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
     free(e->rev_item_ids); e->rev_item_ids = NULL;
     build_rev_tid_map(e);
 
-    /* The registry can move as soon as L0 is released. */
-    int64_t total_rows = e->n_vecs;
-    int64_t extended_rows = e->n_extended;
+    /* The rows are in the graph and the journal; they are acknowledged only once the journal is on
+     * disk: fdatasync after releasing the mutex (it is global). A row that is not acknowledged goes
+     * to .delta too; the merges drop the copy. */
+    int64_t      end_rows = 0;
+    XlogPublish *xlog = NULL;
+    long long tot_now = (long long) e->n_vecs, ext_now = (long long) e->n_extended;
+    if (xfd >= 0)
+    {
+        e->xlog_rows += n_new;
+        end_rows = e->xlog_rows;
+        xlog     = e->xlog;
+        __atomic_add_fetch(&xlog->refs, 1, __ATOMIC_RELAXED);
+    }
+
     pthread_mutex_unlock(&g_index_mutex);
     munmap(mem, total);
 
+    if (xfd >= 0)
+    {
+        int srx = xlog_sync(xfd);
+        int sync_errno = errno;
+        const char *sync_op = "fdatasync";
+
+        pthread_mutex_lock(&xlog->mutex);
+        if (!xlog->retired)
+        {
+            /* Serialize the comparison and the on-disk write, not the data
+             * sync. A later request may already have published a larger count. */
+            if (srx == 0 && __atomic_load_n(&xlog->synced_rows, __ATOMIC_RELAXED) < end_rows)
+            {
+                if (xlog_write_count(xfd, (uint32_t) end_rows) == 0)
+                    __atomic_store_n(&xlog->synced_rows, end_rows, __ATOMIC_RELEASE);
+                else
+                {
+                    sync_errno = errno;
+                    sync_op = "durable count write";
+                    srx = -1;
+                }
+            }
+            if (srx != 0)
+                __atomic_store_n(&xlog->sync_failed, true, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&xlog->mutex);
+        xlog_unref(xlog);
+        close(xfd);
+        if (srx != 0)
+        {
+            LOG_ERROR("[handle_extend] %u/%u: extend journal %s failed errno=%d (%s); EXTEND is "
+                      "refused until the next save\n",
+                      cmd->db_oid, cmd->index_oid, sync_op, sync_errno, strerror(sync_errno));
+            send_error_code(client_fd, CUVS_STATUS_BUILD_FAILED, "cannot confirm extend journal durability");
+            return;
+        }
+    }
+
     LOG_INFO("[handle_extend] %u/%u: added %lld vecs (total %lld, n_extended %lld)\n",
-             cmd->db_oid, cmd->index_oid,
-             (long long)n_new, (long long)total_rows, (long long)extended_rows);
+             cmd->db_oid, cmd->index_oid, (long long)n_new, tot_now, ext_now);
 
     CuvsReplyHeader ok = {0};
     ok.status = CUVS_STATUS_OK;
     send_foreground_reply(client_fd, &ok);
 }
 
-/* Comparator for qsort/bsearch on raw uint64_t arrays. */
-static int
-cmp_u64(const void *a, const void *b)
+/* A dead TID and the position below which its items are dead. */
+typedef struct CompactDead
 {
-    uint64_t x = *(const uint64_t *)a;
-    uint64_t y = *(const uint64_t *)b;
-    return (x > y) - (x < y);
+    uint64_t tid;
+    int64_t  bound;
+} CompactDead;
+
+/* By TID, then by bound. */
+static int
+compact_dead_cmp(const void *a, const void *b)
+{
+    const CompactDead *x = (const CompactDead *) a, *y = (const CompactDead *) b;
+
+    if (x->tid != y->tid)
+        return (x->tid > y->tid) - (x->tid < y->tid);
+    return (x->bound > y->bound) - (x->bound < y->bound);
+}
+
+static int
+compact_dead_tid_cmp(const void *key, const void *elem)
+{
+    uint64_t k = *(const uint64_t *) key, t = ((const CompactDead *) elem)->tid;
+
+    return (k > t) - (k < t);
 }
 
 /* Caller holds g_index_mutex. Record the directory that owns the guard. */
@@ -15730,6 +16687,8 @@ finish_compact_tombstones(IndexEntry *e, const char *dir, const char *path)
     }
     e->compact_save_pending = false;
     e->compact_tombstones_unapplied = false;
+    if (same_dir(dir, g_index_dir))
+        absorbed_unlink(e->db_oid, e->index_oid);
     return true;
 }
 
@@ -15746,7 +16705,8 @@ compact_tombstones_absent(const IndexEntry *e, const char *dir, const char *path
  * 3Q: handle_compact — remove tombstoned vectors via cagra::merge.
  *
  * No extra shm payload; daemon reads .tombstone sidecar from save_dir.
- * After merge: new handle + compacted tids + rebuilt rev_tids + save_index.
+ * Stage the compacted graph and TIDs before publication. Keep the old
+ * graph if staging fails, or the compacted graph after publishing TIDs.
  * ---------------------------------------------------------------- */
 static void
 handle_compact(int client_fd, const CuvsCmdFrame *cmd)
@@ -15809,7 +16769,8 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
 
     CuvsTombstoneHeader thdr;
     if (fread(&thdr, sizeof(thdr), 1, tf) != 1 ||
-        thdr.magic != CUVS_TOMBSTONE_MAGIC || thdr.n_entries <= 0)
+        thdr.magic != CUVS_TOMBSTONE_MAGIC || thdr.n_entries <= 0 ||
+        thdr.n_entries > CUVS_TIDS_MAX_VECS)
     {
         fclose(tf);
         send_error_code(client_fd, CUVS_STATUS_ERROR, "invalid tombstone file");
@@ -15817,7 +16778,7 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     }
 
     int64_t  n_dead   = thdr.n_entries;
-    uint64_t *dead_tids = malloc((size_t)n_dead * sizeof(uint64_t));
+    CompactDead *dead_tids = malloc((size_t)n_dead * sizeof(CompactDead));
     if (!dead_tids)
     {
         fclose(tf);
@@ -15835,10 +16796,10 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
             send_error_code(client_fd, CUVS_STATUS_ERROR, "tombstone read failed");
             return;
         }
-        dead_tids[i] = rec.tid;
+        dead_tids[i].tid   = rec.tid;
+        dead_tids[i].bound = cuvs_tombstone_bound(&rec);
     }
     fclose(tf);
-    qsort(dead_tids, (size_t)n_dead, sizeof(uint64_t), cmp_u64);
 
     pthread_mutex_lock(&g_index_mutex);
 
@@ -15875,7 +16836,68 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
         return;
     }
 
-    /* Build keep_bits: bit[i]=1 → keep vector i (not tombstoned). */
+    /* The bounds are positions of the numbering of g_index_dir, where save_index and load_index keep
+     * the files and the journal. An index with its own directory is compacted by TID, as before. */
+    int by_tid = !same_dir(save_dir, g_index_dir);
+    /* Finish publishing a previously compacted graph. Another VACUUM may
+     * already have written tombstones for that graph, so validate the file
+     * from this request before deciding whether to rebuild again. */
+    bool pending_applied = e->compact_save_pending && !e->compact_tombstones_unapplied;
+    if (pending_applied && !e->file_current && save_pending_compact(e) != 0)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(dead_tids);
+        send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
+                        "save_index failed after compact");
+        return;
+    }
+
+    bool positions_match = by_tid || cuvs_tombstone_positions_hold(&thdr, e->tids, e->n_vecs);
+    bool absorbed = !by_tid && cuvs_tombstone_absorbed(
+        absorbed_read(cmd->db_oid, cmd->index_oid), e->xlog_base_crc, e->xlog_rows);
+    if (absorbed || (pending_applied && !positions_match))
+    {
+        bool removed = true;
+        if (pending_applied)
+            removed = finish_compact_tombstones(e, save_dir, tombstone_path);
+        else
+            tombstone_drop_absorbed(cmd->db_oid, cmd->index_oid, e->xlog_base_crc, e->xlog_rows);
+        pthread_mutex_unlock(&g_index_mutex);
+        free(dead_tids);
+        if (!removed)
+        {
+            send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
+                            "cannot remove compacted tombstones");
+            return;
+        }
+        CuvsReplyHeader ok = {.status = CUVS_STATUS_OK};
+        send_foreground_reply(client_fd, &ok);
+        return;
+    }
+    if (!positions_match)
+    {
+        /* renumbered since the records were written: their bounds name other items */
+        pthread_mutex_unlock(&g_index_mutex);
+        free(dead_tids);
+        LOG_WARN("[handle_compact] %u/%u: the tombstone was written for another numbering of the index; "
+                 "nothing removed\n", cmd->db_oid, cmd->index_oid);
+        send_error_code(client_fd, CUVS_STATUS_ERROR,
+                        "tombstone does not match the index positions; not compacted");
+        return;
+    }
+    for (int64_t i = 0; by_tid && i < n_dead; i++)
+        dead_tids[i].bound = INT64_MAX;
+    qsort(dead_tids, (size_t)n_dead, sizeof(CompactDead), compact_dead_cmp);
+    {
+        int64_t m = 0;                  /* one entry per TID: its largest bound */
+
+        for (int64_t i = 0; i < n_dead; i++)
+            if (i + 1 == n_dead || dead_tids[i + 1].tid != dead_tids[i].tid)
+                dead_tids[m++] = dead_tids[i];
+        n_dead = m;
+    }
+
+    /* Build keep_bits: bit[i]=1 → keep vector i (not tombstoned at that position). */
     int64_t   n_vecs   = e->n_vecs;
     int64_t   n_words  = (n_vecs + 31) / 32;
     uint32_t *keep_bits = calloc((size_t)n_words, sizeof(uint32_t));
@@ -15890,8 +16912,9 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     int64_t dead_count = 0;
     for (int64_t i = 0; i < n_vecs; i++)
     {
-        if (!bsearch(&e->tids[i], dead_tids, (size_t)n_dead,
-                     sizeof(uint64_t), cmp_u64))
+        const CompactDead *dd = bsearch(&e->tids[i], dead_tids, (size_t)n_dead,
+                                        sizeof(CompactDead), compact_dead_tid_cmp);
+        if (!dd || i >= dd->bound)
         {
             keep_bits[i / 32] |= (1u << (i % 32));
         }
@@ -15913,15 +16936,6 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
             pthread_mutex_unlock(&g_index_mutex);
             send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
                             "no matching unapplied tombstones; REINDEX required");
-            return;
-        }
-        /* A previous attempt may have published the compacted TIDs before
-         * failing. Retry its resident graph without replaying the merge. */
-        if (e->compact_save_pending && save_pending_compact(e) != 0)
-        {
-            pthread_mutex_unlock(&g_index_mutex);
-            send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
-                            "save_index failed after compact");
             return;
         }
         if (!finish_compact_tombstones(e, save_dir, tombstone_path))
@@ -16011,6 +17025,24 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
         return;
     }
 
+    /* Write the .absorbed naming the .tids the save will write, so a tombstone left behind by an end
+     * of the daemon after the save and before the unlinks below is known as absorbed. An index with
+     * its own directory is compacted by TID and is not marked. */
+    if (!by_tid
+        && absorbed_write(cmd->db_oid, cmd->index_oid,
+                          cuvs_crc32(new_tids, (size_t) new_n * sizeof(uint64_t))) != 0)
+    {
+        LOG_WARN("[handle_compact] %u/%u: writing the .absorbed failed errno=%d (%s)\n",
+                 cmd->db_oid, cmd->index_oid, errno, strerror(errno));
+        cuvs_cagra_free(new_handle, (int)e->gpu_device_id);
+        free(new_tids);
+        mark_compact_pending(e, save_dir, true);
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
+                        "cannot write the absorbed mark before the save");
+        return;
+    }
+
     /* Stage the candidate without replacing the resident graph. Once its
      * TIDs have been published, keep that candidate for a save retry. */
     IndexEntry compacted = *e;
@@ -16020,7 +17052,7 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     compacted.file_current = 0;
     compacted.compact_save_pending = false;
     compacted.legacy_vectors_stale = true;
-    int save_status = save_index(&compacted);
+    int save_status = save_index_files(&compacted);
     if (save_status != 0 && save_status != SAVE_INDEX_PUBLISH_FAILED)
     {
         mark_compact_pending(e, save_dir, true);
@@ -16036,8 +17068,8 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     free_delta_cache(e);
     e->delta_residency = 0;
     CuvsCagraIndex old_handle = e->handle;
+    uint64_t *old_tids         = e->tids;
     e->handle = new_handle;
-    free(e->tids);
     e->tids = new_tids;
     e->n_vecs      = new_n;
     e->file_current = save_status == 0;
@@ -16053,7 +17085,13 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
         e->graph_degree = (int)cmd->graph_degree;
     e->vram_bytes  = estimate_vram_bytes(new_n, (int)e->dim, e->graph_degree);
 
+    if (save_status == 0)
+        finish_saved_index(e);
+    else
+        xlog_retire(e);
+
     cuvs_cagra_free(old_handle, (int)e->gpu_device_id);
+    free(old_tids);
 
     /* Rebuild rev_tids from scratch. */
     free(e->rev_tids);     e->rev_tids     = NULL;

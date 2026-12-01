@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stddef.h>
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -1402,6 +1403,201 @@ test_tombstone_format(void)
     ASSERT(hr.base_tids_crc32 == base_crc, "generation token preserved on read");
 }
 
+/* The tombstone's bounds: the record word keeps the xid in its low 32 bits, a record without a bound
+ * is applied to every position, and the bounds hold while the numbering is only appended to. */
+static void
+test_tombstone_bounds(void)
+{
+    uint64_t base[3] = {11, 12, 13}, grown[5] = {11, 12, 13, 12, 14}, compacted[3] = {11, 13, 12};
+    CuvsTombstoneHeader h;
+    CuvsTombstoneRecord r = {12, cuvs_tombstone_xid_word(0xfffffff0u, 4)};
+
+    ASSERT((uint32_t) r.delete_xid == 0xfffffff0u, "bound: the xid is the low word");
+    ASSERT(cuvs_tombstone_bound(&r) == 4, "bound: read back");
+    r.delete_xid = 7;
+    ASSERT(cuvs_tombstone_bound(&r) == INT64_MAX, "bound: none means every position");
+
+    cuvs_tombstone_header_init(&h, cuvs_crc32(base, sizeof(base)));
+    ASSERT(h.base_n_vecs == 0, "bound: init records no base");
+    ASSERT(cuvs_tombstone_positions_hold(&h, compacted, 3) == 1, "bound: no base, applied by TID");
+    h.base_n_vecs = 3;
+    ASSERT(cuvs_tombstone_positions_hold(&h, base, 3) == 1, "bound: same numbering");
+    ASSERT(cuvs_tombstone_positions_hold(&h, grown, 5) == 1, "bound: appended to");
+    ASSERT(cuvs_tombstone_positions_hold(&h, compacted, 3) == 0, "bound: renumbered");
+    ASSERT(cuvs_tombstone_positions_hold(&h, base, 2) == 0, "bound: shorter than its base");
+}
+
+/* A tombstone a compaction left behind: absorbed only when the .absorbed names the .tids on disk and no
+ * journal row continues that .tids (a compaction that removed only unsaved rows saves the same .tids). */
+static void
+test_tombstone_absorbed(void)
+{
+    CuvsAbsorbed  a;
+    unsigned char buf[sizeof(a) + 1];
+
+    ASSERT(sizeof(CuvsAbsorbed) == 16, "absorbed: 16 bytes");
+    ASSERT(cuvs_tombstone_absorbed(0u, 0x1111u, 0) == 0, "absorbed: no mark");
+    ASSERT(cuvs_tombstone_absorbed(0u, 0u, 0) == 0, "absorbed: no mark, crc 0");
+    ASSERT(cuvs_tombstone_absorbed(0x2222u, 0x2222u, 0) == 1, "absorbed: saved, file left behind");
+    ASSERT(cuvs_tombstone_absorbed(0x2222u, 0x1111u, 0) == 0, "absorbed: the save did not happen");
+    ASSERT(cuvs_tombstone_absorbed(0x2222u, 0x2222u, 1) == 0, "absorbed: same .tids, journal rows stand");
+
+    cuvs_absorbed_init(&a, 0x2222u);
+    memcpy(buf, &a, sizeof(a));
+    ASSERT(cuvs_absorbed_tids_crc(buf, sizeof(a)) == 0x2222u, "absorbed: intact file read back");
+    ASSERT(cuvs_absorbed_tids_crc(buf, sizeof(a) - 1) == 0, "absorbed: short file is no mark");
+    ASSERT(cuvs_absorbed_tids_crc(buf, sizeof(a) + 1) == 0, "absorbed: long file is no mark");
+    buf[8] ^= 1;
+    ASSERT(cuvs_absorbed_tids_crc(buf, sizeof(a)) == 0, "absorbed: damaged crc is no mark");
+    buf[8] ^= 1;
+    buf[0] ^= 1;
+    ASSERT(cuvs_absorbed_tids_crc(buf, sizeof(a)) == 0, "absorbed: bad magic is no mark");
+}
+
+/* The pair file: an intact one matches only the files it names. */
+static void
+test_pair_file(void)
+{
+    CuvsPair p, now;
+    unsigned char buf[sizeof(CuvsPair) + 1];
+
+    ASSERT(sizeof(CuvsPair) == 64, "pair is 64 bytes");
+    ASSERT(CUVS_PAIR_MAGIC != CUVS_TIDS_MAGIC && CUVS_PAIR_MAGIC != CUVS_XLOG_MAGIC, "pair magic");
+    cuvs_pair_init(&p, 400, 0xABCDu, 123456u, 1700000000, 123456789, 42u);
+    memcpy(buf, &p, sizeof(p));
+    cuvs_pair_init(&now, 400, 0xABCDu, 123456u, 1700000000, 123456789, 42u);
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 1, "pair: same files");
+    ASSERT(cuvs_pair_matches(buf, sizeof(p) - 1, &now) == 0, "pair: short file");
+    ASSERT(cuvs_pair_matches(buf, sizeof(p) + 1, &now) == 0, "pair: long file");
+    cuvs_pair_init(&now, 403, 0xABCDu, 123456u, 1700000000, 123456789, 42u);
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 0, "pair: other n_vecs");
+    cuvs_pair_init(&now, 400, 0xABCEu, 123456u, 1700000000, 123456789, 42u);
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 0, "pair: other .tids crc");
+    cuvs_pair_init(&now, 400, 0xABCDu, 123457u, 1700000000, 123456789, 42u);
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 0, "pair: other .cagra size");
+    cuvs_pair_init(&now, 400, 0xABCDu, 123456u, 1700000000, 123456788, 42u);
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 0, "pair: .cagra put back (mtime ns)");
+    cuvs_pair_init(&now, 400, 0xABCDu, 123456u, 1700000000, 123456789, 43u);
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 0, "pair: other .cagra inode");
+    cuvs_pair_init(&now, 400, 0xABCDu, 123456u, 1700000000, 123456789, 42u);
+    buf[9] ^= 1;
+    ASSERT(cuvs_pair_matches(buf, sizeof(p), &now) == 0, "pair: damaged");
+}
+
+/* Build a journal of n records (ids first..first+n-1, durable = durable[i]) after a header for the
+ * .tids (base_n, crc). Returns the byte length. */
+static size_t
+xlog_make(unsigned char *buf, uint32_t dim, int64_t base_n, uint32_t crc, uint64_t first, int n,
+          const uint64_t *durable)
+{
+    CuvsXlogHeader h;
+    size_t         rb = cuvs_xlog_record_bytes(dim);
+    float          v[4] = {1, 2, 3, 4};
+
+    cuvs_xlog_header_init(&h, dim, CUVS_METRIC_L2, base_n, crc, 1234);
+    memcpy(buf, &h, sizeof(h));
+    for (int i = 0; i < n; i++)
+        cuvs_xlog_record_encode(buf + sizeof(h) + (size_t) i * rb, dim, first + (uint64_t) i,
+                                100 + (uint64_t) i, durable ? durable[i] : 0, v);
+    return sizeof(h) + (size_t) n * rb;
+}
+
+/* The extend journal: a header for the .tids on disk, contiguous ids from its n_vecs, a torn tail
+ * dropped, damage in the middle refused. */
+static void
+test_xlog_scan(void)
+{
+    unsigned char  buf[4096];
+    const uint32_t dim = 4, crc = 0xABCD1234u;
+    size_t         rb = cuvs_xlog_record_bytes(dim), len;
+    CuvsXlogScan   xs;
+    uint64_t       item, tid, dur;
+    float          v[4];
+    uint64_t       durable[4] = {0, 1, 2, 3};
+    uint32_t       synced[2] = {3, 0};
+
+    synced[1] = cuvs_crc32(&synced[0], sizeof(synced[0]));
+
+    ASSERT(sizeof(CuvsXlogHeader) == 48, "xlog header is 48 bytes");
+    ASSERT(CUVS_XLOG_MAGIC != CUVS_TIDS_MAGIC && CUVS_XLOG_MAGIC != CUVS_TOMBSTONE_MAGIC, "xlog magic");
+    cuvs_xlog_scan(buf, 0, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_NONE, "xlog: empty file is no journal");
+
+    len = xlog_make(buf, dim, 400, crc, 400, 3, NULL);
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_rows == 3 && xs.n_dropped == 0
+           && xs.n_durable == 0 && xs.base_graph_inode == 1234,
+           "xlog: three intact records can be replayed but none are confirmed durable");
+    ASSERT(cuvs_xlog_record_decode(buf + sizeof(CuvsXlogHeader) + 2 * rb, dim, &item, &tid, &dur, v) == 0
+           && item == 402 && tid == 102 && v[3] == 4, "xlog: record round-trip");
+
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 403, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_OTHER, "xlog: a save absorbed it (n_vecs differs)");
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc + 1, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_OTHER, "xlog: another build's (crc differs)");
+    cuvs_xlog_scan(buf, len, dim + 1, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_CORRUPT, "xlog: another dim");
+
+    cuvs_xlog_scan(buf, len - 5, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_rows == 2 && xs.n_dropped == (int64_t) rb - 5,
+           "xlog: a torn tail is dropped");
+    buf[sizeof(CuvsXlogHeader) + 2 * rb + 30] ^= 1;
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_rows == 2, "xlog: a damaged last record is a torn tail");
+
+    memcpy(buf + offsetof(CuvsXlogHeader, synced_rows), synced, sizeof(synced));
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_CORRUPT && xs.n_rows == 0,
+           "xlog: losing a confirmed last record must not look like a torn tail");
+    buf[sizeof(CuvsXlogHeader) + 2 * rb + 30] ^= 1;
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_durable == 3,
+           "xlog: the count confirms the entire intact prefix");
+    buf[offsetof(CuvsXlogHeader, synced_rows_crc)] ^= 1;
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_durable == 0,
+           "xlog: a torn count does not confirm tentative positions");
+
+    len = xlog_make(buf, dim, 400, crc, 400, 4, durable);
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_durable == 3,
+           "xlog: an intact record confirms a previously synced prefix");
+    buf[sizeof(CuvsXlogHeader) + 1 * rb + 30] ^= 1;
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_CORRUPT && xs.n_rows == 0, "xlog: damage in the middle");
+    len = xlog_make(buf, dim, 400, crc, 400, 4, NULL);
+    buf[sizeof(CuvsXlogHeader) + 1 * rb + 30] ^= 1;
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_rows == 1,
+           "xlog: damage no later record declares durable is a torn tail");
+
+    len = xlog_make(buf, dim, 400, crc, 401, 2, NULL);
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_CORRUPT, "xlog: first row is not the .tids' next one");
+    len = xlog_make(buf, dim, 400, crc, 400, 3, NULL);
+    cuvs_xlog_record_encode(buf + sizeof(CuvsXlogHeader) + 2 * rb, dim, 405, 102, 0, v);
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_REPLAY && xs.n_rows == 2, "xlog: a gap ends the rows");
+    buf[4] ^= 1;
+    cuvs_xlog_scan(buf, len, dim, CUVS_METRIC_L2, 400, crc, &xs);
+    ASSERT(xs.cls == CUVS_XLOG_CORRUPT, "xlog: damaged header");
+}
+
+/* A row in both the graph and .delta appears once, at its best rank. */
+static void
+test_first_unique_tids(void)
+{
+    typedef struct { float d; uint64_t tid; } Cand;
+    Cand c[5] = {{0.1f, 7}, {0.2f, 9}, {0.3f, 7}, {0.4f, 5}, {0.5f, 9}};
+    int  idx[5];
+    int  n = cuvs_first_unique_tids(c, sizeof(Cand), offsetof(Cand, tid), 5, 5, idx);
+
+    ASSERT(n == 3 && idx[0] == 0 && idx[1] == 1 && idx[2] == 3, "unique tids: first copies kept");
+    n = cuvs_first_unique_tids(c, sizeof(Cand), offsetof(Cand, tid), 5, 2, idx);
+    ASSERT(n == 2 && idx[1] == 1, "unique tids: at most k");
+    ASSERT(cuvs_first_unique_tids(c, sizeof(c[0]), 8, 0, 3, idx) == 0, "unique tids: empty list");
+}
+
 static void
 test_lat_histogram(void)
 {
@@ -1619,6 +1815,11 @@ main(void)
     test_auto_shard_count();
     test_delta_format();
     test_tombstone_format();
+    test_tombstone_bounds();
+    test_tombstone_absorbed();
+    test_pair_file();
+    test_xlog_scan();
+    test_first_unique_tids();
     test_lat_histogram();
     test_metric_from_opclass();
     test_filter_refusal();

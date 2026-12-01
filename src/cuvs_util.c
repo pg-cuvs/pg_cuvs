@@ -1110,7 +1110,254 @@ cuvs_tombstone_header_init(CuvsTombstoneHeader *h, uint32_t base_tids_crc32)
     h->n_entries       = 0;
     h->base_tids_crc32 = base_tids_crc32;
     h->reserved        = 0;
-    h->_pad0           = 0;
+    h->base_n_vecs     = 0;
+}
+
+int
+cuvs_tombstone_positions_hold(const CuvsTombstoneHeader *h, const uint64_t *tids, int64_t n_vecs)
+{
+    if (h->base_n_vecs == 0)
+        return 1;
+    if (n_vecs < 0 || h->base_n_vecs > (uint64_t) n_vecs)
+        return 0;
+    return cuvs_crc32(tids, (size_t) h->base_n_vecs * sizeof(uint64_t)) == h->base_tids_crc32;
+}
+
+int
+cuvs_tombstone_absorbed(uint32_t absorbed_crc32, uint32_t tids_crc32, int64_t journal_rows)
+{
+    return absorbed_crc32 != 0 && absorbed_crc32 == tids_crc32 && journal_rows == 0;
+}
+
+/* ----------------------------------------------------------------
+ * Absorbed mark (see cuvs_util.h)
+ * ---------------------------------------------------------------- */
+void
+cuvs_absorbed_init(CuvsAbsorbed *a, uint32_t tids_body_crc32)
+{
+    a->magic           = CUVS_ABSORBED_MAGIC;
+    a->version         = CUVS_ABSORBED_VERSION;
+    a->tids_body_crc32 = tids_body_crc32;
+    a->crc             = cuvs_crc32(a, offsetof(CuvsAbsorbed, crc));
+}
+
+uint32_t
+cuvs_absorbed_tids_crc(const void *buf, size_t len)
+{
+    CuvsAbsorbed a;
+
+    if (len != sizeof(a))
+        return 0;
+    memcpy(&a, buf, sizeof(a));
+    if (a.magic != CUVS_ABSORBED_MAGIC || a.version != CUVS_ABSORBED_VERSION
+        || a.crc != cuvs_crc32(&a, offsetof(CuvsAbsorbed, crc)))
+        return 0;
+    return a.tids_body_crc32;
+}
+
+/* ----------------------------------------------------------------
+ * Pair file (see cuvs_util.h)
+ * ---------------------------------------------------------------- */
+void
+cuvs_pair_init(CuvsPair *p, int64_t tids_n_vecs, uint32_t tids_body_crc32, uint64_t cagra_size,
+               int64_t cagra_mtime_sec, int64_t cagra_mtime_nsec, uint64_t cagra_ino)
+{
+    memset(p, 0, sizeof(*p));
+    p->magic            = CUVS_PAIR_MAGIC;
+    p->version          = CUVS_PAIR_VERSION;
+    p->tids_n_vecs      = tids_n_vecs;
+    p->tids_body_crc32  = tids_body_crc32;
+    p->cagra_size       = cagra_size;
+    p->cagra_mtime_sec  = cagra_mtime_sec;
+    p->cagra_mtime_nsec = cagra_mtime_nsec;
+    p->cagra_ino        = cagra_ino;
+    p->crc              = cuvs_crc32(p, offsetof(CuvsPair, crc));
+}
+
+int
+cuvs_pair_matches(const void *buf, size_t len, const CuvsPair *now)
+{
+    CuvsPair p;
+
+    if (len != sizeof(p))
+        return 0;
+    memcpy(&p, buf, sizeof(p));
+    if (p.magic != CUVS_PAIR_MAGIC || p.version != CUVS_PAIR_VERSION
+        || p.crc != cuvs_crc32(&p, offsetof(CuvsPair, crc)))
+        return 0;
+    return memcmp(&p, now, sizeof(p)) == 0;
+}
+
+/* ----------------------------------------------------------------
+ * Extend journal (see cuvs_util.h)
+ * ---------------------------------------------------------------- */
+size_t
+cuvs_xlog_record_bytes(uint32_t dim)
+{
+    return 24 + (size_t) dim * sizeof(float) + 4;
+}
+
+void
+cuvs_xlog_header_init(CuvsXlogHeader *h, uint32_t dim, uint32_t metric,
+                      int64_t base_n_vecs, uint32_t base_tids_crc32, uint64_t base_graph_inode)
+{
+    memset(h, 0, sizeof(*h));
+    h->magic           = CUVS_XLOG_MAGIC;
+    h->version         = CUVS_XLOG_VERSION;
+    h->dim             = dim;
+    h->metric          = metric;
+    h->base_n_vecs     = base_n_vecs;
+    h->base_graph_inode = base_graph_inode;
+    h->base_tids_crc32 = base_tids_crc32;
+    h->hdr_crc         = cuvs_crc32(h, offsetof(CuvsXlogHeader, hdr_crc));
+    h->synced_rows_crc = cuvs_crc32(&h->synced_rows, sizeof(h->synced_rows));
+}
+
+int
+cuvs_xlog_header_ok(const CuvsXlogHeader *h)
+{
+    return h->magic == CUVS_XLOG_MAGIC && h->version == CUVS_XLOG_VERSION
+           && h->hdr_crc == cuvs_crc32(h, offsetof(CuvsXlogHeader, hdr_crc));
+}
+
+void
+cuvs_xlog_record_encode(unsigned char *buf, uint32_t dim, uint64_t item, uint64_t tid,
+                        uint64_t durable, const float *vec)
+{
+    size_t   body = 24 + (size_t) dim * sizeof(float);
+    uint32_t crc;
+
+    memcpy(buf, &item, 8);
+    memcpy(buf + 8, &tid, 8);
+    memcpy(buf + 16, &durable, 8);
+    memcpy(buf + 24, vec, (size_t) dim * sizeof(float));
+    crc = cuvs_crc32(buf, body);
+    memcpy(buf + body, &crc, 4);
+}
+
+int
+cuvs_xlog_record_decode(const unsigned char *buf, uint32_t dim, uint64_t *item, uint64_t *tid,
+                        uint64_t *durable, float *vec)
+{
+    size_t   body = 24 + (size_t) dim * sizeof(float);
+    uint32_t crc;
+
+    memcpy(&crc, buf + body, 4);
+    if (crc != cuvs_crc32(buf, body))
+        return -1;
+    memcpy(item, buf, 8);
+    memcpy(tid, buf + 8, 8);
+    memcpy(durable, buf + 16, 8);
+    if (vec)
+        memcpy(vec, buf + 24, (size_t) dim * sizeof(float));
+    return 0;
+}
+
+void
+cuvs_xlog_scan(const unsigned char *buf, size_t len, uint32_t dim, uint32_t metric,
+               int64_t tids_n_vecs, uint32_t tids_crc32, CuvsXlogScan *out)
+{
+    CuvsXlogHeader h;
+    size_t         rb, off;
+    int64_t        n = 0;
+    uint64_t       first = 0, prev = 0, synced = 0;
+
+    memset(out, 0, sizeof(*out));
+    if (len == 0)
+    {
+        out->cls = CUVS_XLOG_NONE;
+        return;
+    }
+    if (len < sizeof(h) || dim == 0)
+    {
+        out->cls = CUVS_XLOG_CORRUPT;
+        return;
+    }
+    memcpy(&h, buf, sizeof(h));
+    if (!cuvs_xlog_header_ok(&h))
+    {
+        out->cls = CUVS_XLOG_CORRUPT;
+        return;
+    }
+    if (h.base_n_vecs != tids_n_vecs || h.base_tids_crc32 != tids_crc32)
+    {
+        out->cls = CUVS_XLOG_OTHER;
+        return;
+    }
+    if (h.dim != dim || h.metric != metric)
+    {
+        out->cls = CUVS_XLOG_CORRUPT;
+        return;
+    }
+    if (h.synced_rows_crc == cuvs_crc32(&h.synced_rows, sizeof(h.synced_rows)))
+        synced = h.synced_rows;
+    rb  = cuvs_xlog_record_bytes(dim);
+    off = sizeof(h);
+    while (off + rb <= len)
+    {
+        uint64_t item, tid, durable;
+
+        if (cuvs_xlog_record_decode(buf + off, dim, &item, &tid, &durable, NULL) != 0)
+            break;                              /* torn or damaged: nothing after it counts */
+        if (n == 0)
+            first = item;
+        else if (item != prev + 1)
+            break;                              /* not contiguous */
+        if (durable <= (uint64_t) n && durable > synced)
+            synced = durable;
+        prev = item;
+        n++;
+        off += rb;
+    }
+    out->n_rows    = n;
+    out->n_dropped = (int64_t) (len - off);
+    out->cls       = CUVS_XLOG_REPLAY;
+    if ((n > 0 && first != (uint64_t) tids_n_vecs) || synced > (uint64_t) n)
+    {
+        out->cls    = CUVS_XLOG_CORRUPT;
+        out->n_rows = 0;
+        return;
+    }
+    out->n_durable = (int64_t) synced;
+    out->base_graph_inode = h.base_graph_inode;
+    /* What follows the valid prefix is a torn tail unless a later intact record says record n was
+     * already fsynced when it was written: then record n was acknowledged and is lost. */
+    for (size_t o2 = off + rb; o2 + rb <= len; o2 += rb)
+    {
+        uint64_t item, tid, durable;
+
+        if (cuvs_xlog_record_decode(buf + o2, dim, &item, &tid, &durable, NULL) == 0
+            && durable > (uint64_t) n)
+        {
+            out->cls    = CUVS_XLOG_CORRUPT;
+            out->n_rows = 0;
+            return;
+        }
+    }
+}
+
+int
+cuvs_first_unique_tids(const void *base, size_t stride, size_t tid_off, int n, int k, int *idx_out)
+{
+    int out = 0;
+
+    for (int i = 0; i < n && out < k; i++)
+    {
+        uint64_t t;
+        int      dup = 0;
+
+        memcpy(&t, (const char *) base + (size_t) i * stride + tid_off, sizeof(t));
+        for (int j = 0; j < out && !dup; j++)
+        {
+            uint64_t u;
+
+            memcpy(&u, (const char *) base + (size_t) idx_out[j] * stride + tid_off, sizeof(u));
+            dup = t == u;
+        }
+        if (!dup)
+            idx_out[out++] = i;
+    }
+    return out;
 }
 
 int

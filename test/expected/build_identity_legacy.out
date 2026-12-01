@@ -158,9 +158,9 @@ COPY bl_sink FROM PROGRAM :'save';
 TRUNCATE bl2;
 COPY bl_sink FROM PROGRAM 'ls /tmp/bl2 | sed "s/^[0-9]*_[0-9]*//" | sort';
 SELECT string_agg(x, ' ') AS saved_files FROM bl_sink; TRUNCATE bl_sink;
-            saved_files             
-------------------------------------
- .cagra .relfilenode .tids .vectors
+               saved_files                
+------------------------------------------
+ .cagra .pair .relfilenode .tids .vectors
 (1 row)
 
 -- put back as the daemon left them: readable by the daemon, which may run as another uid
@@ -306,9 +306,9 @@ TRUNCATE bl5;
 COMMIT;
 COPY bl_sink FROM PROGRAM 'ls /tmp/bl5 | sed "s/^[0-9]*_[0-9]*//" | sort';
 SELECT string_agg(x, ' ') AS saved_files FROM bl_sink; TRUNCATE bl_sink;
-            saved_files             
-------------------------------------
- .cagra .relfilenode .tids .vectors
+               saved_files                
+------------------------------------------
+ .cagra .pair .relfilenode .tids .vectors
 (1 row)
 
 -- put back as the daemon left them: readable by the daemon, which may run as another uid
