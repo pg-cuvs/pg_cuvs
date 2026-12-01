@@ -46,6 +46,40 @@ MUTATIONS = {
         'if (final_bytes >= CUVS_ADMISSION_BYTES_SATURATED)'),
     'zero_degree_not_default': (
         'gd = graph_degree > 0 ?', 'gd = graph_degree >= 0 ?'),
+    # ADR-091 per-algorithm cap, AUTO resolution and defaults.
+    'cap_takes_max': (
+        'return legacy < cap ? legacy : cap;', 'return legacy > cap ? legacy : cap;'),
+    'auto_takes_ivf_cap_only': (
+        '        cap = cap_ivf > cap_nnd ? cap_ivf : cap_nnd;', '        cap = cap_ivf;'),
+    'auto_ivf_pq_takes_auto_cap': (
+        'if (build_algo == CUVS_ADMISSION_KNN_IVF_PQ || build_algo == CUVS_ADMISSION_KNN_AUTO_IVF_PQ)',
+        'if (build_algo == CUVS_ADMISSION_KNN_IVF_PQ)'),
+    'nnd_margin_dropped': (
+        'CUVS_ADMISSION_NND_MARGIN_PERMILLE - 1000u, 0);', '0, 0);'),
+    'nnd_cap_fixed_dropped': (
+        'cuvs_admission_sat_add(cuvs_admission_nnd_scratch_bytes(n, dim),\n'
+        '                               CUVS_ADMISSION_NND_FIXED_BYTES));\n    if',
+        'cuvs_admission_nnd_scratch_bytes(n, dim));\n    if'),
+    'nnd_invalid_shape_admits': (
+        'if (dim <= 0 || n < 0)   /* invalid shape: never admit */\n        return CUVS_ADMISSION_BYTES_SATURATED;',
+        'if (dim <= 0 || n < 0)   /* invalid shape: never admit */\n        return 0;'),
+    'resolve_ignores_lw': (
+        'return cuvs_admission_sat_add(nnd, lw_bytes) > limit_bytes ?', 'return nnd > limit_bytes ?'),
+    'resolve_touches_small_builds': (
+        '    if (capped >= legacy)\n        return build_algo;\n', ''),
+    'resolve_touches_explicit_algo': (
+        'if (build_algo != CUVS_ADMISSION_KNN_AUTO || limit_bytes == 0)', 'if (limit_bytes == 0)'),
+    'ivf_floor_dropped': (
+        '        if (legacy > lo)\n            lo = legacy;\n        return lo < cap_ivf ? lo : cap_ivf;',
+        '        return legacy < cap_ivf ? legacy : cap_ivf;'),
+    'ivf_floor_row_too_small': (
+        '#define CUVS_ADMISSION_IVF_FLOOR_ROW_BYTES 65536u', '#define CUVS_ADMISSION_IVF_FLOOR_ROW_BYTES 16384u'),
+    'ivf_floor_replaces_legacy': (
+        '        if (legacy > lo)\n            lo = legacy;\n', ''),
+    'rho_zero_not_final': (
+        '    if (rho_permille == 0)\n        return legacy;\n', ''),
+    'cap_mb_default_below_measured': (
+        '#define CUVS_RMM_SCRATCH_CAP_MB_DEFAULT 12288u', '#define CUVS_RMM_SCRATCH_CAP_MB_DEFAULT 4096u'),
 }
 UTIL_MUTATIONS = set()  # I4 owns the hook body; its mutations live in test_lw_mutations.py
 

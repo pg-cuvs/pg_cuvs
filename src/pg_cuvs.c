@@ -1415,7 +1415,9 @@ cuvs_rmm_pool_status_show(void)
         escape_json(&json, b->phase);
         appendStringInfoChar(&json, '}');
     }
-    appendStringInfoString(&json, "]}");
+    /* ADR-091 keys (append-only): the measured large-build cap on the C3 term. */
+    appendStringInfo(&json, "],\"scratch_cap_permille\":%u,\"scratch_cap_mb\":%u}",
+                     status.scratch_cap_permille, status.scratch_cap_mb);
     return json.data;
 }
 

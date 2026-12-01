@@ -26,6 +26,9 @@ int cuvs_parse_rmm_pool_percent(const char *value, uint32_t *percent_out);
 /* --rmm-scratch-permille: decimal 0..CUVS_ADMISSION_RHO_PERMILLE_MAX (C3 rho).
  * Returns 0, or -1 leaving *permille_out untouched. */
 int cuvs_parse_scratch_permille(const char *value, uint32_t *permille_out);
+/* --rmm-scratch-cap-mb: decimal 0..CUVS_ADMISSION_SCRATCH_CAP_MB_MAX (ADR-091).
+ * Returns 0, or -1 leaving *mb_out untouched. */
+int cuvs_parse_scratch_cap_mb(const char *value, uint32_t *mb_out);
 
 /* Pool quota is aligned to RMM's 256-byte allocation boundary. A zero quota
  * in the headroom helper means the legacy, unpooled path. */

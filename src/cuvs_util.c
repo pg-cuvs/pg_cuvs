@@ -171,6 +171,16 @@ cuvs_parse_scratch_permille(const char *value, uint32_t *permille_out)
     return 0;
 }
 
+int
+cuvs_parse_scratch_cap_mb(const char *value, uint32_t *mb_out)
+{
+    uint32_t mb;
+    if (cuvs_parse_rmm_pool_mb(value, &mb) != 0 || mb > CUVS_ADMISSION_SCRATCH_CAP_MB_MAX)
+        return -1;
+    *mb_out = mb;
+    return 0;
+}
+
 size_t
 cuvs_rmm_pool_max_bytes(size_t total_bytes, uint32_t percent)
 {

@@ -85,9 +85,12 @@ resident_final(bytes) ≈ N × (dim × 4 + graph_degree × 4)
 > 해당 구성의 실패 기록이며 다른 구성의 최소 요건은 확정하지 않는다.
 
 이 표는 최종 상주 크기이며 빌드 가능 판정값이 아니다. 현행 데몬은
-`admission_needed_bytes(final) = final + ceil(final × scratch_permille / 1000)`을
-사용한다. 기본 `scratch_permille=9593`은 특정 A100-80GB의 `managed` 정책에서
-검증한 값으로 다른 GPU·정책에는 재보정이 필요하다. RMM pool quota
+kNN 그래프 알고리즘별 승인 값 `N`을 사용한다(ADR-091). `C3 = final +
+ceil(final × scratch_permille / 1000)`, `cap_ivf = final + ceil(final × 200 / 1000) + 12 GiB`일 때
+`ivf_pq`는 `min(cap_ivf, max(C3, final + 1 GiB + n × 64 KiB))`, `nn_descent`는
+`min(C3, final + 행당 (2 × ld + 512) × 1.35 바이트 + 1 GiB)`, `auto`는
+`min(C3, 두 상한 중 큰 값)`이다. 기본 `scratch_permille=9593`과 상한·하한 기본값은
+A100 80GB에서 측정한 값으로 다른 GPU·정책에는 재측정이 필요하다. RMM pool quota
 (`--rmm-pool-max-percent`, 기본 50%), 정책별 workspace/회수 조건, 물리 여유
 32 MiB preflight(`PHYS`)도 통과해야 한다. `SHOW cuvs.rmm_pool_status`와
 `SELECT pg_cuvs_last_rejection()`으로 거부 사유를 확인한다.

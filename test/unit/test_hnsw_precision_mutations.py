@@ -102,11 +102,17 @@ WIRING = {
     "cagra_fp32_three_dtypes": (WRAPPER, r"auto fp32_ivf_pq = \[&\]\(gbp::ivf_pq_params pq\) \{\s*pq\.search_params\.lut_dtype = CUDA_R_32F;\s*"
                                          r"pq\.search_params\.internal_distance_dtype = CUDA_R_32F;\s*pq\.search_params\.coarse_search_dtype = CUDA_R_32F;"),
     "cagra_explicit_ivf_pq": (WRAPPER, r"auto pq = gbp::ivf_pq_params\(shape\);\s*params\.graph_build_params = fp32 \? fp32_ivf_pq\(pq\) : pq;"),
+    # ADR-091: auto resolved to IVF-PQ by the daemon keeps the same fp32 rule.
+    "cagra_auto_resolved_ivf_pq": (WRAPPER, r"build_algo == CUVS_CAGRA_BUILD_AUTO_IVF_PQ\)\s*\{[^}]*auto pq = gbp::ivf_pq_params\(shape, params\.metric\);\s*"
+                                            r"if \(fp32\)\s*pq = fp32_ivf_pq\(pq\);\s*params\.graph_build_params = pq;"),
+    "cagra_auto_resolved_bound": (WRAPPER, r"\|\| build_algo == CUVS_CAGRA_BUILD_AUTO \|\| build_algo == CUVS_CAGRA_BUILD_AUTO_IVF_PQ;"),
     "cagra_auto_pins_choice": (WRAPPER, r"else if \(fp32\)\s*\{\s*if \(cuvs::neighbors::nn_descent::has_enough_device_memory\(res, shape, sizeof\(uint32_t\)\)\)[\s\S]{0,600}"
                                         r"params\.graph_build_params = fp32_ivf_pq\(gbp::ivf_pq_params\(shape, params\.metric\)\);"),
 }
 
 WIRING_MUTANTS = {
+    "cagra_auto_resolved_keeps_fp16": (WRAPPER, "        if (fp32)\n            pq = fp32_ivf_pq(pq);\n", ""),
+    "cagra_auto_resolved_unbounded": (WRAPPER, " || build_algo == CUVS_CAGRA_BUILD_AUTO_IVF_PQ;", ";"),
     "compact_notice_consumer_dropped": (BACKEND, "                cuvs_report_build_notice(index_oid);\n", ""),
     "compact_retry_success_notice_dropped": (SERVER, 'cuvs_notice_append(ok.notice_out, sizeof(ok.notice_out), compact_notice, "");', ';'),
     "compact_retry_failure_notice_dropped": (SERVER, 'cuvs_notice_append(failed.notice_out, sizeof(failed.notice_out), compact_notice, "The original index and tombstones are retained.");', ';'),

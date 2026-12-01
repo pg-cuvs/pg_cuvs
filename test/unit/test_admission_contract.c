@@ -299,6 +299,162 @@ test_ar8_pool_shortfall(void)
                   cuvs_admission_pool_refuses(q, 1, u, 3, 2));
 }
 
+/* ADR-091: per-algorithm bounds around the legacy C3 term. */
+#define IVF CUVS_ADMISSION_KNN_IVF_PQ
+#define NND CUVS_ADMISSION_KNN_NN_DESCENT
+#define AUTO_ CUVS_ADMISSION_KNN_AUTO
+static uint64_t
+cap_need(uint64_t final, int64_t n, int32_t dim, uint32_t algo, uint32_t rho)
+{
+    return cuvs_admission_cagra_build_needed_bytes(final, n, dim, algo, rho,
+                                                   CUVS_RMM_SCRATCH_CAP_PERMILLE_DEFAULT,
+                                                   (uint64_t) CUVS_RMM_SCRATCH_CAP_MB_DEFAULT << 20);
+}
+
+static void
+test_cagra_build_cap(void)
+{
+    const uint64_t cap12g = UINT64_C(12288) << 20;
+    const uint64_t gib = UINT64_C(1) << 30;
+    const int64_t n10m = 10000000;
+    const uint64_t f10m = cuvs_admission_estimate_final_bytes(n10m, 768, 64);
+    /* IVF-PQ cap: ceil(final x 200 / 1000) + 12 GiB. */
+    const uint64_t ivf10m = UINT64_C(6656000000) + cap12g;
+    /* NN-descent cap: ceil(n x (2 x 768 + 512) x 1.35) + 1 GiB. */
+    const uint64_t nnd10m = UINT64_C(27648000000) + gib;
+    const uint64_t f100k = cuvs_admission_estimate_final_bytes(100000, 768, 64);
+
+    CHECK_EQ("10M x 768 gd64 final", f10m, UINT64_C(33280000000));
+    CHECK_EQ("nnd scratch 10M x 768", cuvs_admission_nnd_scratch_bytes(n10m, 768),
+             nnd10m - gib);
+    CHECK_EQ("nnd scratch uses ld", cuvs_admission_nnd_scratch_bytes(1000, 766),
+             cuvs_admission_nnd_scratch_bytes(1000, 768));
+    CHECK_EQ("nnd bad n", cuvs_admission_nnd_scratch_bytes(-1, 768), SAT);
+    CHECK_EQ("nnd bad dim", cuvs_admission_nnd_scratch_bytes(1, 0), SAT);
+    CHECK_EQ("ivf floor 100k", cuvs_admission_ivf_floor_bytes(100000),
+             gib + UINT64_C(100000) * 65536u);
+    CHECK_EQ("ivf floor bad n", cuvs_admission_ivf_floor_bytes(-1), SAT);
+    for (uint32_t a = 0; a < 4; a++)
+        CHECK_EQ("rho 0 stays final", cap_need(12345, 3, 768, a, 0), 12345);
+    /* Small auto and nn_descent builds keep the C3 term exactly (the CPU shim
+     * fixtures live here); explicit ivf_pq takes its measured floor. */
+    CHECK_EQ("small auto keeps legacy", cap_need(288000, 1000, 8, AUTO_, 9593),
+             cuvs_admission_needed_bytes(288000, 0, 9593, 0));
+    CHECK_EQ("small nn_descent keeps legacy", cap_need(288000, 1000, 8, NND, 9593),
+             cuvs_admission_needed_bytes(288000, 0, 9593, 0));
+    CHECK_EQ("small ivf_pq takes the floor", cap_need(288000, 1000, 8, IVF, 9593),
+             288000 + gib + UINT64_C(1000) * 65536u);
+    /* 100k x 768: the floor is above C3 (measured 3.4 GB scratch, C3 3.2 GB). */
+    CHECK_EQ("100k ivf_pq takes the floor", cap_need(f100k, 100000, 768, IVF, 9593),
+             f100k + gib + UINT64_C(100000) * 65536u);
+    CHECK("100k floor above legacy",
+          cap_need(f100k, 100000, 768, IVF, 9593) > cuvs_admission_needed_bytes(f100k, 0, 9593, 0));
+    CHECK_EQ("100k auto keeps legacy", cap_need(f100k, 100000, 768, AUTO_, 9593),
+             cuvs_admission_needed_bytes(f100k, 0, 9593, 0));
+    /* High dimension: C3 is above the floor and below the cap, and is kept. */
+    {
+        const uint64_t f2k = cuvs_admission_estimate_final_bytes(100000, 2048, 64);
+        const uint64_t legacy2k = cuvs_admission_needed_bytes(f2k, 0, 9593, 0);
+        CHECK("2048-d C3 above the floor", legacy2k > f2k + gib + UINT64_C(100000) * 65536u);
+        CHECK_EQ("2048-d 100k ivf_pq keeps C3", cap_need(f2k, 100000, 2048, IVF, 9593), legacy2k);
+    }
+    /* Large builds take the cap of their kNN algorithm. */
+    CHECK_EQ("ivf_pq cap", cap_need(f10m, n10m, 768, IVF, 9593), f10m + ivf10m);
+    CHECK_EQ("auto>ivf_pq cap", cap_need(f10m, n10m, 768, CUVS_ADMISSION_KNN_AUTO_IVF_PQ, 9593),
+             f10m + ivf10m);
+    CHECK_EQ("nn_descent cap", cap_need(f10m, n10m, 768, NND, 9593), f10m + nnd10m);
+    CHECK_EQ("auto takes the larger cap", cap_need(f10m, n10m, 768, AUTO_, 9593),
+             f10m + (nnd10m > ivf10m ? nnd10m : ivf10m));
+    CHECK_EQ("unknown algo is auto", cap_need(f10m, n10m, 768, 7, 9593),
+             cap_need(f10m, n10m, 768, AUTO_, 9593));
+    /* The whole model over n from 1,000 to 40M rows. */
+    for (int64_t n = 1000; n <= 40000000; n *= 3)
+        for (uint32_t a = 0; a < 3; a++) {
+            uint64_t f = cuvs_admission_estimate_final_bytes(n, 768, 64);
+            uint64_t legacy = cuvs_admission_needed_bytes(f, 0, 9593, 0);
+            uint64_t ivf = cuvs_admission_needed_bytes(f, 0, CUVS_RMM_SCRATCH_CAP_PERMILLE_DEFAULT, cap12g);
+            uint64_t nnd = f + cuvs_admission_nnd_scratch_bytes(n, 768) + gib;
+            uint64_t floor = f + gib + (uint64_t) n * 65536u;
+            uint64_t want;
+            if (a == IVF) {
+                uint64_t lo = legacy > floor ? legacy : floor;
+                want = lo < ivf ? lo : ivf;
+            } else {
+                uint64_t cap = a == NND ? nnd : (ivf > nnd ? ivf : nnd);
+                want = legacy < cap ? legacy : cap;
+            }
+            CHECK_EQ("model over n", cap_need(f, n, 768, a, 9593), want);
+        }
+    CHECK_EQ("final SAT", cap_need(SAT, 1, 768, AUTO_, 9593), SAT);
+    /* An invalid cap coefficient saturates the IVF-PQ cap: max(legacy, floor) remains. */
+    CHECK_EQ("ivf cap rho past max keeps max(legacy, floor)",
+             cuvs_admission_cagra_build_needed_bytes(1000, 1, 768, IVF, 9593,
+                                                     CUVS_ADMISSION_RHO_PERMILLE_MAX + 1u, 0),
+             1000 + gib + 65536u);
+    CHECK_EQ("all invalid saturate",
+             cuvs_admission_cagra_build_needed_bytes(1000, -1, 768, AUTO_,
+                                                     CUVS_ADMISSION_RHO_PERMILLE_MAX + 1u,
+                                                     CUVS_ADMISSION_RHO_PERMILLE_MAX + 1u, 0),
+             SAT);
+}
+
+/* ADR-091: AUTO resolves to IVF-PQ when NN-descent would not fit the GPU. */
+static void
+test_resolve_auto_knn(void)
+{
+    /* An A100 80GB (81,155 MiB of CUDA memory) whose admission limit is the
+     * default logical budget (90%). */
+    const uint64_t quota = UINT64_C(81155) * 1048576u / 100u * 90u;
+    const uint64_t cap12g = (uint64_t) CUVS_RMM_SCRATCH_CAP_MB_DEFAULT << 20;
+    const uint64_t f10m = cuvs_admission_estimate_final_bytes(10000000, 768, 64);
+    const uint64_t f5m = cuvs_admission_estimate_final_bytes(5000000, 768, 64);
+    /* lw = (4 n ld + 4 n igd) x 1.1 (igd 128, default managed margin 1100). */
+    const uint64_t lw10m = UINT64_C(39424000000), lw5m = UINT64_C(19712000000);
+#define R(a, f, n, lw, lim)                                                                   \
+    cuvs_admission_resolve_auto_knn((a), (f), (n), 768, 9593,                                 \
+                                    CUVS_RMM_SCRATCH_CAP_PERMILLE_DEFAULT, cap12g, (lw), (lim))
+    /* Measured: 10M AUTO thrashed for 25 min; 5M AUTO built in 70 s. */
+    CHECK_EQ("10M auto on an A100 80GB resolves", R(AUTO_, f10m, 10000000, lw10m, quota),
+             CUVS_ADMISSION_KNN_AUTO_IVF_PQ);
+    CHECK_EQ("5M auto on an A100 80GB stays", R(AUTO_, f5m, 5000000, lw5m, quota), AUTO_);
+    /* lw counts: NN-descent's pool part alone (62.0 GB) would look like it fits. */
+    CHECK_EQ("10M auto without lw stays", R(AUTO_, f10m, 10000000, 0, quota), AUTO_);
+    CHECK_EQ("explicit nn_descent passes", R(NND, f10m, 10000000, lw10m, quota), NND);
+    CHECK_EQ("explicit ivf_pq passes", R(IVF, f10m, 10000000, lw10m, quota), IVF);
+    CHECK_EQ("no limit stays auto", R(AUTO_, f10m, 10000000, lw10m, 0), AUTO_);
+    /* A small build keeps C3 and AUTO even under a tiny limit. */
+    CHECK_EQ("small build stays auto", R(AUTO_, 288000, 1000, 1000000, UINT64_C(1) << 20), AUTO_);
+    /* The resolved build is admitted on the IVF-PQ cap. */
+    CHECK_EQ("auto>ivf_pq admits on the ivf cap",
+             cap_need(f10m, 10000000, 768, CUVS_ADMISSION_KNN_AUTO_IVF_PQ, 9593),
+             cap_need(f10m, 10000000, 768, IVF, 9593));
+#undef R
+}
+
+/* Measured CAGRA build peaks (ADR-091): RMM pool used high-water of one build
+ * from an empty pool, `[build_peak] peak_used`, stock cuVS 26.04, A100 80GB
+ * PCIe. The defaults must keep every point at or below 90% of N. */
+static void
+test_cap_defaults_cover_measured_peaks(void)
+{
+    static const struct {
+        const char *label;
+        int64_t n;
+        int32_t dim, gd;
+        uint32_t algo;
+        uint64_t peak;
+    } pts[] = {
+#include "admission_measured_peaks.inc"
+    };
+    for (unsigned i = 0; i < sizeof(pts) / sizeof(pts[0]); i++) {
+        uint64_t final = cuvs_admission_estimate_final_bytes(pts[i].n, pts[i].dim, pts[i].gd);
+        uint64_t need = cap_need(final, pts[i].n, pts[i].dim, pts[i].algo, 9593);
+        if (pts[i].peak * 10u > need * 9u)
+            fprintf(stderr, "FAIL measured %s: peak %llu > 90%% of N %llu\n", pts[i].label,
+                    (unsigned long long) pts[i].peak, (unsigned long long) need);
+        CHECK("measured peak within 90% of N", pts[i].peak * 10u <= need * 9u);
+    }
+}
 
 int
 main(void)
@@ -314,6 +470,9 @@ main(void)
     test_c3_admission_table();
     test_ar8_pool_capacity();
     test_ar8_pool_shortfall();
+    test_cagra_build_cap();
+    test_resolve_auto_knn();
+    test_cap_defaults_cover_measured_peaks();
     if (g_failures) {
         fprintf(stderr, "test_admission_contract: %d failure(s)\n", g_failures);
         return 1;

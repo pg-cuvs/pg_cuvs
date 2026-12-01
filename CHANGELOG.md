@@ -10,6 +10,35 @@ exists for 0.9.0.
 
 ## [Unreleased]
 
+### Changed
+
+- The daemon admits a CAGRA build on bounds measured per kNN graph algorithm instead
+  of `final + ceil(final × ρ / 1000)` alone (ADR-091). That term asked about 10.6
+  times the final size of a large build, and it under-reserved small explicit
+  `ivf_pq` builds: a 100k x 128 build used 2.75 GB of scratch against 0.74 GB
+  reserved. Now `ivf_pq` takes `min(cap, max(that term, final + 1 GiB + n × 64 KiB))`
+  with `cap = final + ceil(final × 200 / 1000) + 12 GiB` (new daemon flags
+  `--rmm-scratch-cap-permille` and `--rmm-scratch-cap-mb`), `nn_descent` takes the
+  smaller of that term and `final + ceil(n × (2 × ld + 512) × 1.35) + 1 GiB`, and
+  `auto` the smaller of that term and the larger cap. Small `auto` and `nn_descent`
+  builds keep the value they had; small explicit `ivf_pq` builds now reserve more.
+  Measured conditions: the RMM pool peak of 53 single builds on one A100 80GB PCIe with
+  stock cuVS 26.04.00 under `--cagra-build-overflow managed` (10k to 15M rows; 128,
+  384, 768 and 1536 dimensions; `graph_degree` 32 to 128; `intermediate_graph_degree`
+  32 to 1024) and 7 per-shard peaks from an 8x A100 80GB PCIe host under `error`.
+  Every measured peak is at most 86.8% of the new value; under the old value 11 of
+  the 60 peaks were above it. `test/unit/admission_measured_peaks.inc` holds the
+  points and a unit test checks them. Other GPUs and SDK versions were not measured.
+- A CAGRA `auto` build whose NN-descent footprint (final size, NN-descent scratch and
+  the sort workspace) would not fit the largest admission limit of any usable GPU is
+  built with IVF-PQ instead, using the parameters cuVS itself falls back to. The
+  admission log shows `algo=auto>ivf_pq`. cuVS picks NN-descent for `auto` as soon as
+  its first buffers allocate: on one A100 80GB a 10M x 768 `auto` build filled the GPU
+  and was still running after 25 minutes, where IVF-PQ built the same rows in 73 s.
+  Explicit `build_algo = nn_descent` is not changed.
+- `cuvs.rmm_pool_status` reports `scratch_cap_permille` and `scratch_cap_mb`, and its
+  `version` is 4.
+
 ### Fixed
 
 - Rows that `INSERT` added to a default-format `cagra` index through EXTEND lived only in the daemon's

@@ -655,7 +655,8 @@ test-ivfpq-resident-format: test/unit/test_ivfpq_resident_format.c src/cuvs_ivfp
 EXTRA_CLEAN += test-ivfpq-resident-format
 .PHONY: test-ivfpq-resident-format
 
-test-admission-contract: test/unit/test_admission_contract.c src/cuvs_admission_contract.h \
+test-admission-contract: test/unit/test_admission_contract.c test/unit/admission_measured_peaks.inc \
+                         src/cuvs_admission_contract.h \
                          src/cuvs_util.c src/cuvs_util.h src/cuvs_ipc.h
 	$(CC) -std=c11 -Wall -Wextra -Werror -I src -o $@ test/unit/test_admission_contract.c \
 		src/cuvs_util.c $(TEST_RT_LIB)

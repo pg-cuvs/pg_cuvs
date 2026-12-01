@@ -491,7 +491,8 @@ check_inflight(int multi, uint32_t idx)
         CHECK(strcmp(b->path, multi ? "multi" : "single") == 0);
         CHECK(strcmp(b->phase, "building") == 0);
         CHECK(b->final_bytes == final);
-        CHECK(b->reserved_n_bytes == admission_needed_bytes(final));
+        CHECK(b->reserved_n_bytes ==
+              admission_needed_bytes(final, N, (int)DIM, CUVS_CAGRA_BUILD_AUTO));
         CHECK(b->scratch_bytes == b->reserved_n_bytes - b->final_bytes);
         /* Same numbers the accounting holds while the build is in flight. */
         CHECK(b->reserved_n_bytes == g_pending_build_vram[gpu]);

@@ -1178,7 +1178,8 @@ test_build_combined_device(bool pinned, bool exposed)
     /* A real 16 MiB corpus, with an explicit 79x scratch term to reach the
      * exact admission request without requiring GiB of test allocations. */
     g_scratch_permille = 79000;
-    assert(admission_needed_bytes(estimate_vram_bytes(cmd.n_vecs, cmd.dim, cmd.graph_degree)) == 1280 * MiB);
+    assert(admission_needed_bytes(estimate_vram_bytes(cmd.n_vecs, cmd.dim, cmd.graph_degree),
+                                  cmd.n_vecs, (int)cmd.dim, cmd.build_algo) == 1280 * MiB);
     PageCagraGraph *parent = register_pressure_fold(1, exposed, 512 * MiB, 513 * MiB);
     assert(total_vram_used(0) == 1536 * MiB && total_vram_used(1) == 1537 * MiB);
 
@@ -1232,7 +1233,9 @@ test_build_rmm_headroom_limit(void)
     g_scratch_permille = 79000;
     g_rmm_build_headroom_permille = 100;
     size_t needed = admission_needed_bytes(estimate_vram_bytes(pressure_build.n_vecs, pressure_build.dim,
-                                                              pressure_build.graph_degree));
+                                                              pressure_build.graph_degree),
+                                           pressure_build.n_vecs, (int)pressure_build.dim,
+                                           pressure_build.build_algo);
     size_t headroom = cuvs_admission_build_headroom(needed, g_rmm_build_headroom_permille);
     assert(needed == 1280 * MiB && headroom == 256 * MiB);
     PageCagraGraph *parent = register_pressure_fold(1, false, 640 * MiB, 641 * MiB);
