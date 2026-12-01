@@ -60,3 +60,41 @@ BEGIN
     END IF;
 END $$;
 COMMIT;
+
+-- A committed rebuild with no rows (TRUNCATE, REINDEX of an empty table) reclaims the old graph from the daemon, as for the
+-- legacy format. A rolled-back one still answers with the old rows.
+CREATE TABLE page_reclaim (id int, v vector(3));
+INSERT INTO page_reclaim SELECT g, ARRAY[g, 0, 0]::vector FROM generate_series(1, 8) g;
+CREATE INDEX page_reclaim_idx ON page_reclaim USING cagra (v vector_l2_ops);
+SELECT 'page_reclaim_idx'::regclass::oid AS reclaim_oid \gset
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM pg_cuvs_index_status() WHERE index_oid = 'page_reclaim_idx'::regclass::oid) <> 1 THEN
+        RAISE EXCEPTION 'fixture: the daemon holds no graph for the built index';
+    END IF;
+END $$;
+BEGIN;
+TRUNCATE page_reclaim;
+ROLLBACK;
+DO $$
+BEGIN
+    IF ARRAY(SELECT id FROM page_reclaim ORDER BY v <-> '[1,0,0]' LIMIT 2) <> ARRAY[1,2] THEN
+        RAISE EXCEPTION 'a rolled-back TRUNCATE lost the rows of the index';
+    END IF;
+END $$;
+TRUNCATE page_reclaim;
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM pg_cuvs_index_status() WHERE index_oid = 'page_reclaim_idx'::regclass::oid) <> 0 THEN
+        RAISE EXCEPTION 'a committed TRUNCATE left the old graph in the daemon';
+    END IF;
+END $$;
+INSERT INTO page_reclaim VALUES (20, '[20,0,0]');
+DO $$
+BEGIN
+    IF ARRAY(SELECT id FROM page_reclaim ORDER BY v <-> '[1,0,0]' LIMIT 2) <> ARRAY[20] THEN
+        RAISE EXCEPTION 'a search after TRUNCATE returned rows of the old graph';
+    END IF;
+END $$;
+REINDEX INDEX page_reclaim_idx;
+DROP TABLE page_reclaim;

@@ -596,6 +596,8 @@ typedef struct CuvsPendingDrop
     bool             page_format;
     /* Keep an overlong path overlong so the IPC layer can reject it. */
     char             index_dir[CUVS_PAGE_INDEX_DIR_SIZE + 1];
+    uint64           reclaim_nonce;   /* a page-format rebuild without a graph: the commit asks the daemon to free the graphs
+                                       * of any other index nonce (CUVS_OP_RECLAIM_PAGE_GRAPHS); 0 otherwise */
 #endif
     bool             row_left;   /* the index's pg_class row was still there at PRE_COMMIT (an internal commit of DROP INDEX CONCURRENTLY) */
     bool             empty_rebuild;   /* queued by a rebuild with no rows (to reclaim the old build), not by DROP; a later build
@@ -605,6 +607,9 @@ typedef struct CuvsPendingDrop
 static List *cuvs_pending_drops = NIL;   /* of CuvsPendingDrop*, in TopMemoryContext */
 static void cuvs_empty_rebuild(Relation indexRel);   /* defined after cuvs_mark_index_stale */
 static void cuvs_empty_rebuild_cancel(Oid oid);
+#ifdef CUVS_PAGE_FORMAT
+static void cuvs_page_empty_rebuild(Relation indexRel);
+#endif
 
 /* the access methods whose indexes have a daemon entry (a GPU handle or cache) and files in index_dir, as one table. The DROP
  * notice and the planner's "has a pg_cuvs vector index" test read it; an access method added to pg_cuvs that keeps daemon state is
@@ -717,6 +722,18 @@ cuvs_xact_callback(XactEvent event, void *arg)
                 continue;
             }
 #ifdef CUVS_PAGE_FORMAT
+            if (pd->reclaim_nonce)
+            {
+                CuvsPageReclaimRequest reclaim = {
+                    .system_identifier = GetSystemIdentifier(), .index_nonce = pd->reclaim_nonce
+                };
+
+                /* The old graphs cannot answer (their nonce is not the index's); a failure only leaves them to eviction. */
+                (void) cuvs_ipc_reclaim_page_graphs(cuvs_socket_path, MyDatabaseId, pd->oid, &reclaim);
+                cuvs_pending_drops = foreach_delete_current(cuvs_pending_drops, lc);
+                pfree(pd);
+                continue;
+            }
             if (pd->page_format)
             {
                 rc = cuvs_ipc_drop_pages(cuvs_socket_path, MyDatabaseId, pd->oid, pd->index_dir);
@@ -5149,13 +5166,17 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
                 gd, igd, algo, &n_vecs, &reltuples, true);
             result->heap_tuples = reltuples;
             result->index_tuples = n_vecs;
-            if (!page_format && n_vecs == 0)
+            if (page_format && n_vecs < 2)
+                cuvs_page_empty_rebuild(indexRel);
+            else if (page_format)
+                cuvs_empty_rebuild_cancel(RelationGetRelid(indexRel));
+            else if (n_vecs == 0)
             {
                 /* legacy format, nothing built: as below */
                 cuvs_empty_rebuild(indexRel);
                 cuvs_record_empty_in_place(heapRel, indexRel);
             }
-            else if (!page_format)
+            else
             {
                 cuvs_empty_rebuild_cancel(RelationGetRelid(indexRel));
                 cuvs_finish_legacy_cagra_build(heapRel, indexRel);
@@ -8117,6 +8138,31 @@ cuvs_empty_rebuild(Relation indexRel)
     cuvs_pending_drops = lappend(cuvs_pending_drops, pd);
     MemoryContextSwitchTo(old);
 }
+
+#ifdef CUVS_PAGE_FORMAT
+/* A page-format build with fewer than two rows builds no graph (the daemon records an empty build), and the graphs the daemon
+ * holds for the index under its earlier nonce can no longer answer. Unlike the legacy reclaim this frees memory only: the index's
+ * files and its empty-build marker stay. A rollback gives the old nonce back with its graphs untouched; a later build with rows in
+ * the same transaction takes the request back (cuvs_empty_rebuild_cancel). */
+static void
+cuvs_page_empty_rebuild(Relation indexRel)
+{
+    CuvsCagraMeta meta;
+    MemoryContext old;
+    CuvsPendingDrop *pd;
+
+    if (!cuvs_cagra_read_meta(indexRel, &meta) || meta.index_nonce == 0)
+        return;
+    old = MemoryContextSwitchTo(TopMemoryContext);
+    pd = (CuvsPendingDrop *) palloc0(sizeof(CuvsPendingDrop));
+    pd->oid = RelationGetRelid(indexRel);
+    pd->subid = GetCurrentSubTransactionId();
+    pd->empty_rebuild = true;
+    pd->reclaim_nonce = meta.index_nonce;
+    cuvs_pending_drops = lappend(cuvs_pending_drops, pd);
+    MemoryContextSwitchTo(old);
+}
+#endif
 
 /* a build of the index with rows replaces what a rebuild with no rows queued: the commit must not drop the new build. */
 static void
