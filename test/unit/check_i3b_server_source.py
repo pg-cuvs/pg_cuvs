@@ -7,8 +7,8 @@ a requester; load_index callers map to LOAD_STARTUP (startup), LOAD_WARMUP
 CK-37 (a): every function that assigns an IndexEntry's handle, tids, n_vecs
 or n_extended also sets file_current (or gets a fresh 0 through
 registry_new_slot / reset_entry_stats); handle_extend clears it after its
-memory-only change; save_index sets it; the save skip is decided in exactly
-one place. SIGTERM can select dirty entries for an early save, then runs
+memory-only change; a successful save_index publishes it. Only eviction can
+skip an ordinary save. SIGTERM can select dirty entries for an early save, then runs
 an unconditional save pass after draining owners.
 
     python3 test/unit/check_i3b_server_source.py [path/to/pg_cuvs_server.c]
@@ -179,12 +179,15 @@ m1 = re.search(r"e->n_extended \+= n_new;", ext)
 m2 = re.search(r"e->file_current = 0;", ext)
 if not (m1 and m2 and m2.start() > m1.start()):
     fail("CK-37 (a): handle_extend does not clear file_current after the memory-only change")
-if "e->file_current = 1;" not in funcs.get("save_index", ""):
+save_success = re.compile(r"\bint\s+rc\s*=\s*save_index_files\(e\);"
+                          r"\s*if\s*\(rc\s*==\s*0\)\s*finish_saved_index\(e\);")
+if (not save_success.search(funcs.get("save_index", "")) or
+        not re.search(r"\be->file_current\s*=\s*1;", funcs.get("finish_saved_index", ""))):
     fail("CK-37 (a): save_index success does not set file_current")
 evict = funcs.get("evict_entry", "")
 guarded_save = re.search(r"(?P<guard>\bif\s*\(\s*save_legacy\s*&&\s*!\s*e->file_current\s*\))"
                          r"\s*\{[^{}]*?\bint\s+\w+\s*=\s*save_index\s*\(\s*e\s*\)\s*;", evict)
-save_call = re.compile(r"\bsave_index\s*\(")
+save_call = re.compile(r"\b(?:save_index|save_index_files|save_pending_compact)\s*\(")
 if not guarded_save:
     fail("CK-37 (a): expected one file_current save guard in evict_entry "
          "(save_legacy && !e->file_current)")
@@ -204,14 +207,21 @@ binding_snapshot = re.compile(r"\bif\s*\(\s*e->file_current\s*\)\s*\{\s*"
 early_save_guard = re.compile(
     r"\bif\s*\(\s*!e->valid\s*\|\|\s*"
     r"\(dirty_only\s*&&\s*e->file_current\s*&&\s*!e->compact_save_pending\)\s*\)\s*continue;")
+# Retry an already-applied compaction only if its files still need saving.
+# The normal compaction below must still stage and save every new graph.
+pending_retry = re.compile(
+    r"\bif\s*\(pending_applied\s*&&\s*!e->file_current\s*&&\s*"
+    r"save_pending_compact\(e\)\s*!=\s*0\)")
 for name, body in funcs.items():
-    if name not in ("save_index", "graceful_shutdown") and not save_call.search(body):
+    if name not in ("save_index_files", "graceful_shutdown") and not save_call.search(body):
         continue
     if name == "evict_entry" and guarded_save:
         start, end = guarded_save.span("guard")
         body = body[:start] + body[end:]
-    if name == "save_index":
+    if name == "save_index_files":
         body = binding_snapshot.sub("", body, count=1)
+    if name == "handle_compact":
+        body = pending_retry.sub("", body, count=1)
     if name == "save_shutdown_indexes_locked":
         body = early_save_guard.sub("", body, count=1)
     if file_current_read.search(body):
