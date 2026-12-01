@@ -191,6 +191,18 @@ typedef struct DeltaFileStamp {
     struct timespec ctime;
 } DeltaFileStamp;
 
+/* Search stats (pg_stat_gpu_search) shared by a legacy IndexEntry and a
+ * page-format graph lineage. record_search_stat / record_page_search_stat
+ * update them under g_index_mutex. */
+typedef struct SearchStats {
+    uint64_t        search_count;     /* CUVS_STATUS_OK searches */
+    uint64_t        error_count;      /* attributable non-OK searches */
+    uint64_t        total_latency_us; /* sum of OK latencies (for avg) */
+    uint32_t        lat_buckets[CUVS_LAT_BUCKETS];
+    uint32_t        last_status;       /* CUVS_STATUS_* of most recent search */
+    char            last_error[128];
+} SearchStats;
+
 typedef struct IndexEntry {
     uint32_t        db_oid;
     uint32_t        index_oid;
@@ -277,11 +289,7 @@ typedef struct IndexEntry {
 
     /* Search stats (pg_stat_gpu_search). Reset on (re)build/load — they
      * describe the currently resident index instance, not a persisted total. */
-    uint64_t        search_count;     /* CUVS_STATUS_OK searches */
-    uint64_t        error_count;      /* attributable non-OK searches */
-    uint64_t        total_latency_us; /* sum of OK latencies (for avg) */
-    uint32_t        lat_buckets[CUVS_LAT_BUCKETS];
-    uint32_t        last_status;       /* CUVS_STATUS_* of most recent search */
+    SearchStats     stats;
     uint32_t        last_requested_k;  /* top-k of last OK search (reflects cuvs.k) */
     uint32_t        last_returned_k;   /* rows last OK search returned */
     uint64_t        delta_merged_count; /* searches where daemon merged delta on GPU */
@@ -292,7 +300,6 @@ typedef struct IndexEntry {
                                                 * after a short-fill (mean_returned<<k)
                                                 * detection actually falls back (not merely
                                                 * detects; see the handle_search comment) */
-    char            last_error[128];
     WarmupState      warmup_state;     /* Phase 3D: WARMUP_HOT for resident indexes */
     /* Phase 3D: warmup observability — populated when an index is hydrated from
      * GCS by the warmup worker; stays 0 for locally-built indexes (never warmed). */
@@ -337,11 +344,7 @@ typedef struct IndexEntry {
 static void
 reset_entry_stats(IndexEntry *e)
 {
-    e->search_count     = 0;
-    e->error_count      = 0;
-    e->total_latency_us = 0;
-    memset(e->lat_buckets, 0, sizeof(e->lat_buckets));
-    e->last_status      = 0;
+    memset(&e->stats, 0, sizeof(e->stats));
     e->last_requested_k    = 0;
     e->last_returned_k    = 0;
     e->delta_merged_count = 0;
@@ -352,7 +355,6 @@ reset_entry_stats(IndexEntry *e)
     e->bf_batch_count     = 0;
     e->cagra_batch_count  = 0;
     e->prefilter_fallback_count = 0;
-    e->last_error[0]      = '\0';
     e->last_warmup_at     = 0;   /* Phase 3D warmup observability */
     e->warmup_duration_ms = 0;
     e->download_count     = 0;
@@ -381,29 +383,38 @@ reset_entry_stats(IndexEntry *e)
     e->extra_search_default_dir = 0;
 }
 
+/* Count one completed search. Caller MUST hold g_index_mutex. */
+static void
+search_stats_record(SearchStats *st, uint32_t status, uint32_t latency_us,
+                    const char *err)
+{
+    st->last_status = status;
+    if (status == CUVS_STATUS_OK)
+    {
+        st->search_count++;
+        st->total_latency_us += latency_us;
+        st->lat_buckets[cuvs_lat_bucket_index(latency_us)]++;
+    }
+    else
+    {
+        st->error_count++;
+        if (err)
+        {
+            strncpy(st->last_error, err, sizeof(st->last_error) - 1);
+            st->last_error[sizeof(st->last_error) - 1] = '\0';
+        }
+    }
+}
+
 /* Record a completed search on an entry. Caller MUST hold g_index_mutex. */
 static void
 record_search_stat(IndexEntry *e, uint32_t status, uint32_t latency_us,
                    const char *err)
 {
-    e->last_status = status;
     e->last_search = time(NULL);
     if (status == CUVS_STATUS_OK)
-    {
-        e->search_count++;
         e->hits++;
-        e->total_latency_us += latency_us;
-        e->lat_buckets[cuvs_lat_bucket_index(latency_us)]++;
-    }
-    else
-    {
-        e->error_count++;
-        if (err)
-        {
-            strncpy(e->last_error, err, sizeof(e->last_error) - 1);
-            e->last_error[sizeof(e->last_error) - 1] = '\0';
-        }
-    }
+    search_stats_record(&e->stats, status, latency_us, err);
 }
 
 static int         g_max_indexes = CUVS_DEFAULT_MAX_INDEXES;  /* registry capacity; --max-indexes */
@@ -445,6 +456,12 @@ typedef struct PageCagraGraph
     time_t loaded_at;
     time_t last_search;
     uint32_t hits;
+    /* pg_stat_gpu_search for the logical index. Searches served by a fold
+     * candidate or an ancestor count on the registered graph of the lineage,
+     * and a fold publication moves them to its child. */
+    SearchStats stats;
+    time_t last_search_at;
+    uint32_t last_requested_k, last_returned_k, last_search_mode;
     CuvsPageOverlay overlay;
     PageCagraRetiredBoot *retired_boots;
     uint32_t fold_pins;
@@ -1030,6 +1047,38 @@ find_page_graph(const CuvsCmdFrame *cmd, const CuvsPageSearchRequest *request)
         if (page_graph_matches(entry, cmd, request))
             return entry;
     return NULL;
+}
+
+/* Record a completed page search on the registered graph of its lineage:
+ * itself, the parent of a fold candidate, or the current head for an
+ * ancestor. Caller holds g_index_mutex. */
+static void
+record_page_search_stat(PageCagraGraph *graph, const CuvsCmdFrame *cmd, uint32_t status,
+                        uint32_t latency_us, uint32_t returned_k, const char *err)
+{
+    PageCagraGraph *owner = NULL;
+
+    for (PageCagraGraph *entry = g_page_graphs; entry && !owner; entry = entry->next)
+        if (entry == graph || entry->fold_candidate == graph)
+            owner = entry;
+    for (PageCagraGraph *entry = g_page_graphs; entry && !owner; entry = entry->next)
+        if (entry->system_identifier == graph->system_identifier &&
+            entry->db_oid == graph->db_oid && entry->index_oid == graph->index_oid &&
+            entry->index_nonce == graph->index_nonce && entry->base_nonce == graph->base_nonce)
+            owner = entry;
+    if (!owner)
+        owner = graph;   /* a lineage that is no longer registered is not reported */
+    search_stats_record(&owner->stats, status, latency_us, err);
+    owner->last_search_at = time(NULL);
+    if (status == CUVS_STATUS_OK)
+    {
+        owner->last_requested_k = cmd->k;
+        owner->last_returned_k  = returned_k;
+        /* pg_stat_gpu_search.search_mode codes: 3=brute_force, 1=cpu_hnsw, 0=gpu_cagra */
+        owner->last_search_mode =
+            (cmd->op == CUVS_OP_SEARCH_PAGES_FILTERED || cmd->search_mode == 1) ? 3 :
+            (cmd->use_cpu_hnsw && graph->cpu_hnsw) ? 1 : 0;
+    }
 }
 
 /* Phase 3D: cold index registry — indexes known from .relfilenode sidecars but
@@ -12159,6 +12208,34 @@ fail:
         send_error_code(client_fd, status, err ? err : "multi-partial build failed");
 }
 
+static void
+fill_search_stats(CuvsIndexStats *s, const SearchStats *st)
+{
+    s->last_status      = st->last_status;
+    s->search_count     = st->search_count;
+    s->error_count      = st->error_count;
+    s->total_latency_us = st->total_latency_us;
+    s->p50_us = cuvs_lat_percentile(st->lat_buckets, CUVS_LAT_BUCKETS, 0.50);
+    s->p95_us = cuvs_lat_percentile(st->lat_buckets, CUVS_LAT_BUCKETS, 0.95);
+    s->p99_us = cuvs_lat_percentile(st->lat_buckets, CUVS_LAT_BUCKETS, 0.99);
+    strncpy(s->last_error, st->last_error, sizeof(s->last_error) - 1);
+}
+
+/* One row per page index: its registered graph used or registered most
+ * recently. A rolled-back REINDEX leaves another incarnation registered
+ * under the same OID until eviction. Caller holds g_index_mutex. */
+static bool
+page_graph_reported_locked(const PageCagraGraph *page)
+{
+    uint64_t age = page->last_use ? page->last_use : page->registered_order;
+
+    for (const PageCagraGraph *p = g_page_graphs; p; p = p->next)
+        if (p != page && p->db_oid == page->db_oid && p->index_oid == page->index_oid &&
+            (p->last_use ? p->last_use : p->registered_order) > age)
+            return false;
+    return true;
+}
+
 /* ----------------------------------------------------------------
  * Handle STATS command (CUVS_OP_STATUS)
  *
@@ -12167,16 +12244,19 @@ fail:
  * individual PG sessions (but reset on index rebuild/reload). With
  * cmd->index_oid == 0, every resident index in cmd->db_oid is returned;
  * otherwise just that one. Reply is the standard header (n_results = count)
- * followed by n_results × CuvsIndexStats.
+ * followed by n_results × CuvsIndexStats: legacy rows, cold rows, then one
+ * page_format row per page-format index.
  * ---------------------------------------------------------------- */
 static void
 handle_stats(int client_fd, const CuvsCmdFrame *cmd)
 {
     pthread_mutex_lock(&g_index_mutex);
 
-    /* Bounded by g_max_indexes; gather under the lock, send after unlocking.
-     * Heap-allocated — g_max_indexes can be large, so never a stack VLA. */
-    CuvsIndexStats *stats = malloc((size_t)g_max_indexes * sizeof(CuvsIndexStats));
+    /* Bounded by g_max_indexes plus the page graphs; gather under the lock,
+     * send after unlocking. Heap-allocated — g_max_indexes can be large, so
+     * never a stack VLA. */
+    uint32_t capacity = (uint32_t)g_max_indexes + (uint32_t)g_n_page_graphs;
+    CuvsIndexStats *stats = malloc((size_t)capacity * sizeof(CuvsIndexStats));
     uint32_t n = 0;
 
     if (!stats)
@@ -12215,19 +12295,12 @@ handle_stats(int client_fd, const CuvsCmdFrame *cmd)
         else
             s->vram_bytes = e->vram_bytes;
         s->resident         = 1;
-        s->last_status      = e->last_status;
+        fill_search_stats(s, &e->stats);
         s->last_requested_k = e->last_requested_k;
         s->last_returned_k  = e->last_returned_k;
-        s->search_count     = e->search_count;
-        s->error_count      = e->error_count;
-        s->total_latency_us = e->total_latency_us;
-        s->p50_us = cuvs_lat_percentile(e->lat_buckets, CUVS_LAT_BUCKETS, 0.50);
-        s->p95_us = cuvs_lat_percentile(e->lat_buckets, CUVS_LAT_BUCKETS, 0.95);
-        s->p99_us = cuvs_lat_percentile(e->lat_buckets, CUVS_LAT_BUCKETS, 0.99);
         s->last_search_at   = (int64_t)e->last_search;
         s->stale            = (uint32_t)e->stale;
         s->stale_since      = (int64_t)e->stale_since;
-        strncpy(s->last_error, e->last_error, sizeof(s->last_error) - 1);
         s->delta_rows         = e->n_delta;
         s->delta_generation   = e->delta_generation;
         s->delta_vram_bytes   = e->delta_vram_bytes;
@@ -12273,6 +12346,38 @@ handle_stats(int client_fd, const CuvsCmdFrame *cmd)
         s->cache_miss_count   = ce->cache_miss_count;
         s->gpu_device_id      = 0xFFFFFFFF;
         s->shard_count        = 0;   /* cold entries are reported unsharded */
+    }
+
+    /* Page-format graphs come after every legacy row. The extension shows
+     * these rows for page indexes and ignores legacy rows under their OIDs. */
+    for (const PageCagraGraph *page = g_page_graphs; page && n < capacity; page = page->next)
+    {
+        if (page->fold_retired || page->db_oid != cmd->db_oid)
+            continue;
+        if (cmd->index_oid != 0 && page->index_oid != cmd->index_oid)
+            continue;
+        if (!page_graph_reported_locked(page))
+            continue;
+
+        CuvsIndexStats *s = &stats[n++];
+        memset(s, 0, sizeof(*s));
+        s->db_oid           = page->db_oid;
+        s->index_oid        = page->index_oid;
+        s->dim              = page->dim;
+        s->metric           = page->metric;
+        s->n_vecs           = (int64_t)page->n_slots;   /* graph rows, dead slots included */
+        s->vram_bytes       = page->bytes + page->bf_bytes[0] + page->bf_bytes[1];
+        s->resident         = 1;
+        fill_search_stats(s, &page->stats);
+        s->last_requested_k = page->last_requested_k;
+        s->last_returned_k  = page->last_returned_k;
+        s->last_search_at   = (int64_t)page->last_search_at;
+        s->warmup_state     = WARMUP_HOT;
+        s->gpu_device_id    = (uint32_t)page->gpu;
+        s->shard_count      = 1;
+        s->search_mode      = page->last_search_mode;
+        s->n_extended       = (int64_t)page->folded;   /* slots folded since the base graph */
+        s->page_format      = 1;
     }
 
     pthread_mutex_unlock(&g_index_mutex);
@@ -16877,6 +16982,8 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
         graph->bf_miss_reported |= bit;
         page_bf_claim_locked(graph, cmd->bf_precision, &bf_build);
         reply.status = CUVS_STATUS_NO_VECTORS;
+        record_page_search_stat(graph, cmd, reply.status, 0, 0,
+                                "page brute-force vectors are not resident");
     }
     else
     {
@@ -16909,7 +17016,15 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
                         row[written++].tid = CUVS_PAGE_SLOT_INVALID;
                 reply.n_results += written;
             }
+            clock_gettime(CLOCK_MONOTONIC, &finish);
+            record_page_search_stat(graph, cmd, CUVS_STATUS_OK,
+                                    (uint32_t) ((finish.tv_sec - start.tv_sec) * 1000000 +
+                                                (finish.tv_nsec - start.tv_nsec) / 1000),
+                                    reply.n_results / (uint32_t) nq, NULL);
         }
+        else
+            record_page_search_stat(graph, cmd, reply.status, 0, 0,
+                                    "page search failed on the GPU");
     }
     pthread_mutex_unlock(&g_index_mutex);
     if (report_missing_bf)
@@ -17891,6 +18006,13 @@ page_fold_result_with_history_locked(const CuvsPageFoldResult *result, uint64_t 
         parent->retired_boots = NULL;
         candidate->fold_lsn = result->transition_lsn;
         candidate->loaded_at = time(NULL);
+        /* Search stats belong to the logical index. Searches the candidate
+         * served before this ACK were already counted on the parent. */
+        candidate->stats = parent->stats;
+        candidate->last_search_at = parent->last_search_at;
+        candidate->last_requested_k = parent->last_requested_k;
+        candidate->last_returned_k = parent->last_returned_k;
+        candidate->last_search_mode = parent->last_search_mode;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
         candidate->fold_pending_since = parent->fold_pending_since;
         candidate->saved_head = parent->saved_head;
@@ -18806,6 +18928,9 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
             generation = owner->overlay.generation;
             progress.covered_upto = owner->overlay.covered_upto;
             reply.status = page_overlay_search_status(cmd, &request, graph, &owner->overlay);
+            if (reply.status == CUVS_STATUS_NO_VECTORS)
+                record_page_search_stat(graph, cmd, reply.status, 0, 0,
+                                        "page brute-force vectors are not resident");
             if (resident && reply.status == CUVS_STATUS_OK)
             {
                 if (!page_graph_fold_pin_locked(graph, &search_ref))
@@ -18862,6 +18987,9 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
         }
         progress.covered_upto = owner->overlay.covered_upto;
         reply.status = page_overlay_search_status(cmd, &request, graph, &owner->overlay);
+        if (reply.status == CUVS_STATUS_NO_VECTORS)
+            record_page_search_stat(graph, cmd, reply.status, 0, 0,
+                                    "page brute-force vectors are not resident");
         if (reply.status != CUVS_STATUS_OK)
             goto unlock;
         if (resident)
@@ -18894,12 +19022,14 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
         if (rc != 0)
         {
             reply.status = CUVS_STATUS_OOM_FALLBACK;
+            record_page_search_stat(graph, cmd, reply.status, 0, 0, "page search failed on the GPU");
             goto unlock;
         }
     }
     else if (page_graph_search(graph, cmd, vectors, (int) cmd->n_vecs, k, NULL, raw) != 0)
     {
         reply.status = CUVS_STATUS_OOM_FALLBACK;
+        record_page_search_stat(graph, cmd, reply.status, 0, 0, "page search failed on the GPU");
         goto unlock;
     }
 
@@ -18907,6 +19037,9 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
     graph->last_search = time(NULL);
     if (graph->hits < UINT32_MAX)
         ++graph->hits;
+    /* The base graph search is complete; overlay rows are merged below. */
+    record_page_search_stat(graph, cmd, CUVS_STATUS_OK, (uint32_t) (admission_mono_us() - started),
+                            (uint32_t) k, NULL);
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     if (graph->recovery_placeholders)

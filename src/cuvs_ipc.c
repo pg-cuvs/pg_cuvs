@@ -2286,8 +2286,9 @@ cuvs_ipc_stats(
             rc = CUVS_STATUS_ERROR;
             goto cleanup;
         }
-        for (int i = 0; i < n_copy; i++)
-            out[i] = buf[i];
+        /* memcpy, not struct assignment: page_format sits in what older
+         * daemons sent as (zeroed) padding, so copy every byte. */
+        memcpy(out, buf, (size_t)n_copy * sizeof(CuvsIndexStats));
         if (n_out) *n_out = n_copy;
         free(buf);
     }

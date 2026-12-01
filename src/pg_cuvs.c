@@ -9315,18 +9315,27 @@ cuvs_relation_is_page_cagra(Relation index)
         cuvs_cagra_has_pages(index);
 }
 
+/* With live_slots, a page index also reports its graph slots minus the
+ * metapage's dead slots, or -1 when the metapage cannot be read. */
 static bool
-cuvs_oid_is_page_cagra(Oid oid)
+cuvs_oid_is_page_cagra(Oid oid, int64 *live_slots)
 {
     Relation index;
     bool page_format = false;
 
+    if (live_slots)
+        *live_slots = -1;
     if (!ConditionalLockRelationOid(oid, AccessShareLock))
         return false;
     index = try_relation_open(oid, NoLock);
     if (index)
     {
+        CuvsCagraMeta meta;
+
         page_format = index->rd_rel->relkind == RELKIND_INDEX && cuvs_relation_is_page_cagra(index);
+        if (page_format && live_slots && cuvs_cagra_read_meta(index, &meta) &&
+            meta.dead_slots <= meta.n_slots)
+            *live_slots = (int64) (meta.n_slots - meta.dead_slots);
         relation_close(index, NoLock);
     }
     UnlockRelationOid(oid, AccessShareLock);
@@ -9390,8 +9399,16 @@ pg_cuvs_gpu_search_stats(PG_FUNCTION_ARGS)
         double  avg_us;
 
 #ifdef CUVS_PAGE_FORMAT
-        if (cuvs_oid_is_page_cagra((Oid) s->index_oid))
+        int64   live_slots;
+
+        /* A page index shows only the daemon's page row. The daemon can still
+         * hold a legacy entry under the same OID (deferred legacy files, a
+         * rolled-back REINDEX's old graph), and that row would misreport. */
+        if (cuvs_oid_is_page_cagra((Oid) s->index_oid, &live_slots) != (s->page_format != 0))
             continue;
+#else
+        if (s->page_format)
+            continue;   /* this build cannot open page-format indexes */
 #endif
         memset(nulls, 0, sizeof(nulls));
 
@@ -9407,6 +9424,10 @@ pg_cuvs_gpu_search_stats(PG_FUNCTION_ARGS)
         values[3] = Int32GetDatum((int32) s->dim);
         values[4] = CStringGetTextDatum(cuvs_metric_name(s->metric));
         values[5] = Int64GetDatum(s->n_vecs);
+#ifdef CUVS_PAGE_FORMAT
+        if (s->page_format && live_slots >= 0)
+            values[5] = Int64GetDatum(live_slots);   /* the daemon counts dead slots too */
+#endif
         values[6] = Int64GetDatum((int64) s->vram_bytes);
         values[7] = BoolGetDatum(s->resident != 0);
         values[8] = Int64GetDatum((int64) s->search_count);
@@ -10476,7 +10497,7 @@ cuvs_status_emit(FunctionCallInfo fcinfo, uint32 op, const char *header,
                 continue;
 #ifdef CUVS_PAGE_FORMAT
             if (row_db == MyDatabaseId && strcmp(f[3], "page_cagra") != 0 &&
-                cuvs_oid_is_page_cagra(row_index))
+                cuvs_oid_is_page_cagra(row_index, NULL))
                 continue;
 #endif
             nulls[0] = qualname == NULL;
