@@ -1,4 +1,7 @@
-"""Exercise two shutdown paths of the real CPU-shim daemon."""
+"""Exercise the shutdown paths of the real CPU-shim daemon."""
+import ctypes
+import os
+import signal
 import socket
 import subprocess
 import sys
@@ -20,7 +23,26 @@ def ready(daemon, path):
     raise RuntimeError("daemon did not open its private socket")
 
 
-def run(binary, root, replace):
+def other_thread(pid):
+    """A thread of the daemon other than the one blocked in accept()."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        tids = [int(t) for t in os.listdir(f"/proc/{pid}/task") if int(t) != pid]
+        if tids:
+            return tids[0]
+        time.sleep(0.05)
+    raise RuntimeError("daemon has no thread besides the accept loop")
+
+
+def terminate_via_thread(daemon):
+    """SIGTERM delivered to a worker thread must still stop the accept loop."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    tgkill = 234  # x86_64
+    if libc.syscall(tgkill, daemon.pid, other_thread(daemon.pid), signal.SIGTERM) != 0:
+        raise OSError(ctypes.get_errno(), "tgkill failed")
+
+
+def run(binary, root, replace, via_thread=False):
     root.mkdir()
     path = root / "daemon.sock"
     index = root / "indexes"
@@ -35,7 +57,10 @@ def run(binary, root, replace):
                 replacement.bind(str(path))
                 replacement.listen(1)
                 owner = path.stat()
-            daemon.terminate()
+            if via_thread:
+                terminate_via_thread(daemon)
+            else:
+                daemon.terminate()
             if daemon.wait(timeout=20) != 0:
                 raise RuntimeError("daemon shutdown failed")
             if replace:
@@ -58,4 +83,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="pgcuvs-sock.", dir="/tmp") as name:
         run(sys.argv[1], Path(name) / "ordinary", replace=False)
         run(sys.argv[1], Path(name) / "replacement", replace=True)
-    print("PASS daemon removes its own socket and preserves its replacement")
+        run(sys.argv[1], Path(name) / "worker-signal", replace=False, via_thread=True)
+    print("PASS daemon removes its own socket, preserves its replacement and stops on a worker-thread SIGTERM")

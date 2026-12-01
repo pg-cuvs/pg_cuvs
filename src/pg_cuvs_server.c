@@ -23488,8 +23488,16 @@ socket_unlink_if_ours(void)
 static void
 sigterm_handler(int sig)
 {
+    int fd = g_server_fd;
+
     (void)sig;
     g_shutdown = 1;
+    /* The kernel may run this handler on any thread, and a signal can land
+     * between the loop test and accept(). Shutting the listening socket down
+     * makes the accept() in the main thread return either way. shutdown() is
+     * async-signal-safe and leaves the socket path alone. */
+    if (fd >= 0)
+        (void) shutdown(fd, SHUT_RDWR);
 }
 
 static void
