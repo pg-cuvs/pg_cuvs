@@ -474,12 +474,17 @@ cuvs_cagra_init_pages(Relation index, ForkNumber fork, uint64 index_nonce,
     finish_page(wal, mb, fork);
 }
 
+/* Like the legacy check, the detail names the index, its table and the
+ * dimension the index recorded. */
 void
-cuvs_cagra_check_dim(int expected, int actual)
+cuvs_cagra_check_dim(Relation index, int expected, int actual)
 {
     if (expected != 0 && expected != actual)
         ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
                         errmsg("expected %d dimensions, not %d", expected, actual),
+                        errdetail("Index \"%s\" on table \"%s\" recorded %d dimensions.",
+                                  RelationGetRelationName(index),
+                                  get_rel_name(index->rd_index->indrelid), expected),
                         errhint("Use a vector column with a fixed dimension.")));
 }
 
@@ -2101,7 +2106,7 @@ cuvs_cagra_append_pending(Relation index, ItemPointer tid, int dim, const float 
         cached.dim = meta.dim;
         cached.pending_vectors = (meta.flags & CUVS_CAGRA_PENDING_VECTOR) != 0;
     }
-    cuvs_cagra_check_dim(cached.dim, dim);
+    cuvs_cagra_check_dim(index, cached.dim, dim);
     vector_dim = cached.pending_vectors ? dim : 0;
     capacity = pending_capacity(vector_dim);
     tail = cached.tail;
@@ -2144,7 +2149,7 @@ cuvs_cagra_append_pending(Relation index, ItemPointer tid, int dim, const float 
         if (meta == NULL || meta->index_nonce != cached.index_nonce ||
             meta->pending_tail != tail)
             bad_page(index, 0);
-        cuvs_cagra_check_dim(meta->dim, dim);
+        cuvs_cagra_check_dim(index, meta->dim, dim);
         if (full)
             nb = extend_page(index, MAIN_FORKNUM);
 
