@@ -11,6 +11,7 @@
 #include "cuvs_ipc.h"
 #include "cuvs_build_corpus.h"
 #include "cuvs_hnsw_build_common.h"
+#include "test_tmpdir.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,11 +48,12 @@ static void daemon_loop(int listener)
 
 int main(void)
 {
-    char dir[] = "/tmp/pgcuvs-lease-XXXXXX", path[64], input[] = "/tmp/pgcuvs-lease-in-XXXXXX";
+    char dir[] = "/tmp/pgcuvs-lease-XXXXXX", path[64], input[PATH_MAX];
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     float first = -1.25f;
     int status, fd, listener;
     pid_t child;
+    test_tmp_path(input, sizeof(input), "pgcuvs-lease-in-XXXXXX");
     assert(mkdtemp(dir));
     snprintf(path, sizeof(path), "%s/socket", dir);
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);

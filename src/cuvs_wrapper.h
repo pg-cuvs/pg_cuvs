@@ -256,6 +256,10 @@ CuvsCagraIndex cuvs_cagra_build_multi(
     CuvsLwBuildStats *lw_out
 );
 
+/* The most results one CAGRA search can return (cuVS: topk <= 1024); a request for more is refused by the wrapper and answered by
+ * the daemon from the brute-force data instead. */
+#define CUVS_CAGRA_MAX_K 1024
+
 int cuvs_cagra_search(
     CuvsCagraIndex   index,
     const float     *query_vec,

@@ -8,7 +8,7 @@ I3-B block of sql/pg_cuvs--0.8.2--0.9.0.sql:
     pg_cuvs_unpin_oid) reach an `if (!superuser())` guard, directly or through
     a helper they call;
   * the regclass manual ops reach the ownership check, memory_status reaches
-    the superuser/pg_monitor check;
+    the privileged-caller check (no row for anyone else);
   * the status walk keeps the header check, the exact field-count check and
     the row-visibility filter;
   * the SQL block REVOKEs from PUBLIC exactly the functions the coordination
@@ -101,11 +101,12 @@ for fn in ("pg_cuvs_unload", "pg_cuvs_load", "pg_cuvs_pin", "pg_cuvs_unpin"):
 
 check("pg_cuvs_memory_status" in funcs and
       re.search(r"if\s*\(\s*!\s*cuvs_status_is_priv\s*\(\s*\)\s*\)",
-                funcs.get("pg_cuvs_memory_status", "")) is not None,
-      "pg_cuvs_memory_status does not reject non-privileged callers")
+                funcs.get("pg_cuvs_memory_status", "")) is not None and
+      "ereport" not in funcs.get("pg_cuvs_memory_status", "").split("cuvs_status_emit")[0],
+      "pg_cuvs_memory_status must return no row, not an error, to a caller that is not privileged")
 priv = funcs.get("cuvs_status_is_priv", "")
-check("superuser()" in priv and "ROLE_PG_MONITOR" in priv and "has_privs_of_role" in priv,
-      "cuvs_status_is_priv is not superuser || has_privs_of_role(pg_monitor)")
+check("superuser()" in priv and "ROLE_PG_MONITOR" in priv and "ROLE_PG_READ_ALL_STATS" in priv and "has_privs_of_role" in priv,
+      "cuvs_status_is_priv is not superuser || has_privs_of_role(pg_monitor) || has_privs_of_role(pg_read_all_stats)")
 
 # ---- status walk --------------------------------------------------------
 emit = funcs.get("cuvs_status_emit", "")

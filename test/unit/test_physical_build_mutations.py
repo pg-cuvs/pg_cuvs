@@ -37,6 +37,7 @@ def run_case(name, mutation):
         shutil.copytree(ROOT / "src", work / "src", ignore=shutil.ignore_patterns("*.o", "*.bc"))
         (work / "test/unit").mkdir(parents=True)
         shutil.copy2(ROOT / "test/unit/test_physical_build_guard.c", work / "test/unit")
+        shutil.copy2(ROOT / "test/unit/test_tmpdir.h", work / "test/unit")
         if mutation:
             file, before, after = mutation
             p = work / "src" / file

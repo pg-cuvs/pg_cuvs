@@ -8,7 +8,7 @@
 # Covers the SQL path of the I3-E observation surface: column sets of the
 # three functions, memory_status values against the daemon log (one reject
 # count per [admit] reject line, gpu -1 in SHOW rejects_no_gpu), privilege
-# rules (memory_status superuser/pg_monitor, build_status PUBLIC with row
+# rules (memory_status rows for superuser/pg_monitor/pg_read_all_stats, build_status PUBLIC with row
 # filter, SHOW builds null for other roles) and an in-flight build observed
 # through pg_cuvs_build_status (CUVS_SHIM_BUILD_DELAY_MS holds the build).
 set -u
@@ -65,7 +65,7 @@ check "SHOW builds null for another role" sh -c "su pg -c \"psql -h /tmp -X -At 
 check "SHOW builds [] for pg_monitor" sh -c "su pg -c \"psql -h /tmp -X -At -d postgres -U mon -c 'SHOW cuvs.rmm_pool_status'\" | grep -q '\"builds\":\[\]}'"
 q alice "SELECT count(*) FROM pg_cuvs_memory_status()" >/tmp/ms_alice.out 2>&1
 echo "  alice memory_status: $(head -1 /tmp/ms_alice.out)"
-check "memory_status refused for another role (EXECUTE revoked from PUBLIC)" grep -q 'permission denied for function pg_cuvs_memory_status' /tmp/ms_alice.out
+check "memory_status returns no row, and no error, to another role" [ "$(head -1 /tmp/ms_alice.out)" = 0 ]
 check "memory_status allowed for pg_monitor" [ "$(q mon "SELECT count(*) > 0 FROM pg_cuvs_memory_status()")" = t ]
 check "build_status callable by another role" [ "$(q alice "SELECT count(*) FROM pg_cuvs_build_status()")" = 0 ]
 

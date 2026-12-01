@@ -234,7 +234,7 @@ Defaults and ranges are from source. "Set by" is the minimum role/scope: `USERSE
 | `cuvs.socket_path` | string | `/tmp/.s.pg_cuvs` | — | SUSET | UDS path to the daemon |
 | `cuvs.daemon_uid` | int | `-1` | -1– | SUSET | Expected owner uid of `cuvs.socket_path`; backend refuses to connect if the socket is owned by a different uid. `-1` disables the check. See playbooks/daemon-restart-recovery.md § Security / hardening |
 | `cuvs.index_dir` | string | `$PGDATA/cuvs_indexes` | — | SUSET | Artifact directory (empty = resolved at runtime) |
-| `cuvs.k` | int | `100` | 1–2000 | USERSET | GPU candidates fetched per CAGRA scan; the AM does not read SQL `LIMIT`, which the executor applies afterward. Set high enough for the desired LIMIT and recall |
+| `cuvs.k` | int | `100` | 1–2000 | USERSET | GPU candidates fetched per CAGRA scan; the AM does not read SQL `LIMIT`, which the executor applies afterward. Set high enough for the desired LIMIT and recall. A CAGRA search returns at most 1024: above that the daemon answers the scan exactly from the brute-force data of the index (an error that names the limit if that data is missing or stale) |
 | `cuvs.search_more` | bool | `off` | — | USERSET | Experimental. For eligible CAGRA L2 queries, try one additional candidate search before returning the first row when the first results have too few visible rows |
 | `cuvs.search_more_max_components` | int | `8388608` | 0–8388608 | USERSET | Maximum row-by-dimension evaluations in the additional GPU pass. Zero permits only the initial CAGRA search |
 | `cuvs.rmm_pool_mb` | int/status | daemon value | 0–INT_MAX, or `unavailable` | read-only (INTERNAL) | Applied initial RMM pool reservation per GPU, queried from the daemon. `0` = disabled; `unavailable` = no compatible daemon reply. Set using the daemon CLI and restart, not SQL SET. Record with each benchmark run |
@@ -320,6 +320,7 @@ co-deploy the extension and daemon (`make install && make install-server`).
 | `cuvs.stream_bf_chunk_vectors` | int | `262144` | 1–INT_MAX | USERSET | Vectors per GPU chunk in streaming BF (footprint only; result is exact for any chunking) |
 | `cuvs.filtered_knn_hook` | bool | `off` | — | USERSET | Enable the D-wedge Custom Scan hook (ADR-063 spike) |
 | `cuvs.max_batch_queries` | int | `1024` | 1–4096 | USERSET | Max query vectors per `pg_cuvs_batch_search` call |
+| `cuvs.rls_exact_chunk_keys` | int | `1048576` | 1–67108864 | SUSET | TIDs per chunk of the exact pass of a caller a row-level security policy applies to (8 bytes each; the pass needs memory for one chunk whatever the size of the table). The result does not depend on the value; see [Row-level security and the GPU paths](#row-level-security-and-the-gpu-paths) |
 
 ### Sharding (multi-GPU)
 
@@ -1200,23 +1201,23 @@ an index does the same. Build such an index without `CONCURRENTLY` at a quiet ti
 
 | Function | Returns | Purpose |
 |----------|---------|---------|
-| `pg_cuvs_reset_circuit(index regclass)` | void | Close this backend's circuit breaker for the index. Breakers are per backend and per index: `cuvs.circuit_breaker_threshold` consecutive GPU errors open one. A breaker opened by a transient reason (admission AR1–AR5, post-admission OOM, ATT, or `OOM_FALLBACK` with no reason code) half-opens after `cuvs.circuit_breaker_transient_ttl_s`: the plan-time gate restores the GPU path and one GPU attempt decides. Success closes it, a transient failure re-opens it with a fresh TTL, and a permanent failure re-opens it as permanent. A breaker opened by a permanent reason (AR0, protocol mismatch, any other counted status) closes only through this function. When a scan executes against an open breaker (for example a cached plan), it raises SQLSTATE `53200` with a HINT to retry during an index build or run this function, then re-run the statement to replan |
+| `pg_cuvs_reset_circuit(index regclass)` | void | Close this backend's circuit breaker for the index. Breakers are per backend and per index: `cuvs.circuit_breaker_threshold` consecutive GPU errors open one. A breaker opened by a transient reason (admission AR1–AR5, post-admission OOM, ATT, or `OOM_FALLBACK` with no reason code) half-opens after `cuvs.circuit_breaker_transient_ttl_s`: the plan-time gate restores the GPU path and one GPU attempt decides. Success closes it, a transient failure re-opens it with a fresh TTL, and a permanent failure re-opens it as permanent. A breaker opened by a permanent reason (AR0, protocol mismatch, any other counted status) closes only through this function. When a scan executes against an open breaker (for example a cached plan), it raises SQLSTATE `53200` with a HINT to retry during an index build or run this function, then re-run the statement to replan. Only the owner of the index and a superuser may call it (before 0.9.4 any role could, and the NOTICE names the index OID). |
 | `pg_cuvs_circuit_status()` | SETOF (index_oid oid, state text, transient bool, opened_at timestamptz, half_open_count bigint, consecutive_errors int) | (0.9.0) This backend's breakers, one row per tracked index. No IPC. `state` = `closed` \| `open` \| `half_open`, evaluated with the current TTL. `transient` is the reason class of the last open. `opened_at` is NULL if the breaker never opened. `half_open_count` counts OPEN→HALF_OPEN transitions |
 | `pg_cuvs_last_rejection()` | jsonb | This session's last GPU memory admission rejection (NULL if none); see [Admission rejections](#admission-rejections-and-recovery). Backend memory only, cleared at session end; callable by everyone |
 | `pg_cuvs_unload(index regclass)` / `pg_cuvs_load(index regclass)` / `pg_cuvs_pin(index regclass)` / `pg_cuvs_unpin(index regclass)` | text | (0.9.0) Manual cache control; index owner or superuser. See § 8.4 |
 | `pg_cuvs_unload(db_oid oid, index_oid oid)` / `pg_cuvs_unpin(db_oid oid, index_oid oid)` | text | (0.9.0) Superuser only; any database's index. See § 8.4 |
 | `pg_cuvs_reclaim_set(name text, value text)` | text | (0.9.0) Superuser only; change a reclaim parameter at runtime. See § 8.2 |
 | `pg_cuvs_index_status()` | SETOF record | (0.9.0) Per-index residency, protection, sidecar, pin and eviction history; rows filtered by privilege. See § 8.4 |
-| `pg_cuvs_memory_status()` | SETOF record | (0.9.0) Superuser or `pg_monitor`; per-GPU accounting, reclaim state and eviction counters. See § 8.4 |
+| `pg_cuvs_memory_status()` | SETOF record | (0.9.0) Per-GPU accounting, reclaim state and eviction counters: rows for a superuser and for members of `pg_monitor` or `pg_read_all_stats`, an empty result (not an error) for every other role. See § 8.4 |
 | `pg_cuvs_build_status()` | SETOF record | (0.9.0) In-flight CAGRA builds and their reservations; rows filtered by privilege. See § 8.4 |
 | `pg_cuvs_hnsw_build_info(index regclass)` | jsonb | Read the stored construction route/settings and estimate-based admission. Version2 writer with historical version1 reader; absent legacy/source/empty receipts are not reconstructed from current GUCs. For ACE, `ace_partitions_origin` says whether `ace_partitions` is the effective count or only the requested one. Refuses an index that is not ready (`indisready` false: a concurrent build or reindex has not finished writing it, failed while writing it, or the index is being dropped concurrently; SQLSTATE 55000). A concurrent build that failed after it wrote the index leaves an index that is ready but not valid; that one is read. Requires SELECT on the source table; estimates are not memory upper-bound guarantees |
 | `pg_cuvs_hnsw_layer_counts(index regclass)` | record (elements bigint, upper_elements bigint, m integer, entry_level integer, built_hierarchy integer, level1_unlinked bigint) | One `pg_cuvs_hnsw` index that is ready (`indisready`; an index a concurrent build or reindex has not finished writing, failed while writing, or that is being dropped concurrently is refused with SQLSTATE 55000): elements not marked deleted, how many are above level 0, the metapage `m` and entry level, the hierarchy flag its heap build recorded (NULL when none, e.g. a CAGRA-source build), and how many elements above level 0 have no level-1 link (0 when the upper layer is connected; a search descending through level 1 stops at such an element). Reads every page; requires SELECT on the table |
 | `pg_cuvs_hnsw_layer_status()` | SETOF (index regclass, access_method name, current boolean, reason text) | Every `pg_cuvs_hnsw` index the caller can read that is ready (`indisready`; one a concurrent build or reindex is still writing is left out): whether it has upper layers, and why not. `mode='nsw'` before 0.9.3 wrote level 0 only, so rows inserted afterwards held the upper layers alone and searches could miss the built rows; such an index needs `REINDEX INDEX`. A heap build is judged from its recorded hierarchy flag; a CAGRA-source build from the share of elements above level 0 (about 1/m expected, under a quarter of that means none), and NULL below 16 × m elements. With two or more elements above level 0, any of them without a level-1 link makes an index not current, whatever built it (a single upper element, the entry point, has nobody to link to) |
 | `pg_cuvs_build_hnsw(cagra regclass, mode text DEFAULT 'nsw')` | regclass | Build a pgvector HNSW from a CAGRA index without pgvector's CPU build. Holds a `ShareLock` on the table until the transaction ends, as `CREATE INDEX` does (writes to the table wait). **Deprecated** in favor of `CREATE INDEX ... USING pg_cuvs_hnsw`; the older two-step `pg_cuvs_import_hnsw` form (empty `USING hnsw` target + import) is removed |
 | `pg_cuvs_compact(index regclass)` | void | Remove tombstoned vectors via `cuvsCagraMerge`, rebuild `.cagra`/`.tids` at the index's `graph_degree` and `intermediate_graph_degree`, drop `.tombstone`. The rebuild uses fp32 IVF-PQ kNN distances under the `build_algo` fp16 rule. If the initial NN-descent or auto merge runs out of memory, retry once with explicit IVF-PQ under that same rule. A pinned IVF-PQ failure is not retried |
-| `pg_cuvs_batch_search(rel regclass, queries vector[], k int)` | SETOF (query_idx int, ctid tid, distance real) | Batches Q queries in one GPU dispatch when eligible. Honors `search_mode` and `bf_precision` on the GPU path |
-| `cuvs_filtered_knn(index regclass, query vector, filter_tids bigint[], k int)` | TABLE (ctid tid, distance float4) | Brute-force kNN over the TID set (`block<<16\|off`). NULL means unfiltered, and an empty array returns zero rows. Locks the index's table (`AccessShareLock`) until the transaction ends, as a scan of it does |
-| `cuvs_filtered_knn(index regclass, query vector, filter_tids tid[], k int)` | TABLE (ctid tid, distance float4) | Type-safe overload that accepts `ctid` directly |
+| `pg_cuvs_batch_search(rel regclass, queries vector[], k int)` | SETOF (query_idx int, ctid tid, distance real) | Q queries in one IPC/GPU dispatch; JOIN on `ctid` for visible rows, which drops HOT-updated rows (see the note below the table); honors `search_mode`/`bf_precision`. `k` is 1–2000; a CAGRA search returns at most 1024, so a call for more is answered exactly from the brute-force data of the index (an error that names the limit if that data is missing or stale) |
+| `cuvs_filtered_knn(index regclass, query vector, filter_tids bigint[], k int)` | TABLE (ctid tid, distance float4) | Exact GPU BF restricted to a sorted TID set (`block<<16\|off`); NULL = unfiltered. Locks the index's table (`AccessShareLock`) until the transaction ends, as a scan of it does. A `ctid` join drops HOT-updated rows (see the note below the table) |
+| `cuvs_filtered_knn(index regclass, query vector, filter_tids tid[], k int)` | TABLE (ctid tid, distance float4) | Type-safe `tid[]` overload (accepts `ctid` directly; a HOT-updated row's current `ctid` does not match, see the note below the table) |
 | `pg_cuvs_gc_orphans(do_delete bool DEFAULT false)` | SETOF (db_oid oid, index_oid oid, reason text, action text) | Reconcile `index_dir` vs catalog; dry-run by default (ADR-046) |
 | `pg_cuvs_build_identity_status()` | SETOF (index regclass, access_method name, current boolean, reason text) | Every `cagra`, `flat` and `ivfpq` index of the database: whether its GPU build is the one for the index as the catalog has it now, and why not (no build record, a record of an earlier version that does not match the table, built for another relfilenode, emptied in place, unlogged index built before the last restart, the daemon refused its build in this session). An index whose table moved with `ALTER TABLE ... SET TABLESPACE` is current, with that said in its reason. An index that is not current answers from the table until `REINDEX INDEX`; the first backend that plans it says so once (NOTICE) |
 | `pg_cuvs_last_search_latency_us()` / `_n_results()` / `_k()` / `_index()` / `_metric()` | int / int / int / oid / text | Process-local stats for the most recent scan in this backend; NULL if none |
@@ -1268,6 +1269,124 @@ an index does the same. Build such an index without `CONCURRENTLY` at a quiet ti
 > query, for example through `CROSS JOIN LATERAL` as in the README) follows HOT chains and is
 > not affected. For `vector_l2_ops`, the `distance` these functions return is squared L2;
 > `<->` returns L2.
+
+### Row-level security and the GPU paths
+
+A caller a table's row-level security policy applies to (PostgreSQL's own rule: not a superuser, not a
+role with `BYPASSRLS`, and not the table owner unless the table has `FORCE ROW LEVEL SECURITY`) gets
+only the rows the policy shows it, through every path.
+
+- `pg_cuvs_batch_search` returns `(query_idx, ctid, distance)` and `cuvs_filtered_knn` returns
+  `(ctid, distance)`, in both cases for the rows visible to the caller only. PostgreSQL decides what is
+  visible: the function asks it, as the calling role and under the statement's snapshot, about the
+  candidates the GPU returns. The GPU is asked for `k * 4` candidates per query, then for more; the request
+  is at most 2000 for the brute-force data (the single-query function, `cuvs.search_mode = brute_force`) and
+  at most 1024 for a CAGRA search, which cannot return more (a call for more than that skips the rounds).
+  A query whose candidate list is full and leaves fewer than `k` visible rows is asked again; a list that
+  is neither as long as the request nor every row of the index (an approximate search stopped short) is not
+  used at all. A query that is still short is ranked exactly over the rows the caller can see (the exact pass below). Such a caller
+  therefore gets `k` rows wherever it can see that many, and fewer only when it can see fewer. No state
+  of the index and no size of the table makes the call fail for this reason, with or without a
+  `filter_tids` argument.
+  **Which way a call ends can differ between two calls of the same query.** A CAGRA search is randomised and can return
+  fewer results than asked; such a list is not used, and the call goes to the exact pass. A query whose nearest rows are
+  mostly hidden, so that its visible rows lie far down the ranking, can therefore be answered exactly by one call and from
+  the candidates of a CAGRA search by the next. The second answer is as approximate as a plain CAGRA search of the same depth
+  (1024 results) is for that query: on 250,000 x 768 vectors, with half of the rows hidden in a pattern that hides the nearest
+  ones, the recall of such calls was recorded between 0.5 and 1.0, and none was more than 0.10 below that of the plain search.
+- **Index expressions and predicates.** The expressions and the predicate of an index are functions of the table owner. A call of
+  `pg_cuvs_batch_search` or `cuvs_filtered_knn` names no expression of its own, so it does not evaluate them, with the rights of the caller or
+  with any other: the vectors the index stores answer (the daemon's brute-force data and the pending delta rows). When they cannot, and the
+  table itself must be read (a row the graph holds but the brute-force data does not, no usable `.vectors` file, a sharded index), an
+  index on a plain column is read from the column of the rows the caller sees, and **an index with an expression or a predicate ends the
+  call with `ERROR: pg_cuvs: index "..." has an expression or a predicate, and the vectors it stores cannot answer this call now`** (SQLSTATE
+  0A000). `REINDEX` the index so that its stored vectors are usable, or query the table with `ORDER BY <index expression> <-> <vector> LIMIT k`,
+  whose expression the executor evaluates with the caller's rights. Which rows are visible is still decided by the caller's own query.
+- **The exact pass** streams the visible TIDs of the table through PostgreSQL once, in chunks of
+  `cuvs.rls_exact_chunk_keys` (1 Mi TIDs, 8 MiB); each chunk is the whitelist of one filtered brute-force
+  search per query that is still short, and the best `k` of the chunks are merged. It reads the same data
+  as a call the policy does not apply to: the daemon's brute-force data, the tombstones (rows a committed
+  delete removed) and the pending delta rows. Memory is one chunk and `k` slots per query whatever the
+  size of the table. The cost is one scan of the table, one filtered search per chunk and query, and a
+  round trip to the daemon that cannot be interrupted, so cancel and `statement_timeout` take effect
+  between daemon requests (a 300 ms timeout was measured to end a call after about 590 ms). The pass
+  that reads the table involves no daemon request and checks for interrupts every 1,024 rows, so cancel
+  and `statement_timeout` take effect at once there.
+- **When the daemon cannot answer** the pass reads the table instead: every visible row is streamed once
+  through PostgreSQL and ranked on the CPU. The result is the same exact ranking, never an error; the cost
+  is a scan of the visible rows plus one distance per visible row and short query, on the CPU (see the
+  numbers below). The states are: rows added to the GPU index since the build (their vectors are in the
+  index graph but not in the `.vectors` sidecar the brute-force data comes from, which the daemon keeps
+  serving without them), no usable `.vectors` sidecar, a pending-delta file that cannot be used, and a
+  sharded index (the daemon refuses a filtered search of one; the CPU shim cannot build one, so this state
+  is checked by reading the code only). `REINDEX`, or a compaction, returns the
+  index to the GPU pass. The call raises no warning for this, so a notice cannot tell a caller how many
+  hidden rows lie near its query; `extend_count` of `pg_stat_gpu_search` (a privileged role) shows an
+  operator that rows were added to the GPU index since its build.
+- The single-query function without a whitelist searches the brute-force data only, and the batched
+  function's `cuvs.search_mode = brute_force` does too. For a caller the policy applies to, the delta rows
+  are merged in, and **an index with rows added since the build is answered from the table for every
+  call of such a caller, whether or not the policy hides any of the nearest rows**, until `REINDEX` or a
+  compaction that removes deleted rows (both bring `extend_count` back to 0). The reason is that those
+  rows are in the index graph but not in the brute-force data, which the daemon either keeps serving
+  without them or refuses to rebuild, so the daemon cannot give the exact ranking, and nothing the
+  backend can see tells the rows added since the build apart from the others without reading the table.
+  The cost is the table pass below. Measured on a 1.1 M-row table (4 dimensions, CPU shim) a call took
+  0.23-0.35 s, against 0.22-0.30 s for the daemon's pass on the shim; on a GPU the daemon's pass is
+  expected to be much shorter, so for a caller of this kind one INSERT turns every call into a scan of
+  the table until the index is rebuilt. On an NVIDIA A100 (250,000 rows of 768 dimensions, each value measured once) such a
+  call took 352 ms and 657 ms in two runs before an INSERT and 872 ms and 866 ms after it, against about 2 ms for a caller
+  no policy applies to. `cuvs.auto_compact` (background
+  `REINDEX` when `extend_count / n_vecs` passes `cuvs.auto_compact_threshold`) bounds how long that
+  lasts. A caller the policy does not apply to is unchanged: it gets the daemon's answer as before.
+- A `filter_tids` argument is reduced to the keys of visible rows first: a key of a row the policy hides
+  gives the same answer as no key at all, and a filter of hidden keys alone gives an empty answer. The
+  filtered search is then asked of the daemon, with the tombstones applied before the delta rows are
+  merged in. In a state in which the daemon cannot answer it (rows added since the build, no usable
+  brute-force data, an unusable delta file, a sharded index), the rows named by the visible keys are read
+  from the table and ranked on the CPU, so the call returns the exact ranking instead of
+  `search failed (status 10)`. A caller the policy does not apply to still gets that error, as before.
+- Such a caller gets only rows that exist for its snapshot; a caller without a policy still gets the raw
+  index candidates, as before (these functions do not check heap visibility).
+- With `row_security = off` a caller the policy applies to gets SQLSTATE `42501`, as for an ordinary query.
+- The filtered and the transient brute-force CustomScans (`cuvs.filtered_knn_hook`,
+  `cuvs.gpu_bruteforce`) are not offered to the planner for a caller the policy applies to; the plan is
+  an ordinary one that applies the policy first. Callers the policy does not apply to are unchanged.
+- The decision whether the policy applies is made after the table is locked (`AccessShareLock`, held to
+  the end of the transaction as for a query), so a concurrent `ALTER TABLE ... ENABLE ROW LEVEL SECURITY`
+  waits for the call instead of taking effect in the middle of it.
+- **Statistics.** The per-index statistics (`pg_cuvs_gpu_search_stats()`, `pg_cuvs_gpu_fallback_stats()`,
+  `pg_cuvs_gpu_shard_stats()` and the views `pg_stat_gpu_search`, `pg_stat_gpu_fallback`,
+  `pg_stat_gpu_shards` over them) show a row to a superuser and to a member of `pg_monitor` or
+  `pg_read_all_stats`, and to any other role only for an index whose table it can `SELECT` and to which
+  the table's policy does not apply. A row carries counters that move with every search (and the row
+  count of the index), and the number of searches a call makes depends on how many of the nearest rows
+  the policy hides; PostgreSQL withholds the statistics of a table from a role its policy applies to in the
+  same way (`pg_stats`). `pg_cuvs_gpu_cache_stats()` and `pg_stat_gpu_cache` add up the searches of every
+  index and database, so no row belongs to an index a caller may see: they return rows to the first
+  group only (an empty result to others, not an error), because a caller the policy applies to could otherwise use daemon-wide counter movements as a side signal. The four views are readable by every role. Changes from earlier
+  versions: before, a role with no grant could execute the functions and read every index of the database,
+  including the daemon-wide counters, but could not read any view (the views had no `GRANT`, so only the
+  owner and superusers could); now `ALTER EXTENSION pg_cuvs UPDATE` grants the views to every role, also on
+  a database installed with 0.1.0, and the functions return the rows above. `pg_cuvs_index_status()` and
+  `pg_cuvs_build_status()` show the rows of the indexes a caller owns, except when the policy of the
+  table applies to it (the owner of a table with `FORCE ROW LEVEL SECURITY`: its own index's `hits` and
+  `extend_count` would otherwise move with the rounds of a call), and every row to a superuser and to
+  `pg_monitor` and `pg_read_all_stats` members. `pg_cuvs_memory_status()` returns daemon-wide totals and so
+  follows `pg_cuvs_gpu_cache_stats()`: rows to the same group, an empty result to every other role (before,
+  `pg_read_all_stats` members and every other role got `permission denied`).
+
+**What a caller the policy applies to can still learn.** Residual side signals remain: call timing can vary with how much exact work is needed, and for an index with an expression or a predicate the batch/CAGRA path can reach its 0A000 error only after the candidate rounds decide that the table pass is required. Those signals can indicate whether many nearby rows are hidden, but they do not expose row contents or exact counts; the per-index counters that would make the rounds directly visible are filtered as described above.
+
+**Cost of the exact pass.** A caller that owns fewer than `k` rows, or whose 2,000 nearest candidates are
+all hidden, reaches the exact pass on every call, and the pass reads the table with the policy as a filter:
+one serial scan through PostgreSQL, because a cursor cannot use a parallel plan. Measured on a 1.1 M-row
+table (8 dimensions, CPU shim), a role that owns 100 rows: 250–380 ms per call, whether or not there is
+an index on the policy column (PostgreSQL chooses a sequential scan for `owner_name = current_user` as
+it does for the role's own query, whose parallel scan took 67–81 ms). A role that owns 549,900 rows: the
+exact pass on the daemon took 0.75 s for one query and 1.9 s for four; the same index answered from the
+table (after an insert) took 0.27 s and 0.52 s. The cost follows the size of the table, not `k`.
+A role whose 2,000 nearest candidates are not hidden does not reach the pass; one round costs about 1 ms.
 
 ### Internal / unsupported
 
@@ -1339,7 +1458,8 @@ NOTICE instead of finishing silently.
 
 ## 6. Observability views
 
-Four views back onto SRFs. All are **empty when the daemon is down** (except `pg_stat_gpu_fallback`,
+Four views back onto SRFs. They are readable by every role; the functions decide which rows a role sees
+(see "Row-level security and the GPU paths", Statistics). All are **empty when the daemon is down** (except `pg_stat_gpu_fallback`,
 which is backend-shmem sourced), so monitoring stays queryable. Counters reset on index
 rebuild/reload or daemon restart.
 
@@ -1566,10 +1686,10 @@ reservations, so an in-flight build never triggers reclaim by itself.
 | `pg_cuvs_pin(index regclass)` / `pg_cuvs_unpin(index regclass)` | index owner or superuser | Pin (loads first if needed) / unpin. A pin protects from every eviction path, lasts until the daemon restarts (it is recorded but not restored), survives `REINDEX` of the same index, and is not inherited by `REINDEX CONCURRENTLY` (new OID). Pinned bytes per GPU are capped by `--pin-max-pct` |
 | `pg_cuvs_unload(db_oid oid, index_oid oid)` / `pg_cuvs_unpin(db_oid oid, index_oid oid)` | superuser | Same for an index of another database (it may need unpin first) |
 | `pg_cuvs_reclaim_set(name text, value text)` | superuser | Change a reclaim parameter at runtime (§ 8.2) |
-| `pg_cuvs_index_status()` | everyone (rows filtered) | One row per resident, cold (snapshot warmup) or not-resident index: `index_name` (NULL for another database), `state`, `kind`, `gpu`, `vram_bytes`, `last_use`, `loaded_at`, `hits`, `pinned`, `in_use`, `protect_until`, `eligible`, `reclaim_exempt` (sidecar kind: `none`/`delta`/`tombstone`/`both`, read from the daemon's `index_dir`; an index with its own `index_dir` reloption shows `none`), `file_current`, `extend_count`, `warmup_state`, `evict_count`, `last_evict_at`, `last_evict_reason`, `last_build_self_replace`, `last_build_unloaded`. Non-privileged callers see only indexes of the current database that they own; superusers and `pg_monitor` members see the whole daemon |
-| `pg_cuvs_memory_status()` | superuser or `pg_monitor` | Per GPU: `budget_eff`, `resident_bytes`, `pending_bytes`, `pinned_bytes`, counts, `reclaim_mode`, `reclaim_f_bytes` and `reclaim_f_src` (`fixed`, `build:<db>:<idx>` or `none`), `last_reclaim_at`, `last_reclaim_trigger`, `reclaim_runs`, `reclaim_skip_sidecar`, `persist_failures`, evictions by reason and in total, `drops`, `history_dropped`, `peak_bytes` (pool peak) |
+| `pg_cuvs_index_status()` | everyone (rows filtered) | One row per resident, cold (snapshot warmup) or not-resident index: `index_name` (NULL for another database), `state`, `kind`, `gpu`, `vram_bytes`, `last_use`, `loaded_at`, `hits`, `pinned`, `in_use`, `protect_until`, `eligible`, `reclaim_exempt` (sidecar kind: `none`/`delta`/`tombstone`/`both`, read from the daemon's `index_dir`; an index with its own `index_dir` reloption shows `none`), `file_current`, `extend_count`, `warmup_state`, `evict_count`, `last_evict_at`, `last_evict_reason`, `last_build_self_replace`, `last_build_unloaded`. Non-privileged callers see only indexes of the current database that they own and to which the policy of the table does not apply (the owner of a table with `FORCE ROW LEVEL SECURITY` is a caller the policy applies to and gets no row of its own index, as in the statistics functions); superusers and members of `pg_monitor` or `pg_read_all_stats` see the whole daemon |
+| `pg_cuvs_memory_status()` | superuser, `pg_monitor`, `pg_read_all_stats` (an empty result for others) | Per GPU: `budget_eff`, `resident_bytes`, `pending_bytes`, `pinned_bytes`, counts, `reclaim_mode`, `reclaim_f_bytes` and `reclaim_f_src` (`fixed`, `build:<db>:<idx>` or `none`), `last_reclaim_at`, `last_reclaim_trigger`, `reclaim_runs`, `reclaim_skip_sidecar`, `persist_failures`, evictions by reason and in total, `drops`, `history_dropped`, `peak_bytes` (pool peak) |
 
-| `pg_cuvs_build_status()` | everyone (rows filtered) | One row per in-flight CAGRA build that runs outside the daemon lock: `index_name`, `gpu`, `db_oid`, `index_oid`, `algo`, `path` (`single` or `multi`), `started_at` (wall clock when the build was admitted and reserved), `n`, `dim`, `final` (resident footprint), `scratch` (`reserved_n - final`), `reserved_n` (the N held in `pending_bytes` until the build ends), `policy` (`--cagra-build-overflow` passed to this build), `lw_ub` (the large_workspace upper bound this build added to `lw_pending`), `lw_ub_src` (`admission`: the value of this build's admission check; `none`: no admission check ran, `lw_ub` is NULL), `phase` (`building`). Same row filter as `pg_cuvs_index_status()`. A `CREATE INDEX` build's index is not visible to other sessions until commit, so only superusers and `pg_monitor` members see it; a `REINDEX` build is visible to the owner. Sharded CAGRA builds and IVF-PQ builds hold the daemon lock for the whole build and never appear; a status call made during one waits until it ends |
+| `pg_cuvs_build_status()` | everyone (rows filtered) | One row per in-flight CAGRA build that runs outside the daemon lock: `index_name`, `gpu`, `db_oid`, `index_oid`, `algo`, `path` (`single` or `multi`), `started_at` (wall clock when the build was admitted and reserved), `n`, `dim`, `final` (resident footprint), `scratch` (`reserved_n - final`), `reserved_n` (the N held in `pending_bytes` until the build ends), `policy` (`--cagra-build-overflow` passed to this build), `lw_ub` (the large_workspace upper bound this build added to `lw_pending`), `lw_ub_src` (`admission`: the value of this build's admission check; `none`: no admission check ran, `lw_ub` is NULL), `phase` (`building`). Same row filter as `pg_cuvs_index_status()`. A `CREATE INDEX` build's index is not visible to other sessions until commit, so only superusers and members of `pg_monitor` or `pg_read_all_stats` see it; a `REINDEX` build is visible to the owner (except the owner of a table with `FORCE ROW LEVEL SECURITY`, to whom the policy applies). Sharded CAGRA builds and IVF-PQ builds hold the daemon lock for the whole build and never appear; a status call made during one waits until it ends |
 
 `pg_cuvs_memory_status()` also has these columns per GPU: `budget_bytes`
 (`--max-vram-mb`, 0 = unlimited), `quota_bytes` (the RMM pool quota, 0 = none),

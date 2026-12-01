@@ -4,6 +4,7 @@
 #endif
 
 #include "cuvs_hnsw_build_common.h"
+#include "test_tmpdir.h"
 #include <assert.h>
 #include <sys/socket.h>
 #include <stdio.h>
@@ -24,7 +25,8 @@ int main(void) {
     assert(cuvs_hnsw_metric_from_family("halfvec_cosine_ops_extra") == -1);
     assert(cuvs_hnsw_metric_from_family(NULL) == -1);
     int p[2];
-    char path[] = "/tmp/pgcuvs-core-unit-XXXXXX";
+    char path[PATH_MAX];
+    test_tmp_path(path, sizeof(path), "pgcuvs-core-unit-XXXXXX");
     int fd = mkstemp(path);
     assert(fd >= 0); unlink(path);
     assert(cuvs_hnsw_regular_disk(fd));

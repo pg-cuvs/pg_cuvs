@@ -8382,7 +8382,9 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
      * would deref NULL; the backend's flat_gettuple already sends search_mode=1,
      * and this is the daemon-side defense-in-depth that also covers any other
      * caller (e.g. a batch path that did not set search_mode). */
-    if ((cmd->search_mode == 1 || e->is_flat) && e->shard_count < 2)
+    /* A CAGRA search returns at most CUVS_CAGRA_MAX_K results: a request for more is answered here too, exactly. */
+    if ((cmd->search_mode == 1 || e->is_flat ||
+         ((int64_t)k < e->n_vecs ? (int64_t)k : e->n_vecs) > CUVS_CAGRA_MAX_K) && e->shard_count < 2)
     {
         /* Phase 3L-9: micro-batched path. When bf_batch_wait_us>0 and the batch
          * worker is up, hand this request to the worker instead of dispatching
@@ -8548,7 +8550,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
                     /* CAGRA prefilter first (approx, faster); fall back to BF. */
                     int pret = 1;
                     int short_fill_detected = 0;
-                    if (e->handle != NULL) {
+                    if (e->handle != NULL && k <= CUVS_CAGRA_MAX_K) {   /* more: the BF fallback below */
                         pret = cuvs_cagra_search_filtered(
                             e->handle, query, (int)cmd->dim, k,
                             bitset, nv, praw, e->gpu_device_id,
@@ -8874,7 +8876,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         int eff_k     = k + overfetch;
         if (eff_k < k) eff_k = k;            /* guard against overflow */
         int parallel  = (cmd->parallel_fanout != 0);
-        int use_bf    = (cmd->search_mode == 1);   /* Phase 3L: brute_force over shards */
+        int use_bf    = (cmd->search_mode == 1 || eff_k > CUVS_CAGRA_MAX_K);   /* Phase 3L: brute_force over shards */
         uint32_t snap_db  = e->db_oid;
         uint32_t snap_idx = e->index_oid;
 
@@ -9568,8 +9570,10 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
      * Without the e->is_flat term a flat batch search falls to the else branch
      * below — cuvs_cagra_search_batch(e->handle, ...) — and dereferences NULL,
      * crashing the daemon for every backend. */
-    int      use_bf = (cmd->search_mode == 1 || e->is_flat);
     int      K      = (int) ((int64_t) k < e->n_vecs ? (int64_t) k : e->n_vecs);
+    /* more than a CAGRA search returns (per shard: k + the overfetch): the exact brute-force path answers */
+    int      use_bf = (cmd->search_mode == 1 || e->is_flat ||
+                       (e->shard_count >= 2 ? K + (int) cmd->shard_overfetch : K) > CUVS_CAGRA_MAX_K);
 
     if (Q == 0 || K <= 0)
     {

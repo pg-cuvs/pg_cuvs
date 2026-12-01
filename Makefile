@@ -43,7 +43,7 @@ DATA           = sql/pg_cuvs--0.1.0.sql \
                  sql/pg_cuvs--0.9.4--0.9.3.sql \
                  sql/pg_cuvs--0.9.4.sql
 MODULE_big     = pg_cuvs
-REGRESS        = smoke upgrade_path cpu_fallback edge_cases cpu_hnsw_fallback build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing cover_insert_shift hnsw_insert_shift hnsw_layer_status hnsw_build_m hnsw_build_ef hnsw_source_conversion hnsw_source_maintenance hnsw_source_conversion_file pg_cuvs_hnsw metrics brute_force brute_force_after_extend brute_force_after_compact pg_cuvs_batch reloption_dir gc_orphans release_hardening pending_delta delta_recall build_params variable_dimension_build drop_subxact partition_prune filter_comparison prefilter_short_fill_guard ivfpq_smoke ivfpq_drop_release empty_build_stale build_identity build_identity_legacy build_identity_hnsw cagra_streaming cagra_dynbatch cagra_search_params auto_compact extend_vram_fallback stream_bf_recall fallback_stat vram_accounting build_lock flat_smoke transient_bf hw_profile routing_golden routing_golden_measured multi_vector daemon_uid_owner unordered_scan null_query_vector rmm_pool admission_reject admission_reject_sharded compact_graph_degree compact_width_notice delta_cache_same_second delta_tail_merge
+REGRESS        = smoke upgrade_path cpu_fallback edge_cases cpu_hnsw_fallback build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing cover_insert_shift hnsw_insert_shift hnsw_layer_status hnsw_build_m hnsw_build_ef hnsw_source_conversion hnsw_source_maintenance hnsw_source_conversion_file pg_cuvs_hnsw metrics brute_force brute_force_after_extend brute_force_after_compact pg_cuvs_batch reloption_dir gc_orphans release_hardening pending_delta delta_recall build_params variable_dimension_build drop_subxact partition_prune filter_comparison prefilter_short_fill_guard ivfpq_smoke ivfpq_drop_release empty_build_stale build_identity build_identity_legacy build_identity_hnsw cagra_streaming cagra_dynbatch cagra_search_params auto_compact extend_vram_fallback stream_bf_recall fallback_stat vram_accounting build_lock flat_smoke transient_bf hw_profile routing_golden routing_golden_measured multi_vector daemon_uid_owner unordered_scan null_query_vector rmm_pool large_k_cagra rls_short_list rls_big_k rls_exact_ip rls_expr_index rls_expr_index_session rls_gpu_paths rls_exact_pass rls_exact_metrics rls_stats_visibility rls_reset_circuit admission_reject admission_reject_sharded compact_graph_degree compact_width_notice delta_cache_same_second delta_tail_merge
 REGRESS_OPTS   = --inputdir=test --outputdir=test
 
 # Tier-1 CI (CPU-reference shim, PGCUVS_CPU_SHIM=1) runs a SUBSET of REGRESS.
@@ -77,7 +77,7 @@ REGRESS_FAULT  = build_oom build_multi_oom build_oom_evict_to_fit extend_cuda_oo
 # pg_regress cannot express: snapshot-aware tombstone filtering and write/query
 # interleaving. Specs live in test/specs/*.spec, expected in test/expected/*.out.
 # The daemon + GPU must be up, same as REGRESS.
-ISOLATION      = drop_concurrently_notice drop_concurrently_dead_index build_hnsw_lock_order delta_tombstone_snapshot delta_interleaving reindex_concurrent_delete flat_tombstone_snapshot flat_delta_interleaving flat_reindex_concurrent_delete build_identity_cross
+ISOLATION      = drop_concurrently_notice drop_concurrently_dead_index build_hnsw_lock_order delta_tombstone_snapshot delta_interleaving reindex_concurrent_delete flat_tombstone_snapshot flat_delta_interleaving flat_reindex_concurrent_delete build_identity_cross rls_function_snapshot rls_function_snapshot_rc rls_function_lock
 ISOLATION_OPTS = --inputdir=test --outputdir=test
 # Specs that need a real GPU daemon (the CPU shim cannot build an HNSW graph from the heap), kept out of ISOLATION so that
 # the tier1-shim CI job's installcheck-isolation does not run them; run them with installcheck-isolation-gpu.
@@ -86,7 +86,7 @@ ISOLATION_GPU  = pg_cuvs_hnsw_cic_writes
 # C source files + the CUDA-compiled wrapper (built below by nvcc).
 # PGXS only knows how to build .c → .o; the .cu → .o rule is custom,
 # but the resulting object MUST be listed in OBJS to be linked into the .so.
-OBJS           = src/pg_cuvs.o src/cuvs_ipc.o src/cuvs_util.o $(WRAPPER_OBJ) src/hnsw_export.o src/cuvs_hnsw_scan.o src/cuvs_hnsw_rls.o src/cuvs_hnsw_exact.o src/cuvs_build_corpus.o src/pg_cuvs_compaction.o src/cuvs_status_text.o src/cuvs_peak_meter.o src/cuvs_cagra_pages.o src/cuvs_cagra_pending_search.o src/cuvs_cagra_fold_worker.o src/cuvs_cover_admin.o src/cuvs_cover_reach_pg.o src/cuvs_cover_insert.o src/cuvs_cover_scan.o src/cuvs_cover_recert.o src/cuvs_cover_worker.o src/cuvs_cover_verify.o
+OBJS           = src/pg_cuvs.o src/cuvs_ipc.o src/cuvs_util.o $(WRAPPER_OBJ) src/hnsw_export.o src/cuvs_hnsw_scan.o src/cuvs_hnsw_rls.o src/cuvs_hnsw_exact.o src/cuvs_rls.o src/cuvs_build_corpus.o src/pg_cuvs_compaction.o src/cuvs_status_text.o src/cuvs_peak_meter.o src/cuvs_cagra_pages.o src/cuvs_cagra_pending_search.o src/cuvs_cagra_fold_worker.o src/cuvs_cover_admin.o src/cuvs_cover_reach_pg.o src/cuvs_cover_insert.o src/cuvs_cover_scan.o src/cuvs_cover_recert.o src/cuvs_cover_worker.o src/cuvs_cover_verify.o
 OBJS           += src/cuvs_cagra_history.o src/cuvs_cagra_resident_supply.o
 
 # nvcc settings (Phase 1: brute-force only; CAGRA added later)
@@ -1142,9 +1142,45 @@ installcheck-fault: server-test
 	chmod 666 $(FAULT_SOCK); \
 	$(pg_regress_installcheck) $(REGRESS_OPTS) $(REGRESS_FAULT)
 
+# ---- Short candidate lists (CPU shim) ------------------------------------
+# A CAGRA search is approximate: on a GPU it can return fewer results than asked although the index holds more, and the
+# candidate rounds of the row-level-security calls must not take such a list for "the index has nothing more".
+# The shim returns every result, so these tests run against a dedicated shim daemon that cuts each CAGRA
+# batch list to SHORTLIST_AT_MOST results (CUVS_SHIM_CAGRA_RETURN_AT_MOST), on its own socket and index directory,
+# which the tests are pointed to by settings of their database (pg_regress is run with --use-existing: a database it creates
+# itself would lose them, and it does not pass PGOPTIONS on). The same results are expected as from the normal daemon.
+SHORTLIST_AT_MOST  = 20
+REGRESS_SHORTLIST  = rls_short_list rls_gpu_paths rls_exact_pass rls_exact_metrics rls_stats_visibility
 .PHONY: installcheck-isolation installcheck-isolation-gpu installcheck-tier1 installcheck-fault
 
-.PHONY: installcheck-isolation
+installcheck-shortlist: $(SERVER_BIN)
+	set -e; \
+	SHORTLIST_WORK=$$(mktemp -d /tmp/cuvs_shortlist.XXXXXX); \
+	SHORTLIST_SOCK=$$SHORTLIST_WORK/sock; SHORTLIST_IDX=$$SHORTLIST_WORK/indexes; SHORTLIST_LOG=$$SHORTLIST_WORK/daemon.log; \
+	mkdir $$SHORTLIST_IDX; chmod 0777 $$SHORTLIST_WORK $$SHORTLIST_IDX; \
+	echo "[shortlist] starting the shim daemon with CAGRA lists cut to $(SHORTLIST_AT_MOST) on $$SHORTLIST_SOCK"; \
+	CUVS_SHIM_CAGRA_RETURN_AT_MOST=$(SHORTLIST_AT_MOST) ./$(SERVER_BIN) --socket $$SHORTLIST_SOCK \
+		--index-dir $$SHORTLIST_IDX --max-vram-mb 20480 >$$SHORTLIST_LOG 2>&1 & \
+	DAEMON_PID=$$!; \
+	trap 'echo "[shortlist] cleanup"; \
+	      kill $$DAEMON_PID 2>/dev/null || true; wait $$DAEMON_PID 2>/dev/null || true; \
+	      psql -X -q -d postgres -c "DROP DATABASE IF EXISTS regression_shortlist" >/dev/null 2>&1 || true; \
+	      [ -n "$$SHORTLIST_WORK" ] && rm -rf "$$SHORTLIST_WORK"' EXIT; \
+	for i in $$(seq 1 60); do \
+		[ -S $$SHORTLIST_SOCK ] && break; \
+		if ! kill -0 $$DAEMON_PID 2>/dev/null; then \
+			echo "[shortlist] daemon died during startup"; cat $$SHORTLIST_LOG; exit 1; \
+		fi; \
+		sleep 0.5; \
+	done; \
+	test -S $$SHORTLIST_SOCK || { echo "[shortlist] daemon socket never appeared"; cat $$SHORTLIST_LOG; exit 1; }; \
+	chmod 666 $$SHORTLIST_SOCK; \
+	psql -X -q -d postgres -c "DROP DATABASE IF EXISTS regression_shortlist" -c "CREATE DATABASE regression_shortlist" \
+		-c "ALTER DATABASE regression_shortlist SET cuvs.socket_path = '$$SHORTLIST_SOCK'" \
+		-c "ALTER DATABASE regression_shortlist SET cuvs.index_dir = '$$SHORTLIST_IDX'"; \
+	$(pg_regress_installcheck) $(REGRESS_OPTS) --use-existing --dbname=regression_shortlist $(REGRESS_SHORTLIST)
+
+.PHONY: installcheck-isolation installcheck-tier1 installcheck-fault installcheck-shortlist
 
 # ---- Benchmark harness (Phase 1.5 #5) ----------------------------------
 # Parameterized large-dataset benchmark. Runs the bash harness; N/DIM/K/M

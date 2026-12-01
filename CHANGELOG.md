@@ -12,6 +12,11 @@ exists for 0.9.0.
 
 ### Fixed
 
+- `pg_cuvs_batch_search` and `cuvs_filtered_knn` now apply row-level security to the rows they return. A caller subject to a policy receives only rows visible to that caller, with exact ranking used when the GPU candidate list cannot prove the result; calls that must read the table do not evaluate index expressions or predicates as the table owner. The experimental filtered and transient brute-force CustomScans are not offered when row-level security applies. The exact-pass chunk size is controlled by `cuvs.rls_exact_chunk_keys` (SUSET, default 1048576).
+- The GPU statistics functions and views now filter per-index rows by table SELECT privilege and row-level security visibility. Daemon-wide cache/memory statistics are visible to superusers and members of `pg_monitor` or `pg_read_all_stats`; the four statistics views are granted to PUBLIC while the functions enforce the row filter.
+- `pg_cuvs_reset_circuit` now requires ownership of the index or superuser privileges instead of being callable by every role.
+- A request for more results than one CAGRA search can return is answered exactly from brute-force data when possible instead of allowing the daemon search call to fail fatally; when the required data is unavailable the caller receives an ordinary error.
+
 - Rows that `INSERT` added to a default-format `cagra` index through EXTEND lived only in the daemon's
   memory until the next save (an eviction, a compaction or a `SIGTERM`). When the daemon
   ended any other way (`SIGKILL`, a crash), index scans no longer returned them until a

@@ -1,0 +1,81 @@
+Parsed test spec with 3 sessions
+
+starting permutation: s2_lock_a s1_a s2_del_a s2_unlock_a s3_a s2_lock_c s1_c s2_del_c s2_unlock_c s3_c s2_lock_x s1_x s2_del_x s2_unlock_x s3_x
+step s2_lock_a: SELECT pg_advisory_lock(4241);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step s1_a: SELECT array_agg(t.id ORDER BY t.id) AS ids FROM pg_cuvs_batch_search('iso_a'::regclass, ARRAY['[0,0,0,0]'::vector], 8) b JOIN iso_a t ON t.ctid = b.ctid; <waiting ...>
+step s2_del_a: DELETE FROM iso_a WHERE id = 20;
+step s2_unlock_a: SELECT pg_advisory_unlock(4241);
+pg_advisory_unlock
+------------------
+t                 
+(1 row)
+
+step s1_a: <... completed>
+ids                                    
+---------------------------------------
+{20,1000,1001,1002,1003,1004,1005,1006}
+(1 row)
+
+step s3_a: SELECT array_agg(t.id ORDER BY t.id) AS ids FROM pg_cuvs_batch_search('iso_a'::regclass, ARRAY['[0,0,0,0]'::vector], 8) b JOIN iso_a t ON t.ctid = b.ctid;
+ids                                      
+-----------------------------------------
+{1000,1001,1002,1003,1004,1005,1006,1007}
+(1 row)
+
+step s2_lock_c: SELECT pg_advisory_lock(4242);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step s1_c: SELECT array_agg(t.id ORDER BY t.id) AS ids FROM pg_cuvs_batch_search('iso_c'::regclass, ARRAY['[0,0,0,0]'::vector], 13) b JOIN iso_c t ON t.ctid = b.ctid; <waiting ...>
+step s2_del_c: DELETE FROM iso_c WHERE id = 20;
+step s2_unlock_c: SELECT pg_advisory_unlock(4242);
+pg_advisory_unlock
+------------------
+t                 
+(1 row)
+
+step s1_c: <... completed>
+ids                                                             
+----------------------------------------------------------------
+{20,1000,1001,1002,1003,1004,1005,1006,1007,1008,1009,1010,2490}
+(1 row)
+
+step s3_c: SELECT array_agg(t.id ORDER BY t.id) AS ids FROM pg_cuvs_batch_search('iso_c'::regclass, ARRAY['[0,0,0,0]'::vector], 13) b JOIN iso_c t ON t.ctid = b.ctid;
+ids                                                               
+------------------------------------------------------------------
+{1000,1001,1002,1003,1004,1005,1006,1007,1008,1009,1010,2490,2491}
+(1 row)
+
+step s2_lock_x: SELECT pg_advisory_lock(4243);
+pg_advisory_lock
+----------------
+                
+(1 row)
+
+step s1_x: SELECT array_agg(t.id ORDER BY t.id) AS ids FROM pg_cuvs_batch_search('iso_x'::regclass, ARRAY['[0,0,0,0]'::vector], 13) b JOIN iso_x t ON t.ctid = b.ctid; <waiting ...>
+step s2_del_x: DELETE FROM iso_x WHERE id = 20;
+step s2_unlock_x: SELECT pg_advisory_unlock(4243);
+pg_advisory_unlock
+------------------
+t                 
+(1 row)
+
+step s1_x: <... completed>
+ids                                                             
+----------------------------------------------------------------
+{20,1000,1001,1002,1003,1004,1005,1006,1007,1008,1009,1010,2490}
+(1 row)
+
+step s3_x: SELECT array_agg(t.id ORDER BY t.id) AS ids FROM pg_cuvs_batch_search('iso_x'::regclass, ARRAY['[0,0,0,0]'::vector], 13) b JOIN iso_x t ON t.ctid = b.ctid;
+ids                                                               
+------------------------------------------------------------------
+{1000,1001,1002,1003,1004,1005,1006,1007,1008,1009,1010,2490,2491}
+(1 row)
+
