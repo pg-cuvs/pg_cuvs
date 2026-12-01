@@ -64,6 +64,14 @@ exists for 0.9.0.
   host memory: on a host with 117 GB of RAM, a 13.5M x 768 build was refused before
   the GPU memory limit was reached. `nn_descent` and unresolved `auto` builds keep the
   old estimate.
+- Experimental CAGRA page format: a compaction rebuild whose worker was cancelled (for example
+  an autovacuum cancelled for a lock request) or stopped waiting for the daemon after 600
+  seconds left the new, unpublished graph in daemon VRAM until the daemon restarted, and later
+  rebuilds and folds on that GPU could defer for lack of memory. The worker never learns the new
+  graph's identity, so it cannot discard it. The daemon now checks, before it registers the
+  graph, whether the worker is still connected, and frees the graph when it is not or when the
+  reply cannot be delivered. A worker cancelled after the reply reached its socket but before it
+  read the reply still leaves the graph until the daemon restarts.
 
 - Rows that `INSERT` added to a default-format `cagra` index through EXTEND lived only in the daemon's
   memory until the next save (an eviction, a compaction or a `SIGTERM`). When the daemon
