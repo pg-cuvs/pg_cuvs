@@ -6297,10 +6297,17 @@ pg_cuvs_hnsw_layer_counts(PG_FUNCTION_ARGS)
 _Static_assert(CUVS_HNSW_SUBPHASE_INITIALIZE == PROGRESS_CREATEIDX_SUBPHASE_INITIALIZE,
                "the AM's first subphase is PostgreSQL's initializing subphase");
 
+/* pgvector's own phase names. A build handed to pgvector's CPU build reports
+ * pgvector's subphases (2 is "loading tuples"). */
+static char *(*cuvs_hnsw_pgvector_phasename)(int64 phasenum);
+
 static char *
 cuvs_hnsw_buildphasename(int64 phasenum)
 {
-    return (char *)cuvs_hnsw_build_phase_name(phasenum);
+    const char *name = cuvs_hnsw_build_phase_name(phasenum);
+    if (!name && cuvs_hnsw_pgvector_phasename)
+        return cuvs_hnsw_pgvector_phasename(phasenum);
+    return (char *)name;
 }
 
 PG_FUNCTION_INFO_V1(pg_cuvs_hnsw_handler);
@@ -6325,6 +6332,7 @@ pg_cuvs_hnsw_handler(PG_FUNCTION_ARGS)
     amroutine->ambuild = cuvs_hnsw_ambuild;   /* GPU CAGRA -> HNSW pages */
     amroutine->ambuildempty = cuvs_hnsw_ambuildempty;
     amroutine->amoptions = cuvs_hnsw_amoptions;  /* WITH (source, mode, ...) */
+    cuvs_hnsw_pgvector_phasename = amroutine->ambuildphasename;
     amroutine->ambuildphasename = cuvs_hnsw_buildphasename;
     /* Inserts and vacuum retain pgvector's behavior. The scan wrapper keeps
      * its delegate path and connects the explicitly selected exact heap mode. */

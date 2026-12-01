@@ -835,6 +835,14 @@ test_legacy_writer_page_chains(void)
     assert_source_data_page_chain(3);
 }
 
+/* pgvector 0.8's names: its CPU build reports subphase 2. */
+static char *
+test_pgvector_phasename(int64 phasenum)
+{
+    return phasenum == 1 ? "pgvector initializing" :
+           phasenum == 2 ? "loading tuples" : NULL;
+}
+
 /* pg_stat_progress_create_index shows "building index: <name>". */
 static void
 test_build_phase_names(void)
@@ -855,6 +863,16 @@ test_build_phase_names(void)
     assert(cuvs_hnsw_build_phase_name(CUVS_HNSW_SUBPHASE_WRITE + 1) == NULL);
     assert(cuvs_hnsw_buildphasename(CUVS_HNSW_SUBPHASE_WRITE) ==
            (char *)cuvs_hnsw_build_phase_name(CUVS_HNSW_SUBPHASE_WRITE));
+    /* A build handed to pgvector reports pgvector's subphases. */
+    cuvs_hnsw_pgvector_phasename = NULL;
+    assert(cuvs_hnsw_buildphasename(2) == NULL);
+    cuvs_hnsw_pgvector_phasename = test_pgvector_phasename;
+    assert(strcmp(cuvs_hnsw_buildphasename(2), "loading tuples") == 0);
+    assert(strcmp(cuvs_hnsw_buildphasename(PROGRESS_CREATEIDX_SUBPHASE_INITIALIZE),
+                  "initializing") == 0);
+    assert(strcmp(cuvs_hnsw_buildphasename(CUVS_HNSW_SUBPHASE_WRITE),
+                  "writing index pages") == 0);
+    cuvs_hnsw_pgvector_phasename = NULL;
     printf("PASS build phase names\n");
     fflush(stdout);
 }

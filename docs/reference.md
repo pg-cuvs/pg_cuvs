@@ -1384,8 +1384,11 @@ view as `phase = 'building index: <stage>'`:
 | `writing index pages` | `tuples_done` / `tuples_total` counts graph nodes after both their element and neighbor pages are published |
 
 `tuples_done` is updated after each data page is published. A build that reuses a
-`source` CAGRA graph stays at `initializing`. The daemon stage covers the
-backend's wait for the graph, including ACE partition work.
+`source` CAGRA graph stays at `initializing`. A build that pg_cuvs hands to pgvector's
+CPU build (for example a `REINDEX` that rebuilds from the heap because the source
+graph cannot be used) shows pgvector's stages, such as `loading tuples`. The daemon
+stage covers the backend's wait for the graph, including ACE partition work, and the
+input digest that the backend finishes after the reply.
 
 ---
 
