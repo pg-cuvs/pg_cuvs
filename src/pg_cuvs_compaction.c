@@ -101,7 +101,7 @@ compaction_exec_toplevel_utility(const char *sql)
 
         MemoryContextSwitchTo(oldcontext);
         PortalDefineQuery(portal, NULL, sql, CreateCommandTag(stmt->utilityStmt),
-                          list_make1(stmt), NULL);
+                          stmts, NULL);
         PortalStart(portal, NULL, 0, InvalidSnapshot);
         dest = CreateDestReceiver(DestNone);
         InitializeQueryCompletion(&qc);
