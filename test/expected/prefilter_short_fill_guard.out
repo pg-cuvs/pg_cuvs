@@ -290,11 +290,14 @@ SELECT count(*) FROM (
 (1 row)
 
 RESET enable_seqscan;
-SELECT delta_rows AS pending_delta_confirmed
+-- A page-format build (CUVS_PAGE_FORMAT=1, which defines cuvs.page_resident_search) keeps
+-- the five rows pending in the index pages, not in .delta, so delta_rows stays 0.
+SELECT delta_rows = CASE WHEN current_setting('cuvs.page_resident_search', true) IS NULL THEN 5 ELSE 0 END
+       AS pending_delta_confirmed
 FROM pg_stat_gpu_search WHERE index_oid = 'psf_delta_cagra'::regclass;
  pending_delta_confirmed 
 -------------------------
-                       5
+ t
 (1 row)
 
 -- Step 2: filter on 3 real base rows + all 5 pending-delta rows, force 3O.

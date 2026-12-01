@@ -21,11 +21,14 @@ CREATE INDEX ac_cagra ON ac USING cagra (v vector_l2_ops);
 -- Test 1: EXTEND 후 extend_count > 0
 -- ----------------------------------------------------------------
 INSERT INTO ac SELECT g, ('['||g||',1,0,0]')::vector FROM generate_series(51,60) g;
-SELECT extend_count > 0 AS extend_positive
+-- A page-format build (CUVS_PAGE_FORMAT=1, which defines cuvs.page_resident_search) has no
+-- EXTEND: the rows stay pending in the index pages and extend_count stays 0.
+SELECT CASE WHEN current_setting('cuvs.page_resident_search', true) IS NULL THEN extend_count > 0
+            ELSE extend_count = 0 END AS extend_as_expected
 FROM pg_stat_gpu_search
 WHERE index_oid = 'ac_cagra'::regclass;
- extend_positive 
------------------
+ extend_as_expected 
+--------------------
  t
 (1 row)
 

@@ -1,6 +1,10 @@
 -- delta_tail_merge.sql: rows appended to .delta one by one, across the threshold at which the daemon
 -- moves them into its GPU delta index, are merged as the sequential scan ranks them: three metrics on a
 -- sharded index (every INSERT goes to .delta), and the micro-batch path on an unsharded one.
+-- A page-format build (CUVS_PAGE_FORMAT=1, which defines cuvs.page_resident_search) is not
+-- sharded and keeps inserted rows in the index pages, not in .delta: there the same searches run
+-- on unsharded indexes and must still rank as the sequential scan does, and the daemon merge
+-- counter is not checked.
 
 SET client_min_messages = warning;
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -18,6 +22,7 @@ DECLARE
   ids_index int[];
   n int;
   bad int;
+  page boolean := current_setting('cuvs.page_resident_search', true) IS NOT NULL;
   merged bigint;
 BEGIN
   PERFORM set_config('cuvs.itopk_size', '512', true);
@@ -34,7 +39,7 @@ BEGIN
                             g * 0.001, 1, sin(g * 2.9), cos(g * 0.77)]::float4[]::vector(8) AS v
       FROM generate_series(1, 242) g;
     INSERT INTO dtm SELECT id, v FROM dtm_src WHERE id <= 200;
-    PERFORM set_config('cuvs.shard_count', c.shards::text, true);
+    PERFORM set_config('cuvs.shard_count', CASE WHEN page THEN '1' ELSE c.shards::text END, true);
     EXECUTE format('CREATE INDEX dtm_i ON dtm USING cagra (v %s)', c.ops);
     PERFORM set_config('cuvs.cagra_batch_wait_us', c.wait_us::text, true);
     SELECT vram_bytes INTO vb FROM pg_stat_gpu_search WHERE index_oid = 'dtm_i'::regclass;
@@ -59,7 +64,7 @@ BEGIN
     END LOOP;
     PERFORM set_config('enable_seqscan', 'on', true);
     SELECT delta_merged_count INTO merged FROM pg_stat_gpu_search WHERE index_oid = 'dtm_i'::regclass;
-    INSERT INTO dtm_result VALUES (c.name, n, bad, merged >= n);
+    INSERT INTO dtm_result VALUES (c.name, n, bad, page OR merged >= n);
     DROP TABLE dtm;
     DROP TABLE dtm_src;
   END LOOP;

@@ -124,7 +124,10 @@ SET cuvs.cpu_hnsw_fallback = off;
 SELECT search_mode FROM pg_stat_gpu_search WHERE index_name = 'idr_h_idx';
 SELECT 'idr_h_idx'::regclass::oid AS idx5 \gset
 SELECT format('%s_%s.', :dboid, :idx5) AS pfx5 \gset
-SELECT (SELECT count(*) FROM pg_ls_dir(:'dir') f WHERE starts_with(f, :'pfx5') AND f LIKE '%.hnsw') AS hnsw_files;
+-- A page-format build (CUVS_PAGE_FORMAT=1, which defines cuvs.page_resident_search) keeps no
+-- .hnsw sidecar.
+SELECT (SELECT count(*) FROM pg_ls_dir(:'dir') f WHERE starts_with(f, :'pfx5') AND f LIKE '%.hnsw')
+     = CASE WHEN current_setting('cuvs.page_resident_search', true) IS NULL THEN 1 ELSE 0 END AS hnsw_files_as_expected;
 DROP TABLE idr_h;
 SELECT (SELECT count(*) FROM pg_cuvs_index_status() WHERE index_oid = :idx5) AS status_rows,
        (SELECT count(*) FROM pg_ls_dir(:'dir') f WHERE starts_with(f, :'pfx5')) AS files;
