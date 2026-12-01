@@ -92,8 +92,8 @@ ceil(final × scratch_permille / 1000)`, `cap_ivf = final + ceil(final × 200 / 
 `min(C3, 두 상한 중 큰 값)`이다. 기본 `scratch_permille=9593`과 상한·하한 기본값은
 A100 80GB에서 측정한 값으로 다른 GPU·정책에는 재측정이 필요하다. 기본값으로 A100
 80GB(CUDA 메모리 81,155 MiB) 한 장은 `graph_degree` 64 빌드를 768차원에서 약 1,340만 행,
-1536차원에서 약 700만 행까지 승인한다(계산). 기본 `managed` 정책에서는 호스트 메모리가
-부족하면 AR7이 먼저 거절할 수 있다(RAM 117 GB 호스트에서 768차원 1,350만 행부터 거절). RMM pool quota
+1536차원에서 약 700만 행까지 승인한다(계산). 기본 `managed` 정책에서 `nn_descent`와 해석되지 않은
+`auto` 빌드는 호스트 메모리가 부족하면 AR7이 먼저 거절할 수 있다(large_workspace 추정에 정렬 항이 들어간다). RMM pool quota
 (`--rmm-pool-max-percent`, 기본 90%, ADR-091 이전 50%), 정책별 workspace/회수 조건, 물리 여유
 32 MiB preflight(`PHYS`)도 통과해야 한다. `SHOW cuvs.rmm_pool_status`와
 `SELECT pg_cuvs_last_rejection()`으로 거부 사유를 확인한다.

@@ -4107,6 +4107,39 @@ A100 한 대, PGDATA는 가상 디스크, `perf` 미측정).
 128차원 1,000만 행 위, 1536차원 500만 행 위, igd 1024의 250k 위는 측정 밖이다. 명시한 `nn_descent`의 큰 빌드는
 상한으로 승인되며, 기본 `managed` 정책과 `--managed-overcommit on`에서는 정렬 작업 공간이 호스트 메모리로 넘쳐 매우
 느릴 수 있다. 빌드별 `scratch model unvalidated` 경고와 `shape_class`는 여전히 ρ의 Q1 측정 범위를 기준으로 한다.
-기본 `managed` 정책의 AR7은 large_workspace를 모든 kNN 알고리즘에 정렬 항 `4 × n × (ld + igd)`로 추정하지만, 측정한
+기본 `managed` 정책의 AR7은 large_workspace를 모든 kNN 알고리즘에 정렬 항 `4 × n × (ld + igd)`로 추정했지만, 측정한
 IVF-PQ의 large_workspace는 prune 항 `n × (5 × igd + 4)`였다(768차원 igd 128에서 행당 3,942 B 추정, 644 B 측정). 그래서
-RAM 117 GB 호스트에서는 768차원 1,350만 행부터 AR7이 AR8보다 먼저 거절했다. 이 추정은 ADR-088의 결정이라 바꾸지 않았다.
+RAM 117 GB 호스트에서는 768차원 1,350만 행부터 AR7이 AR8보다 먼저 거절했다. 이 추정은 ADR-092가 고친다.
+
+## ADR-092 — managed large_workspace 추정을 kNN 알고리즘별로 한다 (IVF-PQ는 prune 항)
+
+**상태:** 채택(2026-12-02, conch 승인. 다중 GPU 개선 브리프 1단계의 후속). supersedes: ADR-088(I4) `L_shape`의 "AUTO, ivf_pq,
+nn_descent에 똑같이 적용한다"는 부분 가운데 IVF-PQ. margin 규칙(LW-8), AR6/AR7 판정식, host guard는 그대로다. 현행 SSOT:
+`src/cuvs_lw_policy.h`(`cuvs_lw_shape_bytes_for`), `docs/reference.md` "Managed large_workspace".
+
+**맥락:** ADR-088은 `L_shape = max(4·n·ld + 4·n·igd, n·(5·igd + 4))`를 모든 CAGRA 빌드에 쓴다. 앞 항은 NN-descent의
+`sort_knn_graph`(데이터셋 사본과 입력 그래프), 뒤 항은 그래프 prune이다. ADR-091의 스윕(A100 80GB PCIe, stock cuVS 26.04.00,
+`managed`)에서 managed large_workspace 최고치(`[build_peak] lw_peak`)는 IVF-PQ 빌드 40개(10k–15M행, 128–1536차원, igd
+32–1024) 모두에서 뒤 항과 정확히 같았고, NN-descent 빌드 13개(`auto`가 고른 9개와 명시한 4개) 모두에서 앞 항과 같았다.
+768차원 igd 128에서 IVF-PQ 추정은 행당 3,942 B, 측정은 644 B였다. AR7은 `max(0, N − pool 여유) + lw_ub + lw_pending`이
+물리 여유를 host guard(`MemAvailable/2`) 넘게 초과하면 거절하므로, 이 과대 추정 때문에 RAM 117 GB 호스트에서 768차원
+13.5M행 `auto>ivf_pq` 빌드가 VRAM 경계(AR8, 약 13.45M) 전에 AR7로 거절됐다.
+
+**결정:** `ivf_pq`와 데몬이 IVF-PQ로 해석한 `auto`(`auto>ivf_pq`)는 `L_shape = n·(5·igd + 4)`를 쓴다. `nn_descent`, `auto`
+(cuVS가 고름), 알 수 없는 값은 ADR-088의 `max`를 그대로 쓴다. 데몬은 승인 행에 빌드가 실제로 쓰는 kNN 알고리즘을 담아
+AR6/AR7 검사와 `lw_pending` 예약에 같은 값을 쓴다. `auto` 해석(ADR-091)은 "NN-descent가 들어가는가"를 묻는 것이므로 계속
+`max`를 쓴다.
+
+**검증:** `test_lw_policy`가 측정한 `lw_peak` 9점(IVF-PQ 6, NN-descent 3)을 식과 정확히 맞춘다. `test_lw_daemon`과
+`test_i3e_observation`이 IVF-PQ 빌드의 승인 입력과 진행 중 빌드 행의 `lw_ub`가 prune 항임을 확인한다. `test_lw_mutations`에
+변이 5건을 더했다. GPU 칸 결과는 PR에 적는다.
+
+**대안:**
+
+| 대안 | 선택하지 않은 이유 |
+|---|---|
+| margin을 낮춘다 | 과대 추정은 항 선택에서 오고 margin은 모든 알고리즘에 걸린다. NN-descent 추정까지 줄어든다 |
+| AR7을 IVF-PQ에서 끈다 | prune 항의 large_workspace는 실제로 쓰이며 넘칠 수 있다(작은 GPU) |
+
+**한계:** 측정은 A100 80GB PCIe와 cuVS 26.04.00 한 조합이다. cuVS가 IVF-PQ 경로에서 정렬 작업 공간을 쓰게 바뀌면
+다시 재야 한다.

@@ -53,6 +53,17 @@ exists for 0.9.0.
 - The GPU statistics functions and views now filter per-index rows by table SELECT privilege and row-level security visibility. Daemon-wide cache/memory statistics are visible to superusers and members of `pg_monitor` or `pg_read_all_stats`; the four statistics views are granted to PUBLIC while the functions enforce the row filter.
 - `pg_cuvs_reset_circuit` now requires ownership of the index or superuser privileges instead of being callable by every role.
 - A request for more results than one CAGRA search can return is answered exactly from brute-force data when possible instead of allowing the daemon search call to fail fatally; when the required data is unavailable the caller receives an ordinary error.
+- The managed large_workspace estimate of a CAGRA build whose kNN graph is built with
+  IVF-PQ (`build_algo = ivf_pq`, or `auto` resolved to IVF-PQ) is now
+  `n × (5 × intermediate_graph_degree + 4)` bytes instead of also counting the
+  NN-descent sort term `4 × n × (ld + intermediate_graph_degree)` (ADR-092). Measured
+  on one A100 80GB PCIe with cuVS 26.04.00: the large_workspace peak of all 40 IVF-PQ
+  builds equalled the first value, 644 bytes per row at 768 dimensions and
+  `intermediate_graph_degree` 128, against an estimate of 3,942. Under the default
+  `managed` policy the overestimate made AR7 refuse large IVF-PQ builds, depending on
+  host memory: on a host with 117 GB of RAM, a 13.5M x 768 build was refused before
+  the GPU memory limit was reached. `nn_descent` and unresolved `auto` builds keep the
+  old estimate.
 
 - Rows that `INSERT` added to a default-format `cagra` index through EXTEND lived only in the daemon's
   memory until the next save (an eviction, a compaction or a `SIGTERM`). When the daemon

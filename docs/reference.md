@@ -526,11 +526,9 @@ at 768 dimensions under `auto`). Small `auto` and `nn_descent` builds keep C3. �
 makes `N = final`. With the defaults, an A100 80GB (81,155 MiB of CUDA memory)
 admits an IVF-PQ (or resolved `auto`) build with `graph_degree` 64 of up to about
 13.4M rows at 768 dimensions and 7.0M rows at 1536 dimensions; AR8 refuses larger
-ones. Under the default `managed` policy AR7 can refuse earlier, depending on host
-memory: its large_workspace estimate is `4 × n × (ld + intermediate_graph_degree)`
-times the margin for every kNN algorithm, while the IVF-PQ builds measured only
-`n × (5 × intermediate_graph_degree + 4)`. On a host with 117 GB of RAM, `auto` builds
-of 13.5M–15M × 768 were refused by AR7 and a 13M build was admitted and built.
+ones. Under the default `managed` policy an `nn_descent` or unresolved `auto` build
+can also be refused by AR7 first, depending on host memory, because its
+large_workspace estimate includes the sort term (see Managed large_workspace).
 
 `auto` hands the choice to cuVS, which picks NN-descent whenever NN-descent's first
 buffers allocate, before the rest of its footprint is known. The daemon therefore
@@ -625,8 +623,12 @@ Only the large_workspace part can spill. The in-pool part of the build is still
 admitted against the pool and can still fail with an out-of-memory error after
 admission. Before a managed build starts, the daemon estimates
 `lw_ub = ceil(L_shape × lw_margin_permille / 1000)` with
-`L_shape = max(4·n·ld + 4·n·igd, n·(5·igd + 4))` bytes (`ld` = dim rounded up to a
-multiple of 4, `igd` = intermediate_graph_degree) and refuses the build when
+`L_shape = n·(5·igd + 4)` bytes for an IVF-PQ build (`ivf_pq`, or `auto` resolved to
+`auto>ivf_pq`) and `L_shape = max(4·n·ld + 4·n·igd, n·(5·igd + 4))` for `nn_descent`
+and `auto` (`ld` = dim rounded up to a multiple of 4, `igd` =
+intermediate_graph_degree; ADR-092: the measured large_workspace peak of every
+IVF-PQ build was the second term, of every NN-descent build the first) and refuses
+the build when
 `max(0, N_m − (reserved − used)) + lw_ub + lw_pending` exceeds physical free GPU
 memory (overcommit `off`: AR6, 53400) or exceeds it by more than the host guard
 `min(MemAvailable/2, cgroup remaining/2)`, where a cgroup's remaining is `memory.max − (memory.current − reclaimable page cache and slab)` (overcommit `on`: AR7, 53200; an

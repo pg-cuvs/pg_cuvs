@@ -219,6 +219,8 @@ fill_corpus(char *mem)
     for (int64_t i = 0; i < N; i++) t[i] = (uint64_t)i + 1;
 }
 
+static uint32_t fx_build_algo = CUVS_CAGRA_BUILD_AUTO;   /* ADR-092: knn of the next build */
+
 static CuvsCmdFrame
 build_cmd(uint32_t index_oid, uint32_t shard_count)
 {
@@ -233,6 +235,7 @@ build_cmd(uint32_t index_oid, uint32_t shard_count)
     cmd.graph_degree = 4;
     cmd.intermediate_graph_degree = 8;
     cmd.shard_count = shard_count;
+    cmd.build_algo = fx_build_algo;
     return cmd;
 }
 
@@ -487,17 +490,17 @@ check_inflight(int multi, uint32_t idx)
         CHECK(gpu >= 0 && gpu < 2);
         CHECK(b->db_oid == 1 && b->index_oid == idx);
         CHECK(b->n == N && b->dim == DIM);
-        CHECK(strcmp(b->algo, admission_algo_name(CUVS_CAGRA_BUILD_AUTO)) == 0);
+        CHECK(strcmp(b->algo, admission_algo_name(fx_build_algo)) == 0);
         CHECK(strcmp(b->path, multi ? "multi" : "single") == 0);
         CHECK(strcmp(b->phase, "building") == 0);
         CHECK(b->final_bytes == final);
         CHECK(b->reserved_n_bytes ==
-              admission_needed_bytes(final, N, (int)DIM, CUVS_CAGRA_BUILD_AUTO));
+              admission_needed_bytes(final, N, (int)DIM, fx_build_algo));
         CHECK(b->scratch_bytes == b->reserved_n_bytes - b->final_bytes);
         /* Same numbers the accounting holds while the build is in flight. */
         CHECK(b->reserved_n_bytes == g_pending_build_vram[gpu]);
         CHECK(b->lw_ub_valid == 1 && b->lw_ub_bytes == g_lw_pending[gpu]);
-        CHECK(b->lw_ub_bytes == lw_ub_for_build(N, DIM, 8));
+        CHECK(b->lw_ub_bytes == lw_ub_for_build(N, DIM, 8, fx_build_algo));
         CHECK(b->policy == g_cagra_build_overflow);
         CHECK(b->started_at_us >= t0 && b->started_at_us <= t1);
         CHECK(mem_row(gpu, &r));
@@ -522,6 +525,14 @@ test_build_status(void)
 
     check_inflight(0, 201);
     check_inflight(1, 202);
+    /* ADR-092: an IVF-PQ build reserves the prune-term large workspace, which
+     * is smaller than the auto estimate for this shape. */
+    CHECK(lw_ub_for_build(N, DIM, 8, CUVS_CAGRA_BUILD_IVF_PQ) <
+          lw_ub_for_build(N, DIM, 8, CUVS_CAGRA_BUILD_AUTO));
+    fx_build_algo = CUVS_CAGRA_BUILD_IVF_PQ;
+    check_inflight(0, 208);
+    check_inflight(1, 209);
+    fx_build_algo = CUVS_CAGRA_BUILD_AUTO;
     /* Policy error is reported as the build's policy. */
     g_cagra_build_overflow = CUVS_LW_OVERFLOW_ERROR;
     check_inflight(0, 203);
