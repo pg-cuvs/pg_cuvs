@@ -327,13 +327,18 @@ FROM cuvs_filtered_knn(
 (1 row)
 
 -- The actual assertion: the daemon's own decision, unaffected by the
--- backend's separate delta merge above.
-SELECT search_mode AS mode_real_delta_gap,
+-- backend's separate delta merge above. A page-format build sends no filtered
+-- search while rows are pending in the index pages (the filtered request has no
+-- pending-row merge), so the heap answers it exactly and the daemon's last mode
+-- is not cagra_prefilter.
+SELECT CASE WHEN current_setting('cuvs.page_resident_search', true) IS NULL
+            THEN search_mode = 'cagra_prefilter'
+            ELSE search_mode <> 'cagra_prefilter' END AS mode_real_delta_gap_ok,
        prefilter_fallback_count AS fallback_after_real_delta_gap
 FROM pg_stat_gpu_search WHERE index_oid = 'psf_delta_cagra'::regclass;
- mode_real_delta_gap | fallback_after_real_delta_gap 
----------------------+-------------------------------
- cagra_prefilter     |                             0
+ mode_real_delta_gap_ok | fallback_after_real_delta_gap 
+------------------------+-------------------------------
+ t                      |                             0
 (1 row)
 
 RESET cuvs.filter_auto_threshold;
