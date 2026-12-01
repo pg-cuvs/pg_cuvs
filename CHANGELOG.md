@@ -185,6 +185,12 @@ exists for 0.9.0.
   metapage counts and the time of the last one. An index rebuilt before this
   release reports NULL until its next rebuild. `DROP INDEX` of a page-format
   index now counts in `pg_cuvs_memory_status().drops`, as a legacy index does.
+- A vector of the wrong dimension in an experimental page-format CAGRA index
+  raised an error without the detail a legacy index gives. `CREATE INDEX` now
+  raises the legacy error, `pg_cuvs: expected N dimensions, not M`, whose
+  detail names the index, its table and the row's index TID. An insert keeps
+  its message and now names the index, its table and the dimension the index
+  recorded.
 - With experimental page-format CAGRA builds with native folding, the recovery
   worker, which checks each CAGRA index with the daemon and which the launcher
   started again in each database as soon as the previous sweep ended, held a

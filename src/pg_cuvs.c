@@ -4331,14 +4331,10 @@ cuvs_build_callback(Relation index,
     else if ((int) vec->dim != bs->dim)
     {
 #ifdef CUVS_PAGE_FORMAT
-        if (bs->strict_dim)
-        {
-            if (bs->expression_index)
-                ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
-                                errmsg("expression CAGRA index has mixed vector dimensions"),
-                                errhint("Cast the index expression to vector(n) to fix its dimension.")));
-            cuvs_cagra_check_dim(bs->dim, vec->dim);
-        }
+        if (bs->strict_dim && bs->expression_index)
+            ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+                            errmsg("expression CAGRA index has mixed vector dimensions"),
+                            errhint("Cast the index expression to vector(n) to fix its dimension.")));
 #endif
         cuvs_require_vector_dimension(index, NULL, tid, bs->dim, vec->dim);
     }
@@ -5528,7 +5524,8 @@ cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries
             if (isnull)
                 continue;
             vec = DatumGetPgVector(value);
-            cuvs_cagra_check_dim(dim, vec->dim);
+            /* dim is the index's: cuvs_cagra_check_query_dim checked it above. */
+            cuvs_cagra_check_dim(index, dim, vec->dim);
             for (int q = 0; q < nq; ++q)
             {
                 float dist = cuvs_cpu_distance(metric, queries + (size_t) q * dim, vec->x, dim);
