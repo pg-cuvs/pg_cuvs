@@ -22192,12 +22192,24 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
     device = page_recovery_device_locked(needed);
     if (device < 0 || !page_recovery_has_slot_locked(cmd, request))
     {
+        {
+            /* Searches answer from the heap meanwhile; say why, once a
+             * minute per index rather than on every recovery sweep.
+             * g_index_mutex guards the remembered index. */
+            static uint32_t last_db, last_index;
+            static time_t last_at;
+            time_t now = time(NULL);
+
+            if (last_db != cmd->db_oid || last_index != cmd->index_oid || now - last_at >= 60)
+            {
+                LOG_INFO("[page_recovery_defer] db=%u index=%u no_capacity=1 needed=%zu\n",
+                         cmd->db_oid, cmd->index_oid, needed);
+                last_db = cmd->db_oid;
+                last_index = cmd->index_oid;
+                last_at = now;
+            }
+        }
         pthread_mutex_unlock(&g_index_mutex);
-#ifdef CUVS_TEST_HOOKS
-        if (cuvs_fault("CUVS_TEST_PAGE_CHECKPOINT_PIN_FIFO"))
-            LOG_INFO("[page_recovery_defer] db=%u index=%u no_capacity=1 needed=%zu\n",
-                     cmd->db_oid, cmd->index_oid, needed);
-#endif
         status = CUVS_STATUS_OOM_FALLBACK;
         goto done;
     }
