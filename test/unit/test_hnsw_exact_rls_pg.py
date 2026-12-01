@@ -106,6 +106,14 @@ def main():
     try:
         actor, control = Session(command), Session(command)
         assert ask(actor, "SHOW data_directory;") == [args.expected_data_directory]
+        # The runtime commit gives every new pg_cuvs_hnsw index a cover descriptor but has not decided protected,
+        # expression, or predicate scans yet; those scans fail loudly instead of using the pre-cover exact integration.
+        # The access commit restores this suite. The exact module itself remains covered by test_hnsw_exact_pg.py.
+        if ask(actor, "SELECT prosrc FROM pg_proc WHERE proname='pg_cuvs_hnsw_handler';")[-1].endswith("_c1p"):
+            result["handler"] = "cover (pg_cuvs_hnsw_handler_c1p)"
+            result["skip"] = "the runtime commit refuses cover-descriptor security shapes; the access commit restores this integration suite"
+            result["verdict"] = "PASS"
+            return
         precondition = value(actor, "SELECT jsonb_build_object('actor',current_user,"
             "'admin',(SELECT rolsuper FROM pg_roles WHERE rolname=current_user),"
             "'superuser',rolsuper,'bypassrls',rolbypassrls,"

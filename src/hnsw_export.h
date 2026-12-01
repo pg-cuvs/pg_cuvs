@@ -45,7 +45,11 @@ void  cuvs_hnsw_init_reloptions(void);
 /* Pre-build size of a source-less pg_cuvs_hnsw index (metapage + level-0
  * packed data pages); a lower bound for hierarchical graphs. 0 = unknown. */
 uint64_t cuvs_hnsw_estimate_index_bytes(uint64_t n, int dim, int bytes_per_dim, int m);
+
+/* True for an index whose access method routine came from the new handler symbol (it has a cover descriptor). */
+bool  cuvs_hnsw_index_is_cover(Relation rel);
 Datum pg_cuvs_hnsw_handler(PG_FUNCTION_ARGS);
+Datum pg_cuvs_hnsw_handler_c1p(PG_FUNCTION_ARGS);
 void  cuvs_report_proto_mismatch(int rc);
 const char *cuvs_resolve_index_dir_rel(Relation indexRel);
 

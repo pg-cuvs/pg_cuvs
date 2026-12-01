@@ -117,25 +117,26 @@ def main():
         assert any(n.get('Index Name') == 'parallel_i' for n in nodes(plan)), plan
         offset = len(a.errors)
         ask(a, 'SELECT jsonb_agg(x) FROM(' + lateral + ')x;')
-        assert a.wait_error('cuvs.hnsw_exact_scan is on, but this scan cannot run exactly', 10), a.errors
+        assert a.wait_error('this scan of a pg_cuvs_hnsw index with a cover descriptor cannot run exactly', 10), a.errors
         assert a.wait_error('the index has expressions or a predicate', 10), a.errors
         notices = a.errors[offset:]
         assert not any('PARALLEL_PRED stage=mid_toggle_nonrls' in x for x in notices), notices
         ask(a, 'ROLLBACK;')
         assert ask(a, 'SHOW cuvs.hnsw_exact_scan;') == ['off']
         result['cases'].append({'name': 'partial_midquery_toggle_fails_loudly', 'verdict': 'PASS', 'plan': plan, 'notices': notices})
-        # With the setting off the partial index keeps serving ANN across rescans and must not
-        # evaluate its predicate (restored from the first version of this case).
+        # With the setting off the runtime commit still refuses a scan of a covered partial index: the access
+        # commit below is what decides how that shape can be answered. Here the scan must fail loudly and the
+        # predicate function must not run.
         ask(a, "SET cuvs.hnsw_exact_scan=off; SET rls_probe.tag='partial_rescan_exact_off';")
         loop_offset = len(a.errors)
         plain = "SELECT q.i,t.id FROM(VALUES(1,'[0,0]'::vector),(2,'[1,0]'::vector))q(i,v) CROSS JOIN LATERAL(SELECT id FROM review_ops.parallel_items WHERE id>0 ORDER BY v <-> q.v LIMIT 1)t ORDER BY q.i"
-        loop_plan = json.loads('\n'.join(ask(a, 'EXPLAIN(ANALYZE,FORMAT JSON,COSTS OFF) ' + plain + ';')))[0]['Plan']
+        ask(a, 'EXPLAIN(ANALYZE,FORMAT JSON,COSTS OFF) ' + plain + ';')
+        assert a.wait_error('this scan of a pg_cuvs_hnsw index with a cover descriptor cannot run exactly', 10), a.errors
         ask(a, "DO $$BEGIN RAISE NOTICE 'PARTIAL_RESCAN_END';END$$;")
         assert a.wait_error('PARTIAL_RESCAN_END', 10), a.errors
-        loops = [n for n in nodes(loop_plan) if n.get('Index Name') == 'parallel_i' and n.get('Actual Loops') == 2]
-        assert len(loops) == 1, loop_plan
-        assert not any('PARALLEL_PRED stage=partial_rescan_exact_off' in x for x in a.errors[loop_offset:]), a.errors[loop_offset:]
-        result['cases'].append({'name': 'partial_rescan_exact_off_evaluates_no_predicate', 'verdict': 'PASS', 'plan': loop_plan})
+        notices = a.errors[loop_offset:]
+        assert not any('PARALLEL_PRED stage=partial_rescan_exact_off' in x for x in notices), notices
+        result['cases'].append({'name': 'partial_rescan_exact_off_refuses_covered_predicate', 'verdict': 'PASS', 'notices': notices})
         ask(a, '\\set ON_ERROR_STOP on')
         ask(a, 'COMMIT;SET cuvs.hnsw_exact_scan=on;SET debug_parallel_query=off;')
         ask(a, "CREATE TABLE review_ops.spill(id int,v vector(2)); CREATE INDEX spill_i ON review_ops.spill USING pg_cuvs_hnsw(v public.vector_l2_ops); INSERT INTO review_ops.spill SELECT i,NULL FROM generate_series(1,6000)i; ANALYZE review_ops.spill; SET work_mem='64kB';SET log_temp_files=0;")
@@ -156,11 +157,13 @@ def main():
         ask(a, "CREATE TABLE review_ops.rescan(id int,v vector(2)); CREATE INDEX rescan_i ON review_ops.rescan USING pg_cuvs_hnsw(v public.vector_l2_ops); INSERT INTO review_ops.rescan VALUES(0,'[0,0]'),(1,'[1,0]'),(2,'[2,0]'),(3,'[100,0]'),(4,'[101,0]'),(5,NULL); ANALYZE review_ops.rescan;")
         lateral = "SELECT q.v::text,t.id FROM(VALUES('[100,0]'::vector),('[102,0]'::vector))q(v) CROSS JOIN LATERAL(SELECT id FROM review_ops.rescan t ORDER BY t.v <-> q.v LIMIT 6)t"
         off = None
-        for mode, want in [('off', 5), ('on', 6)]:
+        # With the setting off, the cover still merges every ledger key: the row with a NULL vector is present too,
+        # so both modes return the same six rows for each outer row.
+        for mode, want in [('off', 6), ('on', 6)]:
             ask(a, 'SET cuvs.hnsw_exact_scan=' + mode + ';')
             actual = js(a, 'SELECT jsonb_agg(x) FROM(' + lateral + ')x;')
             assert all((sum((row['v'] == value for row in actual)) == want for value in ['[100,0]', '[102,0]'])), actual
-            assert sum((row['id'] == 5 for row in actual)) == (2 if mode == 'on' else 0), actual
+            assert sum((row['id'] == 5 for row in actual)) == 2, actual
             if mode == 'on':
                 plan = json.loads('\n'.join(ask(a, 'EXPLAIN(ANALYZE,FORMAT JSON,COSTS OFF) ' + lateral + ';')))[0]['Plan']
                 inner = [n for n in nodes(plan) if n.get('Index Name') == 'rescan_i' and n.get('Actual Loops') == 2]
@@ -176,7 +179,7 @@ def main():
         result['cases'].append({'name': 'actual_custom_plan', 'verdict': 'PASS', 'rows': actual, 'counts': stats})
         ask(a, 'SET plan_cache_mode=force_generic_plan; PREPARE g(vector) AS SELECT jsonb_agg(x) FROM(SELECT id FROM review_ops.rescan ORDER BY v <-> $1 LIMIT 6)x; SET cuvs.hnsw_exact_scan=off;')
         off = js(a, "EXECUTE g('[100,0]');")
-        assert len(off) == 5 and all((row['id'] != 5 for row in off))
+        assert len(off) == 6 and off[-1]['id'] == 5
         ask(a, 'SET cuvs.hnsw_exact_scan=on;')
         on = js(a, "EXECUTE g('[100,0]');")
         assert len(on) == 6 and on[-1]['id'] == 5
