@@ -6541,7 +6541,7 @@ page_resolve_filtered(Relation index, Relation heap, Snapshot snapshot,
 
 static bool
 page_search_filtered(Oid oid, Relation heap, Snapshot snapshot, const float *query,
-                     int dim, int k, const uint64 *visible, int nvisible,
+                     int dim, int k, const uint64 *visible, int nvisible, uint32 strategy,
                      uint64 *tids, float *dists, int *nresults, uint32 *latency)
 {
     Relation index;
@@ -6573,10 +6573,11 @@ page_search_filtered(Oid oid, Relation heap, Snapshot snapshot, const float *que
     {
         CuvsResult *results = palloc((size_t) search_k * sizeof(*results));
 
-        rc = cuvs_ipc_search_pages(cuvs_socket_path, MyDatabaseId, oid, &request, query,
-                                   1, dim, search_k, meta.metric, cuvs_itopk_size,
-                                   cuvs_search_width, cuvs_cpu_hnsw_fallback, 1,
-                                   cuvs_bf_precision, 0, excluded, words, results, &count, latency);
+        rc = cuvs_ipc_search_pages_filtered(cuvs_socket_path, MyDatabaseId, oid, &request, query,
+                                            1, dim, search_k, meta.metric, cuvs_itopk_size,
+                                            cuvs_search_width, cuvs_cpu_hnsw_fallback, 1,
+                                            cuvs_bf_precision, 0, strategy, excluded, words,
+                                            results, &count, latency);
         if (rc == CUVS_STATUS_CANCELED)
             CHECK_FOR_INTERRUPTS();
         if (rc == CUVS_STATUS_OK)
@@ -6760,7 +6761,7 @@ page_sql_index_visible(Relation index, Snapshot snapshot)
 
 static bool
 page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int dim,
-                int k, int search_mode, uint64 *visible, int nvisible,
+                int k, int search_mode, uint64 *visible, int nvisible, uint32 strategy,
                 uint64 *tids, float *dists)
 {
     Relation heap = table_open(heap_oid, AccessShareLock);
@@ -6803,10 +6804,11 @@ page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int d
     results = palloc((size_t) nq * search_k * sizeof(*results));
     /* The base page reply uses the HNSW distance unchanged (1 - dot).
      * SQL inner-product results use raw dot on both search paths. */
-    rc = cuvs_ipc_search_pages(cuvs_socket_path, MyDatabaseId, index_oid, &request, queries,
-                              nq, dim, search_k, meta.metric, cuvs_itopk_size, cuvs_search_width,
+    rc = cuvs_ipc_search_pages_filtered(cuvs_socket_path, MyDatabaseId, index_oid, &request,
+                              queries, nq, dim, search_k, meta.metric, cuvs_itopk_size,
+                              cuvs_search_width,
                               cuvs_cpu_hnsw_fallback && meta.metric != CUVS_METRIC_IP,
-                              search_mode, cuvs_bf_precision, 0,
+                              search_mode, cuvs_bf_precision, 0, strategy,
                               excluded, words, results, &count, &latency);
     if (rc == CUVS_STATUS_CANCELED)
         CHECK_FOR_INTERRUPTS();
@@ -10534,7 +10536,7 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
                  * a caller row-level security applies to as well. The legacy IPC path cannot
                  * answer such an index. */
                 if (!page_search_sql(index_oid, table_oid, qbuf, Q, dim, k, cuvs_search_mode,
-                                     NULL, 0, tids, dists))
+                                     NULL, 0, CUVS_PAGE_FILTER_BF, tids, dists))
                     cuvs_cagra_sql_exact(index_oid, metric, dim, qbuf, Q, k, NULL, 0, tids, dists);
                 Kout = k;
                 rc = CUVS_STATUS_OK;
@@ -12360,7 +12362,10 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
         if (page_format)
         {
             if (page_search_sql(index_oid, heap_oid, qvec->x, 1, dim, k, 1,
-                                filter_arr, n_filter, tids_out, dists_out))
+                                filter_arr, n_filter,
+                                use_stream_bf ? CUVS_PAGE_FILTER_STREAM :
+                                use_prefilter ? CUVS_PAGE_FILTER_CAGRA : CUVS_PAGE_FILTER_BF,
+                                tids_out, dists_out))
                 n_results = k;
             else
                 n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1, k,
@@ -12780,33 +12785,6 @@ cuvs_cs_build(CuvsFilteredScanState *state, EState *estate)
     int       dim  = qvec->dim;
     int       k    = (int) cuvs_k;
 
-
-#ifdef CUVS_PAGE_FORMAT
-    if (state->page_format)
-    {
-        Snapshot snapshot = estate->es_snapshot;
-        uint32 latency = 0;
-
-        state->result_tids = palloc(k * sizeof(*state->result_tids));
-        state->result_dists = palloc(k * sizeof(*state->result_dists));
-        state->page_search_succeeded =
-            page_search_filtered(state->index_oid, state->heap_rel, snapshot, qvec->x,
-                                 dim, k, tids, ntids, state->result_tids,
-                                 state->result_dists, &state->n_results, &latency);
-        if (!state->page_search_succeeded)
-        {
-            PushActiveSnapshot(snapshot);
-            state->n_results = cuvs_cagra_sql_exact(state->index_oid, state->metric,
-                dim, qvec->x, 1, k, tids, ntids, state->result_tids, state->result_dists);
-            PopActiveSnapshot();
-        }
-        state->last_latency_us = latency;
-        state->built = true;
-        state->cursor = 0;
-        pfree(tids);
-        return;
-    }
-#endif
     bool use_prefilter = false;
     bool use_stream_bf = false;
     if (ntids > 0 && state->heap_rel->rd_rel->reltuples > 0.0
@@ -12823,6 +12801,36 @@ cuvs_cs_build(CuvsFilteredScanState *state, EState *estate)
                  sel < cuvs_filter_auto_threshold)
             use_prefilter = true;
     }
+
+#ifdef CUVS_PAGE_FORMAT
+    if (state->page_format)
+    {
+        Snapshot snapshot = estate->es_snapshot;
+        uint32 latency = 0;
+
+        state->result_tids = palloc(k * sizeof(*state->result_tids));
+        state->result_dists = palloc(k * sizeof(*state->result_dists));
+        state->page_search_succeeded =
+            page_search_filtered(state->index_oid, state->heap_rel, snapshot, qvec->x,
+                                 dim, k, tids, ntids,
+                                 use_stream_bf ? CUVS_PAGE_FILTER_STREAM :
+                                 use_prefilter ? CUVS_PAGE_FILTER_CAGRA : CUVS_PAGE_FILTER_BF,
+                                 state->result_tids,
+                                 state->result_dists, &state->n_results, &latency);
+        if (!state->page_search_succeeded)
+        {
+            PushActiveSnapshot(snapshot);
+            state->n_results = cuvs_cagra_sql_exact(state->index_oid, state->metric,
+                dim, qvec->x, 1, k, tids, ntids, state->result_tids, state->result_dists);
+            PopActiveSnapshot();
+        }
+        state->last_latency_us = latency;
+        state->built = true;
+        state->cursor = 0;
+        pfree(tids);
+        return;
+    }
+#endif
     int search_k = cuvs_k_with_tombstone_slack(state->index_oid, k);
     state->result_tids  = palloc((size_t)search_k * sizeof(uint64_t));
     state->result_dists = palloc((size_t)search_k * sizeof(float));

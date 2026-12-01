@@ -1599,10 +1599,10 @@ cuvs_ipc_hold_page_resident(CuvsPageResidentCursor *cursor)
 
 /* A page reply uses CuvsResult.tid as a zero-based slot number. */
 int
-cuvs_ipc_search_pages(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+cuvs_ipc_search_pages_filtered(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     const CuvsPageSearchRequest *request, const float *queries, int nq, int dim, int k,
     uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
-    uint32_t search_mode, uint32_t bf_precision, uint32_t bf_batch_wait_us,
+    uint32_t search_mode, uint32_t bf_precision, uint32_t bf_batch_wait_us, uint32_t strategy,
     const uint32_t *excluded, uint32_t words,
     CuvsResult *results, int *count, uint32_t *latency_us)
 {
@@ -1620,7 +1620,8 @@ cuvs_ipc_search_pages(const char *socket_path, uint32_t db_oid, uint32_t index_o
         .metric = metric, .itopk_size = itopk_size, .search_width = search_width,
         .n_vecs = nq, .n_filter_tids = words, .search_mode = search_mode,
         .bf_precision = bf_precision, .use_cpu_hnsw = use_cpu_hnsw,
-        .bf_batch_wait_us = bf_batch_wait_us};
+        .bf_batch_wait_us = bf_batch_wait_us,
+        .use_prefilter = excluded ? strategy : 0};
 
     *count = 0;
     *latency_us = 0;
@@ -1684,6 +1685,20 @@ done:
         shm_unlink(filter_key);
     }
     return status;
+}
+
+int
+cuvs_ipc_search_pages(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageSearchRequest *request, const float *queries, int nq, int dim, int k,
+    uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
+    uint32_t search_mode, uint32_t bf_precision, uint32_t bf_batch_wait_us,
+    const uint32_t *excluded, uint32_t words,
+    CuvsResult *results, int *count, uint32_t *latency_us)
+{
+    return cuvs_ipc_search_pages_filtered(socket_path, db_oid, index_oid, request, queries,
+        nq, dim, k, metric, itopk_size, search_width, use_cpu_hnsw, search_mode,
+        bf_precision, bf_batch_wait_us, CUVS_PAGE_FILTER_BF, excluded, words, results, count,
+        latency_us);
 }
 
 int
