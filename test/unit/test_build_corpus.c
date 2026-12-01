@@ -29,6 +29,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 
@@ -245,6 +246,27 @@ test_fd_recv_extra_fds_not_leaked(void)
         * way, and the daemon/backend pair this guards only ever runs on Linux. */
 
 #ifdef __linux__
+/* A memfd corpus sealed for the hand-off cannot shrink (a receiver that checked its size reads it without SIGBUS),
+ * and still grows; a corpus that is not memfd is left alone (review R3 L4). */
+static void
+test_memfd_seal_shrink(void)
+{
+    CuvsBuildCorpus c;
+    struct stat st;
+    cuvs_corpus_force_kind("memfd");
+    ASSERT(cuvs_corpus_open(&c, 65536) == 0 && c.kind == CORPUS_MEMFD, "seal: memfd open");
+    ASSERT(cuvs_corpus_seal_size(&c) == 0, "seal: sealed");
+    errno = 0;
+    ASSERT(ftruncate(c.fd, 4096) != 0 && errno == EPERM, "seal: a sealed memfd cannot shrink");
+    ASSERT(fstat(c.fd, &st) == 0 && st.st_size == 65536, "seal: its size is unchanged");
+    ASSERT(ftruncate(c.fd, 131072) == 0, "seal: it still grows");
+    cuvs_corpus_close(&c);
+    cuvs_corpus_force_kind("heap");
+    ASSERT(cuvs_corpus_open(&c, 4096) == 0 && cuvs_corpus_seal_size(&c) == 0, "seal: a heap corpus is left alone");
+    cuvs_corpus_close(&c);
+    cuvs_corpus_force_kind(NULL);
+}
+
 /* memfd tier: real grow path + golden byte-identity, plus refcount across a
  * passed fd (sender close keeps it alive while a child holds it). */
 static void
@@ -332,6 +354,81 @@ test_reaper_live_vs_dead(void)
     unsetenv("CUVS_REAP_MIN_AGE");
     cuvs_corpus_force_kind(NULL);
 }
+
+/* Instance tag: the reaper that runs at any age (the postmaster's start and crash reset) unlinks only the dead-owner
+ * segments its own instance named, never another instance's (a build of another cluster on the same host whose
+ * partials are between owners), nor an untagged one (the aged reaper is left to those). */
+static pid_t
+spawn_dead_owner(const char *tag)
+{
+    pid_t pid = fork();
+    ASSERT(pid >= 0, "fork");
+    if (pid == 0)
+    {
+        CuvsBuildCorpus c;
+        cuvs_corpus_set_instance_tag(tag);
+        cuvs_corpus_force_kind("shm");
+        if (cuvs_corpus_open(&c, 4096) != 0 || c.kind != CORPUS_SHM) _exit(2);
+        _exit(0);                      /* exits without closing: the segment stays, its flock is released */
+    }
+    return pid;
+}
+
+/* How many /dev/shm names begin with "pg_cuvs_bld_" + `mid` (a tag and "_", or nothing) + the pid of `owner` + "_".
+ * The test looks only at the names its own children made, so a cluster that runs builds on the same host is never
+ * touched and never changes a count. unlink_too removes them. */
+static int
+own_names(const char *mid, pid_t owner, int unlink_too)
+{
+    char prefix[128], name[300];
+    int  n = 0;
+    DIR *d = opendir("/dev/shm");
+    struct dirent *e;
+    snprintf(prefix, sizeof(prefix), "pg_cuvs_bld_%s%d_", mid, (int) owner);
+    if (!d) return -1;
+    while ((e = readdir(d)) != NULL)
+        if (strncmp(e->d_name, prefix, strlen(prefix)) == 0)
+        {
+            n++;
+            if (unlink_too) { snprintf(name, sizeof(name), "/%s", e->d_name); shm_unlink(name); }
+        }
+    closedir(d);
+    return n;
+}
+
+static void
+test_reaper_own_instance(void)
+{
+    int   st;
+    char  ta[16], tb[16], ma[20], mb[20];
+    pid_t pa, pb, pu;
+
+    /* tags of this run only (an instance tag is a letter and hex): no cluster on the host has them */
+    snprintf(ta, sizeof(ta), "t%xa", (unsigned) getpid());
+    snprintf(tb, sizeof(tb), "t%xb", (unsigned) getpid());
+    snprintf(ma, sizeof(ma), "%s_", ta);
+    snprintf(mb, sizeof(mb), "%s_", tb);
+    waitpid(pa = spawn_dead_owner(ta), &st, 0);
+    ASSERT(WIFEXITED(st) && WEXITSTATUS(st) == 0, "tagged child a");
+    waitpid(pb = spawn_dead_owner(tb), &st, 0);
+    ASSERT(WIFEXITED(st) && WEXITSTATUS(st) == 0, "tagged child b");
+    waitpid(pu = spawn_dead_owner(NULL), &st, 0);
+    ASSERT(WIFEXITED(st) && WEXITSTATUS(st) == 0, "untagged child");
+    ASSERT(own_names(ma, pa, 0) == 1 && own_names(mb, pb, 0) == 1 && own_names("", pu, 0) == 1, "three dead-owner segments");
+
+    cuvs_corpus_set_instance_tag(NULL);
+    ASSERT(cuvs_corpus_reap_own_orphans(1) == 0, "no tag: the own-instance reaper unlinks nothing");
+    cuvs_corpus_set_instance_tag(ta);
+    ASSERT(cuvs_corpus_reap_own_orphans(1) == 1, "own tag: exactly its own dead-owner segment");
+    ASSERT(own_names(ma, pa, 0) == 0, "own tag: its segment is gone");
+    ASSERT(cuvs_corpus_reap_own_orphans(1) == 0, "own tag: nothing left of its own");
+    ASSERT(own_names(mb, pb, 0) == 1, "another instance's segment is left");
+    ASSERT(own_names("", pu, 0) == 1, "an untagged segment is left (the aged reaper's)");
+    /* cleanup by name only: no reaper that looks at every name on the host */
+    ASSERT(own_names(mb, pb, 1) == 1 && own_names("", pu, 1) == 1, "cleanup");
+    cuvs_corpus_set_instance_tag(NULL);
+    cuvs_corpus_force_kind(NULL);
+}
 #endif /* __linux__ */
 
 int
@@ -348,6 +445,8 @@ main(void)
     test_memfd_grow_golden(/*n=*/1000, /*dim=*/16, /*init_rows=*/64);
     test_memfd_grow_golden(/*n=*/333,  /*dim=*/3,  /*init_rows=*/333);
     test_reaper_live_vs_dead();
+    test_reaper_own_instance();
+    test_memfd_seal_shrink();
 #else
     fprintf(stderr, "[INFO] memfd/shm-grow/reaper tests skipped (non-Linux)\n");
 #endif

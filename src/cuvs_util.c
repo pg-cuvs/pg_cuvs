@@ -6,6 +6,11 @@
  * PostgreSQL, CUDA, or cuVS dependencies.
  */
 
+/* posix_fallocate, ftruncate, sigset_t and pthread_sigmask (cuvs_shm_reserve) are POSIX: some unit-test targets compile
+ * this file with -std=c11, which hides them unless asked for. Before any include. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -28,8 +33,12 @@
 #include <limits.h>
 #include <stddef.h>   /* offsetof (cuvs_hw_profile crc range) */
 #include <time.h>     /* time(): legacy breaker wrappers */
-#include <pthread.h>  /* crc32 table once-init, parallel crc verifier */
-#include <unistd.h>   /* sysconf: parallel crc thread count */
+#include <sys/stat.h>      /* fstat: cuvs_shm_check_size */
+#include <sys/statvfs.h>   /* fstatvfs: free space of the segment's file system */
+#include <fcntl.h>         /* posix_fallocate */
+#include <unistd.h>        /* ftruncate, sysconf */
+#include <signal.h>        /* pthread_sigmask: no signal during an allocation */
+#include <pthread.h>       /* crc32 table once-init, parallel crc verifier */
 
 int
 cuvs_notice_decode(const char *wire, size_t len, CuvsNoticeBatch *out)
@@ -2710,4 +2719,104 @@ cuvs_build_cap_auto_at(const CuvsHostMemPaths *paths, double ratio, int bound_by
                      kb / 1024, error[0] ? error : "a cgroup file could not be read");
     }
     return (size_t) ((double) kb * 1024.0 * ratio);
+}
+
+/* ----------------------------------------------------------------
+ * Shared memory segments: reserve before writing, check before reading.
+ * ---------------------------------------------------------------- */
+static void
+shm_space_msg(int fd, size_t bytes, int err, char *msg, size_t msglen)
+{
+    struct statvfs vs;
+    if (!msg || msglen == 0)
+        return;
+    /* Short enough for a reply's 128-byte error field. Only "no space" says "needed": a caller that classifies the
+     * error as a full /dev/shm (DISK_FULL) looks for that word, and ENOMEM or EIO are something else. */
+    if (err != ENOSPC)
+        snprintf(msg, msglen, "shared memory segment of %zu MiB: %s", (bytes + (1u << 20) - 1) >> 20, strerror(err));
+    else if (fstatvfs(fd, &vs) == 0)
+        snprintf(msg, msglen, "shared memory segment needed %zu MiB more: %llu of %llu MiB free", (bytes + (1u << 20) - 1) >> 20,
+                 (unsigned long long) vs.f_bavail * vs.f_frsize >> 20,
+                 (unsigned long long) vs.f_blocks * vs.f_frsize >> 20);
+    else
+        snprintf(msg, msglen, "shared memory segment needed %zu MiB more", (bytes + (1u << 20) - 1) >> 20);
+}
+
+static int (*g_reserve_interrupted)(void);
+
+void
+cuvs_shm_set_reserve_interrupt(int (*interrupted)(void))
+{
+    g_reserve_interrupted = interrupted;
+}
+
+int
+cuvs_shm_reserve(int fd, size_t from, size_t to, char *msg, size_t msglen)
+{
+    int rc;
+    if (msg && msglen) msg[0] = '\0';
+    if (to < from)                       /* shrink: a plain ftruncate; the pages it keeps are already allocated */
+        return ftruncate(fd, (off_t) to) == 0 ? 0 : errno;
+    if (to == from)
+        return 0;
+#ifdef __linux__
+    if (to - from >= CUVS_SHM_RESERVE_QUIET_BYTES)
+    {
+        /* A large allocation takes long enough for signals to keep interrupting and restarting it: block them while each
+         * step runs. Between steps the signals that arrived are delivered (a cancel sets its flag), and the interrupt
+         * check, when one is set, ends the reservation. A small one (a query segment) finishes at once, so the normal
+         * path makes no further system call. */
+        sigset_t all, saved;
+        size_t   off = from;
+        sigfillset(&all);
+        rc = 0;
+        while (off < to)
+        {
+            size_t n = to - off < CUVS_SHM_RESERVE_STEP ? to - off : CUVS_SHM_RESERVE_STEP;
+            pthread_sigmask(SIG_SETMASK, &all, &saved);
+            do { rc = posix_fallocate(fd, (off_t) off, (off_t) n); } while (rc == EINTR);
+            pthread_sigmask(SIG_SETMASK, &saved, NULL);
+            if (rc != 0)
+                break;
+            off += n;
+            if (off < to && g_reserve_interrupted != NULL && g_reserve_interrupted())
+            {
+                if (msg && msglen)
+                    snprintf(msg, msglen, "reserving %zu MiB of a shared memory segment was interrupted after %zu MiB "
+                             "(a cancel or a shutdown is pending)", (to - from) >> 20, (off - from) >> 20);
+                return ECANCELED;
+            }
+        }
+    }
+    else
+        do { rc = posix_fallocate(fd, (off_t) from, (off_t) (to - from)); } while (rc == EINTR);
+    /* EOPNOTSUPP or ENOSYS (a file system without fallocate, under a libc that does not emulate it) is an error too: a
+     * sparse ftruncate would bring back the SIGBUS on the first write the space cannot hold. */
+#else
+    rc = ftruncate(fd, (off_t) to) == 0 ? 0 : errno;   /* macOS: no posix_fallocate on shm; development only */
+#endif
+    if (rc != 0)
+        shm_space_msg(fd, to - from, rc, msg, msglen);
+    return rc;
+}
+
+int
+cuvs_shm_check_size(int fd, size_t bytes, char *msg, size_t msglen)
+{
+    struct stat st;
+    if (msg && msglen) msg[0] = '\0';
+    if (fstat(fd, &st) != 0)
+    {
+        int err = errno;
+        if (msg && msglen) snprintf(msg, msglen, "fstat of a shared memory segment failed (%s)", strerror(err));
+        return err;
+    }
+    if (st.st_size < 0 || (uint64_t) st.st_size < (uint64_t) bytes)
+    {
+        if (msg && msglen)
+            snprintf(msg, msglen, "a shared memory segment holds %lld bytes, %zu were expected",
+                     (long long) st.st_size, bytes);
+        return EINVAL;
+    }
+    return 0;
 }

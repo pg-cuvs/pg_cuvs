@@ -117,6 +117,8 @@ shm_key_random(unsigned char *buf, size_t len)
  * the check rather than fail closed. */
 static __thread uid_t g_peer_uid = (uid_t) -1;
 static _Thread_local bool t_build_publish_approval;
+static __thread int   g_peer_fd = -1;     /* the fd shm_check_peer_owner last checked, and its size */
+static __thread off_t g_peer_size = -1;
 
 static int
 shm_check_peer_owner(int fd, uid_t expected_uid)
@@ -125,12 +127,109 @@ shm_check_peer_owner(int fd, uid_t expected_uid)
     struct stat st;
     if (fstat(fd, &st) != 0)
         return 0;
+    g_peer_fd = fd; g_peer_size = st.st_size;   /* shm_map_read's length check reuses this fstat */
     return st.st_uid == expected_uid;
 #else
-    (void) fd;
+    struct stat st;
     (void) expected_uid;
+    if (fstat(fd, &st) != 0)
+        return 0;
+    g_peer_fd = fd; g_peer_size = st.st_size;   /* no uid check off Linux; shm_map_read still needs the size */
     return 1;
 #endif
+}
+
+/* Map a segment the backend created and sized, for reading. A mapping longer than the file faults on the first read past
+ * its end (SIGBUS), so the length the request names is checked against the file first; a short segment is MAP_FAILED,
+ * which every caller already answers with an error. */
+/* Whether n rows of dim floats and a TID each would overflow the byte count of a request segment (a request whose
+ * product wraps around would map and read a shorter length than its rows). */
+static int
+rows_bytes_overflow(uint64_t n, uint64_t dim)
+{
+    uint64_t row = dim * sizeof(float) + sizeof(uint64_t);
+    return dim > (uint64_t) INT32_MAX || n > (uint64_t) (SIZE_MAX / 2) / row;
+}
+
+static void *
+shm_map_read(int fd, size_t bytes)
+{
+    off_t size;
+    /* Only right after shm_check_peer_owner on this fd: its fstat gives the size, so the normal path makes no further
+     * call. Used once; a call without that check fails closed instead of judging by another fd's size. */
+    if (fd < 0 || fd != g_peer_fd || g_peer_size < 0)
+    {
+        LOG_ERROR("pg_cuvs_server: refusing to map a request segment whose owner was not checked (fd %d)\n", fd);
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    size = g_peer_size;
+    g_peer_fd = -1; g_peer_size = -1;
+    if ((uint64_t) size < (uint64_t) bytes)
+    {
+        LOG_ERROR("pg_cuvs_server: refusing to map a request segment of %lld bytes as %zu\n", (long long) size, bytes);
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    return mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
+}
+
+/* A small request segment (a query, a filter, a batch's queries) read into memory of the daemon's own, so a segment shrunk
+ * after its size was checked cannot end the daemon with SIGBUS while it is read (review R3 L4). Same owner check and
+ * length check as shm_map_read; the result is unmapped with munmap(ptr, bytes) as a mapping is. */
+static void *
+shm_copy_read(int fd, size_t bytes)
+{
+    off_t  size;
+    size_t off = 0;
+    void  *p;
+    if (fd < 0 || fd != g_peer_fd || g_peer_size < 0)
+    {
+        LOG_ERROR("pg_cuvs_server: refusing to read a request segment whose owner was not checked (fd %d)\n", fd);
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    size = g_peer_size;
+    g_peer_fd = -1; g_peer_size = -1;
+    if ((uint64_t) size < (uint64_t) bytes)
+    {
+        LOG_ERROR("pg_cuvs_server: refusing to read a request segment of %lld bytes as %zu\n", (long long) size, bytes);
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    p = mmap(NULL, bytes ? bytes : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED)
+        return MAP_FAILED;
+    while (off < bytes)
+    {
+        ssize_t r = pread(fd, (char *) p + off, bytes - off, (off_t) off);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+        {
+            LOG_ERROR("pg_cuvs_server: a request segment of %zu bytes held %zu when it was read\n", bytes, off);
+            munmap(p, bytes ? bytes : 1);
+            errno = EINVAL;
+            return MAP_FAILED;
+        }
+        off += (size_t) r;
+    }
+    return p;
+}
+
+/* The same for an fd the backend passed over the socket (SCM_RIGHTS, a memfd corpus): no name, so no owner check; the
+ * length is checked with an fstat of its own. */
+static void *
+shm_map_read_passed(int fd, size_t bytes)
+{
+    char msg[200];
+    if (cuvs_shm_check_size(fd, bytes, msg, sizeof(msg)) != 0)
+    {
+        LOG_ERROR("pg_cuvs_server: refusing to map a passed corpus: %s\n", msg);
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    return mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
 }
 
 /* ----------------------------------------------------------------
@@ -7637,13 +7736,14 @@ map_shm_readonly(const char *key, size_t bytes, uid_t expected_uid)
         close(fd);
         return MAP_FAILED;
     }
+    g_peer_fd = -1; g_peer_size = -1;   /* this path checks the length itself: leave no record for a later fd number */
     if (fstat(fd, &st) != 0 || st.st_size < 0
         || (uint64_t)st.st_size < (uint64_t)bytes)
     {
         close(fd);
         return MAP_FAILED;
     }
-    mem = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
+    mem = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);   /* the length is checked just above */
     close(fd);
     return mem;
 }
@@ -7846,7 +7946,7 @@ handle_search_stream_bf(int client_fd, const CuvsCmdFrame *cmd)
         send_error(client_fd, "shm owner mismatch");
         return;
     }
-    float *query = mmap(NULL, vec_bytes, PROT_READ, MAP_SHARED, qfd, 0);
+    float *query = shm_copy_read(qfd, vec_bytes);
     close(qfd);
     if (query == MAP_FAILED)
     {
@@ -7977,7 +8077,7 @@ handle_search_bf_transient(int client_fd, const CuvsCmdFrame *cmd)
     void *mem;
     if (passed_fd >= 0)
     {
-        mem = mmap(NULL, total, PROT_READ, MAP_SHARED, passed_fd, 0);
+        mem = shm_map_read_passed(passed_fd, total);
         close(passed_fd);
     }
     else
@@ -7985,7 +8085,7 @@ handle_search_bf_transient(int client_fd, const CuvsCmdFrame *cmd)
         int cfd = shm_open(cmd->filter_shm_key, O_RDONLY, 0);
         if (cfd < 0) { send_error(client_fd, "corpus shm_open failed"); return; }
         if (!shm_check_peer_owner(cfd, g_peer_uid)) { close(cfd); send_error(client_fd, "corpus shm owner mismatch"); return; }   /* #87 finding 1 */
-        mem = mmap(NULL, total, PROT_READ, MAP_SHARED, cfd, 0);
+        mem = shm_map_read(cfd, total);
         close(cfd);
     }
     if (mem == MAP_FAILED) { send_error(client_fd, "corpus mmap failed"); return; }
@@ -7998,7 +8098,7 @@ handle_search_bf_transient(int client_fd, const CuvsCmdFrame *cmd)
     int qfd = shm_open(cmd->shm_key, O_RDONLY, 0);
     if (qfd < 0) { munmap(mem, total); send_error(client_fd, "query shm_open failed"); return; }
     if (!shm_check_peer_owner(qfd, g_peer_uid)) { close(qfd); munmap(mem, total); send_error(client_fd, "query shm owner mismatch"); return; }   /* #87 finding 1 */
-    float *query = mmap(NULL, q_bytes, PROT_READ, MAP_SHARED, qfd, 0);
+    float *query = shm_copy_read(qfd, q_bytes);
     close(qfd);
     if (query == MAP_FAILED) { munmap(mem, total); send_error(client_fd, "query mmap failed"); return; }
 
@@ -8342,7 +8442,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         return;
     }
 
-    float *query = mmap(NULL, vec_bytes, PROT_READ, MAP_SHARED, shm_fd, 0);
+    float *query = shm_copy_read(shm_fd, vec_bytes);
     close(shm_fd);
     if (query == MAP_FAILED)
     {
@@ -9600,7 +9700,7 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
         send_error(client_fd, "shm owner mismatch for batch queries");
         return;
     }
-    void *qmem = mmap(NULL, qtotal, PROT_READ, MAP_SHARED, qfd, 0);
+    void *qmem = shm_copy_read(qfd, qtotal);
     close(qfd);
     if (qmem == MAP_FAILED)
     {
@@ -9758,6 +9858,9 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
     e->last_search_mode = use_bf ? 3 : 0;
 
     /* --- Allocate the reply shm: [Q][K][tids Q*K][dists Q*K]. --- */
+    /* out[] holds the answer: nothing below reads the registry, so the reply segment is made, reserved and filled without
+     * g_index_mutex (a large Q x K reply no longer holds every other search back while its pages are allocated). */
+    pthread_mutex_unlock(&g_index_mutex);
     static int bsr_seq = 0;
     char rkey[64];
     {
@@ -9766,8 +9869,7 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
         if (shm_key_random(rnd, sizeof(rnd)) != 0)   /* #87 finding 2: fail closed */
         {
             free(out);
-            pthread_mutex_unlock(&g_index_mutex);
-            send_error_code(client_fd, CUVS_STATUS_ERROR, "csprng failed");
+                send_error_code(client_fd, CUVS_STATUS_ERROR, "csprng failed");
             return;
         }
         for (size_t i = 0; i < sizeof(rnd); i++)
@@ -9791,32 +9893,30 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
     if (rfd < 0)
     {
         free(out);
-        pthread_mutex_unlock(&g_index_mutex);
         send_error(client_fd, "shm_open failed for batch reply");
-        return;
-    }
-    if (ftruncate(rfd, (off_t) rtotal) != 0)
-    {
-        close(rfd); shm_unlink(rkey); free(out);
-        pthread_mutex_unlock(&g_index_mutex);
-        send_error(client_fd, "ftruncate failed for batch reply");
         return;
     }
     int rpass_fd = shm_open(rkey, O_RDONLY, 0);
     if (rpass_fd < 0)
     {
         close(rfd); shm_unlink(rkey); free(out);
-        pthread_mutex_unlock(&g_index_mutex);
         send_error(client_fd, "shm_open(RDONLY) failed for batch reply");
         return;
     }
-    shm_unlink(rkey);          /* name gone; both fds remain valid */
+    shm_unlink(rkey);          /* name gone before the space is reserved: a daemon that dies now leaves no named segment */
+    char rmsg[200];
+    if (cuvs_shm_reserve(rfd, 0, rtotal, rmsg, sizeof(rmsg)) != 0)   /* every page now: a write cannot fault later */
+    {
+        close(rfd); close(rpass_fd); free(out);
+        LOG_ERROR("[handle_search_batch] reply: %s\n", rmsg);
+        send_error(client_fd, rmsg);
+        return;
+    }
     void *rmem = mmap(NULL, rtotal, PROT_WRITE, MAP_SHARED, rfd, 0);
     close(rfd);
     if (rmem == MAP_FAILED)
     {
         close(rpass_fd); free(out);
-        pthread_mutex_unlock(&g_index_mutex);
         send_error(client_fd, "mmap failed for batch reply");
         return;
     }
@@ -9834,7 +9934,6 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
     munmap(rmem, rtotal);
     free(out);
 
-    pthread_mutex_unlock(&g_index_mutex);
 
     CuvsReplyHeader hdr = {0};
     hdr.status       = CUVS_STATUS_OK;
@@ -11609,7 +11708,7 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
             return;
         }
         LOG_INFO("[handle_build] corpus via memfd(SCM_RIGHTS) fd=%d total=%zu\n", passed_fd, total);
-        mem = mmap(NULL, total, PROT_READ, MAP_SHARED, passed_fd, 0);
+        mem = shm_map_read_passed(passed_fd, total);
         close(passed_fd);   /* mapping holds the memory; daemon's ref is dropped here */
     }
     else
@@ -11636,7 +11735,7 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
             return;
         }
         LOG_DEBUG("[handle_build] shm_open OK fd=%d\n", shm_fd);
-        mem = mmap(NULL, total, PROT_READ, MAP_SHARED, shm_fd, 0);
+        mem = shm_map_read(shm_fd, total);
         close(shm_fd);
     }
     if (mem == MAP_FAILED)
@@ -13001,6 +13100,11 @@ handle_build_multi(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir
         send_error(client_fd, "invalid n_partials");
         return;
     }
+    if (total < 0 || rows_bytes_overflow((uint64_t) total, cmd->dim))
+    {
+        send_error(client_fd, "build_multi: the request's rows overflow a segment length");
+        return;
+    }
 
     descs     = malloc((size_t)n_parts * sizeof(*descs));
     part_vecs = malloc((size_t)n_parts * sizeof(*part_vecs));
@@ -13053,6 +13157,11 @@ handle_build_multi(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir
 
         if (descs[i].n_vecs == 0)
             continue;
+        if (rows_bytes_overflow(descs[i].n_vecs, cmd->dim))
+        {
+            err = "build_multi: a partial's rows overflow a segment length";
+            goto fail;
+        }
         pvb  = (size_t)descs[i].n_vecs * per_vec;
         ptb  = (size_t)descs[i].n_vecs * sizeof(uint64_t);
         plen = pvb + ptb;
@@ -13069,7 +13178,7 @@ handle_build_multi(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir
             err = "partial size mismatch";
             goto fail;
         }
-        pm = mmap(NULL, plen, PROT_READ, MAP_SHARED, pfd, 0);
+        pm = shm_map_read(pfd, plen);
         close(pfd);
         if (pm == MAP_FAILED)     { err = "mmap partial failed"; goto fail; }
 
@@ -13964,12 +14073,6 @@ export_adjacency_send(int client_fd, uint32_t db, uint32_t idx, uint32_t *adj, f
         send_error(client_fd, "shm_open failed for export");
         return;
     }
-    if (ftruncate(shm_fd, (off_t)total) != 0)
-    {
-        close(shm_fd); shm_unlink(shm_key); free(adj); free(vecs); free(tids);
-        send_error(client_fd, "ftruncate failed for export");
-        return;
-    }
     int pass_fd = shm_open(shm_key, O_RDONLY, 0);
     if (pass_fd < 0)
     {
@@ -13977,13 +14080,22 @@ export_adjacency_send(int client_fd, uint32_t db, uint32_t idx, uint32_t *adj, f
         send_error(client_fd, "shm_open(RDONLY) failed for export");
         return;
     }
-    /* Name is no longer needed by anyone: both fds stay valid without it.
+    /* Name is no longer needed by anyone: both fds stay valid without it. It goes before the space is reserved, so a
+     * daemon that dies while it reserves or copies leaves no named segment holding the pages.
      * #166 review 3: if the unlink fails the name survives as daemon-owned
      * residue that nothing else reclaims — exactly the condition #165 exists
      * to make observable, so it must not fail silently. */
     if (shm_unlink(shm_key) != 0)
         LOG_WARN("export_adjacency: shm_unlink(%s) failed errno=%d — "
                  "segment name leaked\n", shm_key, errno);
+    char emsg[200];
+    if (cuvs_shm_reserve(shm_fd, 0, total, emsg, sizeof(emsg)) != 0)   /* every page now: the copy below cannot fault */
+    {
+        close(shm_fd); close(pass_fd); free(adj); free(vecs); free(tids);
+        LOG_ERROR("[handle_export_adjacency] %u/%u: %s\n", db, idx, emsg);
+        send_error(client_fd, emsg);
+        return;
+    }
     void *mem = mmap(NULL, total, PROT_WRITE, MAP_SHARED, shm_fd, 0);
     close(shm_fd);
     if (mem == MAP_FAILED)
@@ -15641,7 +15753,7 @@ handle_build_flat(int client_fd, const CuvsCmdFrame *cmd)
     {
         LOG_INFO("[handle_build_flat] corpus via memfd(SCM_RIGHTS) fd=%d total=%zu\n",
                  passed_fd, total);
-        mem = mmap(NULL, total, PROT_READ, MAP_SHARED, passed_fd, 0);
+        mem = shm_map_read_passed(passed_fd, total);
         close(passed_fd);
     }
     else
@@ -15659,7 +15771,7 @@ handle_build_flat(int client_fd, const CuvsCmdFrame *cmd)
             send_error(client_fd, "shm owner mismatch");
             return;
         }
-        mem = mmap(NULL, total, PROT_READ, MAP_SHARED, shm_fd, 0);
+        mem = shm_map_read(shm_fd, total);
         close(shm_fd);
     }
     if (mem == MAP_FAILED)
@@ -15949,6 +16061,11 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
         send_error(client_fd, "IVF-PQ build needs at least 1 vector");
         return;
     }
+    if (rows_bytes_overflow(cmd->n_vecs, cmd->dim))
+    {
+        send_error(client_fd, "IVF-PQ build: the request's rows overflow a segment length");
+        return;
+    }
 
     size_t vec_bytes = (size_t)cmd->n_vecs * cmd->dim * sizeof(float);
     size_t tid_bytes = (size_t)cmd->n_vecs * sizeof(uint64_t);
@@ -15966,7 +16083,7 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
         send_error(client_fd, "shm owner mismatch");
         return;
     }
-    void *mem = mmap(NULL, total, PROT_READ, MAP_SHARED, shm_fd, 0);
+    void *mem = shm_map_read(shm_fd, total);
     close(shm_fd);
     if (mem == MAP_FAILED)
     {
@@ -16282,7 +16399,7 @@ handle_search_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
         send_error(client_fd, "shm owner mismatch");
         return;
     }
-    float *query = mmap(NULL, vec_bytes, PROT_READ, MAP_SHARED, shm_fd, 0);
+    float *query = shm_copy_read(shm_fd, vec_bytes);
     close(shm_fd);
     if (query == MAP_FAILED)
     {
@@ -16406,6 +16523,11 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
         send_error(client_fd, "EXTEND needs at least 1 vector");
         return;
     }
+    if (rows_bytes_overflow(cmd->n_vecs, cmd->dim))
+    {
+        send_error(client_fd, "EXTEND: the request's rows overflow a segment length");
+        return;
+    }
 
     size_t vec_bytes = (size_t)cmd->n_vecs * cmd->dim * sizeof(float);
     size_t tid_bytes = (size_t)cmd->n_vecs * sizeof(uint64_t);
@@ -16423,7 +16545,7 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
         send_error(client_fd, "shm owner mismatch");
         return;
     }
-    void *mem = mmap(NULL, total, PROT_READ, MAP_SHARED, shm_fd, 0);
+    void *mem = shm_map_read(shm_fd, total);
     close(shm_fd);
     if (mem == MAP_FAILED)
     {
@@ -17572,6 +17694,7 @@ handle_build_hnsw_file(int client_fd, const CuvsCmdFrame *cmd)
         || cmd->dim == 0 || cmd->dim > CUVS_VECTORS_MAX_DIM
         || cmd->metric > CUVS_METRIC_IP || !cuvs_hnsw_regular_disk(vectors_fd)
         || !shm_check_peer_owner(vectors_fd, g_peer_uid)
+        || (g_peer_fd = -1, g_peer_size = -1, 0)      /* a disk file, length checked here: no record left behind */
         || fstat(vectors_fd, &st) || st.st_size < 0
         || (uint64_t)st.st_size != (uint64_t)cmd->n_vecs * cmd->dim * sizeof(float)) goto done;
     CuvsHnswCapacity checked;

@@ -894,3 +894,25 @@ uint64_t cuvs_cgroup_reclaimable_at(const char *cgroup_root, const char *group);
  * what the cap was computed from, for an error's detail. */
 size_t cuvs_build_cap_auto_at(const CuvsHostMemPaths *paths, double ratio, int bound_by_cgroup,
                               char *basis, size_t basis_len, int *fell_back);
+/* Shared memory segments (shm_open, memfd) live in tmpfs. ftruncate alone leaves the segment sparse: a later write into
+ * a page tmpfs cannot supply ends the writing process with SIGBUS instead of failing a call. cuvs_shm_reserve allocates
+ * the bytes [from, to) of a segment this process is about to write (posix_fallocate; the size becomes `to` if it was
+ * smaller), so a full file system is an error here. to < from shrinks the segment to `to` (posix_fallocate never makes a
+ * file shorter). Signals are blocked while it allocates, as PostgreSQL's dsm_impl_posix_resize does, so a signal neither
+ * restarts a large allocation (CUVS_SHM_RESERVE_QUIET_BYTES or more) forever nor interrupts it half done; a large one goes
+ * in steps of CUVS_SHM_RESERVE_STEP and lets signals through between them; a small one
+ * runs unblocked, so the normal search path makes no further system call. No fstat: the caller says where the written part
+ * ends. Returns 0 or an errno (ENOSPC when the space is missing); msg, when given, says how many bytes were needed and
+ * how many the file system that holds the segment had free. */
+#define CUVS_SHM_RESERVE_QUIET_BYTES ((size_t) 4 << 20)   /* signals are blocked for allocations this large or larger */
+#define CUVS_SHM_RESERVE_STEP ((size_t) 64 << 20)         /* a large allocation goes in steps of this many bytes */
+int cuvs_shm_reserve(int fd, size_t from, size_t to, char *msg, size_t msglen);
+/* A large reservation (CUVS_SHM_RESERVE_QUIET_BYTES or more) asks `interrupted` after each step but the last; a nonzero
+ * answer ends it with ECANCELED (what it allocated stays in the segment, which the caller unlinks on any error). The
+ * extension sets a check that reads PostgreSQL's pending cancel and termination flags without acting on them, so
+ * nothing jumps out of the middle of a caller; NULL (the default, and in the daemon) never stops. */
+void cuvs_shm_set_reserve_interrupt(int (*interrupted)(void));
+
+/* Before mapping and reading a segment that another process created and sized: 0 when it is at least `bytes` long,
+ * else EINVAL (or fstat's errno) with msg. A read past the end of the file ends the reader with SIGBUS. */
+int cuvs_shm_check_size(int fd, size_t bytes, char *msg, size_t msglen);

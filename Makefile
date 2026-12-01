@@ -416,7 +416,7 @@ test-unit: test-compact-retry test-device-norm test-failed-allocation test-build
            test-i3-logs test-notice-wire test-admission-wire test-admission-message test-admission-ipc test-build-oom-thread test-cache-policy test-circuit-source test-status-text test-i3b-source test-peak-meter test-lw-policy test-lw-guard test-i3e-sql test-self-replace-notice test-host-free-fence test-vacuum-policy test-bf-verdict test-hnsw-digest
 	$(CC) -I src -DCUVS_TEST_HOOKS -o test-unit test/unit/test_cuvs_util.c src/cuvs_util.c $(TEST_RT_LIB)
 	./test-unit
-	$(CC) -I src -o test-build-corpus test/unit/test_build_corpus.c src/cuvs_build_corpus.c $(TEST_RT_LIB)
+	$(CC) -I src -o test-build-corpus test/unit/test_build_corpus.c src/cuvs_build_corpus.c src/cuvs_util.c $(TEST_RT_LIB)
 	./test-build-corpus
 
 # UC-2: no GPU scan path may end with 0 rows on an open circuit breaker
@@ -452,7 +452,7 @@ test-source-checks: test-hnsw-auto-overflow test-hnsw-explicit-route
 	set -e; out=$$(mktemp -d "$${TMPDIR:-/tmp}/pgcuvs-source-checks.XXXXXX"); \
 	trap 'rm -rf "$$out"' EXIT; rc=0; \
 	for c in check_hnsw_auto_overflow_source check_hnsw_explicit_source \
-	         check_hnsw_ace_receipt_source \
+	         check_hnsw_ace_receipt_source check_corpus_write_source \
 	         test_hnsw_auto_overflow_mutations test_hnsw_explicit_mutations; do \
 	    echo "== $$c"; python3 -I test/unit/$$c.py "$$out/$$c" || rc=1; \
 	done; \
@@ -761,6 +761,20 @@ test-cagra-fold-capacity: test/unit/test_cagra_fold_capacity.c src/cuvs_cagra_fo
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -I src -o $@ $<
 	./$@
 EXTRA_CLEAN += test-cagra-fold-capacity
+# Shared memory segments are reserved before they are written and checked before they are read. The check part runs
+# anywhere (test-unit); the reserve part needs a /dev/shm of at most 256 MiB (docker --shm-size 32m), so it has its own
+# target.
+test-shm-check: test/unit/test_shm_reserve.c src/cuvs_util.c src/cuvs_util.h src/cuvs_build_corpus.c src/cuvs_build_corpus.h
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -I src -o $@ test/unit/test_shm_reserve.c src/cuvs_util.c src/cuvs_build_corpus.c $(TEST_RT_LIB)
+	./$@ check
+test-shm-reserve: test-shm-check
+	./test-shm-check reserve
+
+# The same on a file system without fallocate (posix_fallocate wrapped to answer EOPNOTSUPP): the reservation fails.
+test-shm-nofallocate: test/unit/test_shm_reserve_nofallocate.c src/cuvs_util.c src/cuvs_util.h
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -I src -o $@ test/unit/test_shm_reserve_nofallocate.c src/cuvs_util.c \
+		-Wl,--wrap=posix_fallocate $(TEST_RT_LIB)
+	./$@
 
 # The build-OOM flag is per thread (CPU shim mirrors the GPU wrapper).
 test-build-oom-thread: test/unit/test_build_oom_thread.c src/cuvs_wrapper_shim_cpu.c src/cuvs_wrapper.h
@@ -1575,6 +1589,18 @@ test-page-fold-events:
 	    src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 	    -Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
 	./$@
+# shm_map_read through the actual daemon source: a request segment is mapped only right after the owner check of the
+# same fd, once, and never longer than the file.
+EXTRA_CLEAN += test-shm-map-read
+EXTRA_CLEAN += test-shm-nofallocate
+.PHONY: test-shm-map-read
+test-shm-map-read:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
+		test/unit/test_shm_map_read.c src/cuvs_ipc.c src/cuvs_util.c \
+		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+		src/cuvs_cache_policy.c src/cuvs_peak_meter.c \
+		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-shm-map-read
+	./test-shm-map-read
 
 EXTRA_CLEAN += test-physical-build-guard
 .PHONY: test-physical-build-guard test-physical-build-mutations
@@ -1611,6 +1637,9 @@ test-build-identity-daemon:
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
 	./$@
+test-unit: test-shm-check
+test-unit: test-shm-map-read
+test-unit: test-shm-nofallocate
 test-admission-contract-mutations: test-physical-build-mutations
 endif
 test-physical-build-guard:

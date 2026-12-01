@@ -8,7 +8,7 @@
  *                     SCM_RIGHTS. No name in /dev/shm, so a crash can never
  *                     leave an orphan: the kernel reclaims the memory when the
  *                     last fd/mapping is gone (incl. SIGKILL). Default.
- *   T2 CORPUS_SHM   — named POSIX shm (/pg_cuvs_bld_<pid>_<seq>), daemon
+ *   T2 CORPUS_SHM   — named POSIX shm (/pg_cuvs_bld_[<tag>_]<pid>_<seq>_<rand>), daemon
  *                     shm_open()s it by name. flock(LOCK_EX) is held for the
  *                     segment's life so a reaper can tell a dead owner (lock
  *                     auto-released by the kernel) from a live build. Used only
@@ -37,9 +37,10 @@ typedef enum {
 typedef struct CuvsBuildCorpus {
     CorpusKind kind;
     int    fd;            /* memfd (T1) or shm (T2) fd; -1 for heap/none */
-    char   shm_name[64];  /* T2 only ("/pg_cuvs_bld_<pid>_<seq>"); "" otherwise */
+    char   shm_name[64];  /* T2 only ("/pg_cuvs_bld_[<tag>_]<pid>_<seq>_<rand>"); "" otherwise */
     void  *base;          /* writable mapping (T1/T2); NULL for heap */
     size_t map_bytes;     /* current ftruncate'd / mapped size */
+    size_t reserved;      /* T2: bytes [0, reserved) allocated in /dev/shm (cuvs_corpus_ensure) */
 } CuvsBuildCorpus;
 
 /*
@@ -65,6 +66,30 @@ int  cuvs_corpus_resize(CuvsBuildCorpus *c, size_t new_bytes);
  */
 void cuvs_corpus_close(CuvsBuildCorpus *c);
 
+/* Seal a memfd corpus against shrinking before its fd is handed to the daemon, which maps it after checking its size
+ * (a shrink after the check would end the daemon with SIGBUS). 0 on success, and for a corpus that is not memfd; else
+ * an errno. */
+int  cuvs_corpus_seal_size(CuvsBuildCorpus *c);
+
+/*
+ * Before writing bytes [0, upto) of a T2 (named /dev/shm) corpus: allocate what is not yet allocated, in steps of
+ * CUVS_CORPUS_RESERVE_STEP, so that a /dev/shm too small for the rows is an error (ENOSPC, msg) instead of SIGBUS in the
+ * writer, and only what is written is held (the capacity ahead of it stays sparse). A no-op (0) for T1 memfd and the
+ * heap. A named segment and a memfd are both memory charged to the writer's memory cgroup: past a cgroup's limit the
+ * kernel may end the process (measured with a memfd: a 256 MiB limit and a 512 MiB memfd ended the writer with SIGKILL
+ * whether the pages were reserved first or not), so a reservation turns only a full /dev/shm into an error.
+ */
+#define CUVS_CORPUS_RESERVE_STEP ((size_t) 8 << 20)
+int  cuvs_corpus_ensure(CuvsBuildCorpus *c, size_t upto, char *msg, size_t msglen);
+
+/*
+ * The one way to write into a corpus mapping: ensure [0, off + len) (cuvs_corpus_ensure), then copy. Code must not
+ * memcpy into c->base (or a pointer derived from it) directly: a T2 corpus is sparse until ensured, and a write into a
+ * page /dev/shm cannot supply ends the process with SIGBUS (test/unit/check_corpus_write_source.py enforces this).
+ * Returns 0 or the errno of the reservation (ENOSPC), with msg.
+ */
+int  cuvs_corpus_write(CuvsBuildCorpus *c, size_t off, const void *src, size_t len, char *msg, size_t msglen);
+
 /*
  * Release this process's mapping/fd WITHOUT shm_unlink, returning the segment
  * name (copied into `name_out`, size `name_len`) so another process can open it
@@ -83,7 +108,20 @@ void cuvs_corpus_detach(CuvsBuildCorpus *c, char *name_out, size_t name_len);
  * No-op returning 0 where /dev/shm is absent. Reaper is meaningful only in the
  * T2 fallback environment (T1 creates no named segment).
  */
-int  cuvs_corpus_reap_orphans(int do_unlink);
+int  cuvs_corpus_reap_orphans(int do_unlink);   /* untagged names only (see cuvs_corpus_set_instance_tag) */
+/* Every name, tagged or not, with an explicit minimum age in seconds. 0 is safe only where no build can be running, as in the postmaster
+ * before it starts backends (start, and the shared memory reset after a crash). */
+int  cuvs_corpus_reap_orphans_age(int do_unlink, long min_age);
+
+/* Instance tag: a short [0-9a-z] string (at most 15 characters) put into every T2 name this process creates after the
+ * call, "/pg_cuvs_bld_<tag>_<pid>_<seq>_<rand>". It should begin with a letter, so that it cannot be read as the pid
+ * of an untagged name. NULL or "" clears it (names without a tag, as before). The extension
+ * sets it in the postmaster from the cluster's identity, so every backend inherits it. */
+void cuvs_corpus_set_instance_tag(const char *tag);
+/* Reap at any age only the dead-owner segments named with this process's instance tag; 0 when no tag is set. Safe
+ * where no build of this instance can be running (the postmaster's start and crash reset), whatever other instances
+ * on the host are doing: their segments carry another tag, or none. */
+int  cuvs_corpus_reap_own_orphans(int do_unlink);
 
 /* ----------------------------------------------------------------
  * SCM_RIGHTS fd passing (generic; used for the T1 handoff). Kept here so the

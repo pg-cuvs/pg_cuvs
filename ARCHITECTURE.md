@@ -244,6 +244,16 @@ in `pg_stat_gpu_fallback`; daemon replies are recorded in `pg_stat_gpu_search`.
   chunk size).
 - **Payload:** zero-copy via `shm_open`/mmap (query vector, corpus) or `SCM_RIGHTS` memfd for
   build corpora; parallel builds pass N partial-shm descriptors after the frame.
+- **Shared memory space:** a named segment lives in `/dev/shm`. Its pages are allocated before they are written
+  (`cuvs_shm_reserve`, in 64 MB steps that a cancel can stop), so a full `/dev/shm` is reported as an error that names
+  the sizes. Named segments carry queries, filters and batch replies, the rows of a parallel build's partials, of a
+  build without memfd, of every IVF-PQ build and of an EXTEND. A failed or cancelled build unlinks its partials; with
+  `shared_preload_libraries` a crashed build's partials are reclaimed when the postmaster resets (their names carry an
+  instance tag, so a cluster reclaims only its own). The payload segments of an IVF-PQ build and of an EXTEND whose
+  backend was killed are not reclaimed (they stay until removed or the host restarts). The daemon unlinks the names of
+  the segments it hands out before it reserves their space. Both a named segment and a memfd corpus are memory
+  charged to the memory cgroup of the process that writes them: the reservation turns only a full `/dev/shm` into an
+  error.
 - **Operations** (`CUVS_OP_*`): SEARCH, BUILD, STATUS, MARK_STALE, CACHE_STATS, SHARD_STATS,
   DROP_INDEX, EXPORT_ADJACENCY, EXPORT_HNSW_SHM, SEARCH_BATCH, BUILD_IVFPQ, SEARCH_IVFPQ,
   EXTEND, COMPACT, SEARCH_STREAM_BF, **BUILD_FLAT** (op 21, vectors-only build for the `flat`

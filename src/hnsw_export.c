@@ -4672,6 +4672,7 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
     size_t    N;
     int       graph_degree, ipc_dim;
     uint32_t  src_metric;
+    char      export_err[sizeof(((CuvsReplyHeader *) 0)->error)] = {0};
 
 #ifdef CUVS_PAGE_FORMAT
     /* fd.c may have closed and reopened the temporary file since the first
@@ -4686,7 +4687,7 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
         (uint32_t)cagra_oid,
         &adj, &vecs, &tids,
         &N, &graph_degree, &ipc_dim,
-        &src_metric, page_export);
+        &src_metric, page_export, export_err, sizeof(export_err));
 
     if (rc != CUVS_STATUS_OK)
     {
@@ -4695,6 +4696,17 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
             hnsw_report_page_export(cagra_oid, rc);
 #endif
         cuvs_report_proto_mismatch(rc);
+        if (export_err[0] && strstr(export_err, "shared memory segment needed") != NULL)
+            ereport(ERROR,   /* the daemon's reason: /dev/shm too small for the graph and vectors */
+                    (errcode(ERRCODE_DISK_FULL),
+                     errmsg("pg_cuvs: the daemon could not hand over index %u: %s", cagra_oid, export_err),
+                     errhint("A source build passes the graph and the vectors through shared memory; if /dev/shm is too "
+                             "small, enlarge it (in a container, --shm-size) or build without a source index.")));
+        if (export_err[0])   /* another reason the daemon gave */
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("pg_cuvs: the daemon could not hand over index %u: %s", cagra_oid, export_err),
+                     errhint("Ensure index %u is loaded in the daemon.", cagra_oid)));
         ereport(ERROR,
                 (errmsg("pg_cuvs: IPC export_adjacency failed (status=%d); "
                         "ensure index %u is loaded in daemon", rc, cagra_oid)));
