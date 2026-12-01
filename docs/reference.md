@@ -84,6 +84,10 @@ corpora that require exhaustive search; use `cagra`/`ivfpq` for approximate sear
 > that require that sidecar report an error until it is rebuilt. This
 > includes index scans and `pg_cuvs_batch_search` in `brute_force` mode, and
 > `cuvs_filtered_knn` with a NULL filter. Use `REINDEX` to rebuild the sidecar.
+> An experimental page-format CAGRA index has no `.vectors` sidecar and returns
+> results instead of this error after an INSERT and, with native fold
+> (`PGCUVS_BETA3A_GPU_FOLD=1`), after a fold or a compaction; see the
+> page-format note under the SQL functions.
 
 > If a legacy CAGRA compaction fails to save or remove its tombstones, an
 > INSERT that would extend that resident index reports SQLSTATE `40001`.
@@ -1113,6 +1117,24 @@ an index does the same. Build such an index without `CONCURRENTLY` at a quiet ti
 > requests can use the ready copy, and searches continue to use the heap while
 > GPU capacity is unavailable or a copy is being built.
 >
+> A copy belongs to one page graph. In a native fold build
+> (`PGCUVS_BETA3A_GPU_FOLD=1`), a fold or a compaction rebuild (VACUUM or
+> `pg_cuvs_compact`) replaces the graph. The daemon frees the copies of the
+> replaced graph with it and discards a copy that was still being built. A
+> replaced graph that still serves an older snapshot after a fold keeps its
+> copies until the daemon releases it. The first `brute_force` request on the
+> new graph uses exact heap search. The daemon then builds a copy of the new
+> graph when it has capacity: it skips the copy while any other GPU job runs on
+> any device, while a build or a fold holds this device, within one second of
+> its previous attempt for that graph, or when the GPU budget or free memory
+> cannot hold it, and a later request asks again. While the index has any pending row (inserted but not yet
+> folded), these functions run the whole search as an exact heap search, even
+> when the graph has a copy. So in `brute_force` mode they return the current
+> rows after an INSERT and, in a native fold build, after a fold or a
+> compaction, where a legacy index reports that its `.vectors` sidecar is
+> missing or stale until `REINDEX`. Without native fold, VACUUM only marks
+> slots dead; the graph keeps its copies, and searches skip the dead slots.
+>
 > In the `pg_cuvs_batch_search` visibility benchmark on an A100 80 GB PCIe,
 > an FP32 brute-force test fixture held 100,000 vectors of 128 dimensions.
 > For Q=32 and k=100, checking visibility by heap block raised p50 from
@@ -1252,6 +1274,13 @@ vram_budget_mb, bf_vram_mb, bf_precision`
 
 Watch `vram_used_mb` vs `vram_budget_mb` for headroom, and `evictions`/`reloads` for thrashing.
 **`persist_failures > 0` is serious** — eviction could not serialize an index to disk.
+
+`bf_vram_mb` counts the brute-force indexes resident on the GPU: legacy caches built from
+`.vectors` and the per-precision copies of experimental page-format CAGRA graphs. `vram_used_mb`
+includes them. The page-format count includes the copies of a replaced graph that still serves older
+snapshots after a fold, and leaves out those of a replaced graph that only waits for its last
+search to finish, which `vram_used_mb` still counts. When several are resident, `bf_precision`
+reports the precision of one of them.
 
 ### `pg_stat_gpu_fallback` — per-index CPU fallback (backend-shmem sourced)
 

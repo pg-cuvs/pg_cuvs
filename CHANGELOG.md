@@ -81,6 +81,18 @@ exists for 0.9.0.
   brute-force copies on demand for resident page graphs. The exact heap path
   serves search requests while the copy is unavailable.
 
+- With experimental page-format CAGRA indexes, `brute_force` searches return
+  the current rows after an INSERT and, in a native fold build
+  (`PGCUVS_BETA3A_GPU_FOLD=1`), after a fold or a compaction rebuild. A
+  legacy index reports that its `.vectors` sidecar is missing or stale until
+  `REINDEX`. While the index has any pending row, `pg_cuvs_batch_search` and
+  `cuvs_filtered_knn` run the whole search as an exact heap search. A fold or
+  rebuild frees the brute-force copies of the graph it replaces, except that a
+  replaced graph still serving older snapshots after a fold keeps its copies
+  until the daemon releases it. The first request on the new graph uses exact
+  heap search, and the daemon then builds a copy of the new graph when it has
+  GPU capacity.
+
 - A CAGRA build that the daemon receives in several partials does less work while it
   holds the daemon's index lock after the GPU build. A helper thread writes the
   `.vectors` sidecar and the dataset body of the `.cagra` file while the GPU builds;
@@ -186,6 +198,11 @@ exists for 0.9.0.
   REINDEX hint, and continues cleaning the table. The REINDEX flag is logged
   before heap TIDs can be reused. An unreadable common metapage prefix is
   replaced with a minimal marker in a full-page WAL record.
+
+- `pg_stat_gpu_cache.bf_vram_mb` now counts the brute-force copies of
+  experimental page-format CAGRA graphs, including those of a replaced graph
+  that still serves older snapshots. `vram_used_mb` already included them.
+  Copies of a replaced graph that only waits for its last search are left out.
 
 - Experimental page-format CAGRA scans now raise the same errors as legacy
   storage: a parameterized NULL query vector fails with SQLSTATE 0A000 instead
