@@ -1,9 +1,8 @@
 """Check that the page-format recovery sweep does not hold back VACUUM.
 
-The recovery launcher starts a sweep worker per database, and starts the next
-one as soon as it exits (within 1.5 seconds otherwise); the worker checks
-every CAGRA index with the daemon. If it holds a
-snapshot while it does, a VACUUM that overlaps the sweep cannot remove rows
+The recovery launcher starts sweep workers per database (before #326, the next
+one as soon as the previous one exited); the worker checks every CAGRA index
+with the daemon. If it holds a snapshot while it does, a VACUUM that overlaps the sweep cannot remove rows
 deleted just before it, a page-format index keeps those rows as live graph
 slots, and a scan whose top cuvs.k are those rows returns nothing.
 

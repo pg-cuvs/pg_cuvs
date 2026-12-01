@@ -344,7 +344,7 @@ test_evicted_until_checked(void)
     expire_missing();
     /* REINDEX keeps the OID: a check of another incarnation leaves it due. */
     CHECK(check_index(42, 43) == CUVS_STATUS_NOT_FOUND, "CHECK of an absent graph");
-    CHECK(work(DB, BOOT), "a check of another incarnation cleared the evicted one");
+    CHECK(missing_record(42, 42), "a check of another incarnation cleared the evicted one");
     /* The database is quiet again when a later sweep checks the evicted
      * incarnation. A check that misses its graph keeps the database busy, so a
      * recovery that fails after the check is tried again. */
@@ -354,7 +354,7 @@ test_evicted_until_checked(void)
     CHECK(work(DB, BOOT), "a check that missed the graph left the database quiet");
     settle(DB, BOOT);
     expire_missing();
-    CHECK(work(DB, BOOT), "a check that missed the graph cleared the evicted index");
+    CHECK(missing_record(42, 42) && work(DB, BOOT), "a check that missed the graph cleared the evicted index");
     /* Recovery installed the graph: a check of it settles the index. */
     graph = add_graph(42, BOOT);
     graph->base_nonce = 1;
