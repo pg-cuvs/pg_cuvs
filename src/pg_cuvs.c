@@ -8318,6 +8318,16 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
                              ItemPointerGetOffsetNumber(heap_tid));
     metric = cuvs_index_metric(indexRel);
 
+    /* The extend journal and .delta are outside PostgreSQL's WAL ordering. If
+     * one becomes durable before this row's heap insert, a crash can replay no
+     * heap tuple at all: the slot is empty rather than dead, VACUUM has nothing
+     * to connect to the external entry, and the next row in the slot inherits
+     * the dead vector's distance. Make the heap WAL durable first. Recovery
+     * then leaves a dead tuple that scans ignore and VACUUM can connect to the
+     * entry. This is one flush per row, the price of not WAL-logging the index
+     * artifact itself. */
+    XLogFlush(XactLastRecEnd);
+
     /* 3Q: EXTEND path — update the VRAM CAGRA graph in-place via IPC. Only the
      * cagra AM supports extend; flat/ivfpq have no GPU streaming write (the
      * daemon's handle_extend rejects a NULL handle), so they skip the wasted

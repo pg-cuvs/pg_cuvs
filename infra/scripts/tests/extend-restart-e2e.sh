@@ -62,6 +62,7 @@ REPS=${REPS:-3}
 ALL="sigkill sigterm race retry after again again_no_daemon died_unsaved failed_save slash own_dir"
 ALL="$ALL reindex_old_cagra failed_save_twice compact_left_tombstone between_renames"
 ALL="$ALL delta_delete_reuse delta_rollback_reuse delta_shard_rollback_reuse extend_rollback_reuse"
+ALL="$ALL crash_uncommitted_extend crash_uncommitted_delta"
 EXTRA="torn damaged replay_batch fault_fsync fault_replay fault_count"
 EXTRA="$EXTRA vacuum_tentative_tail unreadable_journal reindex_same_tids saved_tombstone_plan"
 EXTRA="$EXTRA publish_order publish_retired publish_unrelated"
@@ -123,6 +124,7 @@ client_min_messages = error
 unix_socket_directories = '$R'
 listen_addresses = ''
 autovacuum = off
+wal_writer_delay = 10000
 CONF
 start_daemon
 "$BIN/pg_ctl" -D "$R/p" -l "$R/pg.log" -w start > /dev/null || { echo "PostgreSQL did not start"; exit 2; }
@@ -246,6 +248,67 @@ expect4() {         # expect4 <x>: the index scan's four nearest rows are the he
     SEEN="$SEEN x=$1:got=$got,want=$want"
     [ "$got" = "$want" ] || WRONG=1
 }
+
+crash_pg_restart() {  # crash_pg_restart: kill the postmaster tree, then restart it
+    local pm children
+
+    pm=$(head -1 "$R/p/postmaster.pid")
+    children=$(ps -o pid= --ppid "$pm" 2>/dev/null | tr '\n' ' ')
+    kill -9 $pm $children 2>/dev/null
+    sleep 0.2
+    "$BIN/pg_ctl" -D "$R/p" -l "$R/pg.log" -w start > /dev/null || {
+        WHY="$WHY [PostgreSQL did not restart]"
+        return 1
+    }
+}
+
+start_uncommitted_insert() {  # start_uncommitted_insert <id> <x>: leave one INSERT open
+    rm -f "$R/inserted" "$R/uncommitted.out" "$R/uncommitted.err"
+    "$BIN/psql" -qAtX -v ON_ERROR_STOP=1 \
+        -c "BEGIN" \
+        -c "INSERT INTO $T VALUES ($1,'[$2,1,0,0]') RETURNING ctid" \
+        -c "\! touch '$R/inserted'" \
+        -c "SELECT pg_sleep(30)" > "$R/uncommitted.out" 2> "$R/uncommitted.err" &
+    UPID=$!
+    for _ in $(seq 100); do
+        [ -f "$R/inserted" ] && return 0
+        sleep 0.05
+    done
+    WHY="$WHY [the uncommitted INSERT did not run]"
+    return 1
+}
+
+# A crash before commit must not make the index entry more durable than the heap
+# row. When the heap insert's WAL is flushed before the external index write,
+# crash recovery leaves a dead tuple for VACUUM and the slot cannot be reused
+# underneath that entry.
+crash_uncommitted_reuse() {     # crash_uncommitted_reuse extend|delta
+    local oldslot newslot
+
+    make_259_table
+    q -c "INSERT INTO $T VALUES (901,'[400,1,0,0]'),(902,'[500,1,0,0]'),(903,'[590,1,0,0]')"
+    if [ "$1" = delta ]; then
+        force_delta
+    else
+        need "the rows were not extended" [ "$(stat_of 'extend_count > 0')" = t ]
+    fi
+    start_uncommitted_insert 905 401 || { allow_extend; return; }
+    oldslot=$(head -1 "$R/uncommitted.out")
+    crash_pg_restart || { allow_extend; return; }
+    wait "$UPID" 2>/dev/null
+    if [ "$1" = delta ]; then
+        need "the INSERT did not use .delta" [ -s "$(file_of delta)" ]
+    fi
+    newslot=$(q -c "INSERT INTO $T VALUES (906,'[2000,1,0,0]') RETURNING ctid")
+    [ "$1" = delta ] && allow_extend
+    SEEN="$SEEN oldslot=$oldslot newslot=$newslot"
+    [ "$newslot" != "$oldslot" ] || WRONG=1
+    expect4 401
+    expect 2000
+}
+
+case_crash_uncommitted_extend() { crash_uncommitted_reuse extend; }
+case_crash_uncommitted_delta()  { crash_uncommitted_reuse delta; }
 
 # --- cases
 
