@@ -1201,7 +1201,7 @@ an index does the same. Build such an index without `CONCURRENTLY` at a quiet ti
 
 | Function | Returns | Purpose |
 |----------|---------|---------|
-| `pg_cuvs_reset_circuit(index regclass)` | void | Close this backend's circuit breaker for the index. Breakers are per backend and per index: `cuvs.circuit_breaker_threshold` consecutive GPU errors open one. A breaker opened by a transient reason (admission AR1–AR5, post-admission OOM, ATT, or `OOM_FALLBACK` with no reason code) half-opens after `cuvs.circuit_breaker_transient_ttl_s`: the plan-time gate restores the GPU path and one GPU attempt decides. Success closes it, a transient failure re-opens it with a fresh TTL, and a permanent failure re-opens it as permanent. A breaker opened by a permanent reason (AR0, protocol mismatch, any other counted status) closes only through this function. When a scan executes against an open breaker (for example a cached plan), it raises SQLSTATE `53200` with a HINT to retry during an index build or run this function, then re-run the statement to replan Only the owner of the index and a superuser may call it (before 0.9.3 any role could, and the NOTICE names the index OID). |
+| `pg_cuvs_reset_circuit(index regclass)` | void | Close this backend's circuit breaker for the index. Breakers are per backend and per index: `cuvs.circuit_breaker_threshold` consecutive GPU errors open one. A breaker opened by a transient reason (admission AR1–AR5, post-admission OOM, ATT, or `OOM_FALLBACK` with no reason code) half-opens after `cuvs.circuit_breaker_transient_ttl_s`: the plan-time gate restores the GPU path and one GPU attempt decides. Success closes it, a transient failure re-opens it with a fresh TTL, and a permanent failure re-opens it as permanent. A breaker opened by a permanent reason (AR0, protocol mismatch, any other counted status) closes only through this function. When a scan executes against an open breaker (for example a cached plan), it raises SQLSTATE `53200` with a HINT to retry during an index build or run this function, then re-run the statement to replan. Only the owner of the index and a superuser may call it (before 0.9.4 any role could, and the NOTICE names the index OID). |
 | `pg_cuvs_circuit_status()` | SETOF (index_oid oid, state text, transient bool, opened_at timestamptz, half_open_count bigint, consecutive_errors int) | (0.9.0) This backend's breakers, one row per tracked index. No IPC. `state` = `closed` \| `open` \| `half_open`, evaluated with the current TTL. `transient` is the reason class of the last open. `opened_at` is NULL if the breaker never opened. `half_open_count` counts OPEN→HALF_OPEN transitions |
 | `pg_cuvs_last_rejection()` | jsonb | This session's last GPU memory admission rejection (NULL if none); see [Admission rejections](#admission-rejections-and-recovery). Backend memory only, cleared at session end; callable by everyone |
 | `pg_cuvs_unload(index regclass)` / `pg_cuvs_load(index regclass)` / `pg_cuvs_pin(index regclass)` / `pg_cuvs_unpin(index regclass)` | text | (0.9.0) Manual cache control; index owner or superuser. See § 8.4 |
@@ -1216,7 +1216,7 @@ an index does the same. Build such an index without `CONCURRENTLY` at a quiet ti
 | `pg_cuvs_build_hnsw(cagra regclass, mode text DEFAULT 'nsw')` | regclass | Build a pgvector HNSW from a CAGRA index without pgvector's CPU build. Holds a `ShareLock` on the table until the transaction ends, as `CREATE INDEX` does (writes to the table wait). **Deprecated** in favor of `CREATE INDEX ... USING pg_cuvs_hnsw`; the older two-step `pg_cuvs_import_hnsw` form (empty `USING hnsw` target + import) is removed |
 | `pg_cuvs_compact(index regclass)` | void | Remove tombstoned vectors via `cuvsCagraMerge`, rebuild `.cagra`/`.tids` at the index's `graph_degree` and `intermediate_graph_degree`, drop `.tombstone`. The rebuild uses fp32 IVF-PQ kNN distances under the `build_algo` fp16 rule. If the initial NN-descent or auto merge runs out of memory, retry once with explicit IVF-PQ under that same rule. A pinned IVF-PQ failure is not retried |
 | `pg_cuvs_batch_search(rel regclass, queries vector[], k int)` | SETOF (query_idx int, ctid tid, distance real) | Q queries in one IPC/GPU dispatch; JOIN on `ctid` for visible rows, which drops HOT-updated rows (see the note below the table); honors `search_mode`/`bf_precision`. `k` is 1–2000; a CAGRA search returns at most 1024, so a call for more is answered exactly from the brute-force data of the index (an error that names the limit if that data is missing or stale) |
-| `cuvs_filtered_knn(index regclass, query vector, filter_tids bigint[], k int)` | TABLE (ctid tid, distance float4) | Exact GPU BF restricted to a sorted TID set (`block<<16\|off`); NULL = unfiltered. A `ctid` join drops HOT-updated rows (see the note below the table) |
+| `cuvs_filtered_knn(index regclass, query vector, filter_tids bigint[], k int)` | TABLE (ctid tid, distance float4) | Exact GPU BF restricted to a sorted TID set (`block<<16\|off`); NULL = unfiltered. Locks the index's table (`AccessShareLock`) until the transaction ends, as a scan of it does. A `ctid` join drops HOT-updated rows (see the note below the table) |
 | `cuvs_filtered_knn(index regclass, query vector, filter_tids tid[], k int)` | TABLE (ctid tid, distance float4) | Type-safe `tid[]` overload (accepts `ctid` directly; a HOT-updated row's current `ctid` does not match, see the note below the table) |
 | `pg_cuvs_gc_orphans(do_delete bool DEFAULT false)` | SETOF (db_oid oid, index_oid oid, reason text, action text) | Reconcile `index_dir` vs catalog; dry-run by default (ADR-046) |
 | `pg_cuvs_build_identity_status()` | SETOF (index regclass, access_method name, current boolean, reason text) | Every `cagra`, `flat` and `ivfpq` index of the database: whether its GPU build is the one for the index as the catalog has it now, and why not (no build record, a record of an earlier version that does not match the table, built for another relfilenode, emptied in place, unlogged index built before the last restart, the daemon refused its build in this session). An index whose table moved with `ALTER TABLE ... SET TABLESPACE` is current, with that said in its reason. An index that is not current answers from the table until `REINDEX INDEX`; the first backend that plans it says so once (NOTICE) |
@@ -1364,9 +1364,7 @@ only the rows the policy shows it, through every path.
   the policy hides; PostgreSQL withholds the statistics of a table from a role its policy applies to in the
   same way (`pg_stats`). `pg_cuvs_gpu_cache_stats()` and `pg_stat_gpu_cache` add up the searches of every
   index and database, so no row belongs to an index a caller may see: they return rows to the first
-  group only (an empty result to others, not an error), because a caller the policy applies to could read
-  its `hits` before and after a call (the step is +1, +2 or +3 depending on how many rounds the call needs
-  and on the state of the index, measured). The four views are readable by every role. Changes from earlier
+  group only (an empty result to others, not an error), because a caller the policy applies to could otherwise use daemon-wide counter movements as a side signal. The four views are readable by every role. Changes from earlier
   versions: before, a role with no grant could execute the functions and read every index of the database,
   including the daemon-wide counters, but could not read any view (the views had no `GRANT`, so only the
   owner and superusers could); now `ALTER EXTENSION pg_cuvs UPDATE` grants the views to every role, also on
@@ -1378,18 +1376,7 @@ only the rows the policy shows it, through every path.
   follows `pg_cuvs_gpu_cache_stats()`: rows to the same group, an empty result to every other role (before,
   `pg_read_all_stats` members and every other role got `permission denied`).
 
-**What a caller the policy applies to can still learn.** How many hidden rows lie near a query shows in
-how long a call takes. Measured on 20,000 rows, one query, `k = 10`, CPU shim, median of 15 calls, with the
-nearest `h` rows hidden:
-
-| Nearest rows hidden | 0–30 | 300–1,990 | 2,100 or more |
-|---|---|---|---|
-| Daemon searches the call makes | 1 | 2 | 3 (the exact pass is the third) |
-| Median call time | 0.8–1.1 ms | 3.3–4.0 ms | 15.6–17.5 ms |
-
-The times are of that machine; the steps (one search, two, the exact pass) are the ones to expect. The
-count of searches is in `pg_cuvs_gpu_search_stats().search_count`, which a role the policy applies to cannot
-read (see Statistics above).
+**What a caller the policy applies to can still learn.** Residual side signals remain: call timing can vary with how much exact work is needed, and for an index with an expression or a predicate the batch/CAGRA path can reach its 0A000 error only after the candidate rounds decide that the table pass is required. Those signals can indicate whether many nearby rows are hidden, but they do not expose row contents or exact counts; the per-index counters that would make the rounds directly visible are filtered as described above.
 
 **Cost of the exact pass.** A caller that owns fewer than `k` rows, or whose 2,000 nearest candidates are
 all hidden, reaches the exact pass on every call, and the pass reads the table with the policy as a filter:

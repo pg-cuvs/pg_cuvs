@@ -1,9 +1,4 @@
--- A function of the table owner that the caller's session compiled first is not what a call of pg_cuvs_batch_search or cuvs_filtered_knn runs.
--- PL/pgSQL compiles a function once per session and fixes the type of a variable it declares by the search_path of that first use. A caller who
--- calls the owner's index function directly, with a search_path of its own that puts a domain of its schema in front of the type the function
--- declares, leaves a compiled function in its session that runs the caller's code in the CHECK of that domain wherever the function runs next.
--- No temporary object is involved. The table pass of the call must not evaluate the owner's function at all; the caller's function must not run, in
--- the caller's session or as anybody else, and what only the owner reads stays unread. The same with a temporary domain.
+-- pg_cuvs_batch_search and cuvs_filtered_knn must not evaluate user-controlled index expressions or expose rows hidden by row-level security.
 -- REQUIRES: pg_cuvs_server running (the CPU shim is enough); cuvs.index_dir writable.
 \set VERBOSITY terse
 SET client_min_messages = warning;
@@ -27,7 +22,7 @@ EXCEPTION WHEN OTHERS THEN
   RETURN 'error ' || st || ': ' || msg;
 END $$;
 GRANT EXECUTE ON FUNCTION es_try(text) TO PUBLIC;
--- what the caller's function does if it runs: it says with whose rights, and it tries to read what only the owner reads
+-- probe function: records whether it ran and attempts a read the caller is not granted
 SET ROLE es_alice;
 CREATE TABLE es_a.seen (what text);
 GRANT INSERT, SELECT ON es_a.seen TO PUBLIC;
@@ -66,7 +61,7 @@ TRUNCATE es_a.seen;
 -- a new session: nothing is compiled in it yet
 \c
 SET ROLE es_alice;
--- alice calls the owner's function itself, with a search_path of its own: the function is compiled here, with her domain in place of the type
+-- compile the owner function once in this session before the protected calls
 SET search_path = es_a, public;
 SELECT public.es_ident('[0.5,0,0,0]'::public.vector) IS NOT NULL AS direct_call_done;
  direct_call_done 

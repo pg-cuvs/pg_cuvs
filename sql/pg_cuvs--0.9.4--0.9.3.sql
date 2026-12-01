@@ -22,3 +22,8 @@ DROP FUNCTION pg_cuvs_cover_invalidate_all();
 DROP FUNCTION pg_cuvs_hnsw_cover_status(regclass);
 DROP FUNCTION pg_cuvs_cover_recertify(regclass);
 DROP FUNCTION pg_cuvs_cover_breakglass();
+-- 4. Take back the grants 0.9.4 added for row-level-security visibility. The
+-- objects stay (they existed in 0.9.3), but a downgraded install must have the
+-- same privileges as a fresh 0.9.3 install.
+REVOKE SELECT ON pg_stat_gpu_search, pg_stat_gpu_cache, pg_stat_gpu_fallback, pg_stat_gpu_shards FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION pg_cuvs_memory_status() FROM PUBLIC;

@@ -1,5 +1,5 @@
 -- The candidate rounds of the row-level-security calls must not take a short candidate list for "the index has nothing more"
--- (review of 56b31f71, S-2). A CAGRA search is approximate: it can return fewer results than asked although the index holds
+--. A CAGRA search is approximate: it can return fewer results than asked although the index holds
 -- more. Here the rows the caller can see lie beyond the nearest 20 and beyond the nearest 40 of the query, so a daemon that
 -- cuts its candidate lists to 20 (make installcheck-shortlist: CUVS_SHIM_CAGRA_RETURN_AT_MOST) returns no visible row in the
 -- first round; the call must go on to the next round or the exact pass and give the exact answer, as it does with a daemon

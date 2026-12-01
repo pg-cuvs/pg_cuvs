@@ -1,5 +1,5 @@
 -- A caller a row-level security policy applies to gets no hidden row from a call for more results than a CAGRA search returns
--- (review of 5174851d, M-1). Such a call skips the candidate rounds and ends in the exact pass; nothing else guarded that path, and a
+--. Such a call skips the candidate rounds and ends in the exact pass; nothing else guarded that path, and a
 -- build that applied the policy to k <= 1024 only returned every hidden row for k = 1100 and 2000. The answer must also be the rows an
 -- ORDER BY query of the caller returns.
 -- REQUIRES: pg_cuvs_server running (the CPU shim is enough); cuvs.index_dir writable.

@@ -242,16 +242,20 @@ def scenario_planned(o, base, port):
         check('S2 handler is back on the old symbol', c.symbol() == OLD_SYMBOL, c.symbol())
         check('S2 the invalidation function is gone', not c.has_invalidate())
         members_down = c.scalar("SELECT string_agg(p.oid::regprocedure::text, ',' ORDER BY p.oid::regprocedure::text) FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid WHERE d.refclassid = 'pg_extension'::regclass AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pg_cuvs') AND d.classid = 'pg_proc'::regclass")
+        acls_down = c.scalar("SELECT string_agg(x.kind || '|' || x.obj || '|' || x.acl, ',' ORDER BY x.kind, x.obj) FROM (SELECT 'function' AS kind, p.oid::regprocedure::text AS obj, COALESCE((SELECT string_agg(a::text, '+' ORDER BY a::text) FROM unnest(p.proacl) a), '(default)') AS acl FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid WHERE d.refclassid = 'pg_extension'::regclass AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pg_cuvs') AND d.classid = 'pg_proc'::regclass UNION ALL SELECT 'view', c.relname, COALESCE((SELECT string_agg(a::text, '+' ORDER BY a::text) FROM unnest(c.relacl) a), '(default)') FROM pg_depend d JOIN pg_class c ON c.oid = d.objid WHERE d.refclassid = 'pg_extension'::regclass AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pg_cuvs') AND d.classid = 'pg_class'::regclass AND c.relkind = 'v') x")
         fresh = Cluster(o, 's2f', base, port + 1)
         try:
             fresh.start()
             fresh.scalar('CREATE EXTENSION vector')
             fresh.scalar("CREATE EXTENSION pg_cuvs VERSION '0.9.3'")
             members_fresh = fresh.scalar("SELECT string_agg(p.oid::regprocedure::text, ',' ORDER BY p.oid::regprocedure::text) FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid WHERE d.refclassid = 'pg_extension'::regclass AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pg_cuvs') AND d.classid = 'pg_proc'::regclass")
+            acls_fresh = fresh.scalar("SELECT string_agg(x.kind || '|' || x.obj || '|' || x.acl, ',' ORDER BY x.kind, x.obj) FROM (SELECT 'function' AS kind, p.oid::regprocedure::text AS obj, COALESCE((SELECT string_agg(a::text, '+' ORDER BY a::text) FROM unnest(p.proacl) a), '(default)') AS acl FROM pg_depend d JOIN pg_proc p ON p.oid = d.objid WHERE d.refclassid = 'pg_extension'::regclass AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pg_cuvs') AND d.classid = 'pg_proc'::regclass UNION ALL SELECT 'view', c.relname, COALESCE((SELECT string_agg(a::text, '+' ORDER BY a::text) FROM unnest(c.relacl) a), '(default)') FROM pg_depend d JOIN pg_class c ON c.oid = d.objid WHERE d.refclassid = 'pg_extension'::regclass AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pg_cuvs') AND d.classid = 'pg_class'::regclass AND c.relkind = 'v') x")
         finally:
             fresh.drop()
         check('S2 the functions of the downgraded extension are exactly those of a fresh 0.9.3', members_down == members_fresh,
               f'{members_down} vs {members_fresh}')
+        check('S2 the function and view ACLs of the downgraded extension are exactly those of a fresh 0.9.3', acls_down == acls_fresh,
+              f'{acls_down} vs {acls_fresh}')
         check('S2 the index still works under the new library', c.works() == '')
         check('S2 the session that was open during the downgrade still works',
               'ERROR' not in a.run("INSERT INTO t VALUES (7000001, '[1,2,3]'); SELECT count(*) FROM t"))

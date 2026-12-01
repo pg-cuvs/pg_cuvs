@@ -1144,40 +1144,41 @@ installcheck-fault: server-test
 
 # ---- Short candidate lists (CPU shim) ------------------------------------
 # A CAGRA search is approximate: on a GPU it can return fewer results than asked although the index holds more, and the
-# candidate rounds of the row-level-security calls must not take such a list for "the index has nothing more" (review of
-# 56b31f71, S-2). The shim returns every result, so these tests run against a dedicated shim daemon that cuts each CAGRA
+# candidate rounds of the row-level-security calls must not take such a list for "the index has nothing more".
+# The shim returns every result, so these tests run against a dedicated shim daemon that cuts each CAGRA
 # batch list to SHORTLIST_AT_MOST results (CUVS_SHIM_CAGRA_RETURN_AT_MOST), on its own socket and index directory,
 # which the tests are pointed to by settings of their database (pg_regress is run with --use-existing: a database it creates
 # itself would lose them, and it does not pass PGOPTIONS on). The same results are expected as from the normal daemon.
-SHORTLIST_SOCK     = /tmp/.s.pg_cuvs_short
 SHORTLIST_AT_MOST  = 20
 REGRESS_SHORTLIST  = rls_short_list rls_gpu_paths rls_exact_pass rls_exact_metrics rls_stats_visibility
 .PHONY: installcheck-isolation installcheck-isolation-gpu installcheck-tier1 installcheck-fault
 
 installcheck-shortlist: $(SERVER_BIN)
 	set -e; \
-	echo "[shortlist] starting the shim daemon with CAGRA lists cut to $(SHORTLIST_AT_MOST) on $(SHORTLIST_SOCK)"; \
-	rm -f $(SHORTLIST_SOCK); SHORTLIST_IDX=$$(mktemp -d /tmp/cuvs_indexes_short.XXXXXX); chmod 0777 $$SHORTLIST_IDX; \
-	CUVS_SHIM_CAGRA_RETURN_AT_MOST=$(SHORTLIST_AT_MOST) ./$(SERVER_BIN) --socket $(SHORTLIST_SOCK) \
-		--index-dir $$SHORTLIST_IDX --max-vram-mb 20480 >/tmp/pg_cuvs_shortlist_daemon.log 2>&1 & \
+	SHORTLIST_WORK=$$(mktemp -d /tmp/cuvs_shortlist.XXXXXX); \
+	SHORTLIST_SOCK=$$SHORTLIST_WORK/sock; SHORTLIST_IDX=$$SHORTLIST_WORK/indexes; SHORTLIST_LOG=$$SHORTLIST_WORK/daemon.log; \
+	mkdir $$SHORTLIST_IDX; chmod 0777 $$SHORTLIST_WORK $$SHORTLIST_IDX; \
+	echo "[shortlist] starting the shim daemon with CAGRA lists cut to $(SHORTLIST_AT_MOST) on $$SHORTLIST_SOCK"; \
+	CUVS_SHIM_CAGRA_RETURN_AT_MOST=$(SHORTLIST_AT_MOST) ./$(SERVER_BIN) --socket $$SHORTLIST_SOCK \
+		--index-dir $$SHORTLIST_IDX --max-vram-mb 20480 >$$SHORTLIST_LOG 2>&1 & \
 	DAEMON_PID=$$!; \
 	trap 'echo "[shortlist] cleanup"; \
 	      kill $$DAEMON_PID 2>/dev/null || true; wait $$DAEMON_PID 2>/dev/null || true; \
-	      psql -X -q -d postgres -c "ALTER DATABASE regression RESET ALL" || true; \
-	      rm -f $(SHORTLIST_SOCK); [ -n "$$SHORTLIST_IDX" ] && rm -rf "$$SHORTLIST_IDX"' EXIT; \
+	      psql -X -q -d postgres -c "DROP DATABASE IF EXISTS regression_shortlist" >/dev/null 2>&1 || true; \
+	      [ -n "$$SHORTLIST_WORK" ] && rm -rf "$$SHORTLIST_WORK"' EXIT; \
 	for i in $$(seq 1 60); do \
-		[ -S $(SHORTLIST_SOCK) ] && break; \
+		[ -S $$SHORTLIST_SOCK ] && break; \
 		if ! kill -0 $$DAEMON_PID 2>/dev/null; then \
-			echo "[shortlist] daemon died during startup"; cat /tmp/pg_cuvs_shortlist_daemon.log; exit 1; \
+			echo "[shortlist] daemon died during startup"; cat $$SHORTLIST_LOG; exit 1; \
 		fi; \
 		sleep 0.5; \
 	done; \
-	test -S $(SHORTLIST_SOCK) || { echo "[shortlist] daemon socket never appeared"; cat /tmp/pg_cuvs_shortlist_daemon.log; exit 1; }; \
-	chmod 666 $(SHORTLIST_SOCK); \
-	psql -X -q -d postgres -c "DROP DATABASE IF EXISTS regression" -c "CREATE DATABASE regression" \
-		-c "ALTER DATABASE regression SET cuvs.socket_path = '$(SHORTLIST_SOCK)'" \
-		-c "ALTER DATABASE regression SET cuvs.index_dir = '$$SHORTLIST_IDX'"; \
-	$(pg_regress_installcheck) $(REGRESS_OPTS) --use-existing --dbname=regression $(REGRESS_SHORTLIST)
+	test -S $$SHORTLIST_SOCK || { echo "[shortlist] daemon socket never appeared"; cat $$SHORTLIST_LOG; exit 1; }; \
+	chmod 666 $$SHORTLIST_SOCK; \
+	psql -X -q -d postgres -c "DROP DATABASE IF EXISTS regression_shortlist" -c "CREATE DATABASE regression_shortlist" \
+		-c "ALTER DATABASE regression_shortlist SET cuvs.socket_path = '$$SHORTLIST_SOCK'" \
+		-c "ALTER DATABASE regression_shortlist SET cuvs.index_dir = '$$SHORTLIST_IDX'"; \
+	$(pg_regress_installcheck) $(REGRESS_OPTS) --use-existing --dbname=regression_shortlist $(REGRESS_SHORTLIST)
 
 .PHONY: installcheck-isolation installcheck-tier1 installcheck-fault installcheck-shortlist
 

@@ -71,7 +71,6 @@
 #include "storage/itemptr.h"
 #include "storage/lmgr.h"
 #include "storage/ipc.h"       /* shmem_request_hook, shmem_startup_hook */
-#include "storage/lmgr.h"
 #include "storage/lwlock.h"    /* AddinShmemInitLock */
 #include "storage/shmem.h"     /* ShmemInitStruct, RequestAddinShmemSpace */
 #include "storage/spin.h"      /* slock_t — fallback-stats array guard */
@@ -87,7 +86,6 @@
 #include "catalog/pg_amop.h"        /* AMOPOPID, Form_pg_amop, AMOP_ORDER (ADR-073 B metric) */
 #include "utils/catcache.h"         /* CatCList (SearchSysCacheList1) */
 #include "utils/acl.h"
-#include "utils/rls.h"
 #include "catalog/pg_authid.h"      /* ROLE_PG_MONITOR (I3-B status visibility) */
 #include "nodes/extensible.h"       /* CustomPath, CustomScan (Option A D-wedge) */
 #include "optimizer/paths.h"        /* set_rel_pathlist_hook */
@@ -10261,22 +10259,26 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
             uint32_t  Kout = 0, latency_us = 0;
             int rc = CUVS_STATUS_OK;
 
-            if (rls)
-            {
-                cuvs_rls_search_visible(table_oid, index_oid, metric, qbuf, Q, dim, k, true,
-                                        "pg_cuvs_batch_search", tids, dists);
-                Kout = (uint32_t) k;
-            }
 #ifdef CUVS_PAGE_FORMAT
-            else if (page_format)
+            if (page_format)
             {
+                /* Page-format rows are resolved through PostgreSQL either way; use that path for
+                 * a caller row-level security applies to as well. The legacy IPC path cannot
+                 * answer such an index. */
                 if (!page_search_sql(index_oid, table_oid, qbuf, Q, dim, k, cuvs_search_mode,
                                      NULL, 0, tids, dists))
                     cuvs_cagra_sql_exact(index_oid, metric, dim, qbuf, Q, k, NULL, 0, tids, dists);
                 Kout = k;
                 rc = CUVS_STATUS_OK;
             }
+            else
 #endif
+            if (rls)
+            {
+                cuvs_rls_search_visible(table_oid, index_oid, metric, qbuf, Q, dim, k, true,
+                                        "pg_cuvs_batch_search", tids, dists);
+                Kout = (uint32_t) k;
+            }
             else
             {
                 if (!cuvs_build_current_oid(index_oid))   /* no exact path here */

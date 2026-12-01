@@ -1,4 +1,4 @@
--- The exact pass of the row-level security calls, with the inner product and the cosine distance, in more than one chunk (review of 5174851d, M-5).
+-- The exact pass of the row-level security calls, with the inner product and the cosine distance, in more than one chunk.
 -- The chunks of the pass are merged by distance, and for the inner product (larger is nearer) the order of the merge is the other way round: nothing
 -- tested a merge with that metric (rls_exact_metrics uses one chunk, rls_exact_pass uses L2), and a merge the wrong way round gave the farthest rows.
 -- Here the caller owns the rows that are FARTHEST from the query under each metric, so every call ends in the exact pass.
