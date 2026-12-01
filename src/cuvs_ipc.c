@@ -2668,6 +2668,24 @@ ipc_drop(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
 }
 
 int
+cuvs_ipc_reclaim_page_graphs(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                             const CuvsPageReclaimRequest *request)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_RECLAIM_PAGE_GRAPHS, .db_oid = db_oid, .index_oid = index_oid};
+    CuvsReplyHeader hdr;
+    int rc = CUVS_STATUS_ERROR;
+    int sock = uds_connect_ex(socket_path, 2);
+
+    if (sock < 0)
+        return CUVS_STATUS_UNAVAILABLE;
+    if (send_cmd(sock, &cmd) == 0 && send_all(sock, request, sizeof(*request)) == 0 &&
+        recv_reply(sock, &hdr) == 0)
+        rc = (int) hdr.status;
+    close(sock);
+    return rc;
+}
+
+int
 cuvs_ipc_drop(const char *socket_path, uint32_t db_oid, uint32_t index_oid)
 {
     return ipc_drop(socket_path, db_oid, index_oid, NULL);

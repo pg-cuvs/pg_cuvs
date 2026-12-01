@@ -1215,6 +1215,36 @@ drop_page_graphs(uint32_t db_oid, uint32_t index_oid)
     return dropped;
 }
 
+/* CUVS_OP_RECLAIM_PAGE_GRAPHS: free the graphs of the index held under another index nonce. Its committed rebuild built no
+ * graph, so none of them can answer a search (page_graph_matches needs the nonce). Returns whether one was freed. */
+static bool
+reclaim_page_graphs_locked(uint64_t system, uint32_t db_oid, uint32_t index_oid, uint64_t keep_nonce)
+{
+    PageCagraGraph **link = &g_page_graphs;
+    bool freed = false;
+
+    while (*link)
+    {
+        PageCagraGraph *entry = *link;
+        if (entry->system_identifier == system && entry->db_oid == db_oid &&
+            entry->index_oid == index_oid && entry->index_nonce != keep_nonce)
+        {
+            freed = true;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+            *link = entry->next;
+            --g_n_page_graphs;
+            retire_page_graph_locked(entry, true);
+            entry->search_invalidated = true;
+#else
+            free_page_graph(link);
+#endif
+        }
+        else
+            link = &entry->next;
+    }
+    return freed;
+}
+
 static bool
 page_superseded_since_use(const PageCagraGraph *page)
 {
@@ -13681,6 +13711,20 @@ drop_unlink_index_files(uint32_t db, uint32_t idx)
 }
 
 static void
+handle_reclaim_page_graphs(int client_fd, const CuvsCmdFrame *cmd)
+{
+    CuvsPageReclaimRequest request;
+    CuvsReplyHeader reply = {.status = CUVS_STATUS_OK};
+
+    if (recv_all(client_fd, &request, sizeof(request)) != 0)
+        return;
+    pthread_mutex_lock(&g_index_mutex);
+    (void) reclaim_page_graphs_locked(request.system_identifier, cmd->db_oid, cmd->index_oid, request.index_nonce);
+    pthread_mutex_unlock(&g_index_mutex);
+    send_all(client_fd, &reply, sizeof(reply));
+}
+
+static void
 handle_drop(int client_fd, const CuvsCmdFrame *cmd)
 {
     uint32_t db  = cmd->db_oid;
@@ -23015,6 +23059,9 @@ connection_thread(void *arg)
         case CUVS_OP_DROP_INDEX:
         case CUVS_OP_DROP_PAGES_INDEX:
             handle_drop(client_fd, &cmd);
+            break;
+        case CUVS_OP_RECLAIM_PAGE_GRAPHS:
+            handle_reclaim_page_graphs(client_fd, &cmd);
             break;
         case CUVS_OP_EXPORT_ADJACENCY:
             handle_export_adjacency(client_fd, &cmd);

@@ -636,6 +636,18 @@ typedef struct CuvsPageRebuildResult
  * the daemon then postpones the database's next sweep for at most one quiet
  * interval, or until it observes a lost graph there. */
 #define CUVS_OP_PAGE_SWEEP 80
+/* After a page-format rebuild that built no graph commits: the daemon frees the graphs it holds for the index under any other
+ * index nonce (memory only; the files and the empty-build marker stay). An older daemon answers it as an unknown op. */
+#define CUVS_OP_RECLAIM_PAGE_GRAPHS 81
+
+typedef struct CuvsPageReclaimRequest
+{
+    uint64_t system_identifier;
+    uint64_t index_nonce;   /* the committed index's nonce: its graphs are kept */
+} CuvsPageReclaimRequest;
+
+int cuvs_ipc_reclaim_page_graphs(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageReclaimRequest *request);
 
 enum CuvsPageSweepOperation
 {
@@ -876,6 +888,7 @@ static_assert(sizeof(CuvsPageSearchRequest) == 80 &&
 static_assert(offsetof(CuvsCmdFrame, n_vecs) == 32,
               "page HNSW exports carry CUVS_PAGE_EXPORT_PREFIX_OK in n_vecs");
 static_assert(sizeof(CuvsPageSweepRequest) == 32, "page sweep wire size");
+static_assert(sizeof(CuvsPageReclaimRequest) == 16, "page reclaim wire size");
 #else
 _Static_assert(CUVS_PROTO_VERSION == CUVS_ADMISSION_IPC_VERSION,
                "the I3 wire version is the shared admission contract version");
@@ -897,6 +910,7 @@ _Static_assert(sizeof(CuvsPageSearchRequest) == 80 &&
 _Static_assert(offsetof(CuvsCmdFrame, n_vecs) == 32,
                "page HNSW exports carry CUVS_PAGE_EXPORT_PREFIX_OK in n_vecs");
 _Static_assert(sizeof(CuvsPageSweepRequest) == 32, "page sweep wire size");
+_Static_assert(sizeof(CuvsPageReclaimRequest) == 16, "page reclaim wire size");
 #endif
 
 /* err_out / notice_out of the last reply header this thread received through
