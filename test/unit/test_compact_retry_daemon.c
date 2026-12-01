@@ -4,21 +4,40 @@
 #define main pg_cuvs_server_program_main
 #define cuvs_cagra_compact fixture_compact
 #define cuvs_cagra_serialize fixture_serialize
+#define fsync fixture_fsync
 #include "../../src/pg_cuvs_server.c"
 #undef main
 #undef cuvs_cagra_compact
 #undef cuvs_cagra_serialize
+#undef fsync
 #include <assert.h>
 
 extern CuvsCagraIndex cuvs_cagra_compact(CuvsCagraIndex,const uint32_t*,int64_t,uint32_t,int,int,int,int*);
 extern int cuvs_cagra_serialize(CuvsCagraIndex,const char*,int);
+extern int fsync(int);
 static int retry_dtype, merge_fails, persist_fails, merge_calls;
+static int expected_n = 4;
+static uint32_t expected_keep = 13;
+static int dir_syncs_until_failure;
+
+int fixture_fsync(int fd)
+{
+    struct stat st;
+
+    if (dir_syncs_until_failure && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)
+        && --dir_syncs_until_failure == 0)
+    {
+        errno = EIO;
+        return -1;
+    }
+    return fsync(fd);
+}
 
 CuvsCagraIndex fixture_compact(CuvsCagraIndex ix,const uint32_t *bits,
     int64_t n,uint32_t metric,int gd,int igd,int dev,int *retry)
 {
     ++merge_calls;
-    assert(n==4 && bits[0]==13);
+    assert(n == expected_n && bits[0] == expected_keep);
     /* #261: the merge gets the graph degrees the COMPACT frame carried. */
     assert(gd==3 && igd==5);
     *retry=retry_dtype;
@@ -27,7 +46,11 @@ CuvsCagraIndex fixture_compact(CuvsCagraIndex ix,const uint32_t *bits,
 }
 int fixture_serialize(CuvsCagraIndex ix,const char *path,int dev)
 {
-    return persist_fails ? 1 : cuvs_cagra_serialize(ix,path,dev);
+    if (persist_fails == 1)
+        return 1;
+    if (persist_fails == 2)
+        dir_syncs_until_failure = 2; /* retire vectors, then publish graph and TIDs */
+    return cuvs_cagra_serialize(ix,path,dev);
 }
 
 static size_t file_bytes(const char *path,unsigned char *buf,size_t cap)
@@ -75,6 +98,38 @@ static void run_case(int dtype,int fail_merge,int fail_persist)
         assert(e->handle==old_handle && e->tids==old_tids && e->n_vecs==4 && e->compact_count==0);
         assert(file_bytes(index_path,new_disk,sizeof(new_disk))==old_size && !memcmp(old_disk,new_disk,old_size));
         assert(file_bytes(tomb,new_tomb,sizeof(new_tomb))==tomb_size && !memcmp(old_tomb,new_tomb,tomb_size));
+    } else if (fail_persist == 2) {
+        assert(hdr.status == CUVS_STATUS_PERSIST_FAILED && dir_syncs_until_failure == 0);
+        assert(e->compact_save_pending && !e->compact_tombstones_unapplied);
+        assert(e->n_vecs == 3 && !e->file_current && e->tids[1] == 103);
+
+        /* The next VACUUM recognizes the old tombstone as absorbed and
+         * starts a new file using the TIDs the first attempt published. */
+        uint32_t crc = cuvs_crc32(e->tids, 3 * sizeof(*e->tids));
+        assert(absorbed_read(1, 2) == crc);
+        assert(unlink(tomb) == 0);
+        absorbed_unlink(1, 2);
+        cuvs_tombstone_header_init(&th, crc);
+        th.base_n_vecs = 3;
+        th.n_entries = 1;
+        tr.tid = 103;
+        tr.delete_xid = cuvs_tombstone_xid_word(1, 3);
+        tf = fopen(tomb, "wb");
+        assert(tf && fwrite(&th, sizeof(th), 1, tf) == 1);
+        assert(fwrite(&tr, sizeof(tr), 1, tf) == 1 && fclose(tf) == 0);
+
+        persist_fails = 0;
+        expected_n = 3;
+        expected_keep = 5;
+        assert(cuvs_fd_send(sv[0], -1, dirbuf, sizeof(dirbuf)) == 0);
+        handle_compact(sv[1], &cmd);
+        assert(recv_all(sv[0], &hdr, sizeof(hdr)) == 0);
+        assert(hdr.status == CUVS_STATUS_OK);
+        assert(merge_calls == 2 && e->n_vecs == 2);
+        assert(e->tids[0] == 101 && e->tids[1] == 104);
+        assert(e->file_current && !e->compact_save_pending && access(tomb, F_OK) != 0);
+        expected_n = 4;
+        expected_keep = 13;
     } else if(fail_persist) {
         assert(hdr.status==CUVS_STATUS_PERSIST_FAILED);
         assert(e->handle==old_handle && e->tids==old_tids && e->n_vecs==4 && e->compact_count==0);
@@ -103,6 +158,6 @@ static void run_case(int dtype,int fail_merge,int fail_persist)
 int main(void)
 {
     run_case(0,0,0);run_case(1,0,0);run_case(2,0,0);
-    run_case(2,1,0);run_case(2,0,1);
+    run_case(2,1,0);run_case(2,0,1);run_case(0,0,2);
     return 0;
 }

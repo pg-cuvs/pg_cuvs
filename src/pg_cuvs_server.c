@@ -16839,36 +16839,42 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     /* The bounds are positions of the numbering of g_index_dir, where save_index and load_index keep
      * the files and the journal. An index with its own directory is compacted by TID, as before. */
     int by_tid = !same_dir(save_dir, g_index_dir);
-    /* A save that failed after publishing TIDs left the compacted graph
-     * resident. Retry that graph before looking at bounds for the old one. */
-    if (e->compact_save_pending && !e->compact_tombstones_unapplied)
+    /* Finish publishing a previously compacted graph. Another VACUUM may
+     * already have written tombstones for that graph, so validate the file
+     * from this request before deciding whether to rebuild again. */
+    bool pending_applied = e->compact_save_pending && !e->compact_tombstones_unapplied;
+    if (pending_applied && !e->file_current && save_pending_compact(e) != 0)
     {
-        bool saved = e->file_current || save_pending_compact(e) == 0;
-        bool removed = saved && finish_compact_tombstones(e, save_dir, tombstone_path);
+        pthread_mutex_unlock(&g_index_mutex);
+        free(dead_tids);
+        send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
+                        "save_index failed after compact");
+        return;
+    }
+
+    bool positions_match = by_tid || cuvs_tombstone_positions_hold(&thdr, e->tids, e->n_vecs);
+    bool absorbed = !by_tid && cuvs_tombstone_absorbed(
+        absorbed_read(cmd->db_oid, cmd->index_oid), e->xlog_base_crc, e->xlog_rows);
+    if (absorbed || (pending_applied && !positions_match))
+    {
+        bool removed = true;
+        if (pending_applied)
+            removed = finish_compact_tombstones(e, save_dir, tombstone_path);
+        else
+            tombstone_drop_absorbed(cmd->db_oid, cmd->index_oid, e->xlog_base_crc, e->xlog_rows);
         pthread_mutex_unlock(&g_index_mutex);
         free(dead_tids);
         if (!removed)
         {
             send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
-                            saved ? "cannot remove compacted tombstones" :
-                                    "save_index failed after compact");
+                            "cannot remove compacted tombstones");
             return;
         }
         CuvsReplyHeader ok = {.status = CUVS_STATUS_OK};
         send_foreground_reply(client_fd, &ok);
         return;
     }
-    if (!by_tid && cuvs_tombstone_absorbed(absorbed_read(cmd->db_oid, cmd->index_oid),
-                                           e->xlog_base_crc, e->xlog_rows))
-    {
-        tombstone_drop_absorbed(cmd->db_oid, cmd->index_oid, e->xlog_base_crc, e->xlog_rows);
-        pthread_mutex_unlock(&g_index_mutex);
-        free(dead_tids);
-        CuvsReplyHeader ok = {.status = CUVS_STATUS_OK};
-        send_foreground_reply(client_fd, &ok);
-        return;
-    }
-    if (!by_tid && !cuvs_tombstone_positions_hold(&thdr, e->tids, e->n_vecs))
+    if (!positions_match)
     {
         /* renumbered since the records were written: their bounds name other items */
         pthread_mutex_unlock(&g_index_mutex);
