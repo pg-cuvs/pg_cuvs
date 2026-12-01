@@ -4239,8 +4239,12 @@ cuvs_build_hnsw_from_heap(Relation heapRel, Relation indexRel, IndexInfo *indexI
         CuvsHnswPrespoolAction prespool;
         bool transition_sent;
         snprintf(when, sizeof(when), "before the heap scan from reltuples=%.6g", stats_rows);
-        prespool = cuvs_hnsw_preflight(stats_rows, spool->dim, hierarchy, build_algo,
-                                      ef_construction, 2 * m, cap, true, when, NULL);
+        /* A partial index holds only the rows its predicate accepts, so the
+         * table's row count is no forecast of it: decide after the scan. */
+        prespool = CUVS_HNSW_PRESPOOL_FALLBACK;
+        if (indexInfo->ii_Predicate == NIL)
+            prespool = cuvs_hnsw_preflight(stats_rows, spool->dim, hierarchy, build_algo,
+                                          ef_construction, 2 * m, cap, true, when, NULL);
         transition_sent = prespool == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW;
         spool->input_hash = pg_cryptohash_create(PG_SHA256);
         if (!spool->input_hash || pg_cryptohash_init(spool->input_hash) < 0)
@@ -5035,7 +5039,11 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
     if (pending_vectors)
         typmod = TupleDescAttr(RelationGetDescr(indexRel), 0)->atttypmod;
 #endif
-    reltuples_est = heapRel->rd_rel->reltuples;
+    /* A partial index holds only the rows its predicate accepts, which the
+     * table's row count does not tell: the checks below would refuse it for
+     * rows it never holds. Without an estimate they are skipped, and the
+     * scanned-row check in grow_build_buffers decides on the real count. */
+    reltuples_est = indexInfo->ii_Predicate != NIL ? 0 : heapRel->rd_rel->reltuples;
 
     /* A partial index builds only the rows its predicate keeps: the table's row count would refuse a build whose rows
      * fit, so the limit is left to the runtime guard, which counts the rows read (review R2 N4). */
@@ -5477,7 +5485,8 @@ cuvs_build_flat_from_heap(Relation heapRel, Relation indexRel, IndexInfo *indexI
     typmod = (heap_attno >= 1)
         ? TupleDescAttr(RelationGetDescr(heapRel), heap_attno - 1)->atttypmod
         : -1;
-    reltuples_est = heapRel->rd_rel->reltuples;
+    /* A partial index: no estimate, as in cuvs_build_cagra_from_heap_impl. */
+    reltuples_est = indexInfo->ii_Predicate != NIL ? 0 : heapRel->rd_rel->reltuples;
 
     /* A partial index builds only the rows its predicate keeps: the table's row count would refuse a build whose rows
      * fit, so the limit is left to the runtime guard, which counts the rows read (review R2 N4). */
