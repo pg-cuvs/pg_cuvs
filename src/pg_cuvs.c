@@ -9910,7 +9910,10 @@ cuvs_rls_exact_from_daemon(Oid heap_oid, Oid index_oid, uint32_t metric, const f
             int      q = pending[i];
             int      n_results = 0, delta_merged = 0;
             uint32_t latency_us = 0;
-            int      rc = cuvs_ipc_search_filtered(
+            int      rc;
+
+            cuvs_identity_oid(index_oid);
+            rc = cuvs_ipc_search_filtered(
                 cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
                 qbuf + (size_t) q * dim, dim, k_fetch, metric, 1, (uint32_t) cuvs_bf_precision,
                 chunk, (uint32_t) nchunk, tids, dists, &n_results, &latency_us, &delta_merged,
@@ -9998,16 +10001,20 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
             memcpy(sub + (size_t) i * dim, qbuf + (size_t) pending[i] * dim, (size_t) dim * sizeof(float));
 
         if (batch)
+        {
+            cuvs_identity_oid(index_oid);
             rc = cuvs_ipc_search_batch(
                 cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
                 sub, (uint32_t) npend, dim, kreq, metric,
                 (uint32_t) cuvs_shard_overfetch, cuvs_parallel_fanout ? 1 : 0,
                 (uint32_t) cuvs_search_mode, (uint32_t) cuvs_bf_precision,
                 cand, cdist, &kout, &latency_us);
+        }
         else
         {
             int n_results = 0;
 
+            cuvs_identity_oid(index_oid);
             rc = cuvs_ipc_search(
                 cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
                 sub, dim, kreq, metric, 1, 0, 0, 1, (uint32_t) cuvs_bf_precision, 0, 0,
