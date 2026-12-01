@@ -16,7 +16,10 @@
 #include "access/relation.h"
 #include "access/skey.h"
 #include "access/table.h"
+#include "catalog/indexing.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_depend.h"
+#include "catalog/pg_opclass.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/pg_language.h"
@@ -55,7 +58,7 @@ static int executing_rls = -1;  /* -1: the range table was not looked at yet */
  * them has an expression or a predicate. Without an index that has an expression or a predicate, and without cuvs.hnsw_exact_scan, the
  * planning has nothing to remove or to look ahead for, and a statement passes through the planner and path hooks as if they were not
  * there; without any index of the access method no scan of one can start, and the executor hooks stand aside as well. The answer is
- * looked up in pg_class (the rows of the access method, then pg_index for each of them) and thrown away by the invalidation of any
+ * looked up through the dependencies on the operator classes of the access method (then pg_index for each index found) and thrown away by the invalidation of any
  * pg_index tuple, which every CREATE INDEX (also CONCURRENTLY, whose phases update the tuple), DROP INDEX, REINDEX and ATTACH PARTITION
  * that adds or removes an index sends, also for a change the backend made itself and when a transaction that made one rolls back, and by
  * the invalidation of any pg_am tuple (the extension is created or dropped). Changes of pg_class that nobody could use to turn a
@@ -74,38 +77,58 @@ cover_invalidate(Datum arg, int cacheid, uint32 hashvalue)
     cover_generation++;
 }
 
+/* The indexes of the access method are found through the dependency every index records on the operator classes of its key columns: the
+ * operator classes of the access method (a handful, by the index on pg_opclass), then the dependents of each (by the index on pg_depend).
+ * The work does not grow with the number of tables and indexes of the database, which matters because any index created anywhere, a
+ * temporary table's primary key included, makes every backend look again. */
 static void
 cover_lookup(bool *any, bool *exprpred)
 {
     Oid am = get_am_oid("pg_cuvs_hnsw", true);
-    Relation rel;
+    Relation oprel, deprel;
     SysScanDesc scan;
-    ScanKeyData key;
+    ScanKeyData key[2];
     HeapTuple tuple;
+    List *opclasses = NIL;
+    ListCell *cell;
 
     *any = false;
     *exprpred = false;
     if (!OidIsValid(am))
         return;
-    rel = table_open(RelationRelationId, AccessShareLock);
-    ScanKeyInit(&key, Anum_pg_class_relam, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(am));
-    scan = systable_beginscan(rel, InvalidOid, false, NULL, 1, &key);
-    while (!*exprpred && HeapTupleIsValid(tuple = systable_getnext(scan))) {
-        Form_pg_class form = (Form_pg_class) GETSTRUCT(tuple);
-        HeapTuple index_tuple;
+    oprel = table_open(OperatorClassRelationId, AccessShareLock);
+    ScanKeyInit(&key[0], Anum_pg_opclass_opcmethod, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(am));
+    scan = systable_beginscan(oprel, OpclassAmNameNspIndexId, true, NULL, 1, key);
+    while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+        opclasses = lappend_oid(opclasses, ((Form_pg_opclass) GETSTRUCT(tuple))->oid);
+    systable_endscan(scan);
+    table_close(oprel, AccessShareLock);
 
-        if (form->relkind != RELKIND_INDEX && form->relkind != RELKIND_PARTITIONED_INDEX)
-            continue;
-        *any = true;
-        index_tuple = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(form->oid));
-        if (HeapTupleIsValid(index_tuple)) {
+    deprel = table_open(DependRelationId, AccessShareLock);
+    foreach(cell, opclasses) {
+        if (*exprpred)
+            break;
+        ScanKeyInit(&key[0], Anum_pg_depend_refclassid, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(OperatorClassRelationId));
+        ScanKeyInit(&key[1], Anum_pg_depend_refobjid, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(lfirst_oid(cell)));
+        scan = systable_beginscan(deprel, DependReferenceIndexId, true, NULL, 2, key);
+        while (!*exprpred && HeapTupleIsValid(tuple = systable_getnext(scan))) {
+            Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tuple);
+            HeapTuple index_tuple;
+
+            if (dep->classid != RelationRelationId)
+                continue;
+            index_tuple = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(dep->objid));
+            if (!HeapTupleIsValid(index_tuple))
+                continue;
+            *any = true;
             *exprpred = !heap_attisnull(index_tuple, Anum_pg_index_indexprs, NULL) ||
                 !heap_attisnull(index_tuple, Anum_pg_index_indpred, NULL);
             ReleaseSysCache(index_tuple);
         }
+        systable_endscan(scan);
     }
-    systable_endscan(scan);
-    table_close(rel, AccessShareLock);
+    table_close(deprel, AccessShareLock);
+    list_free(opclasses);
 }
 
 static void
