@@ -141,6 +141,15 @@ exists for 0.9.0.
   would still be right: a rolled-back `REINDEX` of an unchanged table, `ALTER INDEX ...
   SET TABLESPACE`, and the index of an `UNLOGGED` table after any restart of PostgreSQL
   (a crash resets it without a new relfilenode).
+- With experimental page-format CAGRA indexes and `cuvs.search_mode='brute_force'`,
+  an Index Scan after a fold, with pending rows, or with
+  `cuvs.page_resident_search=on` never prepared the brute-force copy it
+  needed and used exact heap search for every query. Only
+  `pg_cuvs_batch_search` or `cuvs_filtered_knn` prepared the copy, and they
+  cannot while the index has pending rows. These scans now prepare the copy
+  themselves. The first scan per precision on each graph still uses the heap
+  (a fold registers a new graph without a copy), as do scans while the daemon
+  cannot reserve the copy; later scans use the GPU copy once it is ready.
 
 - `DROP INDEX CONCURRENTLY` on a `cagra`, `flat` or `ivfpq` index notified the daemon at
   its first internal commit, while it still waited for older transactions that could be

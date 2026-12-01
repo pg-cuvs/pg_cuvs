@@ -665,6 +665,17 @@ uses legacy storage, regardless of table contents, TRUNCATE, or REINDEX. Pending
 page records hold the vector evaluated by PostgreSQL. Folded records use TID
 slots. Rebuilding the graph from those slots requires reevaluating the expression.
 
+With `cuvs.search_mode='brute_force'`, a page-format Index Scan searches a
+brute-force copy of the daemon's graph for the `cuvs.bf_precision` in use and
+merges any pending rows. When that copy is missing, the scan uses exact heap
+search and the daemon prepares the copy after replying, as it does for
+`pg_cuvs_batch_search` and `cuvs_filtered_knn`. This holds after a fold, with
+pending rows and with `cuvs.page_resident_search=on`. Later scans use the copy
+once it is ready. The daemon prepares no copy for a fold candidate that awaits
+PostgreSQL's acknowledgment, a graph retained for older snapshots, or a graph
+recovered with placeholder rows or slots outside the GPU graph. Scans of those
+graphs keep using exact heap search.
+
 **Experimental resident pending search.** With matching page-format builds of
 PostgreSQL's extension and its daemon, set `cuvs.page_resident_search=on` in
 `postgresql.conf` and restart the preloaded primary. This setting defaults to
