@@ -1377,6 +1377,8 @@ static size_t   g_max_vram_per_gpu[CUVS_MAX_GPUS];
  * Configuration
  * ---------------------------------------------------------------- */
 static char   g_socket_path[256]  = "/tmp/.s.pg_cuvs.server";
+static struct stat g_bound_socket;
+static bool g_bound_socket_known;
 static char   g_index_dir[256]    = "/tmp/pg_cuvs_indexes";
 
 /* Acknowledged page builds publish the durable marker before advancing this
@@ -23495,6 +23497,17 @@ batch_worker_thread(void *arg)
 }
 
 static void
+socket_unlink_if_ours(void)
+{
+    struct stat current;
+
+    if (g_bound_socket_known && lstat(g_socket_path, &current) == 0 &&
+        S_ISSOCK(current.st_mode) && current.st_dev == g_bound_socket.st_dev &&
+        current.st_ino == g_bound_socket.st_ino)
+        unlink(g_socket_path);
+}
+
+static void
 sigterm_handler(int sig)
 {
     (void)sig;
@@ -23704,8 +23717,8 @@ graceful_shutdown(void)
 
     if (g_server_fd >= 0)
     {
+        socket_unlink_if_ours();
         close(g_server_fd);
-        unlink(g_socket_path);
     }
 
     LOG_INFO("pg_cuvs_server: shutdown complete\n");
@@ -24350,6 +24363,8 @@ main(int argc, char **argv)
         return 1;
     }
 
+    g_bound_socket_known = lstat(g_socket_path, &g_bound_socket) == 0 &&
+                           S_ISSOCK(g_bound_socket.st_mode);
     chmod(g_socket_path, 0660);
 
     /* #224: every backend request opens its own connection, and a micro-batch
