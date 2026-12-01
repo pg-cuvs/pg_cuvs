@@ -20,6 +20,15 @@
 #   between_renames         a SIGTERM save, then the old .cagra and the old journal are
 #                           put back (a stop between the two renames): marked stale, no
 #                           answer is wrong
+#   delta_delete_reuse      a deleted .delta row's slot is reused: the old vector must
+#                           not rank the new row (#259 case 1)
+#   delta_rollback_reuse    a rolled-back .delta row's slot is reused: the old vector
+#                           must not rank the new row (#259 case 3)
+#   delta_shard_rollback_reuse
+#                           the same rollback in a sharded index, whose inserts use
+#                           .delta without a VRAM restriction (#259 case 2)
+#   extend_rollback_reuse   a rolled-back EXTEND row's slot is reused: VACUUM sees the
+#                           journal row and the new row keeps its own distance (#259 case 4)
 #
 # Not in the default run (name them in CASES):
 #   torn                    a torn record at the end of the extend journal is dropped
@@ -52,6 +61,7 @@ PG_CONFIG=${PG_CONFIG:-pg_config}
 REPS=${REPS:-3}
 ALL="sigkill sigterm race retry after again again_no_daemon died_unsaved failed_save slash own_dir"
 ALL="$ALL reindex_old_cagra failed_save_twice compact_left_tombstone between_renames"
+ALL="$ALL delta_delete_reuse delta_rollback_reuse delta_shard_rollback_reuse extend_rollback_reuse"
 EXTRA="torn damaged replay_batch fault_fsync fault_replay fault_count"
 EXTRA="$EXTRA vacuum_tentative_tail unreadable_journal reindex_same_tids saved_tombstone_plan"
 EXTRA="$EXTRA publish_order publish_retired publish_unrelated"
@@ -184,6 +194,55 @@ expect() {          # expect <x>: the index scan answers as the heap does
     esac
     got=$(index_top "$1")
     want=$(heap_top "$1")
+    SEEN="$SEEN x=$1:got=$got,want=$want"
+    [ "$got" = "$want" ] || WRONG=1
+}
+
+# --- helpers for #259: dead .delta and rolled-back EXTEND items must not follow a
+# reused heap slot. psql runs one session per q call, so planner SET statements are
+# repeated where they matter; the VRAM budget itself is daemon-wide.
+
+make_259_table() {  # make_259_table [shard_count]: the issue's 200-row table
+    q -c "CREATE TABLE $T (id int, v vector(4)) WITH (autovacuum_enabled = false)" \
+      -c "INSERT INTO $T SELECT g, ('['||g||',1,0,0]')::vector FROM generate_series(1,200) g" \
+      -c "SET cuvs.search_mode = brute_force" \
+      -c "SET cuvs.shard_count = ${1:-1}" \
+      -c "CREATE INDEX ${T}_i ON $T USING cagra (v vector_l2_ops)" \
+      -c "RESET cuvs.search_mode" \
+      -c "RESET cuvs.shard_count"
+}
+
+force_delta() {     # force_delta: make the next non-sharded EXTEND fall back to .delta
+    local vb
+
+    vb=$(stat_of vram_bytes)
+    [ -n "$vb" ] || return 1
+    q -c "SELECT pg_cuvs_set_vram_budget($vb)" > /dev/null
+}
+
+allow_extend() {    # allow_extend: undo force_delta
+    q -c "SELECT pg_cuvs_set_vram_budget(0)" > /dev/null
+}
+
+ids_at() {          # ids_at <x>: the four nearest ids by the index scan
+    q -c "SET enable_seqscan = off" -c "SET enable_bitmapscan = off" \
+      -c "SELECT string_agg(id::text, ',' ORDER BY d) FROM (SELECT id, v <-> '[$1,1,0,0]'::vector AS d FROM $T ORDER BY v <-> '[$1,1,0,0]'::vector LIMIT 4) s"
+}
+heap_ids_at() {     # heap_ids_at <x>: the same four ids by the exact heap scan
+    q -c "SET enable_indexscan = off" \
+      -c "SELECT string_agg(id::text, ',' ORDER BY d) FROM (SELECT id, v <-> '[$1,1,0,0]'::vector AS d FROM $T ORDER BY v <-> '[$1,1,0,0]'::vector LIMIT 4) s"
+}
+expect4() {         # expect4 <x>: the index scan's four nearest rows are the heap's
+    local got want plan
+
+    plan=$(q -c "SET enable_seqscan = off" -c "SET enable_bitmapscan = off" \
+             -c "EXPLAIN SELECT id FROM $T ORDER BY v <-> '[$1,1,0,0]'::vector LIMIT 4")
+    case "$plan" in
+        *"Index Scan using ${T}_i"*) ;;
+        *) SEEN="$SEEN x=$1:no_index_plan"; WRONG=1; return ;;
+    esac
+    got=$(ids_at "$1")
+    want=$(heap_ids_at "$1")
     SEEN="$SEEN x=$1:got=$got,want=$want"
     [ "$got" = "$want" ] || WRONG=1
 }
@@ -336,6 +395,79 @@ case_own_dir() {
     delete 400
     vacuum
     reuse "$s" 901 2400 && expect "$NEW_X"
+}
+
+# A dead .delta record is not in .tids. VACUUM must still account for it before
+# PostgreSQL hands its heap slot to another row.
+case_delta_delete_reuse() {
+    local s
+
+    make_259_table
+    force_delta
+    q -c "INSERT INTO $T VALUES (901,'[400,1,0,0]'),(902,'[500,1,0,0]'),(903,'[590,1,0,0]')"
+    allow_extend
+    need "the INSERTs did not use .delta" [ -s "$(file_of delta)" ]
+    s=$(slot_of 901)
+    delete 901
+    vacuum
+    if reuse "$s" 951 2000; then
+        expect4 400
+        expect "$NEW_X"
+    fi
+}
+
+# A rolled-back INSERT writes its .delta record before the rollback. After VACUUM
+# frees the heap tuple, that record must not describe the next row in the slot.
+case_delta_rollback_reuse() {
+    local s
+
+    make_259_table
+    force_delta
+    q -c "INSERT INTO $T VALUES (901,'[400,1,0,0]'),(902,'[500,1,0,0]'),(903,'[590,1,0,0]')"
+    s=$(q -c "BEGIN" -c "INSERT INTO $T VALUES (905,'[401,1,0,0]') RETURNING ctid" -c "ROLLBACK" | head -1)
+    allow_extend
+    need "the INSERTs did not use .delta" [ -s "$(file_of delta)" ]
+    vacuum
+    force_delta
+    if reuse "$s" 951 2000; then
+        allow_extend
+        expect4 401
+        expect "$NEW_X"
+    else
+        allow_extend
+    fi
+}
+
+# A sharded index uses .delta for ordinary INSERTs, so this case needs no VRAM
+# restriction. It is the same rolled-back record in the path sharded indexes take.
+case_delta_shard_rollback_reuse() {
+    local s
+
+    make_259_table 2
+    q -c "INSERT INTO $T VALUES (901,'[400,1,0,0]'),(902,'[500,1,0,0]'),(903,'[590,1,0,0]')"
+    s=$(q -c "BEGIN" -c "INSERT INTO $T VALUES (905,'[401,1,0,0]') RETURNING ctid" -c "ROLLBACK" | head -1)
+    need "the sharded INSERTs did not use .delta" [ -s "$(file_of delta)" ]
+    vacuum
+    if reuse "$s" 951 2000; then
+        expect4 401
+        expect "$NEW_X"
+    fi
+}
+
+# The journal added for EXTEND makes this form visible to VACUUM. Keep it here as
+# the fixed counterpart of the .delta cases above.
+case_extend_rollback_reuse() {
+    local s
+
+    make_259_table
+    q -c "INSERT INTO $T VALUES (901,'[400,1,0,0]'),(902,'[500,1,0,0]'),(903,'[590,1,0,0]')"
+    need "the rows were not extended" [ "$(stat_of 'extend_count > 0')" = t ]
+    s=$(q -c "BEGIN" -c "INSERT INTO $T VALUES (905,'[401,1,0,0]') RETURNING ctid" -c "ROLLBACK" | head -1)
+    vacuum
+    if reuse "$s" 951 2000; then
+        expect4 401
+        expect "$NEW_X"
+    fi
 }
 
 journal_of() { echo "$R/idx/${DB}_$(q -c "SELECT '${T}_i'::regclass::oid").xlog"; }
