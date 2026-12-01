@@ -206,18 +206,18 @@ exists for 0.9.0.
   directory: EXTEND answers OK only after the rows are in the journal and the journal is
   flushed with `fdatasync`, and the next load replays the journal onto the saved graph.
   A save removes the journal. Steady-state EXTEND issues one `fdatasync` outside the
-  daemon's global lock. It holds that lock while opening, reading and appending to the journal
-  and while publishing the synced row count. Creating the journal also syncs the new header
-  and its directory under the lock. A slow device can delay searches of other indexes during
-  that work. Issue #295 tracks reducing the insert latency.
+  daemon's global lock and publishes the synced row count under the journal's own lock.
+  Opening, reading and appending to the journal still takes the global lock. Creating
+  the journal also syncs the new header and its directory under that lock. A slow device
+  can delay searches of other indexes during that work. Issue #295 tracks insert latency.
   The journal has no size limit: it grows by about `28 + 4 * dim` bytes per row
   until the next save, and an index that is neither evicted nor compacted is not saved.
   The replay reads the whole journal into memory and runs under the daemon's global
   lock, so other indexes wait while a large journal is replayed; VACUUM also reads the
   whole file, vectors included. When the journal cannot be written or flushed, EXTEND
   fails and the row goes to `.delta` as when the daemon is down; such a row can be both
-  in the graph and in `.delta`, and the merge of the two now returns it once. After such
-  a failure every EXTEND of that index goes to `.delta` until the next save, and that
+  in the graph and in `.delta`, and the merge of the two now returns it once. A failure
+  in the current journal generation sends further EXTENDs to `.delta` until the next save, and that
   save changes the `.tids` the `.delta` was written for, so the index then plans on the
   CPU until a REINDEX. Damage to a journal record with evidence of a completed sync,
   a journal with matching TIDs that names an earlier saved graph, or three consecutive

@@ -169,6 +169,17 @@ typedef struct ShardEntry {
     size_t          bf_vram_bytes; /* estimated VRAM held by bf_idx */
 } ShardEntry;
 
+/* Stable across registry shifts. The entry and each syncing request own a
+ * reference. mutex serializes count writes with retirement; append snapshots
+ * synced_rows and sync_failed atomically without holding this mutex. */
+typedef struct XlogPublish {
+    pthread_mutex_t mutex;
+    unsigned int    refs;
+    int64_t         synced_rows;
+    bool            sync_failed;
+    bool            retired;
+} XlogPublish;
+
 typedef struct IndexEntry {
     uint32_t        db_oid;
     uint32_t        index_oid;
@@ -293,18 +304,42 @@ typedef struct IndexEntry {
     int             extra_search_default_dir;
     dev_t           extra_search_dir_dev;
     ino_t           extra_search_dir_ino;
-    /* Extend journal "<db>_<idx>.xlog" in g_index_dir: the .tids it continues (xlog_base_n == 0: this
-     * entry journals nothing, as for an index whose files are in another directory), the records it
-     * holds (n_vecs == xlog_base_n + xlog_rows while it is intact), how many of them are known fsynced,
-     * and an id that changes whenever the journal is replaced. A failed append or sync sets
-     * xlog_broken: EXTEND is refused (the rows go to .delta) until a save writes every row. */
+    /* Extend journal "<db>_<idx>.xlog" in g_index_dir. xlog_base_n == 0 means
+     * this entry does not journal. The first append creates xlog from the
+     * replayed count; search-only entries need no publishing state. */
     int64_t         xlog_base_n;
     uint32_t        xlog_base_crc;
     int64_t         xlog_rows;
-    int64_t         xlog_synced;
-    uint32_t        xlog_epoch;
-    int             xlog_broken;
+    int64_t         xlog_replayed_synced;
+    bool            xlog_broken;      /* replay or append failure, under g_index_mutex */
+    XlogPublish    *xlog;
 } IndexEntry;
+
+static void
+xlog_unref(XlogPublish *xlog)
+{
+    if (__atomic_sub_fetch(&xlog->refs, 1, __ATOMIC_ACQ_REL) == 0)
+    {
+        pthread_mutex_destroy(&xlog->mutex);
+        free(xlog);
+    }
+}
+
+/* Caller holds g_index_mutex. A publisher never takes g_index_mutex, so
+ * retirement may wait for its current count write, but not for its data sync. */
+static void
+xlog_retire(IndexEntry *e)
+{
+    XlogPublish *xlog = e->xlog;
+
+    if (!xlog)
+        return;
+    pthread_mutex_lock(&xlog->mutex);
+    xlog->retired = true;
+    pthread_mutex_unlock(&xlog->mutex);
+    e->xlog = NULL;
+    xlog_unref(xlog);
+}
 
 /* Zero just the stat counters of a (re)initialized entry. The slot may carry
  * stale stats from a previously evicted index, and a rebuild starts fresh. */
@@ -348,12 +383,12 @@ reset_entry_stats(IndexEntry *e)
     e->extra_search_generation = 0;
     e->extra_search_default_dir = 0;
     /* A fresh instance journals nothing until its load, build or save names the .tids on disk. */
+    xlog_retire(e);
     e->xlog_base_n        = 0;
     e->xlog_base_crc      = 0;
     e->xlog_rows          = 0;
-    e->xlog_synced        = 0;
-    e->xlog_epoch         = 0;
-    e->xlog_broken        = 0;
+    e->xlog_replayed_synced = 0;
+    e->xlog_broken        = false;
 }
 
 /* Record a completed search on an entry. Caller MUST hold g_index_mutex. */
@@ -2266,13 +2301,26 @@ xlog_file_path(char *out, size_t outlen,
     snprintf(out, outlen, "%s/%u_%u.xlog", dir, db_oid, index_oid);
 }
 
-/* A new id for a journal that replaces the previous one. Caller holds g_index_mutex. */
-static uint32_t
-xlog_next_epoch(void)
+/* Lazily allocate stable publishing state. Caller holds g_index_mutex. */
+static int
+xlog_start_publishing(IndexEntry *e)
 {
-    static uint32_t seq;
+    XlogPublish *xlog = calloc(1, sizeof(*xlog));
+    int rc;
 
-    return ++seq;
+    if (!xlog)
+        return -1;
+    rc = pthread_mutex_init(&xlog->mutex, NULL);
+    if (rc != 0)
+    {
+        free(xlog);
+        errno = rc;
+        return -1;
+    }
+    xlog->refs        = 1;
+    xlog->synced_rows = e->xlog_replayed_synced;
+    e->xlog           = xlog;
+    return 0;
 }
 
 /* The whole journal in memory; NULL with errno (ENOENT when there is none). *len = its size. */
@@ -2365,7 +2413,7 @@ xlog_create(const IndexEntry *e, const char *path, uint64_t graph_inode)
  * e counts, so a replay never skips an acknowledged row. Returns an fd for xlog_sync, or -1 with errno.
  * Caller holds g_index_mutex (journal order = graph order). */
 static int
-xlog_append(const IndexEntry *e, uint64_t first_item, int64_t n,
+xlog_append(IndexEntry *e, uint64_t first_item, int64_t n,
             const uint64_t *tids, const float *vecs)
 {
     char            path[512];
@@ -2377,6 +2425,14 @@ xlog_append(const IndexEntry *e, uint64_t first_item, int64_t n,
     uint64_t        graph_inode = 0;
     int             fd, err;
 
+    /* The durable prefix must fit the on-disk synced_rows field. */
+    if (n > (int64_t) UINT32_MAX - e->xlog_rows)
+    {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    if (!e->xlog && xlog_start_publishing(e) != 0)
+        return -1;
     xlog_file_path(path, sizeof(path), g_index_dir, e->db_oid, e->index_oid);
 #ifdef CUVS_TEST_HOOKS
     if (cuvs_fault("CUVS_FAULT_XLOG_WRITE"))
@@ -2451,9 +2507,10 @@ xlog_append(const IndexEntry *e, uint64_t first_item, int64_t n,
         errno = ENOMEM;
         return -1;
     }
+    int64_t synced_rows = __atomic_load_n(&e->xlog->synced_rows, __ATOMIC_ACQUIRE);
     for (int64_t i = 0; i < n; i++)
         cuvs_xlog_record_encode(buf + (size_t) i * rb, e->dim, first_item + (uint64_t) i, tids[i],
-                                (uint64_t) e->xlog_synced, vecs + (size_t) i * e->dim);
+                                (uint64_t) synced_rows, vecs + (size_t) i * e->dim);
     for (size_t done = 0, total = (size_t) n * rb; done < total; )
     {
         ssize_t w = pwrite(fd, buf + done, total - done, end + (off_t) done);
@@ -2489,10 +2546,35 @@ xlog_unappend(IndexEntry *e, int fd)
     {
         LOG_ERROR("xlog: %u/%u: cannot take back refused rows errno=%d; EXTEND is refused until the "
                   "next save\n", e->db_oid, e->index_oid, errno);
-        e->xlog_broken = 1;
+        e->xlog_broken = true;
     }
     close(fd);
 }
+
+#ifdef CUVS_TEST_HOOKS
+/* Announce arrival at a boundary once per daemon; wait for the test to release it. */
+static void
+xlog_test_gate(const char *name)
+{
+    const char *ready = getenv(name);
+    char go[512];
+    int fd;
+
+    if (!ready || snprintf(go, sizeof(go), "%s.go", ready) >= (int) sizeof(go))
+        return;
+    fd = open(ready, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0)
+        return;
+    close(fd);
+    for (int i = 0; i < 2500; i++)
+    {
+        if (access(go, F_OK) == 0)
+            return;
+        usleep(10000);
+    }
+    LOG_ERROR("xlog: timed out waiting for test gate %s\n", name);
+}
+#endif
 
 /* Sync the data without holding g_index_mutex. The caller keeps the fd
  * until it has published the count for VACUUM on this same journal inode. */
@@ -2500,6 +2582,7 @@ static int
 xlog_sync(int fd)
 {
 #ifdef CUVS_TEST_HOOKS
+    xlog_test_gate("CUVS_TEST_XLOG_BEFORE_SYNC");
     if (cuvs_fault("CUVS_FAULT_XLOG_FSYNC"))
     {
         errno = EIO;
@@ -2513,6 +2596,24 @@ xlog_sync(int fd)
 #endif
 }
 
+/* The count only proves a completed data sync. If power loss drops this write,
+ * VACUUM can still treat the tail as unconfirmed even when it can be replayed. */
+static int
+xlog_write_count(int fd, uint32_t rows)
+{
+    uint32_t count[] = {rows, cuvs_crc32(&rows, sizeof(rows))};
+
+#ifdef CUVS_TEST_HOOKS
+    xlog_test_gate("CUVS_TEST_XLOG_BEFORE_PUBLISH");
+    if (cuvs_fault("CUVS_FAULT_XLOG_COUNT_WRITE"))
+    {
+        errno = EIO;
+        return -1;
+    }
+#endif
+    return pwrite_all(fd, count, sizeof(count), offsetof(CuvsXlogHeader, synced_rows));
+}
+
 /* The journal no longer continues e: every row is in the files (a save) or a build replaced them.
  * A journal left behind by a crash before this unlink names the old graph inode.
  * tids_crc = body_crc32 of the .tids now on disk for e (0 with base_n 0: no journal). */
@@ -2521,15 +2622,15 @@ xlog_reset(IndexEntry *e, int64_t base_n, uint32_t tids_crc)
 {
     char path[512];
 
+    xlog_retire(e);
     xlog_file_path(path, sizeof(path), g_index_dir, e->db_oid, e->index_oid);
     if (unlink(path) != 0 && errno != ENOENT)
         LOG_WARN("xlog: unlink %s failed errno=%d (%s)\n", path, errno, strerror(errno));
-    e->xlog_base_n   = base_n;
-    e->xlog_base_crc = tids_crc;
-    e->xlog_rows     = 0;
-    e->xlog_synced   = 0;
-    e->xlog_broken   = 0;
-    e->xlog_epoch    = xlog_next_epoch();
+    e->xlog_base_n         = base_n;
+    e->xlog_base_crc       = tids_crc;
+    e->xlog_rows           = 0;
+    e->xlog_replayed_synced = 0;
+    e->xlog_broken         = false;
 }
 
 /* Failed replays of a journal, per index, for the .tids it continues. A replay that fails three times
@@ -4070,12 +4171,11 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
         if (xl_replay > 0)
             e->file_current = 0;
         e->n_extended    = xl_replay;
-        e->xlog_base_n   = thdr.n_vecs;
-        e->xlog_base_crc = thdr.body_crc32;
-        e->xlog_rows     = xl_replay;
-        e->xlog_synced   = xs.n_durable;
-        e->xlog_broken   = xs.cls == CUVS_XLOG_CORRUPT;
-        e->xlog_epoch    = xlog_next_epoch();
+        e->xlog_base_n         = thdr.n_vecs;
+        e->xlog_base_crc       = thdr.body_crc32;
+        e->xlog_rows           = xl_replay;
+        e->xlog_replayed_synced = xs.n_durable;
+        e->xlog_broken         = xs.cls == CUVS_XLOG_CORRUPT;
 
         /* A tombstone a compaction left behind after its save (the daemon ended before the unlink): drop
          * it now, before an EXTEND can journal a row that reuses a slot it names. */
@@ -4458,6 +4558,7 @@ registry_new_slot(void)
     e->hnsw_idx     = NULL;
     e->rev_tids     = NULL;
     e->rev_item_ids = NULL;
+    e->xlog         = NULL;
     e->pinned       = 0;
     e->inflight     = 0;
     e->file_current = 0;
@@ -4684,6 +4785,7 @@ evict_entry(IndexEntry *e, int device_id, CuvsEvictReason why, int self_replace,
         record_eviction_notice(db, idx, c.last_use ? (int64_t)(now - c.last_use) : -1,
             cuvs_evict_protect_s(c.hits, pp.t_min_s, pp.bonus_s, pp.hits_cap), why);
 
+    xlog_retire(e);
     int idx_pos = (int)(e - g_indexes);
     for (int i = idx_pos; i < g_n_indexes - 1; i++)
         g_indexes[i] = g_indexes[i+1];
@@ -10261,6 +10363,8 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
     /* The new build supersedes the previous generation's extend journal. */
     {
         char xlog_path[512];
+        if (existing)
+            xlog_retire(existing);
         xlog_file_path(xlog_path, sizeof(xlog_path), g_index_dir, cmd->db_oid, cmd->index_oid);
         unlink(xlog_path);
     }
@@ -11403,6 +11507,7 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
     }
     if (e)
     {
+        xlog_retire(e);
         free_delta_cache(e);
         /* ADR-073: free the resident main BF cache — flat's ONLY GPU allocation
          * (handle is NULL), and a cagra index's secondary BF cache. NULL-safe.
@@ -13558,7 +13663,8 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
 
     /* A row the journal cannot take would live in memory only: refuse it, so it goes to .delta. */
     if (e->xlog_base_n > 0
-        && (e->xlog_broken || cmd->dim != e->dim || old_n != e->xlog_base_n + e->xlog_rows))
+        && (e->xlog_broken || (e->xlog && __atomic_load_n(&e->xlog->sync_failed, __ATOMIC_ACQUIRE))
+            || cmd->dim != e->dim || old_n != e->xlog_base_n + e->xlog_rows))
     {
         pthread_mutex_unlock(&g_index_mutex);
         munmap(mem, total);
@@ -13623,7 +13729,7 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
         xfd = xlog_append(e, (uint64_t) old_n, n_new, new_tids_src, new_vecs);
         if (xfd < 0)
         {
-            e->xlog_broken = 1;
+            e->xlog_broken = true;
             LOG_ERROR("[handle_extend] %u/%u: extend journal append failed errno=%d (%s); EXTEND is "
                       "refused until the next save\n", cmd->db_oid, cmd->index_oid, errno, strerror(errno));
             pthread_mutex_unlock(&g_index_mutex);
@@ -13681,14 +13787,15 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
     /* The rows are in the graph and the journal; they are acknowledged only once the journal is on
      * disk: fdatasync after releasing the mutex (it is global). A row that is not acknowledged goes
      * to .delta too; the merges drop the copy. */
-    int64_t   end_rows = 0;
-    uint32_t  epoch = 0;
+    int64_t      end_rows = 0;
+    XlogPublish *xlog = NULL;
     long long tot_now = (long long) e->n_vecs, ext_now = (long long) e->n_extended;
     if (xfd >= 0)
     {
         e->xlog_rows += n_new;
         end_rows = e->xlog_rows;
-        epoch    = e->xlog_epoch;
+        xlog     = e->xlog;
+        __atomic_add_fetch(&xlog->refs, 1, __ATOMIC_RELAXED);
     }
 
     pthread_mutex_unlock(&g_index_mutex);
@@ -13700,20 +13807,15 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
         int sync_errno = errno;
         const char *sync_op = "fdatasync";
 
-        pthread_mutex_lock(&g_index_mutex);
-        IndexEntry *e2 = find_index(cmd->db_oid, cmd->index_oid);
-        if (e2 && e2->xlog_epoch == epoch)
+        pthread_mutex_lock(&xlog->mutex);
+        if (!xlog->retired)
         {
-            if (srx == 0 && e2->xlog_synced < end_rows)
+            /* Serialize the comparison and the on-disk write, not the data
+             * sync. A later request may already have published a larger count. */
+            if (srx == 0 && __atomic_load_n(&xlog->synced_rows, __ATOMIC_RELAXED) < end_rows)
             {
-                uint32_t rows = (uint32_t) end_rows;
-                uint32_t count[] = {rows, cuvs_crc32(&rows, sizeof(rows))};
-
-                /* The count is evidence only of a completed data sync. If
-                 * power loss drops this write, VACUUM treats that tail as
-                 * unconfirmed even when the records can be replayed. */
-                if (pwrite_all(xfd, count, sizeof(count), offsetof(CuvsXlogHeader, synced_rows)) == 0)
-                    e2->xlog_synced = end_rows;
+                if (xlog_write_count(xfd, (uint32_t) end_rows) == 0)
+                    __atomic_store_n(&xlog->synced_rows, end_rows, __ATOMIC_RELEASE);
                 else
                 {
                     sync_errno = errno;
@@ -13722,9 +13824,10 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
                 }
             }
             if (srx != 0)
-                e2->xlog_broken = 1;
+                __atomic_store_n(&xlog->sync_failed, true, __ATOMIC_RELEASE);
         }
-        pthread_mutex_unlock(&g_index_mutex);
+        pthread_mutex_unlock(&xlog->mutex);
+        xlog_unref(xlog);
         close(xfd);
         if (srx != 0)
         {

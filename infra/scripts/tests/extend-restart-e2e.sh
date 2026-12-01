@@ -27,11 +27,16 @@
 #   replay_batch            batches of 200, 256 and 400 rows after a replay are found
 #   fault_fsync             the journal's fdatasync fails: the row goes to .delta and is
 #                           returned once, before and after a SIGKILL (a CUVS_TEST_HOOKS server)
+#   fault_count             same fallback when writing the durable count fails
 #   fault_replay            the replay fails three times: the index is marked stale
 #                           (a CUVS_TEST_HOOKS server)
 #   vacuum_tentative_tail   VACUUM rejects a bound covering an unconfirmed append
 #   reindex_same_tids       a leftover journal cannot replay onto a rebuilt graph
 #   saved_tombstone_plan    a cached plan cannot skip a tombstone after a save
+#   publish_order          a later sync can finish first, without acknowledging the stalled INSERT
+#   publish_retired        a sync that finishes after compaction cannot publish to the old journal
+#   publish_unrelated      a search of another index does not wait for a journal count write
+#                           (all three publish cases need a CUVS_TEST_HOOKS server)
 #
 # A case is PASS, FAIL (a wrong answer) or INVALID (its precondition did not hold, or a
 # statement failed); only PASS counts. Exit 0: all PASS. 1: a FAIL. 2: no FAIL, an INVALID.
@@ -46,8 +51,9 @@ PG_CONFIG=${PG_CONFIG:-pg_config}
 REPS=${REPS:-3}
 ALL="sigkill sigterm race retry after again again_no_daemon died_unsaved failed_save slash own_dir"
 ALL="$ALL reindex_old_cagra failed_save_twice compact_left_tombstone between_renames"
-EXTRA="torn damaged replay_batch fault_fsync fault_replay"
+EXTRA="torn damaged replay_batch fault_fsync fault_replay fault_count"
 EXTRA="$EXTRA vacuum_tentative_tail reindex_same_tids saved_tombstone_plan"
+EXTRA="$EXTRA publish_order publish_retired publish_unrelated"
 CASES=${CASES:-$ALL}
 DAEMON_ENV=          # VAR=value words for the next start_daemon (test-hook faults)
 
@@ -393,23 +399,31 @@ case_replay_batch() {
     done
 }
 
-case_fault_fsync() {
+xlog_fault_falls_back() {    # xlog_fault_falls_back <daemon env assignment> <operation>
+    local extended
+
     make_table
     stop_daemon TERM
-    DAEMON_ENV=CUVS_FAULT_XLOG_FSYNC=1
+    DAEMON_ENV=$1
     start_daemon
     DAEMON_ENV=
     index_top 300 > /dev/null
     q -c "INSERT INTO $T VALUES (901,'[2400,1,0,0]')"
-    need "the server has no test hooks" grep -q "extend journal fdatasync failed" "$R/daemon.log"
+    need "the injected error was not observed" grep -Fq "extend journal $2 failed" "$R/daemon.log"
+    expect_synced_rows "$(journal_of)" 0
     expect2 2400
     q -c "INSERT INTO $T VALUES (902,'[2500,1,0,0]')"     # refused until a save: .delta only
+    extended=$(stat_of extend_count)
+    SEEN="$SEEN extended=$extended,want=1"
+    [ "$extended" = 1 ] && [ -s "$(file_of delta)" ] || WRONG=1
     expect2 2500
     stop_daemon KILL
     start_daemon
     expect2 2400
     expect2 2500
 }
+case_fault_fsync() { xlog_fault_falls_back CUVS_FAULT_XLOG_FSYNC=1 fdatasync; }
+case_fault_count() { xlog_fault_falls_back CUVS_FAULT_XLOG_COUNT_WRITE=1 "durable count write"; }
 
 case_fault_replay() {
     local st
@@ -430,6 +444,141 @@ case_fault_replay() {
     if [ -e "$st" ]; then SEEN="$SEEN stale=yes"; else SEEN="$SEEN stale=no"; WRONG=1; fi
     stop_daemon TERM
     start_daemon
+}
+
+wait_for_file() {
+    for _ in $(seq 150); do
+        [ ! -f "$1" ] || return 0
+        sleep 0.1
+    done
+    return 1
+}
+
+expect_synced_rows() {    # expect_synced_rows <journal> <count>
+    local got
+
+    got=$(python3 -c '
+import struct, sys, zlib
+with open(sys.argv[1], "rb") as f:
+    f.seek(40)
+    count = f.read(8)
+rows, crc = struct.unpack("<II", count)
+print(rows if crc == zlib.crc32(count[:4]) else "bad_crc")
+' "$1") || got=unreadable
+    SEEN="$SEEN $(basename "$1"):synced=$got,want=$2"
+    [ "$got" = "$2" ] || WRONG=1
+}
+
+start_publish_case() {   # start_publish_case <test hook>
+    stop_daemon TERM
+    DAEMON_ENV="$1=$R/$T.gate"
+    start_daemon
+    DAEMON_ENV=
+    make_table
+}
+
+case_publish_order() {
+    local a j ack
+
+    start_publish_case CUVS_TEST_XLOG_BEFORE_SYNC
+    j=$(journal_of)
+    q -c "INSERT INTO $T VALUES (901,'[2400,1,0,0]')" &
+    a=$!
+    need "the first EXTEND did not reach the sync gate" wait_for_file "$R/$T.gate"
+    if [ -z "$WHY" ]; then
+        expect_synced_rows "$j" 0
+        need "the second INSERT failed" q -c "INSERT INTO $T VALUES (902,'[2500,1,0,0]')"
+        expect_synced_rows "$j" 2
+        ack=$(q -c "SELECT count(*) FROM $T WHERE id = 901")
+        SEEN="$SEEN first_visible_before_own_sync=$ack"
+        [ "$ack" = 0 ] || WRONG=1
+    fi
+    touch "$R/$T.gate.go"
+    need "the first INSERT failed" wait "$a"
+    [ -z "$WHY" ] || return
+    expect_synced_rows "$j" 2
+    [ ! -s "$(file_of delta)" ] || WRONG=1
+    stop_daemon KILL
+    start_daemon
+    expect2 2400
+    expect2 2500
+}
+
+case_publish_retired() {
+    local a j old
+
+    start_publish_case CUVS_TEST_XLOG_BEFORE_SYNC
+    delete 30
+    vacuum_without_daemon
+    need "VACUUM wrote no tombstone" [ -s "$(file_of tombstone)" ]
+    [ -z "$WHY" ] || return
+    j=$(journal_of)
+    old="$R/$T.retired"
+    q -c "INSERT INTO $T VALUES (901,'[2400,1,0,0]')" &
+    a=$!
+    need "the first EXTEND did not reach the sync gate" wait_for_file "$R/$T.gate"
+    if [ -z "$WHY" ]; then
+        need "cannot retain the old journal inode for inspection" ln "$j" "$old"
+        need "compaction failed" compact
+        need "compaction did not retire the old journal" [ ! -e "$j" ]
+        need "INSERT in the new generation failed" q -c "INSERT INTO $T VALUES (902,'[2500,1,0,0]')"
+        need "no new journal inode" [ -s "$j" ]
+        if [ "$j" -ef "$old" ]; then
+            WHY="$WHY [compaction reused the journal inode]"
+        fi
+    fi
+    touch "$R/$T.gate.go"
+    need "INSERT from the old generation failed" wait "$a"
+    [ -z "$WHY" ] || return
+    expect_synced_rows "$old" 0
+    expect_synced_rows "$j" 1
+    [ ! -s "$(file_of delta)" ] || WRONG=1
+    stop_daemon KILL
+    start_daemon
+    expect2 2400
+    expect2 2500
+}
+
+case_publish_unrelated() {
+    local a b before after got plan ready
+    local other="${T}_other" out="$R/$T.search"
+
+    start_publish_case CUVS_TEST_XLOG_BEFORE_PUBLISH
+    T="$other" make_table
+    plan=$(q -c "SET enable_seqscan = off" -c "SET enable_bitmapscan = off" \
+             -c "EXPLAIN SELECT id FROM $other ORDER BY v <-> '[300,1,0,0]'::vector LIMIT 1")
+    need "no unrelated index scan plan" [ "${plan#*"Index Scan using ${other}_i"}" != "$plan" ]
+    before=$(T="$other" stat_of search_count)
+    need "no unrelated index search counter" test -n "$before"
+    [ -z "$WHY" ] || return
+    q -c "INSERT INTO $T VALUES (901,'[2400,1,0,0]')" &
+    a=$!
+    need "the first EXTEND did not reach the publish gate" wait_for_file "$R/$T.gate"
+    if [ -z "$WHY" ]; then
+        (
+            T="$other" index_top 300 > "$out" &&
+                touch "$out.done"
+        ) &
+        b=$!
+        ready=no
+        if wait_for_file "$out.done"; then
+            ready=yes
+        else
+            WRONG=1
+        fi
+        SEEN="$SEEN unrelated_search_finished_while_publishing=$ready"
+        expect_synced_rows "$(journal_of)" 0
+    fi
+    touch "$R/$T.gate.go"
+    need "INSERT failed" wait "$a"
+    [ -z "$WHY" ] || return
+    need "unrelated search failed" wait "$b"
+    got=$(cat "$out")
+    after=$(T="$other" stat_of search_count)
+    SEEN="$SEEN unrelated_id=$got,want=300 unrelated_search_count=$before:$after"
+    [ "$got" = 300 ] && [ "$after" = "$((before + 1))" ] || WRONG=1
+    expect_synced_rows "$(journal_of)" 1
+    expect2 2400
 }
 
 # The crash windows below are emulated by putting files back as they were at that moment.
