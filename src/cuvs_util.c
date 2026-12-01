@@ -10,6 +10,12 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+/* strtok_r (cuvs_host_memory_remaining_at) is POSIX: some unit-test targets compile this file with -std=c11, which
+ * hides it unless asked for. Before any include. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "cuvs_util.h"
 #include "cuvs_ipc.h"   /* CUVS_STATUS_* defines (PG-free, CUDA-free) */
 #include "cuvs_admission_contract.h"   /* CuvsAdmissionReason (breaker classification) */
@@ -2536,4 +2542,172 @@ cuvs_admission_workspace_check(const CuvsAdmissionWorkspaceInput *in)
     lw.lw_pending = in->lw_pending;
     lw.host_guard = in->host_guard;
     return cuvs_lw_admit(&lw).reason;
+}
+
+/* Host memory a process may still use: MemAvailable, bounded by every cgroup v2 ancestor's memory.max minus
+ * memory.current (moved here from the daemon so the backend's build cap reads the same). */
+/* What the kernel can reclaim from cgroup `group` before it enforces memory.max (see cuvs_host_memory_remaining_at). */
+uint64_t
+cuvs_cgroup_reclaimable_at(const char *cgroup_root, const char *group)
+{
+    char path[8192 + 512], sl[256];
+    unsigned long long active = 0, inactive = 0, slab = 0, dirty = 0, writeback = 0, v;
+    FILE *m;
+
+    snprintf(path, sizeof(path), "%s%s/memory.stat", cgroup_root, group);
+    m = fopen(path, "r");
+    if (m == NULL)
+        return 0;
+    while (fgets(sl, sizeof(sl), m))
+    {
+        if (sscanf(sl, "active_file %llu", &v) == 1) active = v;
+        else if (sscanf(sl, "inactive_file %llu", &v) == 1) inactive = v;
+        else if (sscanf(sl, "slab_reclaimable %llu", &v) == 1) slab = v;
+        else if (sscanf(sl, "file_dirty %llu", &v) == 1) dirty = v;
+        else if (sscanf(sl, "file_writeback %llu", &v) == 1) writeback = v;
+    }
+    fclose(m);
+    if (active > UINT64_MAX / 4 || inactive > UINT64_MAX / 4 || slab > UINT64_MAX / 4)
+        return 0;
+    v = active + inactive + slab;
+    return (dirty + writeback < v) ? v - dirty - writeback : 0;
+}
+
+int
+cuvs_host_memory_remaining_at(const CuvsHostMemPaths *paths, uint64_t *out, char *error, size_t error_len)
+{
+    FILE *f = fopen(paths->meminfo, "r");
+    char line[4096];
+    unsigned long long available = 0;
+    *out = 0;
+    if (!f) return -1;
+    while (fgets(line, sizeof(line), f))
+        if (sscanf(line, "MemAvailable: %llu kB", &available) == 1) break;
+    fclose(f);
+    if (!available || available > UINT64_MAX / 1024) return -1;
+    uint64_t budget = available * 1024;
+    /* Unified cgroup: include every ancestor, since a parent's remaining
+     * memory limit constrains us even when the leaf says max. */
+    f = fopen(paths->self_cgroup, "r");
+    if (!f) return -1; // an unreadable cgroup limit is not unlimited
+    if (f)
+    {
+        while (fgets(line, sizeof(line), f))
+        {
+            if (strncmp(line, "0::", 3))
+            {
+                // Do not silently ignore a legacy memory-controller limit.
+                // The bounded path currently resolves unified cgroup v2 only.
+                char *first = strchr(line, ':'), *last;
+                if (first && (last = strchr(first + 1, ':')) != NULL)
+                {
+                    *last = '\0';
+                    char *save = NULL;
+                    char *controller = strtok_r(first + 1, ",", &save);
+                    while (controller)
+                    {
+                        if (strcmp(controller, "memory") == 0)
+                        {
+                            snprintf(error, error_len, "HNSW capacity: cgroup v1 memory controller is unsupported; use verified cgroup v2");
+                            fclose(f); return -1;
+                        }
+                        controller = strtok_r(NULL, ",", &save);
+                    }
+                }
+                continue;
+            }
+            char group[4096], path[8192 + 512];
+            snprintf(group, sizeof(group), "%s", line + 3);
+            group[strcspn(group, "\n")] = '\0';
+            if (strstr(group, "..")) { fclose(f); return -1; }
+            for (;;)
+            {
+                unsigned long long limit, current;
+                FILE *m;
+                snprintf(path, sizeof(path), "%s%s/memory.max", paths->cgroup_root, group);
+                m = fopen(path, "r");
+                if (m)
+                {
+                    int numeric = fscanf(m, "%llu", &limit) == 1;
+                    fclose(m);
+                    if (numeric)
+                    {
+                        snprintf(path, sizeof(path), "%s%s/memory.current", paths->cgroup_root, group);
+                        m = fopen(path, "r");
+                        if (!m) { fclose(f); return -1; }
+                        int ok = fscanf(m, "%llu", &current) == 1;
+                        fclose(m);
+                        if (!ok) { fclose(f); return -1; }
+                        /* memory.current counts the page cache and the reclaimable slab, which the kernel
+                         * reclaims before it enforces the limit, so they are room: the file LRU (active_file +
+                         * inactive_file; shmem and tmpfs sit on the anon LRU and are not in it) and
+                         * slab_reclaimable, less the dirty and writeback pages, which must be written first
+                         * (memory.stat; an absent file or key counts as none). */
+                        unsigned long long reclaimable = cuvs_cgroup_reclaimable_at(paths->cgroup_root, group);
+                        if (reclaimable > current) reclaimable = current;
+                        current -= reclaimable;
+                        uint64_t remaining = current < limit ? limit - current : 0;
+                        if (remaining < budget) budget = remaining;
+                    }
+                }
+                char *slash = strrchr(group, '/');
+                if (!slash) break;
+                *slash = '\0';
+            }
+        }
+        fclose(f);
+    }
+    *out = budget;
+    return 0;
+}
+
+size_t
+cuvs_build_cap_auto_at(const CuvsHostMemPaths *paths, double ratio, int bound_by_cgroup,
+                       char *basis, size_t basis_len, int *fell_back)
+{
+    uint64_t remaining = 0;
+    char     error[160] = "";
+    FILE    *f;
+    char     line[256];
+    unsigned long long kb = 0;
+
+    if (fell_back) *fell_back = 0;
+    if (bound_by_cgroup && cuvs_host_memory_remaining_at(paths, &remaining, error, sizeof(error)) == 0)
+    {
+        double cap = (double) remaining * ratio;
+        if (basis)
+            snprintf(basis, basis_len, "%llu MB left: MemAvailable, bounded for this process's cgroup v2 group and each "
+                     "ancestor by memory.max less what memory.current holds beyond reclaimable page cache and slab",
+                     (unsigned long long) (remaining / (1024 * 1024)));
+        if (cap < 1.0)
+            return 1;               /* nothing left: a cap no build fits (0 would mean no cap) */
+        return cap >= (double) SIZE_MAX ? SIZE_MAX : (size_t) cap;
+    }
+    /* MemAvailable alone: not bounded by a cgroup on purpose (the memory is the daemon's, which applies its own
+     * limit), or the cgroup limit cannot be read (cgroup v1, an unreadable file) and it is the old behavior. */
+    if (bound_by_cgroup && fell_back) *fell_back = 1;
+    f = fopen(paths->meminfo, "r");
+    if (f == NULL)
+    {
+        if (basis) snprintf(basis, basis_len, "no limit: neither the cgroup limit nor MemAvailable could be read");
+        return 0;
+    }
+    while (fgets(line, sizeof(line), f))
+        if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1)
+            break;
+    fclose(f);
+    if (kb == 0 || kb > UINT64_MAX / 1024)
+    {
+        if (basis) snprintf(basis, basis_len, "no limit: MemAvailable could not be read");
+        return 0;
+    }
+    if (basis)
+    {
+        if (!bound_by_cgroup)
+            snprintf(basis, basis_len, "MemAvailable, %llu MB (the daemon bounds its own memory by its cgroup)", kb / 1024);
+        else
+            snprintf(basis, basis_len, "MemAvailable, %llu MB, because the cgroup v2 limit could not be read (%s)",
+                     kb / 1024, error[0] ? error : "a cgroup file could not be read");
+    }
+    return (size_t) ((double) kb * 1024.0 * ratio);
 }

@@ -95,8 +95,9 @@ resident_final(bytes) ≈ N × (dim × 4 + graph_degree × 4)
 ```
 per-GPU 예산 = --max-vram-mb (생략 시 물리 VRAM의 90%)
 ```
-`cuvs.build_mem_safety_ratio=0.5`는 PostgreSQL 호스트의 `MemAvailable`에서
-빌드 corpus 메모리 상한을 계산할 때 쓰인다. GPU VRAM 예산의 절반이 아니다.
+`cuvs.build_mem_safety_ratio=0.5`는 빌드 corpus 메모리 상한을 계산할 때 쓰인다. 기준은 PostgreSQL
+백엔드가 쓸 수 있는 남은 메모리다: 호스트의 `MemAvailable`을 백엔드 cgroup v2 그룹과 조상의
+`memory.max − (memory.current − 회수 가능한 page cache와 slab)`으로 묶은 값(HNSW 경로는 `MemAvailable`). GPU VRAM 예산의 절반이 아니다.
 
 ### B. auto shard_count 결정 규칙
 
@@ -133,7 +134,7 @@ sharding은 **멀티 GPU VM**에서만 auto가 ≥2를 생성한다.
 
 100% 설정 시 CUDA 내부 컨텍스트 오버헤드로 OOM이 발생할 수 있다.
 `cuvs.max_build_mem_mb=0`(auto) 상태의 `build_mem_safety_ratio=0.5`는
-PostgreSQL 호스트의 `MemAvailable`에 적용되는 corpus 상한이다.
+백엔드가 쓸 수 있는 남은 메모리(위 정의)에 적용되는 corpus 상한이다.
 
 ### D. artifact 디스크 크기 추정
 

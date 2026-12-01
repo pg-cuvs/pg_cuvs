@@ -13,6 +13,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stddef.h>
+#include <sys/stat.h>   /* mkdir: the fake cgroup tree */
+#include <unistd.h>     /* getpid */
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -1780,10 +1782,92 @@ test_vectors_write_multi(void)
     }
 }
 
+/* M-25: the auto build cap is a fraction of the memory the backend may still use, which a cgroup v2 limit bounds (a
+ * container's /proc/meminfo shows the host's). Fake tree under /tmp. */
+static void
+cap_put(const char *root, const char *rel, const char *text)
+{
+    char path[512], dir[512];
+    FILE *f;
+    snprintf(path, sizeof(path), "%s%s", root, rel);
+    snprintf(dir, sizeof(dir), "%s", path);
+    for (char *q = dir + strlen(root) + 1; *q; q++)
+        if (*q == '/') { *q = '\0'; mkdir(dir, 0700); *q = '/'; }
+    f = fopen(path, "w");
+    if (f) { fputs(text, f); fclose(f); }
+}
+
+static void
+cap_rm_tree(const char *root)
+{
+    char cmd[600];
+    if (strstr(root, "pgcuvs-cap-") == NULL) return;   /* only the tree this test made */
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);
+    if (system(cmd) != 0) fprintf(stderr, "test_build_cap_cgroup: could not remove %s\n", root);
+}
+
+#define CAP(r) cuvs_build_cap_auto_at(&p, 0.5, 1, basis, sizeof(basis), &fb)
+static void
+test_build_cap_cgroup(void)
+{
+    char root[512], meminfo[600], cg[600], cgroot[600], basis[400];
+    int  fb = -1;
+    const char *tmp = getenv("TMPDIR");
+    CuvsHostMemPaths p = {meminfo, cg, cgroot};
+    snprintf(root, sizeof(root), "%s/pgcuvs-cap-%d", (tmp && tmp[0]) ? tmp : "/tmp", (int) getpid());
+    mkdir(root, 0700);
+    snprintf(meminfo, sizeof(meminfo), "%s/proc/meminfo", root);
+    snprintf(cg, sizeof(cg), "%s/proc/self/cgroup", root);
+    snprintf(cgroot, sizeof(cgroot), "%s/sys/fs/cgroup", root);
+    cap_put(root, "/proc/meminfo", "MemTotal: 16000000 kB\nMemAvailable: 8000000 kB\n");
+    cap_put(root, "/proc/self/cgroup", "0::/\n");
+    cap_put(root, "/sys/fs/cgroup/memory.max", "1000000000\n");
+    cap_put(root, "/sys/fs/cgroup/memory.current", "200000000\n");
+    ASSERT(CAP(1) == 400000000u && fb == 0, "cap: half of what the cgroup leaves, not of MemAvailable");
+    ASSERT(strstr(basis, "cgroup v2") != NULL, "cap: the basis names the cgroup limit");
+    /* the HNSW route budget is not bounded by the backend's cgroup (the daemon bounds its own memory) */
+    ASSERT(cuvs_build_cap_auto_at(&p, 0.5, 0, basis, sizeof(basis), &fb) == (size_t) 8000000 * 1024 / 2 && fb == 0,
+           "cap: not bound by the cgroup -> MemAvailable, no fallback");
+    /* what current holds that the kernel reclaims before the limit is room: the file LRU, active and inactive (a
+     * table read twice is active), and the reclaimable slab, less dirty and writeback pages; shmem is not in it */
+    cap_put(root, "/sys/fs/cgroup/memory.current", "900000000\n");
+    cap_put(root, "/sys/fs/cgroup/memory.stat", "anon 300000000\nfile 600000000\ninactive_file 500000000\n");
+    ASSERT(CAP(1) == 300000000u, "cap: inactive page cache counts as room");
+    cap_put(root, "/sys/fs/cgroup/memory.stat",
+            "anon 100000000\nfile 800000000\nshmem 50000000\nactive_file 600000000\ninactive_file 150000000\n"
+            "slab_reclaimable 60000000\nfile_dirty 10000000\nfile_writeback 0\n");
+    /* reclaimable = 600 + 150 + 60 - 10 = 800 MB; current - 800 = 100; left 900; half 450 */
+    ASSERT(CAP(1) == 450000000u, "cap: active page cache and reclaimable slab count, dirty pages do not");
+    cap_put(root, "/sys/fs/cgroup/memory.stat", "inactive_file 950000000\n");
+    ASSERT(CAP(1) == 500000000u, "cap: reclaimable above current is clamped");
+    cap_put(root, "/sys/fs/cgroup/memory.stat", "anon 1\n");
+    cap_put(root, "/sys/fs/cgroup/memory.current", "200000000\n");
+    cap_put(root, "/sys/fs/cgroup/memory.max", "max\n");
+    ASSERT(CAP(1) == (size_t) 8000000 * 1024 / 2 && fb == 0, "cap: no cgroup limit -> MemAvailable");
+    cap_put(root, "/sys/fs/cgroup/memory.max", "100000000\n");
+    ASSERT(CAP(1) == 1, "cap: a cgroup at its limit leaves room for nothing (not 0 = no cap)");
+    /* an ancestor's limit binds, with its own reclaimable cache */
+    cap_put(root, "/proc/self/cgroup", "0::/a/b\n");
+    cap_put(root, "/sys/fs/cgroup/a/b/memory.max", "max\n");
+    cap_put(root, "/sys/fs/cgroup/a/memory.max", "2000000000\n");
+    cap_put(root, "/sys/fs/cgroup/a/memory.current", "1900000000\n");
+    cap_put(root, "/sys/fs/cgroup/a/memory.stat", "active_file 800000000\ninactive_file 100000000\n");
+    cap_put(root, "/sys/fs/cgroup/memory.max", "max\n");
+    ASSERT(CAP(1) == 500000000u, "cap: an ancestor's limit less its reclaimable cache binds");
+    cap_put(root, "/proc/self/cgroup", "12:cpu,memory:/x\n0::/\n");
+    ASSERT(CAP(1) == (size_t) 8000000 * 1024 / 2 && fb == 1 && strstr(basis, "cgroup v1") != NULL,
+           "cap: an unreadable (v1) cgroup limit -> MemAvailable, as before, and the basis says why");
+    cap_put(root, "/proc/meminfo", "MemTotal: 16000000 kB\n");
+    ASSERT(CAP(1) == 0, "cap: nothing readable -> 0 (no cap), as before");
+    cap_rm_tree(root);
+}
+#undef CAP
+
 int
 main(void)
 {
     test_tid_roundtrip();
+    test_build_cap_cgroup();
     test_parse_index_filename();
     test_proto_frame_layout();
     test_status_str();

@@ -283,8 +283,8 @@ workspace allocations can still produce a genuine allocation failure.
 
 | GUC | Type | Default | Range | Set by | Purpose |
 |-----|------|---------|-------|--------|---------|
-| `cuvs.max_build_mem_mb` | int | `0` (auto) | 0–INT_MAX | USERSET | Backend memory cap for accumulating a build corpus; 0 = `MemAvailable × safety_ratio` |
-| `cuvs.build_mem_safety_ratio` | real | `0.5` | 0.01–0.95 | USERSET | `MemAvailable` fraction usable when `max_build_mem_mb=0` |
+| `cuvs.max_build_mem_mb` | int | `0` (auto) | 0–INT_MAX | USERSET | Backend memory cap for accumulating a build corpus; 0 = auto: `safety_ratio × min(MemAvailable, memory.max − (memory.current − reclaimable) of the backend's cgroup v2 group and each ancestor)` for a CAGRA, flat or IVF-PQ corpus (reclaimable: `active_file + inactive_file + slab_reclaimable − file_dirty − file_writeback` from `memory.stat`); `safety_ratio × MemAvailable` for the HNSW route budget (the daemon bounds its own memory) and when the cgroup limit cannot be read (cgroup v1, an unreadable file: logged once per backend). Read once when the build starts: concurrent builds are not added up, and the daemon's own host memory during a build is left to the ratio's margin. A parallel build's participants share the cap. `memory.high`, swap and a pod limit outside the container's cgroup namespace are not looked at |
+| `cuvs.build_mem_safety_ratio` | real | `0.5` | 0.01–0.95 | USERSET | Fraction of the memory left (see `cuvs.max_build_mem_mb`) usable when `max_build_mem_mb=0` |
 
 ### Search / recall / write-path routing
 
@@ -589,7 +589,7 @@ admission. Before a managed build starts, the daemon estimates
 multiple of 4, `igd` = intermediate_graph_degree) and refuses the build when
 `max(0, N_m − (reserved − used)) + lw_ub + lw_pending` exceeds physical free GPU
 memory (overcommit `off`: AR6, 53400) or exceeds it by more than the host guard
-`min(MemAvailable/2, cgroup remaining/2)` (overcommit `on`: AR7, 53200; an
+`min(MemAvailable/2, cgroup remaining/2)`, where a cgroup's remaining is `memory.max − (memory.current − reclaimable page cache and slab)` (overcommit `on`: AR7, 53200; an
 unreadable cgroup or cgroup v1 gives a guard of 0). `lw_pending` is the sum of
 `lw_ub` over managed builds already admitted on the same GPU. The estimate is not
 an upper bound.

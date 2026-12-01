@@ -870,3 +870,27 @@ typedef struct CuvsBatchKey {
  * *n_groups_out = number of distinct keys. group_id_out must hold n ints. */
 void cuvs_batch_group(const CuvsBatchKey *keys, int n,
                          int *group_id_out, int *n_groups_out);
+
+/* Memory this process may still use, in bytes, into *out: MemAvailable from `meminfo`, bounded by memory.max minus
+ * memory.current of the process's cgroup v2 group and every ancestor (a parent's limit binds even when the leaf says
+ * max). What memory.current holds that the kernel reclaims before it enforces the limit counts as room
+ * (cuvs_cgroup_reclaimable_at). A group whose memory.max is absent, unreadable or "max" has no limit of its own; a
+ * missing memory.stat counts as nothing reclaimable. Returns 0, or -1 when `meminfo` or `self_cgroup` cannot be read,
+ * when the memory.current of a group with a numeric limit cannot, when a path holds "..", or when a cgroup v1 memory
+ * controller is in use (error says so): an unreadable limit is not taken as no limit. The paths are injectable. */
+typedef struct CuvsHostMemPaths {
+    const char *meminfo;      /* /proc/meminfo */
+    const char *self_cgroup;  /* /proc/self/cgroup */
+    const char *cgroup_root;  /* /sys/fs/cgroup */
+} CuvsHostMemPaths;
+int cuvs_host_memory_remaining_at(const CuvsHostMemPaths *paths, uint64_t *out, char *error, size_t error_len);
+/* Bytes of memory.current of cgroup `group` (under `cgroup_root`) the kernel can reclaim before it enforces memory.max:
+ * active_file + inactive_file + slab_reclaimable - file_dirty - file_writeback from memory.stat (0 without the file).
+ * shmem and tmpfs pages sit on the anon LRU and are not counted. */
+uint64_t cuvs_cgroup_reclaimable_at(const char *cgroup_root, const char *group);
+/* The automatic build-corpus cap: `ratio` of what cuvs_host_memory_remaining_at reads when bound_by_cgroup (at least
+ * 1 byte, so a cgroup at its limit refuses every build); `ratio` of MemAvailable alone when not, or when the cgroup
+ * limit cannot be read (*fell_back = 1 then); 0 (no cap) when neither can. `basis` (may be NULL) says in a sentence
+ * what the cap was computed from, for an error's detail. */
+size_t cuvs_build_cap_auto_at(const CuvsHostMemPaths *paths, double ratio, int bound_by_cgroup,
+                              char *basis, size_t basis_len, int *fell_back);

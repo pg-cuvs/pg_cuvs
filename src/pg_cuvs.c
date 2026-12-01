@@ -14,6 +14,7 @@
 
 #include "postgres.h"
 #include "lib/stringinfo.h"
+#include "port/atomics.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "miscadmin.h"
@@ -170,8 +171,8 @@ static int cuvs_search_width      = 0;     /* 0=SDK default */
 static int cuvs_rmm_pool_mb       = 0;     /* show hook reads the daemon's applied value */
 static int cuvs_rmm_pool_max_percent = 0;
 static char *cuvs_rmm_pool_status = NULL;
-int   cuvs_max_build_mem_mb       = 0;     /* 0 = auto (MemAvailable * safety_ratio); >0 = hard cap MB */
-double cuvs_build_mem_safety_ratio = 0.5;  /* auto-limit fraction of MemAvailable */
+int   cuvs_max_build_mem_mb       = 0;     /* 0 = auto (safety_ratio of the memory left, see cuvs_effective_build_cap_bytes); >0 = hard cap MB */
+double cuvs_build_mem_safety_ratio = 0.5;  /* auto-limit fraction of the memory left */
 double cuvs_max_stale_fraction     = 0.10; /* deleted-since-build fraction that reroutes to CPU */
 int   cuvs_max_delta_rows          = 10000; /* pending-insert delta cap; 0 disables delta (Phase 3A) */
 int   cuvs_delta_search_mode       = 0;    /* 0=auto, 1=cpu, 2=gpu (Phase 3A-3) */
@@ -1657,7 +1658,7 @@ _PG_init(void)
         "cuvs.max_build_mem_mb",
         "CAGRA corpus limit / HNSW host route selection budget (MB).",
         "For HNSW this is an estimate-based route budget, not an RSS upper bound. "
-        "0 = auto (MemAvailable * cuvs.build_mem_safety_ratio). >0 = corpus cap in MB. "
+        "0 = auto (cuvs.build_mem_safety_ratio of the memory left: MemAvailable, bounded for a CAGRA, flat or IVF-PQ corpus by the backend's cgroup v2 limits). >0 = corpus cap in MB. "
         "CREATE INDEX fails fast with a clear error instead of OOM-killing the backend.",
         &cuvs_max_build_mem_mb,
         0, 0, INT_MAX,
@@ -1666,7 +1667,7 @@ _PG_init(void)
 
     DefineCustomRealVariable(
         "cuvs.build_mem_safety_ratio",
-        "Fraction of MemAvailable usable for a build corpus when max_build_mem_mb=0 (auto).",
+        "Fraction of the memory left (MemAvailable, bounded by the backend's cgroup v2 limits for a corpus the backend holds) usable for a build corpus when max_build_mem_mb=0 (auto).",
         "Only used in auto mode. Lower is safer against OOM; higher allows larger builds.",
         &cuvs_build_mem_safety_ratio,
         0.5, 0.01, 0.95,
@@ -3681,37 +3682,44 @@ cuvs_index_metric(Relation indexRel)
  * it to the daemon. On a large table that can OOM-kill the backend. The cap
  * lets a build fail fast with a clear error instead. See plan Step 5.
  * ---------------------------------------------------------------- */
-static size_t
-read_mem_available_bytes(void)
-{
-    FILE  *f = fopen("/proc/meminfo", "r");
-    char   line[256];
-    size_t kb = 0;
-
-    if (!f)
-        return 0;   /* non-Linux or unreadable: caller treats as "no limit" */
-    while (fgets(line, sizeof(line), f))
-    {
-        if (sscanf(line, "MemAvailable: %zu kB", &kb) == 1)
-            break;
-    }
-    fclose(f);
-    return kb * (size_t) 1024;
-}
-
 /* Effective build-memory cap in bytes. 0 means "no limit" (hard cap unset and
- * MemAvailable unknown). */
+ * MemAvailable unknown). basis (may be NULL) gets the sentence an error's detail uses.
+ * bound_by_cgroup: the corpus is this backend's memory (CAGRA, flat, IVF-PQ: memfd, shm or
+ * heap, charged to its cgroup). The HNSW input is a disk spool and the memory is the daemon's,
+ * which bounds it by its own cgroup: the backend passes MemAvailable there, as before. */
 static size_t
-cuvs_effective_build_cap_bytes(void)
+cuvs_effective_build_cap_bytes(bool bound_by_cgroup, char *basis, size_t basis_len)
 {
-    if (cuvs_max_build_mem_mb > 0)
-        return (size_t) cuvs_max_build_mem_mb * 1024 * 1024;   /* operator hard cap */
+    static bool fallback_logged = false;
+    size_t      cap;
+    int         fell_back = 0;
+    char        why[320];
 
-    /* auto: a fraction of currently-available host memory */
-    size_t avail = read_mem_available_bytes();
-    if (avail == 0)
-        return 0;
-    return (size_t) ((double) avail * cuvs_build_mem_safety_ratio);
+    if (cuvs_max_build_mem_mb > 0)
+    {
+        if (basis)
+            snprintf(basis, basis_len, "Limit is the cuvs.max_build_mem_mb hard cap.");
+        return (size_t) cuvs_max_build_mem_mb * 1024 * 1024;   /* operator hard cap */
+    }
+
+    /* auto: a fraction of the memory this backend may still use. A memfd corpus is charged to the backend's memory
+     * cgroup, and in a container /proc/meminfo shows the host's: past the cgroup's limit the kernel kills the backend
+     * (and PostgreSQL resets every connection), so the cgroup v2 limit bounds the cap. */
+    {
+        static const CuvsHostMemPaths system_paths = {"/proc/meminfo", "/proc/self/cgroup", "/sys/fs/cgroup"};
+        cap = cuvs_build_cap_auto_at(&system_paths, cuvs_build_mem_safety_ratio, bound_by_cgroup ? 1 : 0,
+                                     why, sizeof(why), &fell_back);
+    }
+    if (fell_back && !fallback_logged)
+    {
+        fallback_logged = true;   /* once per backend */
+        ereport(LOG,
+                (errmsg("pg_cuvs: the build memory limit falls back to MemAvailable: %s", why)));
+    }
+    if (basis)
+        snprintf(basis, basis_len, "Limit is auto: cuvs.build_mem_safety_ratio (%.2f) of %s.",
+                 cuvs_build_mem_safety_ratio, why);
+    return cap;
 }
 
 /* Source-less HNSW input is an ordinary disk spool. Neither this scan nor its
@@ -4138,7 +4146,7 @@ cuvs_build_hnsw_from_heap(Relation heapRel, Relation indexRel, IndexInfo *indexI
     spool->metric = cuvs_index_metric(indexRel);
     spool->crc = cuvs_crc32_stream_begin();
     spool->row = palloc((Size)spool->dim * sizeof(float));
-    cap = cuvs_effective_build_cap_bytes();
+    cap = cuvs_effective_build_cap_bytes(false, NULL, 0);
     PG_TRY();
     {
         CuvsTidsHeader header = {0};
@@ -4323,6 +4331,11 @@ typedef struct CuvsBuildState {
     uint32_t metric;      /* CUVS_METRIC_* */
     double   reltuples;
     size_t   cap_bytes;   /* build memory limit (0 = none); see Step 5 */
+    /* A participant of a parallel build: the bytes every participant has grown its partial to, together, which the
+     * limit bounds (NULL: a single-process build); `reserved` is this participant's share of it. */
+    pg_atomic_uint64 *shared_bytes;
+    size_t   reserved;
+    char     cap_basis[400];   /* what cap_bytes was computed from, for the error (empty in a parallel participant) */
     /* ADR-057: vectors accumulate in a leak-safe corpus (memfd -> shm -> heap).
      * For memfd/shm tiers, `vectors` aliases corpus.base; for the heap tier the
      * corpus is CORPUS_HEAP and `vectors` is a plain malloc'd buffer. */
@@ -4343,11 +4356,39 @@ grow_build_buffers(CuvsBuildState *bs)
     {
         size_t projected = (size_t) new_size * bs->dim * sizeof(float)
                          + (size_t) new_size * sizeof(uint64_t);
-        if (projected > bs->cap_bytes)
+        if (bs->shared_bytes != NULL)
+        {
+            /* the partials of a parallel build add up in the same memory: the limit is on their sum */
+            uint64 total = pg_atomic_add_fetch_u64(bs->shared_bytes, (int64) (projected - bs->reserved));
+
+            bs->reserved = projected;
+            if (total > bs->cap_bytes)
+                ereport(ERROR,
+                        (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                         errmsg("pg_cuvs: build corpus exceeds the build memory limit (%zu MB) across the parallel build's participants",
+                                bs->cap_bytes / (1024 * 1024)),
+                         errhint("Raise cuvs.max_build_mem_mb (hard cap) or "
+                                 "cuvs.build_mem_safety_ratio, shard the table, or see "
+                                 "docs/playbooks/large-dataset-benchmark.md.")));
+        }
+        else if (projected > bs->cap_bytes)
+        {
+            /* Doubling would pass the limit although the rows may not: grow to what fits under it instead, and refuse
+             * only when the buffer already holds that much (a table of 420,000 x 384 rows was refused under a 731 MB
+             * limit because the next doubling asked for 524,288 rows). */
+            int64_t fit = (int64_t) (bs->cap_bytes / ((size_t) bs->dim * sizeof(float) + sizeof(uint64_t)));
+            if (fit > bs->n_allocated)
+            {
+                new_size  = fit;
+                projected = (size_t) new_size * bs->dim * sizeof(float) + (size_t) new_size * sizeof(uint64_t);
+            }
+        }
+        if (bs->shared_bytes == NULL && projected > bs->cap_bytes)
             ereport(ERROR,
                     (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
                      errmsg("pg_cuvs: build corpus exceeds the build memory limit (%zu MB)",
                             bs->cap_bytes / (1024 * 1024)),
+                     bs->cap_basis[0] ? errdetail("%s", bs->cap_basis) : 0,
                      errhint("Raise cuvs.max_build_mem_mb (hard cap) or "
                              "cuvs.build_mem_safety_ratio, shard the table, or see "
                              "docs/playbooks/large-dataset-benchmark.md.")));
@@ -4498,6 +4539,7 @@ typedef struct ParallelCuvsShared {
     int     dim;
     uint32  metric;
     Size    cap_bytes;
+    pg_atomic_uint64 corpus_bytes;   /* what the participants' partials have grown to, together (bounded by cap_bytes) */
     int     nparticipants;   /* nworkers + 1 (leader slot is slots[nparticipants-1]) */
     CuvsPartialSlot slots[FLEXIBLE_ARRAY_MEMBER];
 } ParallelCuvsShared;
@@ -4508,7 +4550,7 @@ typedef struct ParallelCuvsShared {
 static void
 cuvs_scan_shm_partial(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
                       ParallelTableScanDesc pscan, int dim, uint32 metric,
-                      Size cap_bytes, CuvsPartialSlot *slot)
+                      Size cap_bytes, pg_atomic_uint64 *shared_bytes, CuvsPartialSlot *slot)
 {
     CuvsBuildState bs;
 
@@ -4519,6 +4561,7 @@ cuvs_scan_shm_partial(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
     memset(&bs, 0, sizeof(bs));
     bs.metric = metric;
     bs.cap_bytes = cap_bytes;
+    bs.shared_bytes = shared_bytes;
     bs.dim = dim;
     bs.corpus.kind = CORPUS_HEAP;
     bs.corpus.fd = -1;
@@ -4595,7 +4638,7 @@ cuvs_build_worker_main(dsm_segment *seg, shm_toc *toc)
 
     (void) seg;
     cuvs_scan_shm_partial(heapRel, indexRel, indexInfo, pscan,
-                          shared->dim, shared->metric, shared->cap_bytes,
+                          shared->dim, shared->metric, shared->cap_bytes, &shared->corpus_bytes,
                           &shared->slots[ParallelWorkerNumber]);
 
     index_close(indexRel, AccessExclusiveLock);
@@ -4648,6 +4691,7 @@ cuvs_build_parallel(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
     shared->dim       = dim;
     shared->metric    = metric;
     shared->cap_bytes = cap_bytes;
+    pg_atomic_init_u64(&shared->corpus_bytes, 0);
     shared->nparticipants = nparticipants;
     for (i = 0; i < nparticipants; i++)
     {
@@ -4664,7 +4708,7 @@ cuvs_build_parallel(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
     LaunchParallelWorkers(pcxt);
 
     /* Leader scans its own share into the last slot. */
-    cuvs_scan_shm_partial(heapRel, indexRel, indexInfo, pscan, dim, metric, cap_bytes,
+    cuvs_scan_shm_partial(heapRel, indexRel, indexInfo, pscan, dim, metric, cap_bytes, &shared->corpus_bytes,
                           &shared->slots[nparticipants - 1]);
 
     WaitForParallelWorkersToFinish(pcxt);
@@ -4807,7 +4851,7 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
     }
 #endif
     bs.metric = cuvs_index_metric(indexRel);  /* baked into the CAGRA graph */
-    bs.cap_bytes = cuvs_effective_build_cap_bytes();
+    bs.cap_bytes = cuvs_effective_build_cap_bytes(true, bs.cap_basis, sizeof(bs.cap_basis));
     bs.corpus.kind = CORPUS_HEAP;             /* until cuvs_corpus_open succeeds */
     bs.corpus.fd = -1;
 
@@ -4824,7 +4868,9 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
 #endif
     reltuples_est = heapRel->rd_rel->reltuples;
 
-    if (bs.cap_bytes > 0 && typmod > 0 && reltuples_est > 0)
+    /* A partial index builds only the rows its predicate keeps: the table's row count would refuse a build whose rows
+     * fit, so the limit is left to the runtime guard, which counts the rows read (review R2 N4). */
+    if (bs.cap_bytes > 0 && typmod > 0 && reltuples_est > 0 && indexInfo->ii_Predicate == NIL)
     {
         size_t est = (size_t) reltuples_est * (size_t) typmod * sizeof(float)
                    + (size_t) reltuples_est * sizeof(uint64_t);
@@ -4834,10 +4880,7 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
                      errmsg("pg_cuvs: estimated build corpus %zu MB exceeds the "
                             "build memory limit (%zu MB)",
                             est / (1024 * 1024), bs.cap_bytes / (1024 * 1024)),
-                     errdetail("%s",
-                               cuvs_max_build_mem_mb > 0
-                               ? "Limit is the cuvs.max_build_mem_mb hard cap."
-                               : "Limit is auto (MemAvailable * cuvs.build_mem_safety_ratio)."),
+                     errdetail("%s", bs.cap_basis),
                      errhint("Raise cuvs.max_build_mem_mb (hard cap) or "
                              "cuvs.build_mem_safety_ratio, shard the table, or see "
                              "docs/playbooks/large-dataset-benchmark.md.")));
@@ -5256,7 +5299,7 @@ cuvs_build_flat_from_heap(Relation heapRel, Relation indexRel, IndexInfo *indexI
 
     memset(&bs, 0, sizeof(bs));
     bs.metric = cuvs_index_metric(indexRel);  /* baked into the .vectors sidecar */
-    bs.cap_bytes = cuvs_effective_build_cap_bytes();
+    bs.cap_bytes = cuvs_effective_build_cap_bytes(true, bs.cap_basis, sizeof(bs.cap_basis));
     bs.corpus.kind = CORPUS_HEAP;             /* until cuvs_corpus_open succeeds */
     bs.corpus.fd = -1;
 
@@ -5266,7 +5309,9 @@ cuvs_build_flat_from_heap(Relation heapRel, Relation indexRel, IndexInfo *indexI
         : -1;
     reltuples_est = heapRel->rd_rel->reltuples;
 
-    if (bs.cap_bytes > 0 && typmod > 0 && reltuples_est > 0)
+    /* A partial index builds only the rows its predicate keeps: the table's row count would refuse a build whose rows
+     * fit, so the limit is left to the runtime guard, which counts the rows read (review R2 N4). */
+    if (bs.cap_bytes > 0 && typmod > 0 && reltuples_est > 0 && indexInfo->ii_Predicate == NIL)
     {
         size_t est = (size_t) reltuples_est * (size_t) typmod * sizeof(float)
                    + (size_t) reltuples_est * sizeof(uint64_t);
@@ -5276,10 +5321,7 @@ cuvs_build_flat_from_heap(Relation heapRel, Relation indexRel, IndexInfo *indexI
                      errmsg("pg_cuvs: estimated build corpus %zu MB exceeds the "
                             "build memory limit (%zu MB)",
                             est / (1024 * 1024), bs.cap_bytes / (1024 * 1024)),
-                     errdetail("%s",
-                               cuvs_max_build_mem_mb > 0
-                               ? "Limit is the cuvs.max_build_mem_mb hard cap."
-                               : "Limit is auto (MemAvailable * cuvs.build_mem_safety_ratio)."),
+                     errdetail("%s", bs.cap_basis),
                      errhint("Raise cuvs.max_build_mem_mb (hard cap) or "
                              "cuvs.build_mem_safety_ratio, shard the table, or see "
                              "docs/playbooks/large-dataset-benchmark.md.")));
@@ -9065,7 +9107,7 @@ ivfpq_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
 
     memset(&bs, 0, sizeof(bs));
     bs.metric     = cuvs_index_metric(indexRel);
-    bs.cap_bytes  = cuvs_effective_build_cap_bytes();
+    bs.cap_bytes  = cuvs_effective_build_cap_bytes(true, bs.cap_basis, sizeof(bs.cap_basis));
     bs.corpus.kind = CORPUS_HEAP;
     bs.corpus.fd   = -1;
 
