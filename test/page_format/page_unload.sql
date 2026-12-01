@@ -36,4 +36,9 @@ BEGIN
        IS DISTINCT FROM ARRAY[200,201,199] THEN
         RAISE EXCEPTION 'the search after the unload returned other rows than the heap';
     END IF;
+    IF NOT EXISTS (SELECT FROM pg_stat_gpu_fallback
+                   WHERE index_oid='page_unload_idx'::regclass AND last_reason='page_not_loaded') THEN
+        RAISE EXCEPTION 'the heap answer was not reported as page_not_loaded: %',
+            (SELECT array_agg(f) FROM pg_stat_gpu_fallback f);
+    END IF;
 END $$;

@@ -63,18 +63,36 @@ SELECT (r->>'index_oid')::oid <> 0 AS has_index_oid FROM pg_cuvs_last_rejection(
 
 
 -- Explicit unload arranges a reload miss without bypassing build scope none.
+-- A page-format build (it defines cuvs.page_resident_search) answers that
+-- search exactly from the heap instead of refusing it, and reports why in
+-- pg_stat_gpu_fallback; the budget keeps the recovery sweep from loading
+-- the graph again first.
+SELECT current_setting('cuvs.page_resident_search', true) IS NOT NULL AS page_build \gset
 SELECT pg_cuvs_set_vram_budget(0);
 CREATE TABLE ar_a (id int, embedding vector(8));
 INSERT INTO ar_a SELECT g, format('[%s,0,0,0,0,0,0,1]', g)::vector FROM generate_series(1,1000) g;
 CREATE INDEX ar_a_idx ON ar_a USING cagra (embedding vector_l2_ops);
-SELECT pg_cuvs_unload('ar_a_idx');
 SELECT pg_cuvs_set_vram_budget(100000);
+SELECT pg_cuvs_unload('ar_a_idx');
 SET enable_seqscan = off;
-SELECT * FROM pg_temp.ar_expect(
+\if :page_build
+SELECT (SELECT id FROM ar_a ORDER BY embedding <-> '[3,0,0,0,0,0,0,1]'::vector LIMIT 1) = 3
+       AND (pg_cuvs_last_rejection()->>'index_oid')::oid IS DISTINCT FROM 'ar_a_idx'::regclass
+       AND EXISTS (SELECT FROM pg_stat_gpu_fallback
+                   WHERE index_oid = 'ar_a_idx'::regclass AND last_reason = 'page_not_loaded')
+       AS reload_miss_handled;
+\else
+SELECT contract_ok
+       AND err_message = 'pg_cuvs: GPU memory is unavailable to load index "public.ar_a_idx"'
+       AND err_hint LIKE 'The index is larger than the GPU memory limit of every GPU%'
+       AS reload_miss_handled
+FROM pg_temp.ar_expect(
     'SELECT id FROM ar_a ORDER BY embedding <-> ''[3,0,0,0,0,0,0,1]''::vector LIMIT 1',
     'AR0','53200','LOAD',0,0);
+\endif
 RESET enable_seqscan;
-SELECT (r->>'index_oid')::oid = 'ar_a_idx'::regclass AS is_ar_a FROM pg_cuvs_last_rejection() r;
+SELECT coalesce((r->>'index_oid')::oid = 'ar_a_idx'::regclass, false) = NOT :'page_build'::boolean AS rejection_reported
+FROM pg_cuvs_last_rejection() r;
 
 SELECT pg_cuvs_set_vram_budget(0);
 SET client_min_messages = warning;
