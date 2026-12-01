@@ -16,8 +16,8 @@ The GPU acts as a **candidate generator**: it returns the top-K TID candidates a
 
 ![How pg_cuvs connects PostgreSQL backends to a GPU sidecar daemon](docs/assets/pg-cuvs-overview.svg)
 
-> **Release status.** Current extension version: **0.9.3** (in development on `main`). The latest
-> release is [v0.9.2](https://github.com/pg-cuvs/pg_cuvs/releases/tag/v0.9.2). This overview is not
+> **Release status.** Current extension version: **0.9.4** (in development on `main`). The latest
+> release is [v0.9.3](https://github.com/pg-cuvs/pg_cuvs/releases/tag/v0.9.3). This overview is not
 > re-verified against every commit: for current behavior, the code, [`docs/reference.md`](docs/reference.md)
 > and [`ARCHITECTURE.md`](ARCHITECTURE.md) take precedence. Historical GPU measurements below retain
 > their original versions and are not a validation run of this HEAD.
@@ -124,7 +124,7 @@ In the target database, as an extension-installing role:
 ```sql
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION pg_cuvs;
-SELECT extversion FROM pg_extension WHERE extname = 'pg_cuvs'; -- 0.9.3
+SELECT extversion FROM pg_extension WHERE extname = 'pg_cuvs'; -- 0.9.4
 ```
 
 Existing installations use the [upgrade playbook](docs/playbooks/release-upgrade.md)
@@ -154,7 +154,7 @@ inputs, not a tested minimum-version matrix for every GPU and driver.
   receipt records the requested count and says the effective count is not guaranteed,
   and `CREATE INDEX` raises a NOTICE; see [HNSW build options](docs/hnsw-build-options.md).
 - Deploy the extension and daemon from the same revision: global IPC protocol
-  v5 and HNSW op-23 payload v6 are separate compatibility checks.
+  v7 and HNSW op-23 payload v6 are separate compatibility checks.
 
 ## Use cases
 

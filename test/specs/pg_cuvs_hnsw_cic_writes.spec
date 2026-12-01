@@ -55,7 +55,7 @@ step l_phase
 {
     DO $$ BEGIN
         FOR i IN 1 .. 1200 LOOP
-            EXIT WHEN EXISTS (SELECT 1 FROM pg_stat_progress_create_index WHERE relid = 'cicw'::regclass AND phase LIKE 'building index%');
+            EXIT WHEN EXISTS (SELECT 1 FROM pg_stat_progress_create_index WHERE relid = 'cicw'::regclass AND phase = 'building index: spooling heap rows');
             PERFORM pg_sleep(0.05);
         END LOOP;
     END $$;

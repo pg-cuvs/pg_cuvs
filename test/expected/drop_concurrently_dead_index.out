@@ -1,0 +1,135 @@
+Parsed test spec with 4 sessions
+
+starting permutation: s1_lock s2_dic s4_lock s1_commit s3_look s3_insert s3_knn s4_commit s3_look
+step s1_lock: BEGIN; SELECT count(*) AS rows FROM dic_d;
+rows
+----
+  30
+(1 row)
+
+step s2_dic: DROP INDEX CONCURRENTLY dic_d_i; <waiting ...>
+step s4_lock: BEGIN; SELECT count(*) AS rows FROM dic_d;
+rows
+----
+  30
+(1 row)
+
+step s1_commit: COMMIT;
+step s3_look: SELECT (SELECT count(*) FROM pg_cuvs_index_status() WHERE index_oid = o.oid) AS status_rows, (SELECT count(*) FROM pg_ls_dir(current_setting('cuvs.index_dir')) f WHERE starts_with(f, format('%s_%s.', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) OR f = format('%s_%s', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) > 0 AS has_files, (SELECT indislive FROM pg_index WHERE indexrelid = o.oid) AS live FROM dic_d_oid o;
+status_rows|has_files|live
+-----------+---------+----
+          1|t        |f   
+(1 row)
+
+step s3_insert: INSERT INTO dic_d VALUES (999, '[0,0,0,0]');
+step s3_knn: SELECT count(*) AS knn_rows FROM cuvs_filtered_knn('dic_d_i'::regclass, '[0,0,0,0]'::vector, NULL::bigint[], 1);
+ERROR:  cuvs_filtered_knn: index "dic_d_i" is being dropped and is no longer maintained
+step s4_commit: COMMIT;
+step s2_dic: <... completed>
+step s3_look: SELECT (SELECT count(*) FROM pg_cuvs_index_status() WHERE index_oid = o.oid) AS status_rows, (SELECT count(*) FROM pg_ls_dir(current_setting('cuvs.index_dir')) f WHERE starts_with(f, format('%s_%s.', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) OR f = format('%s_%s', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) > 0 AS has_files, (SELECT indislive FROM pg_index WHERE indexrelid = o.oid) AS live FROM dic_d_oid o;
+status_rows|has_files|live
+-----------+---------+----
+          0|f        |    
+(1 row)
+
+
+starting permutation: s1_lock s2_dic s4_lock s1_commit s3_cancel s3_look s2_other s3_look s3_knn s3_source s3_build s4_commit s2_drop s3_look
+step s1_lock: BEGIN; SELECT count(*) AS rows FROM dic_d;
+rows
+----
+  30
+(1 row)
+
+step s2_dic: DROP INDEX CONCURRENTLY dic_d_i; <waiting ...>
+step s4_lock: BEGIN; SELECT count(*) AS rows FROM dic_d;
+rows
+----
+  30
+(1 row)
+
+step s1_commit: COMMIT;
+step s3_cancel: SELECT pg_cancel_backend(pid) AS canceled FROM dic_d_pid; DO $$ BEGIN WHILE EXISTS (SELECT 1 FROM pg_stat_activity a JOIN dic_d_pid p ON a.pid = p.pid WHERE a.wait_event_type = 'Lock') LOOP PERFORM pg_sleep(0.01); END LOOP; END $$;
+canceled
+--------
+t       
+(1 row)
+
+step s2_dic: <... completed>
+ERROR:  canceling statement due to user request
+step s3_look: SELECT (SELECT count(*) FROM pg_cuvs_index_status() WHERE index_oid = o.oid) AS status_rows, (SELECT count(*) FROM pg_ls_dir(current_setting('cuvs.index_dir')) f WHERE starts_with(f, format('%s_%s.', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) OR f = format('%s_%s', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) > 0 AS has_files, (SELECT indislive FROM pg_index WHERE indexrelid = o.oid) AS live FROM dic_d_oid o;
+status_rows|has_files|live
+-----------+---------+----
+          1|t        |f   
+(1 row)
+
+step s2_other: SELECT 1 AS other;
+other
+-----
+    1
+(1 row)
+
+step s3_look: SELECT (SELECT count(*) FROM pg_cuvs_index_status() WHERE index_oid = o.oid) AS status_rows, (SELECT count(*) FROM pg_ls_dir(current_setting('cuvs.index_dir')) f WHERE starts_with(f, format('%s_%s.', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) OR f = format('%s_%s', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) > 0 AS has_files, (SELECT indislive FROM pg_index WHERE indexrelid = o.oid) AS live FROM dic_d_oid o;
+status_rows|has_files|live
+-----------+---------+----
+          1|t        |f   
+(1 row)
+
+step s3_knn: SELECT count(*) AS knn_rows FROM cuvs_filtered_knn('dic_d_i'::regclass, '[0,0,0,0]'::vector, NULL::bigint[], 1);
+ERROR:  cuvs_filtered_knn: index "dic_d_i" is being dropped and is no longer maintained
+step s3_source: CREATE INDEX dic_d_h ON dic_d USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = 'dic_d_i');
+ERROR:  pg_cuvs_hnsw: index "dic_d_i" is being dropped and is no longer maintained
+s3: NOTICE:  pg_cuvs_build_hnsw() is deprecated; prefer CREATE INDEX ... USING pg_cuvs_hnsw (col opclass) WITH (source = '<cagra index>', mode = '<mode>')
+HINT:  The DDL form integrates with pg_indexes, DROP INDEX, REINDEX, and pg_dump.
+step s3_build: SELECT pg_cuvs_build_hnsw('dic_d_i'::regclass) IS NOT NULL AS built;
+ERROR:  pg_cuvs_build_hnsw: index "dic_d_i" is being dropped and is no longer maintained
+step s4_commit: COMMIT;
+step s2_drop: DROP INDEX dic_d_i;
+step s3_look: SELECT (SELECT count(*) FROM pg_cuvs_index_status() WHERE index_oid = o.oid) AS status_rows, (SELECT count(*) FROM pg_ls_dir(current_setting('cuvs.index_dir')) f WHERE starts_with(f, format('%s_%s.', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) OR f = format('%s_%s', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) > 0 AS has_files, (SELECT indislive FROM pg_index WHERE indexrelid = o.oid) AS live FROM dic_d_oid o;
+status_rows|has_files|live
+-----------+---------+----
+          0|f        |    
+(1 row)
+
+
+starting permutation: s1_lock s2_dic s3_cancel s3_look s2_other s3_look s1_commit s2_drop s3_look
+step s1_lock: BEGIN; SELECT count(*) AS rows FROM dic_d;
+rows
+----
+  30
+(1 row)
+
+step s2_dic: DROP INDEX CONCURRENTLY dic_d_i; <waiting ...>
+step s3_cancel: SELECT pg_cancel_backend(pid) AS canceled FROM dic_d_pid; DO $$ BEGIN WHILE EXISTS (SELECT 1 FROM pg_stat_activity a JOIN dic_d_pid p ON a.pid = p.pid WHERE a.wait_event_type = 'Lock') LOOP PERFORM pg_sleep(0.01); END LOOP; END $$;
+canceled
+--------
+t       
+(1 row)
+
+step s2_dic: <... completed>
+ERROR:  canceling statement due to user request
+step s3_look: SELECT (SELECT count(*) FROM pg_cuvs_index_status() WHERE index_oid = o.oid) AS status_rows, (SELECT count(*) FROM pg_ls_dir(current_setting('cuvs.index_dir')) f WHERE starts_with(f, format('%s_%s.', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) OR f = format('%s_%s', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) > 0 AS has_files, (SELECT indislive FROM pg_index WHERE indexrelid = o.oid) AS live FROM dic_d_oid o;
+status_rows|has_files|live
+-----------+---------+----
+          1|t        |t   
+(1 row)
+
+step s2_other: SELECT 1 AS other;
+other
+-----
+    1
+(1 row)
+
+step s3_look: SELECT (SELECT count(*) FROM pg_cuvs_index_status() WHERE index_oid = o.oid) AS status_rows, (SELECT count(*) FROM pg_ls_dir(current_setting('cuvs.index_dir')) f WHERE starts_with(f, format('%s_%s.', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) OR f = format('%s_%s', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) > 0 AS has_files, (SELECT indislive FROM pg_index WHERE indexrelid = o.oid) AS live FROM dic_d_oid o;
+status_rows|has_files|live
+-----------+---------+----
+          1|t        |t   
+(1 row)
+
+step s1_commit: COMMIT;
+step s2_drop: DROP INDEX dic_d_i;
+step s3_look: SELECT (SELECT count(*) FROM pg_cuvs_index_status() WHERE index_oid = o.oid) AS status_rows, (SELECT count(*) FROM pg_ls_dir(current_setting('cuvs.index_dir')) f WHERE starts_with(f, format('%s_%s.', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) OR f = format('%s_%s', (SELECT oid FROM pg_database WHERE datname = current_database()), o.oid)) > 0 AS has_files, (SELECT indislive FROM pg_index WHERE indexrelid = o.oid) AS live FROM dic_d_oid o;
+status_rows|has_files|live
+-----------+---------+----
+          0|f        |    
+(1 row)
+

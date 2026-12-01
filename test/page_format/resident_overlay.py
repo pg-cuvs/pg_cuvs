@@ -164,14 +164,14 @@ def state(client):
                 tail=tail, dead=dead, n_slots=slots)
 
 
-def setup(cluster, settings, nearest_base=False, base_rows=BASE_ROWS):
+def setup(cluster, settings, nearest_base=False, base_rows=BASE_ROWS, base_x=None):
     with session(cluster, "setup") as client:
         client.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_cuvs; CREATE EXTENSION pageinspect")
         for name in settings:
             value = client.sql(f"SELECT setting FROM pg_settings WHERE name = '{name}'")
             require(value, f"unrecognized PostgreSQL setting {name}")
             emit(gate="pg-setting", name=name, value=value)
-        first = "CASE WHEN i = 1 THEN 0 ELSE 10000 + i END" if nearest_base else "10000 + i"
+        first = base_x or ("CASE WHEN i = 1 THEN 0 ELSE 10000 + i END" if nearest_base else "10000 + i")
         client.sql(f"""
             CREATE TABLE {TABLE} (id integer NOT NULL, v vector({DIM}) NOT NULL, note text NOT NULL)
                 WITH (fillfactor=60, autovacuum_enabled=false);
@@ -214,17 +214,17 @@ def install_trace(client):
     """)
 
 
-def start_probe(reader, label, ids, trace):
+def prepare_probe(reader, label, ids, trace, *, index_query=INDEX_QUERY, heap_query=HEAP_QUERY):
     snapshot = reader.sql("SELECT pg_current_snapshot()")
     reader.sql("SET LOCAL enable_seqscan=on; " +
                "; ".join(f"SET LOCAL enable_{setting}=off" for setting in PLAN_SETTINGS))
-    heap_plan = json.loads(reader.sql("EXPLAIN (FORMAT JSON, COSTS OFF) " + HEAP_QUERY))[0]["Plan"]
+    heap_plan = json.loads(reader.sql("EXPLAIN (FORMAT JSON, COSTS OFF) " + heap_query))[0]["Plan"]
     sort, = heap_plan.get("Plans", [{}])
     heap_scan, = sort.get("Plans", [{}])
     require(heap_plan["Node Type"] == "Limit" and sort.get("Node Type") == "Sort" and
             heap_scan.get("Node Type") == "Seq Scan" and heap_scan.get("Relation Name") == TABLE,
             f"{label}: wrong heap plan {heap_plan}")
-    oracle = rows(reader.sql(HEAP_QUERY))
+    oracle = rows(reader.sql(heap_query))
     require([row[0] for row in oracle] == ids and
             all(a[3] < b[3] for a, b in zip(oracle, oracle[1:])),
             f"{label}: heap fixture did not have the specified unique ranks {oracle}")
@@ -234,13 +234,17 @@ def start_probe(reader, label, ids, trace):
     if trace:
         install_trace(reader)
         stats(reader, True)
-    index_plan = json.loads(reader.sql("EXPLAIN (FORMAT JSON, COSTS OFF) " + INDEX_QUERY))[0]["Plan"]
+    index_plan = json.loads(reader.sql("EXPLAIN (FORMAT JSON, COSTS OFF) " + index_query))[0]["Plan"]
     node, = index_plan.get("Plans", [{}])
     require(index_plan["Node Type"] == "Limit" and node.get("Node Type") == "Index Scan" and
             node.get("Index Name") == INDEX and node.get("Relation Name") == TABLE and
             "<->" in str(node.get("Order By", "")), f"{label}: wrong KNN plan {index_plan}")
     emit(gate="plans", probe=label, heap_plan=heap_plan, index_plan=index_plan)
-    return snapshot, oracle, reader.send(INDEX_QUERY)
+    return snapshot, oracle
+
+
+def start_probe(reader, label, ids, trace):
+    return (*prepare_probe(reader, label, ids, trace), reader.send(INDEX_QUERY))
 
 
 def finish_probe(reader, label, pending, trace, *, exact=False, reason=None):
@@ -563,7 +567,8 @@ def search_gate(path):
 
 
 def compact(writer):
-    writer.sql(f"SELECT pg_cuvs_compact('{INDEX}')")
+    # These cases observe supply, publication and ACK as separate steps.
+    writer.sql(f"SET cuvs.test_fold_single_step=on; SELECT pg_cuvs_compact('{INDEX}')")
 
 
 def mixed_fold_ready(cluster, trace):
@@ -746,6 +751,58 @@ def fold(cluster, trace, daemon, phase):
                "repopulated suffix changed daemon or PostgreSQL identity")
 
 
+def resident_batch(cluster, trace):
+    log = cluster.logs / "daemon-resident.log"
+
+    def prepare(reader, label, x, ids):
+        query = f"(ARRAY[{x}::real] || array_fill(0::real, ARRAY[{DIM - 1}]))::vector"
+        index_query = INDEX_QUERY.replace(QUERY, query)
+        heap_query = HEAP_QUERY.replace(QUERY, query)
+        return prepare_probe(reader, label, ids, trace, index_query=index_query,
+                             heap_query=heap_query), index_query
+
+    with (session(cluster, "batch-writer") as writer, session(cluster, "batch-old") as old,
+          session(cluster, "batch-fresh") as new):
+        old_snapshot = begin(old)
+        writer.sql(f"DELETE FROM {TABLE} WHERE id = 1")
+        new_snapshot = begin(new)
+        require(old_snapshot != new_snapshot, "batch fixture snapshots match")
+        check_heap_visibility(old, 1, True)
+        check_heap_visibility(new, 1, False)
+        physical = state(writer)
+        require(physical["n_slots"] == BASE_ROWS and physical["tail"] == physical["folded"] == 0,
+                f"fixture changed the base graph or overlay: {physical}")
+        first_log = len(log.read_text().splitlines())
+        controls = [prepare(old, "batch-off-old", 255.75, [256, 255, 254]),
+                    prepare(new, "batch-off-fresh", 1.25, [2, 3, 4])]
+        for client, (pending, query) in zip((old, new), controls):
+            reply = finish_probe(client, "batch-off", (*pending, client.send(query)), trace)
+            require(reply["graph_nonce"] == physical["graph_nonce"], "zero wait missed pinned graph")
+        expect(not any("[page_resident_batch]" in line for line in log.read_text().splitlines()[first_log:]),
+               "zero wait dispatched a resident batch")
+
+        for client in (old, new):
+            client.sql("SET LOCAL cuvs.cagra_batch_wait_us=10000")
+        for _ in range(8):
+            prepared = [prepare(old, "batch-on-old", 255.75, [256, 255, 254]),
+                        prepare(new, "batch-on-fresh", 1.25, [2, 3, 4])]
+            first_log = len(log.read_text().splitlines())
+            markers = [client.send(query) for client, (_, query) in zip((old, new), prepared)]
+            replies = [finish_probe(client, label, (*data, marker), trace) for client, label,
+                       (data, _), marker in zip((old, new), ("batch-on-old", "batch-on-fresh"), prepared, markers)]
+            events = [line for line in log.read_text().splitlines()[first_log:]
+                      if "[page_resident_batch]" in line and "size=2 " in line and "status=0" in line]
+            if events:
+                expect(all(reply["graph_nonce"] == physical["graph_nonce"] for reply in replies)
+                       and f"graph_nonce={physical['graph_nonce']} " in events[0],
+                       "different snapshots did not batch on the same graph generation")
+                expect(replies[0]["candidate_windows"] == 1 and replies[1]["candidate_windows"] > 1,
+                       "fresh invisible base row did not require its own continuation")
+                emit(gate="two-snapshot-resident-batch", dispatches=events, snapshots=[old_snapshot, new_snapshot])
+                return
+        raise Invalid("both readers were correct but never coalesced in the same resident dispatch")
+
+
 CASES = {
     "base-filter": base_filter,
     "base-filter-hold": base_filter_hold,
@@ -756,6 +813,7 @@ CASES = {
     "covered-boundary": covered_boundary,
     "capacity": capacity,
     "mvcc": mvcc,
+    "batch": resident_batch,
 }
 
 FOLD_PHASES = {
@@ -781,6 +839,8 @@ def main():
         name, value = setting.split("=")
         settings[name] = value
 
+    if args.case == "batch":
+        settings["cuvs.page_resident_search"] = "on"
     trace = args.trace or args.case not in ("rank-red", "cold-boundary")
     logs = args.logs.resolve()
     logs.mkdir(parents=True, exist_ok=True)
@@ -805,7 +865,8 @@ def main():
                 cluster.start()
                 try:
                     setup(cluster, settings, nearest_base=args.case == "rank-red",
-                          base_rows=4352 if args.case in ("base-filter", "base-filter-hold") else BASE_ROWS)
+                          base_rows=4352 if args.case in ("base-filter", "base-filter-hold") else BASE_ROWS,
+                          base_x="i" if args.case == "batch" else None)
                     if phase:
                         fold(cluster, trace, daemon, phase)
                     else:

@@ -28,7 +28,11 @@
 
 #include "cuvs_ipc.h"
 #include "cuvs_page_overlay.h"
+#ifdef CUVS_PAGE_OVERLAY_GPU
+#include "cuvs_page_overlay_gpu.h"
+#endif
 #include "cuvs_util.h"
+#include "cuvs_ivfpq_format.h"
 #include "cuvs_hnsw_source.h"
 #include "cuvs_cache_policy.h"
 #include "cuvs_bf_verdict.h"     /* #238: remembered brute_force unavailable verdict */
@@ -38,6 +42,8 @@
 #include "cuvs_cagra_fold.h"
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 #include "cuvs_cagra_fold_capacity.h"
+#include "cuvs_page_recovery.h"
+#include <limits.h>
 #endif
 #include "cuvs_hnsw_build_common.h"
 #include "cuvs_hnsw_upper.h"
@@ -55,6 +61,7 @@
  * PG_CUVS_DEBUG) is provided by cuvs_util.h. Enable hot-path traces via
  * -DPG_CUVS_DEBUG=1 in the Makefile or env. */
 #include <errno.h>
+#include <math.h>
 #include <signal.h>
 #include <pthread.h>
 #include <dirent.h>
@@ -70,6 +77,7 @@
 #include <poll.h>
 #include <sys/statvfs.h>
 #include <sys/file.h>
+#include <sys/sendfile.h>
 
 /* CSPRNG fill for reply-shm key suffixes (#87). getrandom(2) is Linux-only;
  * fall back to arc4random_buf() on macOS/BSD (never fails) so this file still
@@ -108,6 +116,7 @@ shm_key_random(unsigned char *buf, size_t len)
  * is daemon-only and Linux-only in production, so other platforms just skip
  * the check rather than fail closed. */
 static __thread uid_t g_peer_uid = (uid_t) -1;
+static _Thread_local bool t_build_publish_approval;
 
 static int
 shm_check_peer_owner(int fd, uid_t expected_uid)
@@ -180,9 +189,41 @@ typedef struct XlogPublish {
     bool            retired;
 } XlogPublish;
 
+typedef struct DeltaRows {
+    unsigned refs;                 /* atomic: a search releases its tail without g_index_mutex */
+    int64_t capacity;
+    uint64_t *tids;
+    float *vectors;
+} DeltaRows;
+
+typedef struct DeltaFileStamp {
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    struct timespec mtime;
+    struct timespec ctime;
+} DeltaFileStamp;
+
+/* Search stats (pg_stat_gpu_search) shared by a legacy IndexEntry and a
+ * page-format graph lineage. record_search_stat / record_page_search_stat
+ * update them under g_index_mutex. */
+typedef struct SearchStats {
+    uint64_t        search_count;     /* CUVS_STATUS_OK searches */
+    uint64_t        error_count;      /* attributable non-OK searches */
+    uint64_t        total_latency_us; /* sum of OK latencies (for avg) */
+    uint32_t        lat_buckets[CUVS_LAT_BUCKETS];
+    uint32_t        last_status;       /* CUVS_STATUS_* of most recent search */
+    char            last_error[128];
+} SearchStats;
+
 typedef struct IndexEntry {
     uint32_t        db_oid;
     uint32_t        index_oid;
+    uint32_t        index_rfn;    /* the index relfilenode this build was made for (build frame, or the .relfilenode record
+                                   * at load); 0 = unknown. Searches, EXTEND and COMPACT are refused unless the request carries the same
+                                   * value (entry_current). */
+    uint32_t        heap_rfn;     /* the heap relfilenode of the table the build was made from (same sources) */
+    uint8_t         identity_legacy;   /* the record at load was of an earlier version (heap relfilenode and table oid only) */
     uint32_t        dim;
     uint32_t        metric;
     int64_t         n_vecs;
@@ -219,13 +260,18 @@ typedef struct IndexEntry {
      * `.delta` vectors. Lazily (re)built in handle_search when the .delta file
      * appears/changes; freed on eviction. delta_idx==NULL means no GPU delta. */
     CuvsBfIndex     delta_idx;        /* resident brute-force index; NULL if none */
-    uint64_t       *delta_tids;       /* host: delta item_id -> heap TID [n_delta] */
+    DeltaRows      *delta_rows;       /* immutable published prefix; append beyond n_delta */
     int64_t         n_delta;          /* delta vectors in the cache */
     uint32_t        delta_generation; /* base .tids body_crc32 the cache was built on */
-    int64_t         delta_mtime;      /* .delta st_mtime when the cache was built */
+    DeltaFileStamp  delta_file;       /* last complete .delta observed, or size 0 */
+    DeltaFileStamp  delta_tids_file;  /* .tids version paired with delta_file */
     size_t          delta_vram_bytes; /* estimated VRAM held by the delta cache */
-    float          *delta_vecs_host; /* host copy for incremental rebuild (Phase 3A-4) */
-    int64_t         delta_n_cached;  /* rows in current GPU BF + host buffer */
+    int64_t         delta_n_indexed; /* prefix of them in delta_idx; the tail is scanned on the CPU */
+    uint64_t        delta_revision;  /* changes when the cache coverage changes */
+    uint64_t        delta_residency; /* identity of the resident base across registry compaction */
+    uint64_t        delta_tail_since; /* monotonic us: when the cache last changed, or a rebuild was last tried */
+    uint64_t        delta_build_failed; /* monotonic us of the last failed delta index build; 0 after a success */
+    uint64_t        delta_build_tried;  /* monotonic us of the last delta index build tried */
 
     /* Phase 3L: resident GPU brute-force index over the full base vector matrix
      * (the `.vectors` sidecar), used when a search request sets search_mode=BF.
@@ -236,6 +282,7 @@ typedef struct IndexEntry {
     size_t          main_bf_vram_bytes; /* estimated VRAM held by main_bf_idx */
     int64_t         main_bf_mtime;      /* .vectors st_mtime when the BF was built */
     uint32_t        main_bf_generation; /* base .tids body_crc32 the BF was built on */
+    bool            legacy_vectors_stale; /* default .vectors cannot serve this graph */
     uint32_t        bf_precision;       /* precision of the resident BF index(es):
                                          * 0=float32, 1=float16 (cuvs.bf_precision) */
     /* #238: remembered "brute_force unavailable" verdict for the unsharded BF
@@ -255,11 +302,7 @@ typedef struct IndexEntry {
 
     /* Search stats (pg_stat_gpu_search). Reset on (re)build/load — they
      * describe the currently resident index instance, not a persisted total. */
-    uint64_t        search_count;     /* CUVS_STATUS_OK searches */
-    uint64_t        error_count;      /* attributable non-OK searches */
-    uint64_t        total_latency_us; /* sum of OK latencies (for avg) */
-    uint32_t        lat_buckets[CUVS_LAT_BUCKETS];
-    uint32_t        last_status;       /* CUVS_STATUS_* of most recent search */
+    SearchStats     stats;
     uint32_t        last_requested_k;  /* top-k of last OK search (reflects cuvs.k) */
     uint32_t        last_returned_k;   /* rows last OK search returned */
     uint64_t        delta_merged_count; /* searches where daemon merged delta on GPU */
@@ -270,7 +313,6 @@ typedef struct IndexEntry {
                                                 * after a short-fill (mean_returned<<k)
                                                 * detection actually falls back (not merely
                                                 * detects; see the handle_search comment) */
-    char            last_error[128];
     WarmupState      warmup_state;     /* Phase 3D: WARMUP_HOT for resident indexes */
     /* Phase 3D: warmup observability — populated when an index is hydrated from
      * GCS by the warmup worker; stays 0 for locally-built indexes (never warmed). */
@@ -300,6 +342,10 @@ typedef struct IndexEntry {
     int             pinned;             /* daemon-lifetime pin; kept by REINDEX */
     time_t          loaded_at;          /* registration time (order key) */
     int             file_current;       /* I-FC: 1 iff graph/tids == .cagra/.tids */
+    bool            compact_save_pending; /* failed compact must finish before accepting EXTEND */
+    bool            compact_tombstones_unapplied; /* resident graph still has deleted slots */
+    dev_t           compact_tombstone_dev;
+    ino_t           compact_tombstone_ino;
     uint64_t        extra_search_generation; /* optional opcode, protected by g_index_mutex */
     int             extra_search_default_dir;
     dev_t           extra_search_dir_dev;
@@ -346,19 +392,17 @@ xlog_retire(IndexEntry *e)
 static void
 reset_entry_stats(IndexEntry *e)
 {
-    e->search_count     = 0;
-    e->error_count      = 0;
-    e->total_latency_us = 0;
-    memset(e->lat_buckets, 0, sizeof(e->lat_buckets));
-    e->last_status      = 0;
+    memset(&e->stats, 0, sizeof(e->stats));
     e->last_requested_k    = 0;
     e->last_returned_k    = 0;
     e->delta_merged_count = 0;
+    e->delta_residency    = 0;
+    e->delta_build_failed = 0;
+    e->delta_build_tried  = 0;
     e->delta_cpu_last     = 0;
     e->bf_batch_count     = 0;
     e->cagra_batch_count  = 0;
     e->prefilter_fallback_count = 0;
-    e->last_error[0]      = '\0';
     e->last_warmup_at     = 0;   /* Phase 3D warmup observability */
     e->warmup_duration_ms = 0;
     e->download_count     = 0;
@@ -380,6 +424,9 @@ reset_entry_stats(IndexEntry *e)
     e->last_search        = 0;
     e->loaded_at          = time(NULL);
     e->file_current       = 0;
+    e->compact_save_pending = false;
+    e->compact_tombstones_unapplied = false;
+    e->legacy_vectors_stale = false;
     e->extra_search_generation = 0;
     e->extra_search_default_dir = 0;
     /* A fresh instance journals nothing until its load, build or save names the .tids on disk. */
@@ -391,29 +438,38 @@ reset_entry_stats(IndexEntry *e)
     e->xlog_broken        = false;
 }
 
+/* Count one completed search. Caller MUST hold g_index_mutex. */
+static void
+search_stats_record(SearchStats *st, uint32_t status, uint32_t latency_us,
+                    const char *err)
+{
+    st->last_status = status;
+    if (status == CUVS_STATUS_OK)
+    {
+        st->search_count++;
+        st->total_latency_us += latency_us;
+        st->lat_buckets[cuvs_lat_bucket_index(latency_us)]++;
+    }
+    else
+    {
+        st->error_count++;
+        if (err)
+        {
+            strncpy(st->last_error, err, sizeof(st->last_error) - 1);
+            st->last_error[sizeof(st->last_error) - 1] = '\0';
+        }
+    }
+}
+
 /* Record a completed search on an entry. Caller MUST hold g_index_mutex. */
 static void
 record_search_stat(IndexEntry *e, uint32_t status, uint32_t latency_us,
                    const char *err)
 {
-    e->last_status = status;
     e->last_search = time(NULL);
     if (status == CUVS_STATUS_OK)
-    {
-        e->search_count++;
         e->hits++;
-        e->total_latency_us += latency_us;
-        e->lat_buckets[cuvs_lat_bucket_index(latency_us)]++;
-    }
-    else
-    {
-        e->error_count++;
-        if (err)
-        {
-            strncpy(e->last_error, err, sizeof(e->last_error) - 1);
-            e->last_error[sizeof(e->last_error) - 1] = '\0';
-        }
-    }
+    search_stats_record(&e->stats, status, latency_us, err);
 }
 
 static int         g_max_indexes = CUVS_DEFAULT_MAX_INDEXES;  /* registry capacity; --max-indexes */
@@ -426,6 +482,33 @@ typedef struct PageCagraRetiredBoot
     struct PageCagraRetiredBoot *next;
     uint64_t boot_id;
 } PageCagraRetiredBoot;
+
+/* The hnswlib file a page-format base build serialized next to its
+ * checkpoint (cuvs.cpu_hnsw_fallback), for mode hnswlib_file. The graph keeps
+ * no descriptor: an export opens the path and requires the recorded file
+ * identity and content. An empty path means the head has no such file. */
+typedef struct PageHnswFile
+{
+    char path[512];
+    uint64_t device;
+    uint64_t inode;
+    uint64_t bytes;
+    uint32_t crc;
+} PageHnswFile;
+
+/* index.hnsw.crc: the size and CRC-32 of index.hnsw, written and synced
+ * with the file before the BUILD reply so recovery can trust it. */
+#define PAGE_HNSW_FILE_MAGIC   0x43534e48u /* 'HNSC' LE */
+#define PAGE_HNSW_FILE_VERSION 1u
+typedef struct PageHnswFileRecord
+{
+    uint32_t magic;
+    uint32_t version;
+    uint64_t bytes;
+    uint32_t crc;
+    uint32_t record_crc;  /* of the fields above */
+} PageHnswFileRecord;
+_Static_assert(sizeof(PageHnswFileRecord) == 24, "page hnswlib file record layout");
 
 /* Page-format graphs never participate in the OID-only legacy registry. */
 typedef struct PageCagraGraph
@@ -445,15 +528,24 @@ typedef struct PageCagraGraph
     int gpu;
     CuvsCagraIndex handle;
     CuvsHnswIndex cpu_hnsw;
+    /* Only a base head (no folded rows) built with the CPU HNSW has one. */
+    PageHnswFile hnsw_file;
     CuvsBfIndex bf[2];
     size_t bf_bytes[2];
     uint32_t bf_miss_reported;
+    uint64_t bf_retry_after[2];
     size_t bytes;
     uint64_t registered_order;
     uint64_t last_use;
     time_t loaded_at;
     time_t last_search;
     uint32_t hits;
+    /* pg_stat_gpu_search for the logical index. Searches served by a fold
+     * candidate or an ancestor count on the registered graph of the lineage,
+     * and a fold publication moves them to its child. */
+    SearchStats stats;
+    time_t last_search_at;
+    uint32_t last_requested_k, last_returned_k, last_search_mode;
     CuvsPageOverlay overlay;
     PageCagraRetiredBoot *retired_boots;
     uint32_t fold_pins;
@@ -467,7 +559,23 @@ typedef struct PageCagraGraph
     uint64_t fold_offer_order;
     bool fold_seen_by_pg;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
+    CuvsPageGraphBoundary boundary;
+    CuvsPageOverlayChunk *proxy_rows;
+    uint64_t placeholder_boot;
+    uint64_t producer_boot; /* physical graph provenance, independent of overlay rollover */
+    bool recovery_placeholders;
+    /* Recovery from an older checkpoint put every placeholder in proxy_rows:
+     * the graph rows themselves carry their own vectors. */
+    bool proxy_placeholders_only;
+    bool recovery_retire_owner;
+    uint32_t recovery_physical_dead;
+    CuvsPageRecoveryHead saved_head;
+    uint64_t saved_at_us;
+    uint64_t save_retry_us;
+    uint64_t reconcile_after_us;
+    char storage_root[CUVS_PAGE_INDEX_DIR_SIZE];
     uint64_t fold_pending_since;
+    uint64_t fold_urgent_upto; /* a manual fold asked for this covered prefix */
     uint64_t fold_retry_after;
     uint32_t fold_live_base_slot;
     uint64_t fold_protected_us;
@@ -485,12 +593,240 @@ typedef struct PageGraphFoldRef
 static PageCagraGraph *g_page_graphs;
 static PageCagraGraph *g_page_ancestors;
 static int g_n_page_graphs;
+
+/* Under g_index_mutex. A feature without producers leaves its counter at zero. */
+static unsigned g_page_recovery_owners;
+static unsigned g_page_bf_owners;
+static unsigned g_shutdown_commands;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+/* How long a database stays quiet after a sweep found nothing to do: the
+ * longest a committed index the daemon has no record of waits for a sweep,
+ * and the interval of routine reconciliation sweeps. A lost graph of an
+ * index a sweep could not see asks again after the same wait. A sweep that
+ * sees an index but cannot recover it reports no DONE, so the launcher
+ * sweeps that database again on its next pass. */
+#define PAGE_SWEEP_QUIET_US (UINT64_C(60) * 1000000)
+
+/* Recovery sweeps of one database, under g_index_mutex. A database is quiet
+ * once a sweep checked every CAGRA index it could see and found nothing to
+ * recover. Quiet only postpones the next sweep, for PAGE_SWEEP_QUIET_US: a
+ * sweep cannot see an index whose build has not committed or that CREATE
+ * INDEX CONCURRENTLY has not validated, and such an index may lack its graph
+ * without any later event the daemon observes. A change that can leave a
+ * PostgreSQL head without its resident graph advances the generation and
+ * asks for a sweep at once, and a sweep that started before the change
+ * cannot report the database quiet. An unknown database, a new PostgreSQL
+ * life and a daemon restart start not quiet. */
+typedef struct PageSweepState
+{
+    struct PageSweepState *next;
+    uint64_t system_identifier;
+    uint64_t boot_id;
+    uint64_t generation;
+    uint64_t quiet_until_us;
+    uint64_t absent_at_us;   /* last scan miss that asked for a sweep */
+    uint32_t db_oid;
+    bool quiet;
+} PageSweepState;
+
+/* An index incarnation whose graph left the registry while PostgreSQL may
+ * still need it. A sweep cannot see an index whose build has not committed,
+ * so only a recovery check of that incarnation, or a DROP of the index,
+ * clears the record. A REINDEX keeps the OID, so the nonce tells them apart. */
+typedef struct PageSweepMissing
+{
+    struct PageSweepMissing *next;
+    uint64_t system_identifier;
+    uint64_t index_nonce;
+    uint64_t quiet_until_us;
+    uint32_t db_oid;
+    uint32_t index_oid;
+} PageSweepMissing;
+
+static PageSweepState *g_page_sweeps;
+static PageSweepMissing *g_page_sweep_missing;
+static bool g_page_sweep_untracked; /* a record could not be allocated: never quiet */
+
+static void
+page_sweep_lost_locked(uint64_t system, uint32_t db, uint32_t index, uint64_t nonce)
+{
+    PageSweepMissing *missing;
+
+    for (PageSweepState *state = g_page_sweeps; state; state = state->next)
+        if (state->system_identifier == system && state->db_oid == db)
+        {
+            ++state->generation;
+            state->quiet = false;
+        }
+    for (missing = g_page_sweep_missing; missing; missing = missing->next)
+        if (missing->system_identifier == system && missing->db_oid == db &&
+            missing->index_oid == index && missing->index_nonce == nonce)
+            break;
+    if (!missing && (missing = calloc(1, sizeof(*missing))) != NULL)
+    {
+        missing->system_identifier = system;
+        missing->db_oid = db;
+        missing->index_oid = index;
+        missing->index_nonce = nonce;
+        missing->next = g_page_sweep_missing;
+        g_page_sweep_missing = missing;
+    }
+    if (missing)
+        missing->quiet_until_us = 0;
+    else
+        g_page_sweep_untracked = true;
+}
+
+/* Zero system identifier and nonce match every cluster and incarnation
+ * (DROP carries neither). */
+static void
+page_sweep_found_locked(uint64_t system, uint32_t db, uint32_t index, uint64_t nonce)
+{
+    PageSweepMissing **link = &g_page_sweep_missing;
+
+    while (*link)
+    {
+        PageSweepMissing *missing = *link;
+
+        if ((!system || missing->system_identifier == system) &&
+            missing->db_oid == db && missing->index_oid == index &&
+            (!nonce || missing->index_nonce == nonce))
+        {
+            *link = missing->next;
+            free(missing);
+        }
+        else
+            link = &missing->next;
+    }
+}
+
+static uint64_t admission_mono_us(void);
+
+/* PostgreSQL searched an incarnation the daemon holds no graph of. A sweep
+ * may have settled the database while the index was not visible to it, such
+ * as a build that committed after a daemon restart, so ask for one, at most
+ * once per PAGE_SWEEP_QUIET_US for each database: scans keep missing until a
+ * sweep recovers the graph, and some indexes (unlogged ones) never get one. */
+static void
+page_sweep_absent_locked(uint32_t db, uint32_t index, const CuvsPageSearchRequest *head)
+{
+    uint64_t now = admission_mono_us();
+
+    for (const PageCagraGraph *entry = g_page_graphs; entry; entry = entry->next)
+        if (entry->system_identifier == head->system_identifier && entry->db_oid == db &&
+            entry->index_oid == index && entry->index_nonce == head->index_nonce)
+            return;
+    for (PageSweepState *state = g_page_sweeps; state; state = state->next)
+        if (state->system_identifier == head->system_identifier && state->db_oid == db)
+        {
+            if (state->absent_at_us && now - state->absent_at_us < PAGE_SWEEP_QUIET_US)
+                return;
+            state->absent_at_us = now;
+        }
+    page_sweep_lost_locked(head->system_identifier, db, index, head->index_nonce);
+}
+#endif
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+/* A gate protects one (db, index) namespace. File operations within it
+ * always select an exact incarnation. A page DROP covers that namespace. */
+typedef struct PageStorageScope
+{
+    struct PageStorageScope *next;
+    uint32_t db_oid, index_oid;
+    unsigned refs;
+    uint64_t authority_epoch;
+    uint64_t authority_sysid, authority_index_nonce, authority_base_nonce, authority_boot_id;
+    CuvsPageRecoveryHead authority_target;
+    pthread_mutex_t gate;
+} PageStorageScope;
+
+static pthread_mutex_t g_page_storage_scopes_mutex = PTHREAD_MUTEX_INITIALIZER;
+static PageStorageScope *g_page_storage_scopes;
+
+static PageStorageScope *
+page_storage_get(uint32_t db, uint32_t index)
+{
+    PageStorageScope *scope;
+
+    pthread_mutex_lock(&g_page_storage_scopes_mutex);
+    for (scope = g_page_storage_scopes; scope; scope = scope->next)
+        if (scope->db_oid == db && scope->index_oid == index)
+            break;
+    if (!scope)
+    {
+        scope = calloc(1, sizeof(*scope));
+        if (scope && pthread_mutex_init(&scope->gate, NULL) != 0)
+        {
+            free(scope);
+            scope = NULL;
+        }
+        if (scope)
+        {
+            scope->db_oid = db;
+            scope->index_oid = index;
+            scope->next = g_page_storage_scopes;
+            g_page_storage_scopes = scope;
+        }
+    }
+    if (scope)
+        ++scope->refs;
+    pthread_mutex_unlock(&g_page_storage_scopes_mutex);
+    return scope;
+}
+
+static void
+page_storage_put(PageStorageScope *scope)
+{
+    if (!scope)
+        return;
+    pthread_mutex_lock(&g_page_storage_scopes_mutex);
+    if (--scope->refs == 0)
+    {
+        PageStorageScope **link = &g_page_storage_scopes;
+
+        while (*link != scope)
+            link = &(*link)->next;
+        *link = scope->next;
+        pthread_mutex_destroy(&scope->gate);
+        free(scope);
+    }
+    pthread_mutex_unlock(&g_page_storage_scopes_mutex);
+}
+
+/* The caller holds L0. Legacy DROP revokes a same-OID job without
+ * waiting on its gate. No unrelated namespace takes that gate. */
+static void
+page_storage_invalidate(uint32_t db, uint32_t index)
+{
+    pthread_mutex_lock(&g_page_storage_scopes_mutex);
+    for (PageStorageScope *scope = g_page_storage_scopes; scope; scope = scope->next)
+        if (scope->db_oid == db && scope->index_oid == index)
+        {
+            ++scope->authority_epoch;
+            break;
+        }
+    pthread_mutex_unlock(&g_page_storage_scopes_mutex);
+}
+
+static bool g_page_recovery_active[CUVS_MAX_GPUS];
+#endif
 static uint64_t g_page_access;
 static uint64_t g_page_fold_offer_order;
 static uint64_t g_page_daemon_id;
 static pthread_once_t g_page_daemon_once = PTHREAD_ONCE_INIT;
 static size_t g_page_graph_bytes[CUVS_MAX_GPUS];
 static CuvsPageOverlayBudget g_page_overlay_budget;
+#ifdef CUVS_PAGE_OVERLAY_GPU
+static uint32_t g_page_gpu_min_rows;
+static uint32_t g_page_gpu_cache_mib = 1024;
+static bool g_page_gpu_trace;
+static size_t g_page_gpu_live[CUVS_MAX_GPUS];
+static size_t g_page_gpu_reserved[CUVS_MAX_GPUS];
+/* A hold belongs to the registered graph that failed admission. */
+static uint64_t g_page_gpu_fold_waiting[CUVS_MAX_GPUS];
+static int g_page_gpu_host_fold_device = -1;
+static uint64_t g_page_gpu_host_fold_order; /* under g_index_mutex */
+#endif
 static CuvsPageOverlayChunk *g_retired_page_overlays;
 static _Thread_local PageCagraGraph *g_retired_fold_graphs;
 
@@ -575,6 +911,11 @@ finish_page_graph_dispose(PageCagraGraph *entry)
     }
     g_page_graph_bytes[entry->gpu] -= entry->bytes + entry->bf_bytes[0] + entry->bf_bytes[1];
     defer_page_overlay_release(entry->overlay.head);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    defer_page_overlay_release(entry->proxy_rows);
+    if (entry->recovery_retire_owner)
+        --g_page_recovery_owners;
+#endif
     free(entry);
 }
 
@@ -623,6 +964,11 @@ discard_page_fold_locked(PageCagraGraph *parent, const char *reason)
         candidate->search_invalidated = true;
         if (candidate->fold_pins == 0)
             defer_fold_graph_dispose(candidate);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        /* PostgreSQL may have committed the discarded head. */
+        page_sweep_lost_locked(parent->system_identifier, parent->db_oid, parent->index_oid,
+                               parent->index_nonce);
+#endif
     }
 }
 
@@ -652,6 +998,9 @@ free_page_graph(PageCagraGraph **link)
 
     *link = entry->next;
     --g_n_page_graphs;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    page_sweep_lost_locked(entry->system_identifier, entry->db_oid, entry->index_oid, entry->index_nonce);
+#endif
     retire_page_graph_locked(entry, false);
 }
 
@@ -777,6 +1126,14 @@ page_graph_register_fold_locked(const PageGraphFoldRef *source,
     candidate->metric = parent->metric;
     candidate->gpu = parent->gpu;
     candidate->handle = handle;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    candidate->boundary.graph_rows = candidate->n_slots;
+    candidate->placeholder_boot = parent->placeholder_boot;
+    candidate->producer_boot = event->boot_id;
+    candidate->recovery_placeholders = parent->recovery_placeholders;
+    candidate->recovery_physical_dead = parent->recovery_physical_dead;
+    memcpy(candidate->storage_root, parent->storage_root, sizeof(candidate->storage_root));
+#endif
     candidate->bytes = bytes;
     candidate->registered_order = ++g_page_access;
     candidate->fold_event = *event;
@@ -816,27 +1173,46 @@ page_graph_use_boot_locked(PageCagraGraph *graph, uint64_t boot_id,
     *obsolete = cuvs_page_overlay_start_boot(&graph->overlay, boot_id, graph->folded);
     graph->pg_boot_started_us = 0;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (!graph->producer_boot)
+        graph->producer_boot = boot_id;
     graph->fold_pending_since = 0;
+    graph->fold_urgent_upto = 0;
     graph->fold_retry_after = 0;
     graph->fold_live_base_slot = 0;
 #endif
     return true;
 }
 
-static void
+/* Returns whether the daemon held a graph of the index. */
+static bool
 drop_page_graphs(uint32_t db_oid, uint32_t index_oid)
 {
     PageCagraGraph **link = &g_page_graphs;
+    bool dropped = false;
 
     prune_page_ancestors_locked(db_oid, index_oid, 0, 0, 0, 0, 0);
     while (*link)
     {
         PageCagraGraph *entry = *link;
         if (entry->db_oid == db_oid && entry->index_oid == index_oid)
+        {
+            dropped = true;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+            *link = entry->next;
+            --g_n_page_graphs;
+            retire_page_graph_locked(entry, true);
+            entry->search_invalidated = true;
+#else
             free_page_graph(link);
+#endif
+        }
         else
             link = &entry->next;
     }
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    page_sweep_found_locked(0, db_oid, index_oid, 0);
+#endif
+    return dropped;
 }
 
 static bool
@@ -905,6 +1281,38 @@ find_page_graph(const CuvsCmdFrame *cmd, const CuvsPageSearchRequest *request)
     return NULL;
 }
 
+/* Record a completed page search on the registered graph of its lineage:
+ * itself, the parent of a fold candidate, or the current head for an
+ * ancestor. Caller holds g_index_mutex. */
+static void
+record_page_search_stat(PageCagraGraph *graph, const CuvsCmdFrame *cmd, uint32_t status,
+                        uint32_t latency_us, uint32_t returned_k, const char *err)
+{
+    PageCagraGraph *owner = NULL;
+
+    for (PageCagraGraph *entry = g_page_graphs; entry && !owner; entry = entry->next)
+        if (entry == graph || entry->fold_candidate == graph)
+            owner = entry;
+    for (PageCagraGraph *entry = g_page_graphs; entry && !owner; entry = entry->next)
+        if (entry->system_identifier == graph->system_identifier &&
+            entry->db_oid == graph->db_oid && entry->index_oid == graph->index_oid &&
+            entry->index_nonce == graph->index_nonce && entry->base_nonce == graph->base_nonce)
+            owner = entry;
+    if (!owner)
+        owner = graph;   /* a lineage that is no longer registered is not reported */
+    search_stats_record(&owner->stats, status, latency_us, err);
+    owner->last_search_at = time(NULL);
+    if (status == CUVS_STATUS_OK)
+    {
+        owner->last_requested_k = cmd->k;
+        owner->last_returned_k  = returned_k;
+        /* pg_stat_gpu_search.search_mode codes: 3=brute_force, 1=cpu_hnsw, 0=gpu_cagra */
+        owner->last_search_mode =
+            (cmd->op == CUVS_OP_SEARCH_PAGES_FILTERED || cmd->search_mode == 1) ? 3 :
+            (cmd->use_cpu_hnsw && graph->cpu_hnsw) ? 1 : 0;
+    }
+}
+
 /* Phase 3D: cold index registry — indexes known from .relfilenode sidecars but
  * not yet VRAM-resident. Protected by g_index_mutex. When warmup completes,
  * the entry is removed here and load_index() adds it to g_indexes. */
@@ -939,6 +1347,9 @@ static uint64_t g_cache_persist_fail[CUVS_MAX_GPUS];
  * g_indexes, so total_vram_used() adds this so concurrent admission/eviction
  * still accounts for the build's VRAM. Mutated under g_index_mutex. */
 static size_t   g_pending_build_vram[CUVS_MAX_GPUS];
+static size_t   g_page_bf_claim[CUVS_MAX_GPUS];
+static unsigned g_page_bf_waiters[CUVS_MAX_GPUS];
+static pthread_cond_t g_page_bf_finished = PTHREAD_COND_INITIALIZER;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 /* One producer per device. Admission waits with the registry unlocked. */
 static bool g_fold_active[CUVS_MAX_GPUS];
@@ -1123,6 +1534,9 @@ static void record_eviction_notice(uint32_t db, uint32_t idx, int64_t idle,
 #define CUVS_DEFAULT_VRAM_FRACTION 0.90
 static int    g_server_fd         = -1;
 static volatile int g_shutdown    = 0;
+#ifdef CUVS_TEST_HOOKS
+static void page_overlay_test_gate(const char *name);
+#endif
 static CuvsReclaimParams g_reclaim;  /* I3-B knobs; defined with the policy state */
 /* index_oid of the request now being admitted ([evict] requester_idx; 0 for
  * reclaim and manual unload). Set under g_index_mutex by each requester. */
@@ -1155,6 +1569,7 @@ static pthread_mutex_t g_warmup_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_warmup_cond  = PTHREAD_COND_INITIALIZER;
 static int             g_warmup_nthreads = 2;
 static pthread_t       g_warmup_tids[8];
+static int             g_warmup_started;
 
 /* ----------------------------------------------------------------
  * Phase 3L-9 / #160: single-query micro-batch worker (single consumer).
@@ -1265,6 +1680,11 @@ static int  load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq);
 static void pair_file_path(char *out, size_t outlen,
                            const char *dir, uint32_t db_oid, uint32_t index_oid);
 static void build_rev_tid_map(IndexEntry *e);  /* 3O: TID→item_id reverse map */
+/* Release in one place: every path that lets go of what an entry holds goes through these (defined after free_index_shards). */
+static void entry_release(IndexEntry *e);
+static void entry_detach(IndexEntry *e, IndexEntry *old);
+static void registry_remove(IndexEntry *e);
+static uint32_t delta_gpu_of(const IndexEntry *e);
 
 /* Returns with g_index_mutex held. Recheck after a concurrent publication
  * without performing a filesystem lookup under that lock. */
@@ -1481,6 +1901,9 @@ total_vram_used(int device_id)
                     e->shards[s].gpu_device_id == (uint32_t)device_id)
                     total += e->shards[s].vram_bytes
                            + e->shards[s].bf_vram_bytes;
+            /* the delta cache of a sharded index lives on shard 0's GPU (delta_gpu_of) and was not counted anywhere. */
+            if (delta_gpu_of(e) == (uint32_t)device_id)
+                total += e->delta_vram_bytes;
         }
         else if (e->gpu_device_id == (uint32_t)device_id)
         {
@@ -1493,7 +1916,12 @@ total_vram_used(int device_id)
     /* ADR-070 Bug #2: include VRAM reserved by in-flight builds on this device
      * (released the mutex for the GPU build; not yet in g_indexes). */
     if (device_id >= 0 && device_id < CUVS_MAX_GPUS)
+    {
         total += g_pending_build_vram[device_id] + g_page_graph_bytes[device_id];
+#ifdef CUVS_PAGE_OVERLAY_GPU
+        total += g_page_gpu_live[device_id];
+#endif
+    }
     return total;
 }
 
@@ -1506,10 +1934,12 @@ gpu_free_vram_bytes(int device_id)
     size_t available = cuvs_vram_free_bytes_on(device_id);
     size_t pending = g_rmm_pool_limits[device_id] > 0
         ? g_pending_rmm_build_vram[device_id] : 0;
+    bool page_claim = g_page_bf_claim[device_id] != 0;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
-    if (g_rmm_pool_limits[device_id] == 0 && g_fold_claim[device_id])
-        pending = g_pending_build_vram[device_id];
+    page_claim = page_claim || g_fold_claim[device_id] != 0;
 #endif
+    if (g_rmm_pool_limits[device_id] == 0 && page_claim)
+        pending = g_pending_build_vram[device_id];
     return pending < available ? available - pending : 0;
 }
 
@@ -1551,22 +1981,13 @@ admission_mono_us(void)
     return (uint64_t) t.tv_sec * 1000000u + (uint64_t) t.tv_nsec / 1000u;
 }
 
-/* Bytes an entry holds on `dev`, in total_vram_used() terms. */
+static size_t entry_bytes_on(const IndexEntry *e, int device_id);
+
+/* Bytes an entry holds on `dev`, in total_vram_used() terms (the same function, not a copy of its terms). */
 static size_t
 admission_entry_bytes_on(const IndexEntry *e, int dev)
 {
-    size_t total = 0;
-    if (!e->valid)
-        return 0;
-    if (e->shard_count >= 2)
-    {
-        for (int s = 0; s < e->shard_count; s++)
-            if (e->shards[s].valid && e->shards[s].gpu_device_id == (uint32_t) dev)
-                total += e->shards[s].vram_bytes + e->shards[s].bf_vram_bytes;
-    }
-    else if (e->gpu_device_id == (uint32_t) dev)
-        total = e->vram_bytes + e->delta_vram_bytes + e->main_bf_vram_bytes;
-    return total;
+    return e->valid ? entry_bytes_on(e, dev) : 0;
 }
 
 static size_t
@@ -2263,6 +2684,54 @@ relfilenode_file_path(char *out, size_t outlen,
     snprintf(out, outlen, "%s/%u_%u.relfilenode", dir, db_oid, index_oid);
 }
 
+/* the artifacts that make load_index take one kind of index, as one table. A build of one kind removes, in the directory it saved
+ * to, the artifacts of the other kinds an earlier build of the same OID may have left, and the .stale marker; DROP removes everything
+ * by prefix instead (drop_unlink_index_files). Each build used to keep its own list, and the lists had drifted: an IVF-PQ build left
+ * .shards (the next load tried the sharded path first), a sharded build left .ivfpq and .hnsw, a flat build left the .sNNN graphs,
+ * and no build removed an old .hnsw (a CAGRA build replaces it only when it writes one), which a cpu_hnsw search would load.
+ *
+ *   build            removes
+ *   CAGRA            .stale, .shards + every .sNNN.cagra, .ivfpq, .hnsw (a new .hnsw is written after, when asked for)
+ *   sharded (sc)     .stale, .cagra, .sNNN.cagra from sc up (the new manifest stays), .ivfpq, .hnsw
+ *   flat             .stale, .cagra, .shards + every .sNNN.cagra, .ivfpq, .hnsw
+ *   IVF-PQ           .stale, .cagra, .shards + every .sNNN.cagra, .hnsw
+ */
+#define ART_STALE   0x01u
+#define ART_CAGRA   0x02u
+#define ART_SHARDS  0x04u   /* the manifest when shards_from == 0, and the .sNNN.cagra graphs from shards_from up */
+#define ART_IVFPQ   0x08u
+#define ART_HNSW    0x10u
+#define ART_REMOVED_BY_BUILD_CAGRA   (ART_STALE | ART_SHARDS | ART_IVFPQ | ART_HNSW)
+#define ART_REMOVED_BY_BUILD_SHARDED (ART_STALE | ART_CAGRA | ART_SHARDS | ART_IVFPQ | ART_HNSW)
+#define ART_REMOVED_BY_BUILD_FLAT    (ART_STALE | ART_CAGRA | ART_SHARDS | ART_IVFPQ | ART_HNSW)
+#define ART_REMOVED_BY_BUILD_IVFPQ   (ART_STALE | ART_CAGRA | ART_SHARDS | ART_HNSW)
+static void
+remove_other_kind_artifacts(const char *dir, uint32_t db, uint32_t idx, unsigned what, uint32_t shards_from)
+{
+    char p[512];
+    if (what & ART_STALE)  { stale_file_path(p, sizeof(p), dir, db, idx); unlink(p); }
+    if (what & ART_SHARDS)
+    {
+        /* The manifest first, so a reload can never take the sharded path with graphs half gone. */
+        if (shards_from == 0) { shards_manifest_path(p, sizeof(p), dir, db, idx); unlink(p); }
+        for (uint32_t s = shards_from; s < CUVS_SHARDS_MAX; s++)
+        {
+            shard_cagra_path(p, sizeof(p), dir, db, idx, s);
+            if (unlink(p) != 0)
+                break;   /* contiguous ids: first miss => no more shards */
+        }
+    }
+    if (what & ART_CAGRA)  { index_file_path(p, sizeof(p), dir, db, idx); unlink(p); }
+    if (what & ART_IVFPQ)  { ivfpq_file_path(p, sizeof(p), dir, db, idx); unlink(p); }
+    if (what & ART_HNSW)
+    {
+        hnsw_file_path(p, sizeof(p), dir, db, idx);
+        unlink(p);
+        snprintf(p, sizeof(p), "%s/%u_%u.hnsw%s", dir, db, idx, CUVS_HNSW_SOURCE_SUFFIX);
+        unlink(p);
+    }
+}
+
 static int
 read_relfilenode_sidecar(const char *dir, uint32_t db_oid, uint32_t index_oid,
                          uint32_t *rfn_out, uint32_t *table_oid_out)
@@ -2275,6 +2744,64 @@ read_relfilenode_sidecar(const char *dir, uint32_t db_oid, uint32_t index_oid,
     fclose(f);
     return ok ? 0 : -1;
 }
+
+/* what the .relfilenode record on disk says the build was made for: "<heap relfilenode> <table oid> <index relfilenode> ...".
+ * A record of an earlier version has the first two fields only (identity_legacy); a missing or unreadable record leaves 0, which
+ * never answers. A record emptied in place ("<heap> <oid> 0 0") has four fields and index 0: it never answers either. */
+static void
+read_index_identity(const char *dir, uint32_t db_oid, uint32_t index_oid, IndexEntry *e)
+{
+    char path[512];
+    unsigned heap_rfn = 0, table_oid = 0, index_rfn = 0;
+    int n;
+    FILE *f;
+
+    e->index_rfn = 0;
+    e->heap_rfn = 0;
+    e->identity_legacy = 0;
+    relfilenode_file_path(path, sizeof(path), dir, db_oid, index_oid);
+    f = fopen(path, "r");
+    if (!f)
+        return;
+    n = fscanf(f, "%u %u %u", &heap_rfn, &table_oid, &index_rfn);
+    fclose(f);
+    if (n == 3)
+    {
+        e->index_rfn = index_rfn;
+        e->heap_rfn = heap_rfn;
+    }
+    else if (n == 2)
+    {
+        e->heap_rfn = heap_rfn;
+        e->identity_legacy = 1;
+    }
+}
+
+/* a build answers a request only if both name the same index relfilenode. The catalog gives an index a new relfilenode
+ * whenever its contents are rebuilt (REINDEX, TRUNCATE, CLUSTER, VACUUM FULL, a rewriting ALTER TABLE) and gives the old one back when
+ * that is rolled back, so a build of another heap, or of a rolled-back state, never matches. The heap relfilenode is compared too
+ * when strict, for the exports of a build as another index's source (in a rewrite the indexes are rebuilt one by
+ * one, and one not rebuilt yet still has its own relfilenode with the new heap), and never otherwise (ALTER TABLE
+ * SET TABLESPACE gives the table a new relfilenode with the same rows and TIDs and leaves the indexes alone). A build loaded with a
+ * record of an earlier version knows only the heap relfilenode; it answers a request for that heap (the backend accepts such a
+ * record by the same rule, cuvs_build_identity). 0 on either side never matches. Caller holds g_index_mutex. */
+static int
+entry_current_as(IndexEntry *e, const CuvsCmdFrame *cmd, int strict)
+{
+    /* An entry that knows nothing of its build (the record could not be read at load: a record of an earlier version left 0600 and
+     * a daemon of another uid; the backend that accepts such a record makes it readable, cuvs_build_identity): read the record again,
+     * only for such an entry and only when the request carries an identity. */
+    if (e->heap_rfn == 0 && e->index_rfn == 0 && cmd->heap_relfilenode != 0)
+        read_index_identity(g_index_dir, e->db_oid, e->index_oid, e);
+    if (e->identity_legacy)
+        return cmd->heap_relfilenode != 0 && e->heap_rfn == cmd->heap_relfilenode;
+    if (strict && (cmd->heap_relfilenode == 0 || e->heap_rfn != cmd->heap_relfilenode))
+        return 0;
+    return e->index_rfn != 0 && e->index_rfn == cmd->index_relfilenode;
+}
+#define entry_current(e, cmd) entry_current_as((e), (cmd), 0)
+
+#define ENTRY_NOT_CURRENT_TEXT "the build does not match the index's current relfilenode (rebuilt, truncated or rolled back since)"
 
 /* 1 when two directory names are the same directory (st_dev and st_ino), so a trailing slash or
  * another spelling of g_index_dir still counts as it. A name that cannot be stat'ed is another one. */
@@ -2861,25 +3388,30 @@ pair_check(const char *dir, uint32_t db_oid, uint32_t index_oid, int64_t n_vecs,
 /* ----------------------------------------------------------------
  * Phase 3B delta cache: resident GPU brute-force over the pending `.delta`.
  * ----------------------------------------------------------------
- * The merge comparator needs the metric; handle_search is serialized by
- * g_index_mutex, so a file-scope value set right before qsort is safe. */
-static uint32_t g_merge_metric;
+ * The order depends only on the search metric, including outside the lock. */
+static IndexEntry *find_index(uint32_t db_oid, uint32_t index_oid);
+static uint64_t g_delta_residency;  /* under g_index_mutex */
 
 static int
-delta_cand_cmp(const void *a, const void *b)
+delta_cand_cmp_dist(const void *a, const void *b)
 {
     const CuvsResult *x = (const CuvsResult *) a;
     const CuvsResult *y = (const CuvsResult *) b;
 
-    if (g_merge_metric == CUVS_METRIC_IP)   /* larger inner product = nearer */
-    {
-        if (x->distance > y->distance) return -1;
-        if (x->distance < y->distance) return 1;
-        return 0;
-    }
-    if (x->distance < y->distance) return -1;   /* smaller distance = nearer */
-    if (x->distance > y->distance) return 1;
-    return 0;
+    return (x->distance > y->distance) - (x->distance < y->distance);
+}
+
+static int
+delta_cand_cmp_ip(const void *a, const void *b)
+{
+    return delta_cand_cmp_dist(b, a);
+}
+
+static void
+delta_sort_candidates(CuvsResult *cand, int n, uint32_t metric)
+{
+    qsort(cand, (size_t) n, sizeof(*cand),
+          metric == CUVS_METRIC_IP ? delta_cand_cmp_ip : delta_cand_cmp_dist);
 }
 
 /* GPU that hosts the delta brute-force cache for an entry. Unsharded indexes
@@ -2894,18 +3426,61 @@ delta_gpu_of(const IndexEntry *e)
     return e->gpu_device_id;
 }
 
-/* Release an entry's GPU delta cache. Caller holds g_index_mutex. */
+static DeltaRows *
+delta_rows_alloc(int64_t capacity, uint32_t dim)
+{
+    if (dim == 0 || (uint64_t) capacity > SIZE_MAX / sizeof(uint64_t) ||
+        (uint64_t) capacity > SIZE_MAX / sizeof(float) / dim)
+        return NULL;
+    DeltaRows *rows = malloc(sizeof(*rows));
+    if (!rows)
+        return NULL;
+    rows->refs = 1;
+    rows->capacity = capacity;
+    rows->tids = malloc((size_t) capacity * sizeof(*rows->tids));
+    rows->vectors = malloc((size_t) capacity * dim * sizeof(*rows->vectors));
+    if (!rows->tids || !rows->vectors)
+    {
+        free(rows->tids);
+        free(rows->vectors);
+        free(rows);
+        return NULL;
+    }
+    return rows;
+}
+
+static void
+delta_rows_pin(DeltaRows *rows)
+{
+    __atomic_add_fetch(&rows->refs, 1, __ATOMIC_RELAXED);
+}
+
+/* Callable without g_index_mutex: a search drops its tail after scoring it. */
+static void
+delta_rows_release(DeltaRows *rows)
+{
+    if (rows && __atomic_sub_fetch(&rows->refs, 1, __ATOMIC_ACQ_REL) == 0)
+    {
+        free(rows->tids);
+        free(rows->vectors);
+        free(rows);
+    }
+}
+
+/* Release the entry's ownership; detached searches may still hold the rows. */
 static void
 free_delta_cache(IndexEntry *e)
 {
     if (e->delta_idx) { cuvs_bf_free(e->delta_idx, delta_gpu_of(e)); e->delta_idx = NULL; }
-    if (e->delta_tids) { free(e->delta_tids); e->delta_tids = NULL; }
-    if (e->delta_vecs_host) { free(e->delta_vecs_host); e->delta_vecs_host = NULL; }
+    delta_rows_release(e->delta_rows);
+    e->delta_rows       = NULL;
     e->n_delta          = 0;
-    e->delta_n_cached   = 0;
+    e->delta_n_indexed  = 0;
     e->delta_generation = 0;
-    e->delta_mtime      = 0;
+    e->delta_file       = (DeltaFileStamp) {0};
+    e->delta_tids_file  = (DeltaFileStamp) {0};
     e->delta_vram_bytes = 0;
+    e->delta_revision++;
 }
 
 /* Phase 3L: release an entry's resident GPU brute-force index over the full
@@ -2921,185 +3496,619 @@ free_main_bf_cache(IndexEntry *e)
     e->main_bf_generation = 0;
 }
 
-/* Make e's GPU delta cache match the current `.delta` file. Cheap when nothing
- * changed (one stat + mtime compare). On a change it rebuilds the resident
- * brute-force index; any failure (corrupt / generation mismatch / no spare
- * VRAM) leaves the cache empty so the search runs base-only and the backend
- * CPU-merges. Best-effort, non-evicting: the delta must never evict a base
- * CAGRA index. Caller holds g_index_mutex. */
-static void
-refresh_delta_cache(IndexEntry *e)
+/* The appended rows that delta_idx does not cover yet (the tail) stay below this; past it the index is rebuilt.
+ * An append under search costs one record read, and each search one distance per tail row, not an upload of the
+ * whole delta under g_index_mutex. With no room for the rebuild the tail may reach twice this. */
+static int64_t
+delta_tail_max(int64_t n_indexed)
 {
-    char            path[512], tids_path[512];
-    struct stat     st;
-    FILE           *f;
-    CuvsDeltaHeader hdr;
-    CuvsTidsHeader  th;
-    uint32_t        base_crc;
-    size_t          got, rec_bytes, needed;
-    float          *vecs = NULL;
-    uint64_t       *tids = NULL;
-    char           *rec  = NULL;
-    uint32_t        dg   = delta_gpu_of(e);   /* delta cache GPU (shard 0 if sharded) */
+    return 32 + n_indexed / 128;
+}
 
-    delta_file_path(path, sizeof(path), g_index_dir, e->db_oid, e->index_oid);
-    if (stat(path, &st) != 0)
+/* A tail that has not changed for this long is moved into the index by the next search. */
+#define DELTA_TAIL_QUIET_US     1000000u
+/* A micro-batch that would spend more than this many tail operations (rows x queries x dim) rebuilds first. */
+#define DELTA_TAIL_BATCH_OPS    (1 << 20)
+
+/* The scales cuVS returns: squared L2, 1 - cosine similarity, raw inner product. */
+static float
+delta_tail_distance(uint32_t metric, const float *q, const float *v, int dim)
+{
+    double a = 0.0, b = 0.0, c = 0.0;
+
+    if (metric == CUVS_METRIC_IP)
     {
-        free_delta_cache(e);            /* .delta gone (REINDEX) -> base-only */
-        return;
+        for (int i = 0; i < dim; i++) a += (double) q[i] * (double) v[i];
+        return (float) a;
     }
-    if ((int64_t) st.st_mtime == e->delta_mtime)
-        return;                         /* unchanged -> reuse current cache */
-
-    /* The file changed. Save previous state for incremental check, then
-     * selectively clear: free the GPU index but keep host buffers if the
-     * generation might still match. Record new mtime up front so a persistent
-     * failure below does not retry on every search. */
-    uint32_t prev_gen    = e->delta_generation;
-    int64_t  prev_cached = e->delta_n_cached;
-    if (e->delta_idx) { cuvs_bf_free(e->delta_idx, dg); e->delta_idx = NULL; }
-    e->n_delta          = 0;
-    e->delta_vram_bytes = 0;
-    e->delta_mtime      = (int64_t) st.st_mtime;
-
-    f = fopen(path, "rb");
-    if (!f)
-        goto fail_cleanup;
-    if (cuvs_delta_read_header(f, &hdr) != 0
-        || cuvs_delta_validate(&hdr, (int64_t) st.st_size - (int64_t) sizeof(hdr)) != 0
-        || hdr.dim != e->dim || hdr.metric != e->metric)
+    if (metric == CUVS_METRIC_COSINE)
     {
-        fclose(f);
-        goto fail_cleanup;
-    }
-
-    /* Generation: the delta must belong to the current base build's .tids. */
-    tids_file_path(tids_path, sizeof(tids_path), g_index_dir, e->db_oid, e->index_oid);
-    {
-        FILE *tf = fopen(tids_path, "rb");
-        if (!tf) { fclose(f); goto fail_cleanup; }
-        got = fread(&th, 1, sizeof(th), tf);
-        fclose(tf);
-    }
-    if (got != sizeof(th) || th.magic != CUVS_TIDS_MAGIC
-        || th.body_crc32 != hdr.base_tids_crc32)
-    {
-        fclose(f);
-        goto fail_cleanup;              /* stale delta from an old base -> base-only */
-    }
-    e->delta_generation = hdr.base_tids_crc32;
-    if (hdr.n_rows == 0)
-    {
-        fclose(f);
-        goto fail_cleanup;              /* empty delta -> base-only */
-    }
-
-    /* VRAM: best-effort, NON-evicting (never evict a base index for the delta). */
-    needed = (size_t) hdr.n_rows * ((size_t) hdr.dim * sizeof(float) + sizeof(uint64_t));
-    if ((g_max_vram_per_gpu[dg] > 0
-         && total_vram_used(dg) + needed > g_max_vram_per_gpu[dg])
-        || needed > gpu_free_vram_bytes(dg))
-    {
-        fclose(f);
-        goto fail_cleanup;              /* no spare VRAM -> backend CPU-merges */
-    }
-
-    rec_bytes = cuvs_delta_record_bytes(hdr.dim);
-
-    /* Phase 3A-4 incremental path: if the generation matches, the file just
-     * grew (append-only), and we still have the host-side buffers, read only
-     * the new records and rebuild the GPU BF from the full host buffer. */
-    if (hdr.base_tids_crc32 == prev_gen
-        && hdr.n_rows > prev_cached
-        && e->delta_vecs_host != NULL && e->delta_tids != NULL)
-    {
-        int64_t new_rows = hdr.n_rows - prev_cached;
-        float    *new_vecs = realloc(e->delta_vecs_host,
-                                     (size_t) hdr.n_rows * hdr.dim * sizeof(float));
-        uint64_t *new_tids = realloc(e->delta_tids,
-                                     (size_t) hdr.n_rows * sizeof(uint64_t));
-        rec = malloc(rec_bytes);
-        if (new_vecs && new_tids && rec)
+        for (int i = 0; i < dim; i++)
         {
-            e->delta_vecs_host = new_vecs;
-            e->delta_tids      = new_tids;
-            long seek_off = (long) sizeof(hdr) + (long)(prev_cached * rec_bytes);
-            if (fseek(f, seek_off, SEEK_SET) == 0)
+            a += (double) q[i] * (double) v[i];
+            b += (double) q[i] * (double) q[i];
+            c += (double) v[i] * (double) v[i];
+        }
+        c = sqrt(b) * sqrt(c);
+        return c > 0.0 ? (float) (1.0 - a / c) : 1.0f;
+    }
+    for (int i = 0; i < dim; i++)
+    {
+        double d = (double) q[i] - (double) v[i];
+        a += d * d;
+    }
+    return (float) a;
+}
+
+/* Is there room for a delta index of n rows? Best-effort, NON-evicting (never evict a base index for the delta).
+ * With keep, the index e holds stays allocated while the new one is built; otherwise it is freed first. */
+static int
+delta_vram_fits(const IndexEntry *e, uint32_t dg, int64_t n, bool keep)
+{
+    size_t needed = (size_t) n * ((size_t) e->dim * sizeof(float) + sizeof(uint64_t));
+    size_t held   = keep ? 0 : e->delta_vram_bytes;
+
+    if (g_max_vram_per_gpu[dg] > 0 && total_vram_used(dg) + needed > g_max_vram_per_gpu[dg] + held)
+        return 0;
+    return needed <= gpu_free_vram_bytes(dg) + held;
+}
+
+/* A failed build is not tried again for DELTA_TAIL_QUIET_US: a lasting failure would otherwise repeat a whole
+ * upload under g_index_mutex for every search or micro-batch. */
+static bool
+delta_build_backoff(const IndexEntry *e)
+{
+    return e->delta_build_failed != 0 && admission_mono_us() - e->delta_build_failed < DELTA_TAIL_QUIET_US;
+}
+
+/* A rebuild that only moves the tail into the index (the index over the prefix serves meanwhile, the rest is scored
+ * on the CPU) is tried at most once per DELTA_TAIL_QUIET_US for an index, so a steady writer does not rebuild at
+ * every threshold crossing. A cache with no index yet is always built: none of its rows would be searched. */
+static bool
+delta_rebuild_recent(const IndexEntry *e)
+{
+    return e->delta_build_tried != 0 && admission_mono_us() - e->delta_build_tried < DELTA_TAIL_QUIET_US;
+}
+
+/* Build the replacement beside the index over the prefix, so a failed build keeps it serving with the rest on the
+ * CPU, while no more than twice the threshold waits or there is room for both. Past that with no room for both,
+ * the index is freed before the build, and a failed build drops the cache. */
+static bool
+delta_keep_index(const IndexEntry *e, uint32_t dg, int64_t n, int64_t indexed)
+{
+    return indexed > 0 && (n - indexed <= 2 * delta_tail_max(indexed) || delta_vram_fits(e, dg, n, true));
+}
+
+/* Is a rebuild due for n cached rows of which the first indexed are in the index? */
+static int
+delta_rebuild_due(const IndexEntry *e, int64_t n, int64_t indexed)
+{
+    if (n <= 0)
+        return 0;
+    if (indexed == 0)
+        return 1;
+    return n - indexed > delta_tail_max(indexed) && !delta_rebuild_recent(e);
+}
+
+/* Build delta_idx over all n_delta cached rows; the caller found room (delta_vram_fits with the same keep).
+ * With keep, the current index is replaced only once the new one is built: a failed build leaves it serving its
+ * prefix, with the rows past it scored on the CPU, so a rebuild that was only an optimization never loses a
+ * working cache. Without keep, the current index is freed first, and a failed build drops the cache and forgets
+ * the file, so the next search reads it again: a remembered file with no index would make every later search
+ * miss these rows, and cuvs.delta_search = gpu does not merge them in PostgreSQL. */
+static int
+delta_reindex(IndexEntry *e, uint32_t dg, bool keep)
+{
+    int64_t from = e->delta_n_indexed;
+    size_t  needed = (size_t) e->n_delta * ((size_t) e->dim * sizeof(float) + sizeof(uint64_t));
+
+    keep = keep && e->delta_idx;
+    e->delta_build_tried = admission_mono_us();
+    if (!keep && e->delta_idx)
+    {
+        cuvs_bf_free(e->delta_idx, dg);
+        e->delta_idx = NULL;
+        e->delta_n_indexed = 0;
+        e->delta_vram_bytes = 0;
+    }
+    CuvsBfIndex built = cuvs_bf_build(e->delta_rows->vectors, e->n_delta, (int) e->dim, e->metric,
+                                      0 /* float32: CPU-exact equivalence */, dg);
+    if (!built)
+    {
+        e->delta_build_failed = admission_mono_us();
+        if (keep)
+        {
+            LOG_WARN("pg_cuvs_server: delta cache %u/%u rebuild failed; %lld rows stay indexed, %lld on the CPU\n",
+                     e->db_oid, e->index_oid, (long long) from, (long long) (e->n_delta - from));
+            return -1;
+        }
+        free_delta_cache(e);
+        return -1;
+    }
+    if (e->delta_idx)
+        cuvs_bf_free(e->delta_idx, dg);
+    e->delta_idx        = built;
+    e->delta_n_indexed  = e->n_delta;
+    e->delta_vram_bytes = needed;
+    e->delta_build_failed = 0;
+    if (from > 0)
+        LOG_INFO("pg_cuvs_server: delta cache %u/%u incremental (%lld -> %lld rows)\n",
+                e->db_oid, e->index_oid, (long long) from, (long long) e->n_delta);
+    else
+        LOG_INFO("pg_cuvs_server: delta cache %u/%u built (%lld rows, %zu KB VRAM)\n",
+                e->db_oid, e->index_oid, (long long) e->n_delta, needed / 1024);
+    return 0;
+}
+
+
+static DeltaFileStamp
+delta_file_stamp(const struct stat *st)
+{
+    return (DeltaFileStamp) {st->st_dev, st->st_ino, st->st_size, st->st_mtim, st->st_ctim};
+}
+
+static int
+delta_same_file(DeltaFileStamp a, DeltaFileStamp b)
+{
+    return a.dev == b.dev && a.ino == b.ino;
+}
+
+static int
+delta_same_stamp(DeltaFileStamp a, DeltaFileStamp b)
+{
+    return delta_same_file(a, b) && a.size == b.size &&
+           a.mtime.tv_sec == b.mtime.tv_sec && a.mtime.tv_nsec == b.mtime.tv_nsec &&
+           a.ctime.tv_sec == b.ctime.tv_sec && a.ctime.tv_nsec == b.ctime.tv_nsec;
+}
+
+/* Called with the registry locked. This token follows an entry when slots move,
+ * and a replacement/reloaded base receives a different token. */
+static uint64_t
+delta_residency(IndexEntry *e)
+{
+    if (e->delta_residency == 0)
+        e->delta_residency = ++g_delta_residency;
+    return e->delta_residency;
+}
+
+typedef struct DeltaRead {
+    DeltaRows *rows;
+    DeltaFileStamp file, tids_file;
+    bool have_file;
+    bool open_missing;
+    int64_t n, from;
+    uint32_t generation;
+    int replace_rows;
+} DeltaRead;
+
+typedef enum DeltaCacheResult {
+    DELTA_CACHE_MISS,
+    DELTA_CACHE_READY,
+    DELTA_CACHE_RETRY
+} DeltaCacheResult;
+
+#ifdef CUVS_TEST_HOOKS
+/* A test can stop one search at each unlocked phase and mutate the fixture. */
+static void
+delta_test_pause(const char *phase)
+{
+    const char *dir = getenv("CUVS_TEST_DELTA_BARRIER_DIR");
+    if (!dir)
+        return;
+    char arm[1024], reached[1024];
+    snprintf(arm, sizeof(arm), "%s/%s.arm", dir, phase);
+    snprintf(reached, sizeof(reached), "%s/%s.reached", dir, phase);
+    if (unlink(arm) != 0)
+        return;
+    int fd = open(reached, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0)
+        return;
+    close(fd);
+    uint64_t deadline = admission_mono_us() + 10000000;
+    while (access(reached, F_OK) == 0 && admission_mono_us() < deadline)
+        (void) poll(NULL, 0, 2);
+}
+#endif
+
+/* Read the latest complete file from f, which holds LOCK_SH, or, with lock_free, while a backend holds LOCK_EX for an
+ * append. An append writes its record, then the header that counts it, and releases LOCK_EX after fsync, before its
+ * transaction commits: the rows the header counts are complete, and a row whose append still holds the lock is not
+ * committed yet. Without the lock the file may already hold the record of that append, so the stamp published for
+ * this read has the size the header accounts for; the append's own writes make the file differ from it, whatever
+ * the timestamps' resolution, and the next search reads it again. */
+static int
+delta_read_locked(FILE *f, const char *tids_path, DeltaFileStamp cached_file,
+                  int64_t max_rows, uint32_t dim, uint32_t metric,
+                  const DeltaRows *prefix, int64_t from, uint32_t generation,
+                  bool try_same_size_prefix, int read_body, bool lock_free, DeltaRead *read)
+{
+    int fd = fileno(f);
+    CuvsDeltaHeader hdr;
+    CuvsTidsHeader th;
+    struct stat st;
+    char *rec = NULL;
+    int ready = 0;
+    size_t rec_bytes = cuvs_delta_record_bytes(dim);
+    size_t vec_bytes = (size_t) dim * sizeof(float);
+
+    if (lock_free)
+    {
+        /* The header first, then the stamp: the file then holds at least every record the header counts. The
+         * appender rewrites the header in place, so two equal reads rule out a torn one. Both are pread: the stdio
+         * buffer would hand back the first read. The records are read after the header (acquire fence), and the
+         * appender wrote them before it (two pwrite calls, ordered on x86). */
+        CuvsDeltaHeader again;
+        int stable = 0;
+
+        for (int attempt = 0; attempt < 3 && !stable; attempt++)
+            stable = pread(fd, &hdr, sizeof(hdr), 0) == (ssize_t) sizeof(hdr)
+                     && pread(fd, &again, sizeof(again), 0) == (ssize_t) sizeof(again)
+                     && memcmp(&hdr, &again, sizeof(hdr)) == 0;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (!stable || hdr.n_rows < 0 || hdr.n_rows > CUVS_TIDS_MAX_VECS
+            || fseeko(f, (off_t) sizeof(hdr), SEEK_SET) != 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+            return 0;
+        read->file = delta_file_stamp(&st);
+        read->have_file = true;
+        if (hdr.dim != dim || hdr.metric != metric
+            || cuvs_delta_validate(&hdr, (int64_t) hdr.n_rows * (int64_t) rec_bytes) != 0
+            || read->file.size < (off_t) sizeof(hdr) + (off_t) hdr.n_rows * (off_t) rec_bytes)
+            return 0;
+        read->file.size = (off_t) sizeof(hdr) + (off_t) hdr.n_rows * (off_t) rec_bytes;
+    }
+    else
+    {
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+            return 0;
+        read->file = delta_file_stamp(&st);
+        read->have_file = true;
+        if (read->file.size < (off_t) sizeof(hdr) || cuvs_delta_read_header(f, &hdr) != 0
+            || hdr.dim != dim || hdr.metric != metric
+            || cuvs_delta_validate(&hdr, read->file.size - (off_t) sizeof(hdr)) != 0)
+            return 0;
+    }
+
+    int64_t n = hdr.n_rows;
+    if (!delta_same_file(read->file, cached_file) || n <= from)
+        from = 0;
+    read->n = n;
+    read->from = from;
+
+    FILE *tf = fopen(tids_path, "rb");
+    if (!tf)
+        goto done;
+    int tids_ok = fread(&th, sizeof(th), 1, tf) == 1
+        && th.magic == CUVS_TIDS_MAGIC && th.version == CUVS_TIDS_VERSION
+        && th.body_crc32 == hdr.base_tids_crc32 && fstat(fileno(tf), &st) == 0;
+    fclose(tf);
+    if (!tids_ok)
+        goto done;
+    read->tids_file = delta_file_stamp(&st);
+    read->generation = hdr.base_tids_crc32;
+    if (n == 0 || !read_body || n > max_rows)
+    {
+        ready = 1;
+        goto done;
+    }
+
+    rec = malloc(rec_bytes);
+    if (!rec)
+        goto done;
+    if (from > 0)
+    {
+        off_t boundary = (off_t) sizeof(hdr) + (off_t) (from - 1) * (off_t) rec_bytes;
+
+        /* Supported appends never rewrite a published row. Check the prefix
+         * boundary before extending it, including when the path kept its inode. */
+        if (hdr.base_tids_crc32 != generation || fseeko(f, boundary, SEEK_SET) != 0
+            || fread(rec, rec_bytes, 1, f) != 1
+            || memcmp(rec, &prefix->tids[from - 1], sizeof(uint64_t)) != 0
+            || memcmp(rec + sizeof(uint64_t), prefix->vectors + (size_t) (from - 1) * dim,
+                      vec_bytes) != 0)
+        {
+            if (!try_same_size_prefix)
             {
-                int ok = 1;
-                for (int64_t i = 0; i < new_rows; i++)
+                ready = -1;       /* rebuild from row zero */
+                goto done;
+            }
+            /* The preflight already allowed a full read for this case. */
+            from = 0;
+            read->from = 0;
+            if (fseeko(f, (off_t) sizeof(hdr), SEEK_SET) != 0)
+                goto done;
+        }
+    }
+
+    read->replace_rows = from == 0 || n > prefix->capacity;
+    int64_t capacity = read->replace_rows ? n + 2 * delta_tail_max(n) : n - from;
+    read->rows = delta_rows_alloc(capacity, dim);
+    if (!read->rows)
+        goto done;
+    if (read->replace_rows && from > 0)
+    {
+        memcpy(read->rows->tids, prefix->tids, (size_t) from * sizeof(uint64_t));
+        memcpy(read->rows->vectors, prefix->vectors, (size_t) from * vec_bytes);
+    }
+    for (int64_t i = read->replace_rows ? from : 0;
+         i < (read->replace_rows ? n : n - from); i++)
+    {
+        if (fread(rec, rec_bytes, 1, f) != 1)
+            goto done;
+        memcpy(&read->rows->tids[i], rec, sizeof(uint64_t));
+        memcpy(read->rows->vectors + (size_t) i * dim, rec + sizeof(uint64_t), vec_bytes);
+    }
+    ready = 1;
+
+done:
+    /* Catch a truncate or rewrite during the read even if it did not flock. Without the lock the appender keeps
+     * writing past the rows read, which only grows the file. */
+    if (fstat(fd, &st) != 0)
+    {
+        read->have_file = false;
+        ready = 0;
+    }
+    else if (lock_free ? !delta_same_file(read->file, delta_file_stamp(&st)) || st.st_size < read->file.size
+                       : !delta_same_stamp(read->file, delta_file_stamp(&st)))
+        ready = 0;
+    free(rec);
+    return ready;
+}
+
+/* Read the latest complete file under LOCK_SH, or without it while an append
+ * holds LOCK_EX, with no registry lock, and release LOCK_SH before returning.
+ * Waiting for that append would add its fsync to the search for a row that is
+ * not committed yet. The caller waits for g_index_mutex next:
+ * an appender blocked in flock(LOCK_EX) behind this reader must not also wait
+ * for whatever holds the registry, which can be a long compaction or load.
+ * The snapshot stays a complete prefix of the file while the file keeps its
+ * inode and does not shrink; later appends change the stamp it publishes, so
+ * the next search reads them. */
+static int
+delta_read_change(const char *path, const char *tids_path, DeltaFileStamp cached_file,
+                  int64_t max_rows, uint32_t dim, uint32_t metric,
+                  const DeltaRows *prefix, int64_t from, uint32_t generation,
+                  bool try_same_size_prefix, int read_body, DeltaRead *read)
+{
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0)
+    {
+        read->open_missing = errno == ENOENT;
+        return 0;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f)
+    {
+        close(fd);
+        return 0;
+    }
+    /* A backend holds LOCK_EX through the fsync of an append: do not wait for it (see delta_read_locked). */
+    bool lock_free = false;
+    int locked = flock(fd, LOCK_SH | LOCK_NB);
+    if (locked != 0 && errno == EWOULDBLOCK)
+    {
+#ifdef CUVS_TEST_HOOKS
+        delta_test_pause("wait-file-lock");
+#endif
+        lock_free = true;
+    }
+    else if (locked != 0)
+    {
+        do {
+            locked = flock(fd, LOCK_SH);
+        } while (locked != 0 && errno == EINTR);
+    }
+    int ready = locked == 0 || lock_free
+        ? delta_read_locked(f, tids_path, cached_file, max_rows, dim, metric, prefix, from,
+                            generation, try_same_size_prefix, read_body, lock_free, read)
+        : 0;
+    fclose(f);   /* releases LOCK_SH */
+    return ready;
+}
+
+/* Returns with the lock held, refreshing *entry after any unlocked window.
+ * A miss means this search cannot claim a daemon merge; auto mode merges the
+ * delta in PostgreSQL. A missing delta costs one stat; a cached delta also
+ * checks its .tids generation. Stage changed rows outside the registry lock
+ * and compare both file identities and the cache revision before publishing. */
+static DeltaCacheResult
+refresh_delta_cache(IndexEntry **entry)
+{
+    IndexEntry *e = *entry;
+    uint32_t db_oid = e->db_oid, index_oid = e->index_oid;
+    char path[512], tids_path[512];
+    struct stat st, tids_st;
+
+    delta_file_path(path, sizeof(path), g_index_dir, db_oid, index_oid);
+    for (int attempt = 0; attempt < 3; attempt++)
+    {
+        if (stat(path, &st) != 0)
+        {
+            if (errno == ENOENT && (e->delta_rows || e->delta_file.size != 0))
+                free_delta_cache(e);
+            return DELTA_CACHE_MISS;
+        }
+        DeltaFileStamp file = delta_file_stamp(&st);
+        uint32_t dg = delta_gpu_of(e);
+        tids_file_path(tids_path, sizeof(tids_path), g_index_dir, db_oid, index_oid);
+        if (delta_same_stamp(file, e->delta_file))
+        {
+            if (stat(tids_path, &tids_st) == 0 &&
+                delta_same_stamp(delta_file_stamp(&tids_st), e->delta_tids_file))
+            {
+                if (e->delta_idx && e->n_delta > e->delta_n_indexed)
                 {
-                    int64_t idx = prev_cached + i;
-                    if (fread(rec, 1, rec_bytes, f) != rec_bytes) { ok = 0; break; }
-                    memcpy(&e->delta_tids[idx], rec, sizeof(uint64_t));
-                    memcpy(&e->delta_vecs_host[(size_t) idx * hdr.dim],
-                           rec + sizeof(uint64_t),
-                           (size_t) hdr.dim * sizeof(float));
-                }
-                if (ok)
-                {
-                    if (e->delta_idx) { cuvs_bf_free(e->delta_idx, dg); e->delta_idx = NULL; }
-                    e->delta_idx = cuvs_bf_build(e->delta_vecs_host, hdr.n_rows,
-                                                 (int) hdr.dim, hdr.metric,
-                                                 0 /* float32: CPU-exact equivalence */, dg);
-                    if (e->delta_idx)
+                    uint64_t now = admission_mono_us();
+                    if (now - e->delta_tail_since >= DELTA_TAIL_QUIET_US)
                     {
-                        e->n_delta          = hdr.n_rows;
-                        e->delta_n_cached   = hdr.n_rows;
-                        e->delta_vram_bytes = needed;
-                        LOG_INFO("pg_cuvs_server: delta cache %u/%u incremental (%lld -> %lld rows)\n",
-                                e->db_oid, e->index_oid,
-                                (long long) prev_cached, (long long) hdr.n_rows);
+                        /* Optional: a failed rebuild beside the index keeps it, tried again a second later. */
+                        bool keep = delta_keep_index(e, dg, e->n_delta, e->delta_n_indexed);
+                        e->delta_tail_since = now;
+                        if (delta_vram_fits(e, dg, e->n_delta, keep))
+                            (void) delta_reindex(e, dg, keep);
                     }
                 }
+                return e->delta_idx ? DELTA_CACHE_READY : DELTA_CACHE_MISS;
             }
+            free_delta_cache(e);
         }
-        free(rec);
-        fclose(f);
-        return;
-    }
 
-    /* Full rebuild path */
-    vecs = malloc((size_t) hdr.n_rows * hdr.dim * sizeof(float));
-    tids = malloc((size_t) hdr.n_rows * sizeof(uint64_t));
-    rec  = malloc(rec_bytes);
-    if (vecs && tids && rec && fseek(f, (long) sizeof(hdr), SEEK_SET) == 0)
-    {
-        int ok = 1;
-        for (int64_t i = 0; i < hdr.n_rows; i++)
+        uint32_t dim = e->dim, metric = e->metric;
+        size_t rec_bytes = cuvs_delta_record_bytes(dim);
+        if (!S_ISREG(st.st_mode))
+            return DELTA_CACHE_MISS;
+        off_t body = file.size - (off_t) sizeof(CuvsDeltaHeader);
+        int64_t n = body > 0 ? body / (off_t) rec_bytes : 0;
+        if (n > CUVS_TIDS_MAX_VECS)
+            return DELTA_CACHE_MISS;
+
+        int64_t from = e->delta_idx && file.size > e->delta_file.size
+                       && delta_same_file(file, e->delta_file) ? e->n_delta : 0;
+        int64_t indexed = from > 0 ? e->delta_n_indexed : 0;
+        int rebuild = delta_rebuild_due(e, n, indexed);
+        int read_body = !rebuild || (indexed > 0 && n - indexed <= 2 * delta_tail_max(indexed))
+                        || delta_vram_fits(e, dg, n, false);
+
+        uint64_t resident = delta_residency(e), revision = e->delta_revision;
+        uint32_t generation = e->delta_generation;
+        DeltaFileStamp cached_file = e->delta_file;
+        int64_t max_rows = n + 2 * delta_tail_max(indexed);
+        /* A writer can change ctime before growing the file. Keep the
+         * original full-read preflight and let the locked snapshot decide
+         * whether the cached rows are a verified append prefix. */
+        bool try_same_size_prefix = e->delta_idx && delta_same_file(file, cached_file) &&
+                                    file.size == cached_file.size &&
+                                    file.mtime.tv_sec == cached_file.mtime.tv_sec &&
+                                    file.mtime.tv_nsec == cached_file.mtime.tv_nsec;
+        if (try_same_size_prefix)
+            from = e->n_delta;
+        DeltaRows *prefix = from > 0 ? e->delta_rows : NULL;
+        if (prefix)
+            delta_rows_pin(prefix);
+        DeltaRead read = {0};
+
+        pthread_mutex_unlock(&g_index_mutex);
+        int ready = delta_read_change(path, tids_path, cached_file, max_rows, dim, metric,
+                                      prefix, from, generation, try_same_size_prefix,
+                                      read_body, &read);
+#ifdef CUVS_TEST_HOOKS
+        delta_test_pause("read");
+#endif
+        pthread_mutex_lock(&g_index_mutex);
+        delta_rows_release(prefix);
+        e = find_index(db_oid, index_oid);
+        int same_entry = e && e->delta_residency == resident && !e->stale;
+        int can_check_path = same_entry && (read.have_file || read.open_missing);
+        int path_stat = can_check_path ? stat(path, &st) : -1;
+        int path_missing = can_check_path && path_stat != 0 && errno == ENOENT;
+        /* The file lock was released before the registry lock, so appends may
+         * have landed since the read. The snapshot still covers every append
+         * committed before the query began while the path names the same file
+         * and it did not shrink; a replaced or truncated file is read again. */
+        int same_delta = path_stat == 0 && read.have_file
+                         && delta_same_file(read.file, delta_file_stamp(&st))
+                         && st.st_size >= read.file.size;
+        int same_tids = same_delta && ready > 0 && stat(tids_path, &tids_st) == 0
+                        && delta_same_stamp(read.tids_file, delta_file_stamp(&tids_st));
+        *entry = same_entry ? e : NULL;
+        if (!same_entry)
         {
-            if (fread(rec, 1, rec_bytes, f) != rec_bytes) { ok = 0; break; }
-            memcpy(&tids[i], rec, sizeof(uint64_t));
-            memcpy(&vecs[(size_t) i * hdr.dim], rec + sizeof(uint64_t),
-                   (size_t) hdr.dim * sizeof(float));
+            delta_rows_release(read.rows);
+            return DELTA_CACHE_RETRY;
         }
-        if (ok)
+        /* An I/O failure before we had a file stamp is a cache miss.
+         * ENOENT during open can still identify a disappearing path. */
+        if (can_check_path &&
+            (e->delta_revision != revision || path_missing || (path_stat == 0 && !same_delta)))
         {
-            e->delta_idx = cuvs_bf_build(vecs, hdr.n_rows, (int) hdr.dim, hdr.metric,
-                                         0 /* float32: CPU-exact equivalence */, dg);
-            if (e->delta_idx)
+            delta_rows_release(read.rows);
+            continue;
+        }
+        if (path_stat != 0 || !ready)
+        {
+            delta_rows_release(read.rows);
+            return DELTA_CACHE_MISS;
+        }
+        if (ready < 0)
+        {
+            free_delta_cache(e);
+            continue;
+        }
+        if (!same_tids)
+        {
+            delta_rows_release(read.rows);
+            continue;
+        }
+
+        /* A concurrent quiet rebuild may have changed the indexed prefix,
+         * and a different index can have consumed our initial VRAM headroom. */
+        n = read.n;
+        from = read.from;
+        indexed = from > 0 ? e->delta_n_indexed : 0;
+        rebuild = delta_rebuild_due(e, n, indexed);
+        if (n > 0 && (!read_body || n > max_rows))
+        {
+            if (!delta_vram_fits(e, dg, n, false))
             {
-                e->delta_tids       = tids;  tids = NULL;
-                e->delta_vecs_host  = vecs;  vecs = NULL;
-                e->n_delta          = hdr.n_rows;
-                e->delta_n_cached   = hdr.n_rows;
-                e->delta_vram_bytes = needed;
-                LOG_INFO("pg_cuvs_server: delta cache %u/%u built (%lld rows, %zu KB VRAM)\n",
-                        e->db_oid, e->index_oid, (long long) e->n_delta, needed / 1024);
+                free_delta_cache(e);
+                e->delta_file = read.file;
+                e->delta_tids_file = read.tids_file;
+                return DELTA_CACHE_MISS;
             }
+            continue;
         }
-    }
-    free(vecs);
-    free(tids);
-    free(rec);
-    fclose(f);
-    return;
+        /* While no more than twice the threshold waits, the index over the prefix stays usable with the rest
+         * on the CPU: build its replacement beside it, or keep it when there is no room for both. */
+        bool keep = delta_keep_index(e, dg, n, indexed);
+        if (rebuild && !delta_vram_fits(e, dg, n, keep))
+        {
+            if (!keep)
+            {
+                free_delta_cache(e);
+                e->delta_file = read.file;
+                e->delta_tids_file = read.tids_file;
+                delta_rows_release(read.rows);
+                return DELTA_CACHE_MISS;
+            }
+            rebuild = 0;
+        }
+        /* Shortly after a failed build: keep the index and the tail while they serve, else miss without
+         * remembering the file, so a search after the backoff builds again. */
+        if (rebuild && delta_build_backoff(e))
+        {
+            if (!keep)
+            {
+                free_delta_cache(e);
+                delta_rows_release(read.rows);
+                return DELTA_CACHE_MISS;
+            }
+            rebuild = 0;
+        }
 
-fail_cleanup:
-    if (e->delta_tids) { free(e->delta_tids); e->delta_tids = NULL; }
-    if (e->delta_vecs_host) { free(e->delta_vecs_host); e->delta_vecs_host = NULL; }
-    e->delta_n_cached   = 0;
-    e->delta_generation = 0;
+        if (from == 0)
+            free_delta_cache(e);
+        if (read.replace_rows)
+        {
+            delta_rows_release(e->delta_rows);
+            e->delta_rows = read.rows;
+        }
+        else if (read.rows)
+        {
+            memcpy(e->delta_rows->tids + from, read.rows->tids, (size_t) (n - from) * sizeof(uint64_t));
+            memcpy(e->delta_rows->vectors + (size_t) from * dim, read.rows->vectors,
+                   (size_t) (n - from) * dim * sizeof(float));
+            delta_rows_release(read.rows);
+        }
+        e->n_delta = n;
+        e->delta_generation = read.generation;
+        e->delta_file = read.file;
+        e->delta_tids_file = read.tids_file;
+        e->delta_revision++;
+        e->delta_tail_since = admission_mono_us();
+        if (rebuild)
+            (void) delta_reindex(e, dg, keep);
+        return e->delta_idx ? DELTA_CACHE_READY : DELTA_CACHE_MISS;
+    }
+    return DELTA_CACHE_RETRY;
 }
 
 /* #238: current `.tids` body crc (the generation token a `.vectors` sidecar is
@@ -3131,9 +4140,8 @@ stat_mtime_ns(const struct stat *st)
     return (int64_t) st->st_mtim.tv_sec * 1000000000LL + (int64_t) st->st_mtim.tv_nsec;
 }
 
-/* Phase 3L: make e's resident main brute-force index match the current
- * `.vectors` sidecar and the requested precision. Lazily (re)built on the first
- * brute_force search and whenever the sidecar's mtime or the precision changes.
+/* Phase 3L: make e's resident main brute-force index match the current base
+ * and the requested precision. Lazily built from the `.vectors` sidecar.
  * Leaves main_bf_idx == NULL (so the caller fails closed with NO_VECTORS) when
  * the sidecar is missing, stale (generation mismatch with the current .tids),
  * corrupt, shape-mismatched, or cannot fit. Best-effort, NON-evicting:
@@ -3152,6 +4160,14 @@ refresh_main_bf_cache(IndexEntry *e, uint32_t want_precision)
     uint32_t          dg = delta_gpu_of(e);   /* unsharded: the index's GPU */
     int               rc;
 
+    /* After EXTEND or COMPACT, build-time vectors may no longer match the
+     * resident graph even if the old sidecars still agree with each other. */
+    if (e->legacy_vectors_stale)
+    {
+        free_main_bf_cache(e);
+        return;
+    }
+
     vectors_file_path(path, sizeof(path), g_index_dir, e->db_oid, e->index_oid);
     if (stat(path, &st) != 0)
     {
@@ -3160,8 +4176,15 @@ refresh_main_bf_cache(IndexEntry *e, uint32_t want_precision)
     }
     if (e->main_bf_idx
         && (int64_t) st.st_mtime == e->main_bf_mtime
-        && e->bf_precision == want_precision)
-        return;                         /* unchanged + same precision -> reuse */
+        && e->bf_precision == want_precision
+        && e->main_bf_n == e->n_vecs)
+    {
+        uint32_t cur_tids_crc;
+
+        if (tids_body_crc_of(e, &cur_tids_crc) == 0 &&
+            cur_tids_crc == e->main_bf_generation)
+            return;
+    }
 
     /* #238: the same `.vectors` file as the last "unavailable" verdict -> decide
      * from what that read found, against the current row count, shape and
@@ -3179,7 +4202,7 @@ refresh_main_bf_cache(IndexEntry *e, uint32_t want_precision)
             return;
     }
 
-    /* Sidecar changed or precision toggled: drop the old index and rebuild.
+    /* The cached index cannot be reused: drop it and try to rebuild.
      * A failure below leaves main_bf_idx NULL, so the next search comes back
      * here; the read is skipped then only for a failure noted in bf_verdict
      * or when the VRAM pre-check below fails (which is checked again on every
@@ -3404,14 +4427,20 @@ static size_t evict_lru(int device_id, CuvsRequester rq);
 static int make_slot(int device_id, CuvsRequester rq);
 static IndexEntry *registry_new_slot(void);
 static size_t entry_bytes_on(const IndexEntry *e, int device_id);
+static bool page_bf_reload_short_locked(int device_id, size_t needed);
 
-/* save_index: persist a registry entry to disk atomically.
+/* save_index: persist a registry entry to disk.
  * Same contract as handle_build's persistence path: tmp + rename + fsync.
- * Returns 0 on success, -1 on any failure (caller must NOT proceed to free
- * VRAM state, e.g., evict_lru must abort eviction on failure). */
+ * Returns 0 on success, -1 before either rename, and SAVE_INDEX_PUBLISH_FAILED
+ * after publishing .tids. Eviction must retain the entry on either failure. */
+enum { SAVE_INDEX_PUBLISH_FAILED = -2 };
+
 static int
-save_index(IndexEntry *e)
+save_index_files(const IndexEntry *e)
 {
+    /* Only COMPACT may publish a candidate while its tombstones are pending. */
+    if (e->compact_save_pending)
+        return -1;
 #ifdef CUVS_TEST_HOOKS
     if (cuvs_fault("CUVS_FAULT_SAVE_INDEX")) {
         LOG_ERROR("save_index: CUVS_FAULT_SAVE_INDEX -> forced failure for %u/%u\n",
@@ -3457,7 +4486,29 @@ save_index(IndexEntry *e)
     }
     chmod_sidecar(idx_tmp);
     if (fsync_path(idx_tmp) != 0)
-        LOG_WARN("save_index: fsync %s failed errno=%d\n", idx_tmp, errno);
+    {
+        LOG_ERROR("save_index: fsync %s failed errno=%d\n", idx_tmp, errno);
+        unlink(tids_tmp);
+        unlink(idx_tmp);
+        return -1;
+    }
+
+    /* Retire the build vectors durably before publishing a changed graph.
+     * Reused heap slots can leave the TID array and its CRC unchanged even
+     * though the new graph contains different vectors. */
+    if (e->legacy_vectors_stale)
+    {
+        char vectors_path[512];
+        vectors_file_path(vectors_path, sizeof(vectors_path), g_index_dir,
+                          e->db_oid, e->index_oid);
+        if ((unlink(vectors_path) != 0 && errno != ENOENT) || fsync_path(g_index_dir) != 0)
+        {
+            LOG_ERROR("save_index: cannot retire %s errno=%d\n", vectors_path, errno);
+            unlink(tids_tmp);
+            unlink(idx_tmp);
+            return -1;
+        }
+    }
 
     if (rename(tids_tmp, tids_final) != 0) {
         LOG_ERROR("save_index: rename %s -> %s FAILED errno=%d (%s)\n",
@@ -3472,15 +4523,13 @@ save_index(IndexEntry *e)
                 idx_tmp, idx_final, errno, strerror(errno));
         unlink(tids_final);
         unlink(idx_tmp);
-        {
-            char pp[512];   /* the .pair named the files just removed */
-            pair_file_path(pp, sizeof(pp), g_index_dir, e->db_oid, e->index_oid);
-            unlink(pp);
-        }
-        return -1;
+        return SAVE_INDEX_PUBLISH_FAILED;
     }
-    int dir_fd = open(g_index_dir, O_RDONLY);
-    if (dir_fd >= 0) { fsync(dir_fd); close(dir_fd); }
+    if (fsync_path(g_index_dir) != 0)
+    {
+        LOG_ERROR("save_index: fsync %s failed errno=%d\n", g_index_dir, errno);
+        return SAVE_INDEX_PUBLISH_FAILED;
+    }
 
     if (preserve_binding &&
         bind_hnsw_source(g_index_dir, hnsw_final, tids_final, &old_binding.graph) != 0)
@@ -3491,12 +4540,62 @@ save_index(IndexEntry *e)
      * matches); the .pair, written last, names the new pair, so load_index refuses the mixed one and
      * marks the index stale. Files without a .pair (an older version wrote them) are not checked. */
     uint32_t saved_crc = cuvs_crc32(e->tids, (size_t) e->n_vecs * sizeof(uint64_t));
-    xlog_reset(e, e->n_vecs, saved_crc);
     pair_write(g_index_dir, e->db_oid, e->index_oid, e->n_vecs, saved_crc);
-    e->file_current = 1;   /* I-FC (iii) */
     LOG_INFO("pg_cuvs_server: saved index %u/%u (%lld vecs)\n",
             e->db_oid, e->index_oid, (long long)e->n_vecs);
     return 0;
+}
+
+/* Update the owning registry entry only after publishing the graph and TIDs. */
+static void
+finish_saved_index(IndexEntry *e)
+{
+    xlog_reset(e, e->n_vecs, cuvs_crc32(e->tids, (size_t) e->n_vecs * sizeof(uint64_t)));
+    e->file_current = 1;
+}
+
+static int
+save_index(IndexEntry *e)
+{
+    int rc = save_index_files(e);
+    if (rc == 0)
+        finish_saved_index(e);
+    return rc;
+}
+
+/* Save the resident graph without clearing the tombstone guard. */
+static int
+save_pending_compact(IndexEntry *e)
+{
+    IndexEntry resident = *e;
+    resident.compact_save_pending = false;
+    int rc = save_index_files(&resident);
+    if (rc == 0)
+        finish_saved_index(e);
+    return rc;
+}
+
+/* The old graph cannot be made searchable or extendable without its
+ * tombstones. Publish the existing stale marker before a shutdown save. */
+static int
+mark_unapplied_compact_stale(IndexEntry *e)
+{
+    e->extra_search_generation = 0;
+    if (!e->stale)
+    {
+        e->stale = 1;
+        e->stale_since = time(NULL);
+    }
+
+    char path[512];
+    stale_file_path(path, sizeof(path), g_index_dir, e->db_oid, e->index_oid);
+    int fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    int rc = fsync(fd);
+    if (close(fd) != 0)
+        rc = -1;
+    return rc == 0 ? fsync_path(g_index_dir) : rc;
 }
 
 /* Phase 3F: reload a sharded logical index from its `.shards` manifest. The
@@ -3541,6 +4640,25 @@ load_index_sharded(uint32_t db_oid, uint32_t index_oid,
                   db_oid, index_oid);
         free(recs);
         return -1;
+    }
+
+    /* A later shard on a device held by page BF would be refused after
+     * earlier shards evicted. Check every target before any eviction. */
+    {
+        size_t wanted[CUVS_MAX_GPUS] = {0};
+        int n_targets = n_usable_gpus();
+
+        for (uint32_t s = 0; s < shdr.shard_count; s++)
+            wanted[usable_gpu((int) s % n_targets)] +=
+                estimate_vram_bytes(recs[s].n_vecs, (int) recs[s].dim, 64);
+        for (int device = 0; device < CUVS_MAX_GPUS; ++device)
+            if (wanted[device] && page_bf_reload_short_locked(device, wanted[device]))
+            {
+                g_last_admit_reason = CUVS_ADMISSION_AR2;
+                admission_fill(&t_reload_rej, CUVS_ADMISSION_AR2, wanted[device], device);
+                free(recs);
+                return -2;
+            }
     }
 
     /* Soft cap: evict the LRU to free a slot so a sharded reload succeeds. */
@@ -3650,6 +4768,7 @@ load_index_sharded(uint32_t db_oid, uint32_t index_oid,
     build_rev_tid_map(e);             /* 3O: TID → item_id reverse map */
     e->vram_bytes    = 0;
     e->last_search   = time(NULL);
+    read_index_identity(g_index_dir, db_oid, index_oid, e);
     e->valid         = 1;
     e->warmup_state  = WARMUP_HOT;
     e->gpu_device_id = 0xFFFFFFFFu;    /* sharded: not LRU-evictable */
@@ -3764,17 +4883,19 @@ extra_search_pin_load(uint32_t db_oid, uint32_t index_oid, ExtraSearchLoad *load
 static int
 load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
 {
+    int ivfpq_fd = -1;
     ExtraSearchLoad load;
     char idx_path[512], tids_path[512];
-    const ExtraSearchRoot *root = extra_search_pin_load(db_oid, index_oid, &load,
-                                                       idx_path, tids_path) ? &load.root : NULL;
+    const ExtraSearchRoot *root;
+    const char *io_dir;
     int rc = -1;
-    g_cur_requester_idx = index_oid;
-    g_last_admit_reason = CUVS_ADMISSION_NONE;   /* never report a stale reason */
-    const char *io_dir = root ? root->path : g_index_dir;
 
     memset(&t_reload_rej, 0, sizeof(t_reload_rej));
     t_reload_rej.reason = CUVS_ADMISSION_NONE;
+    g_cur_requester_idx = index_oid;
+    g_last_admit_reason = CUVS_ADMISSION_NONE;   /* never report a stale reason */
+    root = extra_search_pin_load(db_oid, index_oid, &load, idx_path, tids_path) ? &load.root : NULL;
+    io_dir = root ? root->path : g_index_dir;
     if (!root)
     {
         index_file_path(idx_path, sizeof(idx_path), g_index_dir, db_oid, index_oid);
@@ -3875,14 +4996,16 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
             build_rev_tid_map(e);            /* 3O: TID -> item_id reverse map */
             e->vram_bytes   = 0;             /* BF is lazy; tracked in main_bf_vram_bytes */
             e->last_search  = time(NULL);
+            read_index_identity(g_index_dir, db_oid, index_oid, e);
             e->valid        = 1;
             e->gpu_device_id = (uint32_t) fgpu;
             e->shard_count  = 0;
             e->shards       = NULL;
             e->inflight     = 0;
-            e->delta_idx = NULL; e->delta_tids = NULL; e->n_delta = 0;
-            e->delta_generation = 0; e->delta_mtime = 0; e->delta_vram_bytes = 0;
-            e->delta_vecs_host = NULL; e->delta_n_cached = 0;
+            e->delta_idx = NULL; e->delta_rows = NULL; e->n_delta = 0;
+            e->delta_generation = 0; e->delta_file = (DeltaFileStamp) {0}; e->delta_vram_bytes = 0;
+            e->delta_tids_file = (DeltaFileStamp) {0};
+            e->delta_n_indexed = 0; e->delta_revision = 0;
             e->main_bf_idx = NULL; e->main_bf_n = 0; e->main_bf_vram_bytes = 0;
             e->main_bf_mtime = 0; e->main_bf_generation = 0; e->bf_precision = 0;
             e->bf_verdict.valid = 0; /* #238 */
@@ -4000,14 +5123,55 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
      * path as build, so a search miss on a non-resident index reloads it by
      * evicting the least-recently-used one. If it still won't fit after full
      * eviction, skip (caller falls back to CPU). */
-    /* cold reload: graph_degree not persisted in .tids -> default 64 */
-    size_t needed = estimate_vram_bytes(n_vecs + xl_replay, (int)dim, 64);
-    int target_gpu = pick_gpu_for_index(needed);
+    char ivfpq_path[512];
+    struct stat st;
+    uint64_t reload_bytes;
+    ivfpq_file_path(ivfpq_path, sizeof(ivfpq_path), io_dir, db_oid, index_oid);
+    if (!root && lstat(idx_path, &st) != 0 && errno == ENOENT)
+    {
+        /* Size and deserialize the same IVF-PQ file. Only use its estimate
+         * after establishing that the legacy CAGRA artifact is absent. */
+        ivfpq_fd = open(ivfpq_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (ivfpq_fd < 0 || fstat(ivfpq_fd, &st) != 0 ||
+            !S_ISREG(st.st_mode) || st.st_size <= 0)
+        {
+            free(xbuf);
+            free(tids);
+            goto done;
+        }
+#ifdef PGCUVS_CPU_SHIM
+        /* The CPU reference shim persists its own self-describing corpus, not
+         * cuVS serialization v4; its resident corpus is the persisted corpus. */
+        reload_bytes = (uint64_t) st.st_size;
+#else
+        CuvsIvfPqResidentEstimate estimate;
+        if (cuvs_ivfpq_estimate_resident_fd(ivfpq_fd, (uint64_t) st.st_size, &estimate) != 0)
+        {
+            LOG_WARN("pg_cuvs_server: could not parse IVF-PQ metadata for %u/%u; refusing load\n",
+                     db_oid, index_oid);
+            free(xbuf);
+            free(tids);
+            goto done;
+        }
+        reload_bytes = estimate.bytes;
+#endif
+    }
+    else
+        /* CAGRA graph_degree is not persisted in .tids: use the default. */
+        reload_bytes = estimate_vram_bytes(n_vecs + xl_replay, (int)dim, 64);
+
+    bool ivfpq_reload = ivfpq_fd >= 0;
+    size_t needed = reload_bytes > SIZE_MAX ? SIZE_MAX : (size_t) reload_bytes;
+    int target_gpu = ivfpq_reload &&
+        (reload_bytes >= CUVS_ADMISSION_BYTES_SATURATED || reload_bytes > SIZE_MAX)
+        ? -1 : pick_gpu_for_index(needed);
+    AdmitLine al = {.op = "LOAD", .path = admission_load_path(rq),
+                    .algo = ivfpq_reload ? "ivf_pq" : "cagra", .gpu = target_gpu,
+                    .db = db_oid, .idx = index_oid, .dim = dim,
+                    .gd = ivfpq_reload ? 0 : 64, .igd = ivfpq_reload ? 0 : 128,
+                    .n = n_vecs + xl_replay, .final = needed, .needed = needed};
     if (target_gpu < 0)
     {
-        AdmitLine al = {.op = "LOAD", .path = admission_load_path(rq), .algo = "cagra", .gpu = -1,
-                        .db = db_oid, .idx = index_oid, .dim = dim, .gd = 64, .igd = 128,
-                        .n = n_vecs, .final = needed, .needed = needed};
         admission_fill(&t_reload_rej, CUVS_ADMISSION_AR0, needed, -1);
         log_admit(&al, CUVS_ADMISSION_AR0);
         LOG_WARN("pg_cuvs_server: no GPU can fit %u/%u (%zu bytes), skip\n",
@@ -4017,13 +5181,8 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
         rc = -2;  /* VRAM: index too large for any GPU budget */
         goto done;
     }
-    AdmitLine al = {.op = "LOAD",
-                    .path = admission_load_path(rq),
-                    .algo = "cagra", .gpu = target_gpu, .db = db_oid, .idx = index_oid,
-                    .dim = dim, .gd = 64, .igd = 128, .n = n_vecs,
-                    .final = needed, .needed = needed,
-                    .pending_before = g_pending_rmm_build_vram[target_gpu],
-                    .evictions_before = g_cache_evictions[target_gpu]};
+    al.pending_before = g_pending_rmm_build_vram[target_gpu];
+    al.evictions_before = g_cache_evictions[target_gpu];
     if (ensure_vram(needed, target_gpu, rq, &t_reload_rej, &al) != 0)
     {
         log_admit(&al, t_reload_rej.reason);
@@ -4042,14 +5201,17 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
     if (t_manual_loading)
         log_admit(&al, CUVS_ADMISSION_NONE);
 
-    CuvsCagraIndex handle       = cuvs_cagra_deserialize(idx_path, (int)dim, target_gpu);
+    CuvsCagraIndex handle       = ivfpq_reload ? NULL :
+                                 cuvs_cagra_deserialize(idx_path, (int)dim, target_gpu);
     CuvsIvfPqIndex ivfpq_handle = NULL;
     if (!handle)
     {
-        /* No .cagra sidecar — try .ivfpq (3P IVF-PQ index). */
-        char ivfpq_path[512];
-        ivfpq_file_path(ivfpq_path, sizeof(ivfpq_path), io_dir, db_oid, index_oid);
-        if (access(ivfpq_path, F_OK) == 0)
+        if (ivfpq_reload)
+        {
+            ivfpq_handle = cuvs_ivfpq_deserialize_fd(ivfpq_fd, target_gpu);
+            ivfpq_fd = -1;    /* consumed by the deserializer */
+        }
+        else if (access(ivfpq_path, F_OK) == 0)
             ivfpq_handle = cuvs_ivfpq_deserialize(ivfpq_path, target_gpu);
         if (!ivfpq_handle)
         {
@@ -4133,25 +5295,26 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
     e->handle       = handle;
     e->ivfpq_handle = ivfpq_handle;
     e->ivfpq_n_vecs = ivfpq_handle ? n_vecs : 0;
+    e->ivfpq_vram_bytes = ivfpq_handle ? needed : 0;
     e->tids         = tids;
     build_rev_tid_map(e);   /* 3O: TID → item_id reverse map */
     e->vram_bytes  = needed;
     e->last_search = time(NULL);
+    read_index_identity(g_index_dir, db_oid, index_oid, e);
     e->valid       = 1;
     e->gpu_device_id = (uint32_t)target_gpu;
     e->shard_count = 0;     /* unsharded; slot may be reused post-eviction */
     e->shards      = NULL;
     /* Delta cache starts empty; this slot may carry stale delta fields from a
      * previously evicted index. It is lazily (re)built in handle_search. */
-    e->delta_idx = NULL; e->delta_tids = NULL; e->n_delta = 0;
-    e->delta_generation = 0; e->delta_mtime = 0; e->delta_vram_bytes = 0;
-    e->delta_vecs_host = NULL; e->delta_n_cached = 0;
+    e->delta_idx = NULL; e->delta_rows = NULL; e->n_delta = 0;
+    e->delta_generation = 0; e->delta_file = (DeltaFileStamp) {0}; e->delta_vram_bytes = 0;
+    e->delta_tids_file = (DeltaFileStamp) {0};
+    e->delta_n_indexed = 0; e->delta_revision = 0;
     /* Phase 3L: main BF cache starts empty; lazily built on a BF search. */
     e->main_bf_idx = NULL; e->main_bf_n = 0; e->main_bf_vram_bytes = 0;
     e->main_bf_mtime = 0; e->main_bf_generation = 0; e->bf_precision = 0;
     e->bf_verdict.valid = 0; /* #238 */
-    /* 3P: ivfpq_vram_bytes already set above; ensure it's 0 for CAGRA entries */
-    if (!e->ivfpq_handle) e->ivfpq_vram_bytes = 0;
     e->warmup_state = WARMUP_HOT;
     reset_entry_stats(e);
     /* I3-B defect 3 (FACT-47): a reused slot must not carry the previous
@@ -4205,6 +5368,8 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
             db_oid, index_oid, (long long)n_vecs, needed / (1024*1024));
     rc = 0;
 done:
+    if (ivfpq_fd >= 0)
+        close(ivfpq_fd);
     if (root)
     {
         close(load.tids_fd);
@@ -4552,9 +5717,10 @@ static IndexEntry *
 registry_new_slot(void)
 {
     IndexEntry *e = &g_indexes[g_n_indexes++];
-    /* After compaction this slot holds a byte copy of the entry shifted
-     * down: never inherit its owned pointers (the CAGRA reload path does
-     * not assign them all; a stale hnsw_idx is a wrong-result + UAF). */
+    /* registry_remove zeroes the slot past the end, so this slot is zero
+     * unless it was never used; the fields are still set here so that a new
+     * entry starts with no owned pointers and no per-index policy state (the
+     * CAGRA reload path does not assign them all). */
     e->hnsw_idx     = NULL;
     e->rev_tids     = NULL;
     e->rev_item_ids = NULL;
@@ -4582,6 +5748,8 @@ entry_bytes_on(const IndexEntry *e, int device_id)
             if (e->shards[s].valid &&
                 e->shards[s].gpu_device_id == (uint32_t)device_id)
                 b += e->shards[s].vram_bytes + e->shards[s].bf_vram_bytes;
+        if (delta_gpu_of(e) == (uint32_t)device_id)   /* same term as total_vram_used */
+            b += e->delta_vram_bytes;
         return b;
     }
     if (e->gpu_device_id == (uint32_t)device_id)
@@ -4695,6 +5863,12 @@ evict_entry(IndexEntry *e, int device_id, CuvsEvictReason why, int self_replace,
 
     if (persist_failed)
         *persist_failed = 0;
+    if (save_legacy && e->compact_save_pending)
+    {
+        if (persist_failed)
+            *persist_failed = 1;
+        return 0;
+    }
     freed = entry_bytes_on(e, device_id);
 
     if (e->shard_count >= 2)
@@ -4704,33 +5878,16 @@ evict_entry(IndexEntry *e, int device_id, CuvsEvictReason why, int self_replace,
          * whole logical index (all shards across their GPUs) as a unit. A later
          * query reloads it from the .shards manifest. `freed` counts only this
          * device's shards; freeing also releases the index's other shards. */
-        free_delta_cache(e);
-        free_main_bf_cache(e);
-        free_index_shards(e);
-        free(e->tids);
-        free(e->rev_tids);     e->rev_tids     = NULL;
-        free(e->rev_item_ids); e->rev_item_ids = NULL;
     }
     else if (e->ivfpq_handle)
     {
         /* 3P IVF-PQ: `.ivfpq`/`.tids` are durable on disk, so eviction needs
-         * no save (save_index assumes a CAGRA handle: ADR-070). The
-         * ivfpq_handle itself is freed by the shared cleanup below. */
-        free_delta_cache(e);
-        free_main_bf_cache(e);
-        free(e->tids);
-        free(e->rev_tids);     e->rev_tids     = NULL;
-        free(e->rev_item_ids); e->rev_item_ids = NULL;
+         * no save (save_index assumes a CAGRA handle: ADR-070). */
     }
     else if (e->is_flat)
     {
         /* ADR-073: flat's .tids + .vectors are durable on disk; MUST NOT call
          * save_index (handle == NULL -> refuses -> un-evictable). */
-        free_delta_cache(e);
-        free_main_bf_cache(e);
-        free(e->tids);
-        free(e->rev_tids);     e->rev_tids     = NULL;
-        free(e->rev_item_ids); e->rev_item_ids = NULL;
     }
     else
     {
@@ -4753,18 +5910,10 @@ evict_entry(IndexEntry *e, int device_id, CuvsEvictReason why, int self_replace,
             }
             saved = 1;
         }
-        free_delta_cache(e);
-        free_main_bf_cache(e);
-        cuvs_cagra_free(e->handle, e->gpu_device_id);
-        free(e->tids);
-        free(e->rev_tids);     e->rev_tids     = NULL;
-        free(e->rev_item_ids); e->rev_item_ids = NULL;
     }
 
-    /* Phase 3I-1: free CPU HNSW sidecar (RAM-only; no VRAM). */
-    if (e->hnsw_idx) { cuvs_hnsw_free(e->hnsw_idx); e->hnsw_idx = NULL; }
-    /* 3P: free IVF-PQ GPU index. */
-    if (e->ivfpq_handle) { cuvs_ivfpq_free(e->ivfpq_handle, e->gpu_device_id); e->ivfpq_handle = NULL; }
+    /* everything the entry holds (graph or shards, delta and main BF caches, IVF-PQ handle, CPU HNSW, TIDs, reverse map). */
+    entry_release(e);
 
     /* ADR-086 [evict] schema (13): op gpu db idx reason requester_idx idle_s
      * protect_s hits vram_bytes saved_ms mono_us self_replace. idle_s = -1
@@ -4785,11 +5934,7 @@ evict_entry(IndexEntry *e, int device_id, CuvsEvictReason why, int self_replace,
         record_eviction_notice(db, idx, c.last_use ? (int64_t)(now - c.last_use) : -1,
             cuvs_evict_protect_s(c.hits, pp.t_min_s, pp.bonus_s, pp.hits_cap), why);
 
-    xlog_retire(e);
-    int idx_pos = (int)(e - g_indexes);
-    for (int i = idx_pos; i < g_n_indexes - 1; i++)
-        g_indexes[i] = g_indexes[i+1];
-    g_n_indexes--;
+    registry_remove(e);
 
     g_cache_evictions[device_id]++;
     g_evict_by_reason[device_id][why]++;
@@ -5213,6 +6358,128 @@ page_fold_wait_locked(int device, int client_fd, const CuvsCmdFrame *cmd, const 
 #define pick_gpu_for_build(needed, rq) pick_gpu_for_index(needed)
 #endif
 
+static bool
+page_bf_busy_locked(uint32_t devices)
+{
+    for (int device = 0; device < CUVS_MAX_GPUS; ++device)
+        if ((devices & (UINT32_C(1) << device)) && g_page_bf_claim[device])
+            return true;
+    return false;
+}
+
+static uint32_t
+page_bf_usable_devices(void)
+{
+    uint32_t devices = 0;
+
+    for (int i = 0; i < n_usable_gpus(); ++i)
+        devices |= UINT32_C(1) << usable_gpu(i);
+    return devices;
+}
+
+/* Give foreground admission priority over another optional copy. Check the
+ * peer even on the wake that clears the last claim. */
+static bool
+page_bf_wait_locked(uint32_t devices, int client_fd)
+{
+    bool withdrawn = false;
+
+    for (int device = 0; device < CUVS_MAX_GPUS; ++device)
+        if (devices & (UINT32_C(1) << device))
+            ++g_page_bf_waiters[device];
+    while (!g_shutdown)
+    {
+        struct timespec wake;
+        struct pollfd peer = {.fd = client_fd, .events = 0};
+
+        if (poll(&peer, 1, 0) > 0 && (peer.revents & (POLLHUP | POLLERR | POLLNVAL)))
+        {
+            withdrawn = true;
+            break;
+        }
+        if (!page_bf_busy_locked(devices))
+            break;
+        clock_gettime(CLOCK_REALTIME, &wake);
+        wake.tv_nsec += 100000000;
+        if (wake.tv_nsec >= 1000000000)
+        {
+            wake.tv_nsec -= 1000000000;
+            ++wake.tv_sec;
+        }
+        pthread_cond_timedwait(&g_page_bf_finished, &g_index_mutex, &wake);
+    }
+    for (int device = 0; device < CUVS_MAX_GPUS; ++device)
+        if (devices & (UINT32_C(1) << device))
+            --g_page_bf_waiters[device];
+    return !withdrawn && !g_shutdown;
+}
+
+/* Resolve placement and free capacity after waiting, before any eviction.
+ * BUILD may choose any usable GPU, including a fallback device. */
+static bool
+page_wait_before_build_locked(int client_fd, const CuvsCmdFrame *cmd, const char *op)
+{
+    uint32_t devices = page_bf_usable_devices();
+
+#ifndef CUVS_CAGRA_FOLD_ENABLED
+    (void) cmd;
+    (void) op;
+#endif
+    for (;;)
+    {
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (!page_fold_wait_locked(-1, client_fd, cmd, op))
+            return false;
+#endif
+        if (!page_bf_busy_locked(devices))
+            return true;
+        if (!page_bf_wait_locked(devices, client_fd))
+            return false;
+    }
+}
+
+/* EXTEND and COMPACT currently allocate without a separate physical
+ * reservation. Drain page work before they enter the SDK, and resolve the
+ * legacy entry again after every wait because its registry slot may move. */
+static bool
+page_wait_before_legacy_mutation_locked(int client_fd, const CuvsCmdFrame *cmd,
+                                         const char *op, IndexEntry **result,
+                                         int *fold_waited_device)
+{
+#ifndef CUVS_CAGRA_FOLD_ENABLED
+    (void) op;
+    (void) fold_waited_device;
+#endif
+    for (;;)
+    {
+        IndexEntry *entry = find_index(cmd->db_oid, cmd->index_oid);
+
+        if (entry && entry->handle)
+        {
+            int device = (int) entry->gpu_device_id;
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+            if (g_fold_active[device])
+            {
+                if (fold_waited_device)
+                    *fold_waited_device = device;
+                if (!page_fold_wait_locked(device, client_fd, cmd, op))
+                    return false;
+                continue;
+            }
+#endif
+            if (g_page_bf_claim[device])
+            {
+                if (!page_bf_wait_locked(UINT32_C(1) << device, client_fd))
+                    return false;
+                continue;
+            }
+        }
+        *result = entry;
+        return true;
+    }
+}
+
 /* Reason for a failed pre-summed pick (nothing was evicted). AR5: the
  * requester's set is short but the EV-1-only set would fit. Otherwise the
  * part no permissible eviction can free decides: the pool shortfall when it
@@ -5246,14 +6513,35 @@ admission_pool_used_now(int device_id)
 static int
 pool_allocators_quiet(int device_id)
 {
+    unsigned bf_allocators = 0;
+
     if (g_pending_rmm_build_vram[device_id] != 0 || g_lw_pending[device_id] != 0 ||
-        g_unlocked_gpu_jobs != 0)
+        g_page_bf_claim[device_id] != 0)
+        return 0;
+    /* BF reservations identify their CUDA device; unrelated unlocked jobs
+     * still prevent using an optimistic allocator snapshot. */
+    for (int dev = 0; dev < CUVS_MAX_GPUS; ++dev)
+        bf_allocators += g_page_bf_claim[dev] != 0;
+    if (g_unlocked_gpu_jobs != bf_allocators)
         return 0;
     for (int i = 0; i < g_n_indexes; i++)
         if (g_indexes[i].valid && g_indexes[i].inflight > 0 &&
             entry_on_device(&g_indexes[i], device_id))
             return 0;
     return 1;
+}
+
+/* True when a page BF copy holds capacity on a device that cannot also
+ * take this reload without evicting. */
+static bool
+page_bf_reload_short_locked(int device_id, size_t needed)
+{
+    size_t budget = g_max_vram_per_gpu[device_id];
+    size_t used = total_vram_used(device_id);
+
+    if (!g_page_bf_claim[device_id])
+        return false;
+    return (budget > 0 && used + needed > budget) || needed > gpu_free_vram_bytes(device_id);
 }
 
 /* Ensure there is enough VRAM on `device_id` for `needed` bytes, evicting
@@ -5304,6 +6592,15 @@ retry_fold_reclaim:
     uint64_t budget_short = (budget > 0 && used + needed > budget) ? used + needed - budget : 0;
     size_t fr = gpu_free_vram_bytes(device_id);
     uint64_t phys_short = needed > fr ? needed - fr : 0;
+    /* Optional BF must not make a reload evict an entry. A reload can use
+     * the selected device if its headroom covers both allocations. */
+    if ((rq == CUVS_RQ_LOAD || rq == CUVS_RQ_LOAD_SHARD ||
+         rq == CUVS_RQ_LOAD_WARMUP || rq == CUVS_RQ_LOAD_STARTUP) &&
+        page_bf_reload_short_locked(device_id, needed))
+    {
+        g_last_admit_reason = CUVS_ADMISSION_AR2;
+        goto admission_rejected;
+    }
     /* An unlocked builder can allocate between observations: do not evict on
      * that transient pressure, except for a soft reload (UC-1 6b, r18 B-9). */
     if (phys_short > 0 && pending > 0 && !soft_load)
@@ -5850,6 +7147,63 @@ find_index(uint32_t db_oid, uint32_t index_oid)
     return NULL;
 }
 
+/* Called before issuing the base search. If the file read lost its resident
+ * base, retry once with the current base of the same search shape. */
+static int
+prepare_delta_cache(IndexEntry **entry, uint32_t mode, int *delta_ready)
+{
+    *delta_ready = 0;
+    if (mode == CUVS_DELTA_SEARCH_CPU)
+        return CUVS_STATUS_OK;
+    IndexEntry *e = *entry;
+    uint32_t db_oid = e->db_oid, index_oid = e->index_oid;
+    uint32_t dim = e->dim, metric = e->metric;
+    int shards = e->shard_count;
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+        DeltaCacheResult result = refresh_delta_cache(entry);
+        if (*entry)
+        {
+            *delta_ready = result == DELTA_CACHE_READY;
+            if (result == DELTA_CACHE_RETRY && mode == CUVS_DELTA_SEARCH_GPU)
+                return CUVS_STATUS_SEARCH_RETRY;
+            return CUVS_STATUS_OK;
+        }
+
+        e = find_index(db_oid, index_oid);
+        if (e && e->stale)
+            return CUVS_STATUS_STALE;
+        if (attempt != 0)
+            break;
+        if (!e)
+        {
+            int rc = load_index(db_oid, index_oid, CUVS_RQ_LOAD);
+            if (rc != 0)
+                return rc == -2 ? CUVS_STATUS_OOM_FALLBACK : CUVS_STATUS_SEARCH_RETRY;
+            e = find_index(db_oid, index_oid);
+        }
+        if (e && e->stale)
+            return CUVS_STATUS_STALE;
+        if (!e || e->dim != dim || e->metric != metric || e->shard_count != shards
+            || (shards < 2 && !e->handle))
+            break;
+        *entry = e;
+    }
+    return CUVS_STATUS_SEARCH_RETRY;
+}
+
+static int send_all(int fd, const void *buf, size_t len);
+
+static void
+send_delta_prepare_error(int client_fd, int status)
+{
+    CuvsReplyHeader hdr = {.status = (uint32_t) status};
+    if (status == CUVS_STATUS_OOM_FALLBACK && t_reload_rej.reason != CUVS_ADMISSION_NONE &&
+        cuvs_admission_encode(&t_reload_rej, hdr.err_out, sizeof(hdr.err_out)) < 0)
+        hdr.err_out[0] = '\0';
+    send_all(client_fd, &hdr, sizeof(hdr));
+}
+
 /* Phase 3F: bump a per-GPU cache counter for every GPU a logical index
  * occupies — each shard's GPU for a sharded index, or the single GPU for an
  * unsharded one. Guards the sharded sentinel gpu_device_id (0xFFFFFFFF) so it
@@ -6266,7 +7620,7 @@ search_filter_exact(IndexEntry *e, const float *query,
     int status = CUVS_STATUS_ERROR;
 
     *pn = 0;
-    if (!e->rev_tids || !e->rev_item_ids || e->n_vecs <= 0)
+    if (e->legacy_vectors_stale || !e->rev_tids || !e->rev_item_ids || e->n_vecs <= 0)
         return CUVS_STATUS_NO_VECTORS;
 
     item_ids = malloc((size_t)n_filter * sizeof(*item_ids));
@@ -6308,6 +7662,7 @@ search_filter_exact(IndexEntry *e, const float *query,
 
     char vpath[512];
     CuvsVectorsHeader vh;
+    uint32_t tids_crc;
     vectors_file_path(vpath, sizeof(vpath), g_index_dir, e->db_oid, e->index_oid);
     vfd = open(vpath, O_RDONLY);
     if (vfd < 0
@@ -6315,7 +7670,9 @@ search_filter_exact(IndexEntry *e, const float *query,
         || vh.magic != CUVS_VECTORS_MAGIC
         || vh.dim != e->dim
         || vh.metric != e->metric
-        || vh.n_vecs != e->n_vecs)
+        || vh.n_vecs != e->n_vecs
+        || tids_body_crc_of(e, &tids_crc) != 0
+        || vh.base_tids_crc32 != tids_crc)
     {
         status = CUVS_STATUS_NO_VECTORS;
         goto cleanup;
@@ -6397,6 +7754,16 @@ handle_search_stream_bf(int client_fd, const CuvsCmdFrame *cmd)
         CuvsReplyHeader hdr = {0};
         hdr.status = CUVS_STATUS_STALE;
         strncpy(hdr.error, "index stale (writes since build)", sizeof(hdr.error) - 1);
+        send_all(client_fd, &hdr, sizeof(hdr));
+        return;
+    }
+    if (!entry_current(e, cmd))
+    {
+        record_search_stat(e, CUVS_STATUS_NOT_CURRENT, 0, ENTRY_NOT_CURRENT_TEXT);
+        pthread_mutex_unlock(&g_index_mutex);
+        CuvsReplyHeader hdr = {0};
+        hdr.status = CUVS_STATUS_NOT_CURRENT;
+        strncpy(hdr.error, ENTRY_NOT_CURRENT_TEXT, sizeof(hdr.error) - 1);
         send_all(client_fd, &hdr, sizeof(hdr));
         return;
     }
@@ -6669,97 +8036,116 @@ handle_search_bf_transient(int client_fd, const CuvsCmdFrame *cmd)
     free(out);
 }
 
-/* ----------------------------------------------------------------
- * #160: finish ONE unsharded CAGRA single-query search.
- *
- * Maps the graph's item_ids to heap TIDs and, when the resident GPU delta cache
- * produced candidates, merges them into the same metric-aware distance order —
- * the post-processing the immediate path has always done. Extracted so the
- * inline dispatch in handle_search and the batch worker share one implementation
- * and cannot drift on delta semantics, id-range filtering, or the merge order.
- *
- * The id-range test (`id < 0 || id >= n`) is also what discards the TAIL
- * CONTRACT padding (CUVS_PAD_ITEM_ID == -1) that both the single-query and the
- * batch kernel write into slots the corpus could not fill.
- *
- *   base / k  — the k candidates from cuvs_cagra_search[_batch] for THIS request
- *   draw / n_dc — delta-cache candidates for this request, or NULL/0 if there is
- *                 no usable delta (absent, or its search failed — caller decides)
- *   out       — caller-owned [k]
- *
- * Returns the number of results written; sets *delta_merged_out. Caller holds
- * g_index_mutex (g_merge_metric and the entry's counters are read/written here).
- * ---------------------------------------------------------------- */
-static int
-cagra_finish_one(IndexEntry *e, const CuvsSearchResult *base, int k,
-                 const CuvsSearchResult *draw, int n_dc,
-                 CuvsResult *out, int *delta_merged_out)
+
+/* All result IDs have been converted to TIDs when this snapshot is used.
+ * Writers can append beyond end or release their reference to these rows. */
+typedef struct DeltaTail {
+    DeltaRows *rows;
+    int64_t first, end;
+    uint32_t dim, metric;
+} DeltaTail;
+
+static DeltaTail
+delta_tail_pin(const IndexEntry *e)
 {
-    int n_valid = 0;
-    int merged  = 0;
+    DeltaTail tail = {NULL, e->delta_n_indexed, e->n_delta, e->dim, e->metric};
+    if (tail.end > tail.first)
+    {
+        tail.rows = e->delta_rows;
+        delta_rows_pin(tail.rows);
+    }
+    return tail;
+}
 
+static int
+delta_finish_candidates(const DeltaTail *tail, const float *query,
+                        CuvsResult *cand, int n, int k, CuvsResult *out)
+{
+    for (int64_t i = tail->first; i < tail->end; i++, n++)
+    {
+        cand[n].tid = tail->rows->tids[i];
+        cand[n].distance = delta_tail_distance(tail->metric, query,
+            tail->rows->vectors + (size_t) i * tail->dim, (int) tail->dim);
+    }
+    delta_sort_candidates(cand, n, tail->metric);
+    int kept = n < k ? n : k;
+    int *unique = kept > 0 ? malloc((size_t) kept * sizeof(*unique)) : NULL;
+    if (unique)
+    {
+        kept = cuvs_first_unique_tids(cand, sizeof(*cand), offsetof(CuvsResult, tid),
+                                      n, kept, unique);
+        for (int i = 0; i < kept; i++)
+            out[i] = cand[unique[i]];
+        free(unique);
+    }
+    else
+        memcpy(out, cand, (size_t) kept * sizeof(*cand));
+    return kept;
+}
+
+/* Map base result IDs, dropping GPU padding. */
+static int
+cagra_finish_one(const IndexEntry *e, const CuvsSearchResult *base, int k, CuvsResult *out)
+{
+    int n = 0;
+    for (int i = 0; i < k; i++)
+    {
+        int64_t id = base[i].item_id;
+        if (id < 0 || id >= e->n_vecs)
+            continue;
+        out[n++] = (CuvsResult) {.tid = e->tids[id], .distance = base[i].distance};
+    }
+    return n;
+}
+
+/* Map GPU delta IDs under the registry lock. A failed merge allocation
+ * leaves the base results available for PostgreSQL's auto-mode merge. */
+static int
+cagra_collect_candidates(const IndexEntry *e, const CuvsSearchResult *base, int k,
+                         const CuvsSearchResult *draw, int n_dc,
+                         CuvsResult *out, CuvsResult **merge)
+{
+    CuvsResult *cand = NULL;
     if (draw && n_dc > 0)
+        cand = malloc((size_t) (k + n_dc + (e->n_delta - e->delta_n_indexed)) * sizeof(*cand));
+    *merge = cand;
+    if (!cand)
+        return cagra_finish_one(e, base, k, out);
+    int n = cagra_finish_one(e, base, k, cand);
+    for (int i = 0; i < n_dc; i++)
     {
-        CuvsResult *cand = malloc((size_t) (k + n_dc) * sizeof(CuvsResult));
-        if (cand)
-        {
-            int n_total = 0;
-            for (int i = 0; i < k; i++)              /* base candidates */
-            {
-                int64_t id = base[i].item_id;
-                if (id < 0 || id >= e->n_vecs) continue;
-                cand[n_total].tid      = e->tids[id];
-                cand[n_total].distance = base[i].distance;
-                n_total++;
-            }
-            for (int i = 0; i < n_dc; i++)           /* delta candidates */
-            {
-                int64_t id = draw[i].item_id;
-                if (id < 0 || id >= e->n_delta) continue;
-                cand[n_total].tid      = e->delta_tids[id];
-                cand[n_total].distance = draw[i].distance;
-                n_total++;
-            }
-            g_merge_metric = e->metric;   /* read by delta_cand_cmp under the mutex */
-            qsort(cand, (size_t) n_total, sizeof(CuvsResult), delta_cand_cmp);
-            /* A row can be both in the graph and in .delta (its EXTEND was not acknowledged): keep the
-             * best-ranked copy. Without scratch memory the list is truncated as before. */
-            int *uniq = (k > 0 && n_total > 0) ? malloc((size_t) k * sizeof(int)) : NULL;
-            if (uniq)
-            {
-                n_valid = cuvs_first_unique_tids(cand, sizeof(CuvsResult), offsetof(CuvsResult, tid),
-                                                 n_total, k, uniq);
-                for (int i = 0; i < n_valid; i++)
-                    out[i] = cand[uniq[i]];
-                free(uniq);
-            }
-            else
-            {
-                n_valid = (n_total < k) ? n_total : k;
-                memcpy(out, cand, (size_t) n_valid * sizeof(CuvsResult));
-            }
-            merged = 1;
-            e->delta_merged_count++;
-            free(cand);
-        }
+        int64_t id = draw[i].item_id;
+        if (id < 0 || id >= e->delta_n_indexed)
+            continue;
+        cand[n++] = (CuvsResult) {.tid = e->delta_rows->tids[id], .distance = draw[i].distance};
     }
+    return n;
+}
 
-    if (!merged)
-    {
-        /* Base-only: no usable delta cache — map item_ids to TIDs. */
-        for (int i = 0; i < k; i++)
-        {
-            int64_t id = base[i].item_id;
-            if (id < 0 || id >= e->n_vecs) continue;
-            out[n_valid].tid      = e->tids[id];
-            out[n_valid].distance = base[i].distance;
-            n_valid++;
-        }
-    }
+/* The number of results delta_finish_candidates keeps, known before the tail
+ * is scored: a search records its statistics, releases g_index_mutex and only
+ * then scores, so it does not wait for the registry lock a second time. */
+static int
+delta_finish_count(const DeltaTail *tail, int n, int k)
+{
+    int64_t total = (int64_t) n + (tail->end - tail->first);
+    return total < k ? (int) total : k;
+}
 
-    if (delta_merged_out)
-        *delta_merged_out = merged;
-    return n_valid;
+/* Score the tail and merge without g_index_mutex, then drop the pin. The
+ * result stays valid if the resident copy is lost meanwhile. */
+static int
+delta_finish_unlocked(DeltaTail *tail, const float *query,
+                      CuvsResult *cand, int n, int k, CuvsResult *out)
+{
+#ifdef CUVS_TEST_HOOKS
+    if (tail->rows)
+        delta_test_pause("score");
+#endif
+    int kept = delta_finish_candidates(tail, query, cand, n, k, out);
+    delta_rows_release(tail->rows);
+    tail->rows = NULL;
+    return kept;
 }
 
 /* ----------------------------------------------------------------
@@ -6772,6 +8158,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
     clock_gettime(CLOCK_MONOTONIC, &t0);
 
 #ifdef CUVS_TEST_HOOKS
+    delta_test_pause("request");
     /* 3S test seam: delay the reply (before taking the index lock so other
      * searches are unaffected) to exercise backend cancel + daemon disconnect. */
     {
@@ -6865,6 +8252,16 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         hdr.status = CUVS_STATUS_STALE;
         strncpy(hdr.error, "index stale (writes since build)", sizeof(hdr.error) - 1);
         record_search_stat(e, CUVS_STATUS_STALE, 0, hdr.error);
+        pthread_mutex_unlock(&g_index_mutex);
+        send_all(client_fd, &hdr, sizeof(hdr));
+        return;
+    }
+    if (!entry_current(e, cmd))
+    {
+        CuvsReplyHeader hdr = {0};
+        hdr.status = CUVS_STATUS_NOT_CURRENT;
+        strncpy(hdr.error, ENTRY_NOT_CURRENT_TEXT, sizeof(hdr.error) - 1);
+        record_search_stat(e, CUVS_STATUS_NOT_CURRENT, 0, hdr.error);
         pthread_mutex_unlock(&g_index_mutex);
         send_all(client_fd, &hdr, sizeof(hdr));
         return;
@@ -6975,7 +8372,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
                 req.status  = CUVS_STATUS_ERROR; req.done = 0;
 
                 pthread_mutex_lock(&g_batch_mtx);
-                if (g_batch_queue_n < CUVS_BATCH_MAX)
+                if (!g_shutdown && g_batch_queue_n < CUVS_BATCH_MAX)
                 {
                     g_batch_queue[g_batch_queue_n++] = &req;
                     enqueued = 1;
@@ -7460,6 +8857,19 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             return;
         }
 
+        int use_gpu_delta = !use_bf && cmd->delta_search_mode != CUVS_DELTA_SEARCH_CPU;
+        int delta_ready = 0;
+        int delta_status = use_gpu_delta
+                           ? prepare_delta_cache(&e, cmd->delta_search_mode, &delta_ready)
+                           : CUVS_STATUS_OK;
+        if (delta_status != CUVS_STATUS_OK)
+        {
+            munmap(query, vec_bytes);
+            pthread_mutex_unlock(&g_index_mutex);
+            send_delta_prepare_error(client_fd, delta_status);
+            return;
+        }
+
         /* Phase 3L: brute_force over a sharded index — ensure every shard has a
          * resident BF index over its range. Fail closed (NO_VECTORS) if the
          * global .vectors sidecar is missing/stale, exactly like the unsharded
@@ -7537,11 +8947,13 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         /* Phase 3G.4: mark this entry in-flight so a concurrent eviction (now
          * that sharded indexes are evictable) cannot free our shard handles
          * while we search them lock-free. Decremented after the re-lock below. */
+        uint64_t fanout_residency = delta_residency(e);
         e->inflight++;
         g_unlocked_gpu_jobs++;
 
         pthread_mutex_unlock(&g_index_mutex);   /* ---- lock-free GPU dispatch ---- */
 #ifdef CUVS_TEST_HOOKS
+        delta_test_pause("shard-fanout");
         {
             const char *pause = getenv("CUVS_TEST_SHARD_PAUSE_MS");
             if (pause)
@@ -7575,10 +8987,9 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
 
         /* Keep `query` mapped past the join: the GPU delta search below
          * (Phase 3G.3) still reads it; munmap after that. Re-acquire the lock to
-         * update counters, refresh+search the delta cache, and merge. Re-find by
+         * update counters, search the delta cache, and merge. Re-find by
          * OID since the struct may have moved (eviction compaction) while we were
-         * unlocked. The merge (g_merge_metric + qsort) and the small delta BF
-         * search run here under the lock; only the base shard fanout was lock-free. */
+         * unlocked. The delta BF dispatch still runs under the lock. */
         pthread_mutex_lock(&g_index_mutex);
         g_unlocked_gpu_jobs--;
 #ifdef CUVS_TEST_HOOKS
@@ -7586,26 +8997,22 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             (unsigned long long)cuvs_hnsw_monotonic_us());
 #endif
         e = find_index(snap_db, snap_idx);
-        if (!e)
+        int same_resident = e && e->delta_residency == fanout_residency;
+        if (same_resident && e->inflight > 0)
+            e->inflight--;
+        if (!same_resident || (use_gpu_delta && e->stale))
         {
-            /* Cannot happen for the supported workload (ADR-022 invariant);
-             * fail closed to CPU rather than risk touching freed memory. */
+            /* Shard results belong to the original resident base. A GPU
+             * delta search also needs that base to stay valid. */
             for (int s = 0; s < sc; s++) free(args[s].out);
             free(args); free(threads);
             munmap(query, vec_bytes);
             pthread_mutex_unlock(&g_index_mutex);
             CuvsReplyHeader hdr = {0};
-            hdr.status = CUVS_STATUS_OOM_FALLBACK;
-            strncpy(hdr.error, "sharded index vanished mid-search; CPU fallback",
-                    sizeof(hdr.error) - 1);
+            hdr.status = same_resident ? CUVS_STATUS_STALE : CUVS_STATUS_SEARCH_RETRY;
             send_all(client_fd, &hdr, sizeof(hdr));
             return;
         }
-
-        /* Lock-free window closed: we hold the mutex again and the entry can't be
-         * evicted under us now, so drop the in-flight refcount here (covers every
-         * exit path below). */
-        if (e->inflight > 0) e->inflight--;
 
         /* Record per-shard outcomes; any shard failure fails the whole query
          * closed (CPU fallback), never a partial ANN result. */
@@ -7640,7 +9047,8 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             return;
         }
 
-        /* cand holds base candidates (<= total_sk) plus up to k delta candidates. */
+        /* cand holds base candidates (<= total_sk) plus up to k delta candidates; the delta merge below
+         * grows it by the tail rows. */
         CuvsResult *cand = malloc((size_t) (total_sk + (int64_t) k) * sizeof(CuvsResult));
         CuvsResult *out  = malloc((size_t) k * sizeof(CuvsResult));
         if (!cand || !out)
@@ -7674,59 +9082,51 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         }
         free(args); free(threads);
 
-        /* Phase 3G.3: shard-aware GPU delta cache. Refresh the resident delta
-         * brute-force index (on shard 0's GPU) from the current `.delta`; if
-         * present, search it and fold its candidates into the same global merge,
-         * so the daemon serves INSERT/UPDATE rows on the GPU path (delta_merged=1)
-         * instead of forcing the backend CPU merge. If the cache is unavailable
-         * (no VRAM / corrupt / generation mismatch), delta_merged stays 0 and the
-         * backend CPU-merges as before — fail-open to correctness. */
+        /* Phase 3G.3: search the resident delta on shard 0's GPU and merge
+         * those candidates and the tail into the sharded result. */
         int delta_merged = 0;
-        /* Phase 3L: brute_force already searches the full base corpus exactly via
-         * the per-shard .vectors caches; the pending .delta is a separate concern
-         * and is NOT merged in BF mode (consistent with the unsharded BF path). */
-        int gpu_delta = !use_bf && cmd->delta_search_mode != CUVS_DELTA_SEARCH_CPU;
-        if (!use_bf)
-            e->delta_cpu_last = !gpu_delta;
-        if (gpu_delta)
-            refresh_delta_cache(e);     /* cpu: not even the refresh, it costs GPU work under g_index_mutex */
-        if (gpu_delta && e->delta_idx && e->n_delta > 0)
+        DeltaTail tail = {.metric = e->metric};
+        if (delta_ready && e->delta_idx)
         {
-            int eff_dk = (int) ((int64_t) k < e->n_delta ? (int64_t) k : e->n_delta);
+            int eff_dk = (int) ((int64_t) k < e->delta_n_indexed ? (int64_t) k : e->delta_n_indexed);
             CuvsSearchResult *draw = malloc((size_t) eff_dk * sizeof(CuvsSearchResult));
-            if (draw && cuvs_bf_search(e->delta_idx, query, (int) cmd->dim, eff_dk,
+            CuvsResult       *room = realloc(cand, (size_t) (n_total + eff_dk + (e->n_delta - e->delta_n_indexed))
+                                                   * sizeof(CuvsResult));
+            if (room)
+                cand = room;
+            if (draw && room && cuvs_bf_search(e->delta_idx, query, (int) cmd->dim, eff_dk,
                                        draw, delta_gpu_of(e)) == 0)
             {
                 for (int i = 0; i < eff_dk; i++)
                 {
                     int64_t id = draw[i].item_id;
-                    if (id < 0 || id >= e->n_delta) continue;
-                    cand[n_total].tid      = e->delta_tids[id];
+                    if (id < 0 || id >= e->delta_n_indexed) continue;
+                    cand[n_total].tid      = e->delta_rows->tids[id];
                     cand[n_total].distance = draw[i].distance;
                     n_total++;
                 }
+                tail = delta_tail_pin(e);
                 delta_merged = 1;
-                e->delta_merged_count++;
             }
             free(draw);
         }
-        munmap(query, vec_bytes);            /* base + delta searches done with query */
-
-        g_merge_metric = e->metric;          /* read by delta_cand_cmp under the lock */
-        qsort(cand, (size_t) n_total, sizeof(CuvsResult), delta_cand_cmp);
-        int n_valid = (n_total < k) ? n_total : k;
-        memcpy(out, cand, (size_t) n_valid * sizeof(CuvsResult));
-        free(cand);
-
+        /* The statistics go in before the merge, which runs without the lock. */
+        int n_valid = delta_finish_count(&tail, n_total, k);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         uint32_t latency_us = (uint32_t)(
             (t1.tv_sec - t0.tv_sec) * 1000000 +
             (t1.tv_nsec - t0.tv_nsec) / 1000);
+        if (!use_bf)
+            e->delta_cpu_last = cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU;
+        e->delta_merged_count += delta_merged;
         record_search_stat(e, CUVS_STATUS_OK, latency_us, NULL);
         e->last_requested_k = cmd->k;
         e->last_returned_k  = (uint32_t) n_valid;
         e->last_search_mode = use_bf ? 3 : 0;   /* Phase 3L: 3=gpu_bf, 0=gpu_cagra */
         pthread_mutex_unlock(&g_index_mutex);
+        n_valid = delta_finish_unlocked(&tail, query, cand, n_total, k, out);
+        munmap(query, vec_bytes);
+        free(cand);
 
         CuvsReplyHeader hdr = {0};
         hdr.status       = CUVS_STATUS_OK;
@@ -7829,7 +9229,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         CuvsBatchKey     key = { cmd->db_oid, cmd->index_oid, 0 /* n/a */,
                                  cmd->dim, 0 /* mode: cagra */,
                                  cmd->itopk_size, cmd->search_width,
-                                 cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU };
+                                 cmd->delta_search_mode };
         CuvsResult      *rout = malloc((size_t) k * sizeof(CuvsResult));
         int              enqueued = 0;
         CuvsBatchRequest req;
@@ -7845,7 +9245,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             req.delta_merged = 0; req.latency_us = 0; req.done = 0;
 
             pthread_mutex_lock(&g_batch_mtx);
-            if (g_batch_queue_n < CUVS_BATCH_MAX)
+            if (!g_shutdown && g_batch_queue_n < CUVS_BATCH_MAX)
             {
                 g_batch_queue[g_batch_queue_n++] = &req;
                 enqueued = 1;
@@ -7891,11 +9291,23 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             munmap(query, vec_bytes);
             pthread_mutex_unlock(&g_index_mutex);
             CuvsReplyHeader hdr = {0};
-            hdr.status = CUVS_STATUS_NOT_FOUND;
+            hdr.status = CUVS_STATUS_SEARCH_RETRY;
             send_all(client_fd, &hdr, sizeof(hdr));
             return;
         }
         /* fall through to the immediate path with e + the still-mapped query */
+    }
+
+    int delta_ready = 0;
+    int delta_status = e->stale ? CUVS_STATUS_STALE : CUVS_STATUS_OK;
+    if (delta_status == CUVS_STATUS_OK && e->handle)
+        delta_status = prepare_delta_cache(&e, cmd->delta_search_mode, &delta_ready);
+    if (delta_status != CUVS_STATUS_OK)
+    {
+        munmap(query, vec_bytes);
+        pthread_mutex_unlock(&g_index_mutex);
+        send_delta_prepare_error(client_fd, delta_status);
+        return;
     }
 
     CuvsSearchResult *raw = malloc(k * sizeof(CuvsSearchResult));
@@ -7960,21 +9372,12 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         return;
     }
 
-    /* Phase 3B: refresh the resident GPU delta cache from the current .delta;
-     * if present, brute-force it on the GPU so cagra_finish_one can merge it
-     * with the base candidates by distance (same cuVS scale, metric-aware
-     * order). The query stays mmap'd until after the delta search. */
-    int delta_merged = 0;
-    int n_valid      = 0;
+    /* Search the GPU prefix and materialize candidates before scoring the tail. */
     CuvsSearchResult *draw = NULL;
     int               n_dc = 0;
-    int gpu_delta = cmd->delta_search_mode != CUVS_DELTA_SEARCH_CPU;
-    e->delta_cpu_last = !gpu_delta;
-    if (gpu_delta)
-        refresh_delta_cache(e);         /* cpu: not even the refresh, it costs GPU work under g_index_mutex */
-    if (gpu_delta && e->delta_idx && e->n_delta > 0)
+    if (delta_ready && e->delta_idx)
     {
-        n_dc = (int) ((int64_t) k < e->n_delta ? (int64_t) k : e->n_delta);
+        n_dc = (int) ((int64_t) k < e->delta_n_indexed ? (int64_t) k : e->delta_n_indexed);
         draw = malloc((size_t) n_dc * sizeof(CuvsSearchResult));
         if (!draw
             || cuvs_bf_search(e->delta_idx, query, (int) cmd->dim, n_dc, draw,
@@ -7985,23 +9388,33 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             n_dc = 0;
         }
     }
-    munmap(query, vec_bytes);
+    CuvsResult *cand;
+    int n_cand = cagra_collect_candidates(e, raw, k, draw, n_dc, results, &cand);
+    int delta_merged = cand != NULL;
+    DeltaTail tail = cand ? delta_tail_pin(e) : (DeltaTail) {0};
+    int n_valid = cand ? delta_finish_count(&tail, n_cand, k) : n_cand;
 
-    n_valid = cagra_finish_one(e, raw, k, draw, n_dc, results, &delta_merged);
-    free(draw);
-    free(raw);
-
+    /* The statistics go in before the merge, which runs without the lock. */
     clock_gettime(CLOCK_MONOTONIC, &t1);
     uint32_t latency_us = (uint32_t)(
         (t1.tv_sec - t0.tv_sec) * 1000000 +
         (t1.tv_nsec - t0.tv_nsec) / 1000);
-
+    e->delta_cpu_last = cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU;
+    e->delta_merged_count += delta_merged;
     record_search_stat(e, CUVS_STATUS_OK, latency_us, NULL);
     e->last_requested_k = cmd->k;
     e->last_returned_k  = (uint32_t)n_valid;
     e->last_search_mode = 0; /* gpu_cagra */
 
     pthread_mutex_unlock(&g_index_mutex);
+    if (cand)
+    {
+        n_valid = delta_finish_unlocked(&tail, query, cand, n_cand, k, results);
+        free(cand);
+    }
+    munmap(query, vec_bytes);
+    free(draw);
+    free(raw);
 
     CuvsReplyHeader hdr = {0};
     hdr.status       = CUVS_STATUS_OK;
@@ -8070,6 +9483,16 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
         hdr.status = CUVS_STATUS_STALE;
         strncpy(hdr.error, "index stale (writes since build)", sizeof(hdr.error) - 1);
         record_search_stat(e, CUVS_STATUS_STALE, 0, hdr.error);
+        pthread_mutex_unlock(&g_index_mutex);
+        send_all(client_fd, &hdr, sizeof(hdr));
+        return;
+    }
+    if (!entry_current(e, cmd))
+    {
+        CuvsReplyHeader hdr = {0};
+        hdr.status = CUVS_STATUS_NOT_CURRENT;
+        strncpy(hdr.error, ENTRY_NOT_CURRENT_TEXT, sizeof(hdr.error) - 1);
+        record_search_stat(e, CUVS_STATUS_NOT_CURRENT, 0, hdr.error);
         pthread_mutex_unlock(&g_index_mutex);
         send_all(client_fd, &hdr, sizeof(hdr));
         return;
@@ -8247,8 +9670,7 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
                     }
                 }
                 if (!ok) break;
-                g_merge_metric = e->metric;
-                qsort(cand, (size_t) n_total, sizeof(CuvsResult), delta_cand_cmp);
+                delta_sort_candidates(cand, n_total, e->metric);
                 int nv = (n_total < K) ? n_total : K;
                 for (int j = 0; j < K; j++)
                 {
@@ -8580,6 +10002,66 @@ free_index_shards(IndexEntry *e)
     e->shard_count = 0;
 }
 
+/* the one release of everything an entry owns: the CAGRA graph or the shards (with their BF caches), the delta cache, the main
+ * BF cache, the IVF-PQ handle, the CPU HNSW structure, the TID array and the reverse TID map. Every pointer is left NULL. The order
+ * matters: the delta and main BF caches live on delta_gpu_of(e), which reads shards[0], so they go before the shards. The entry's
+ * slot and its files are not touched (registry_remove, handle_drop). Caller holds g_index_mutex. */
+static void
+entry_release(IndexEntry *e)
+{
+    xlog_retire(e);
+    free_delta_cache(e);
+    free_main_bf_cache(e);
+    if (e->shard_count >= 2 || e->shards)
+        free_index_shards(e);
+    else if (e->handle)
+        cuvs_cagra_free(e->handle, e->gpu_device_id);
+    e->handle = NULL;
+    if (e->ivfpq_handle) { cuvs_ivfpq_free(e->ivfpq_handle, e->gpu_device_id); e->ivfpq_handle = NULL; }
+    if (e->hnsw_idx)     { cuvs_hnsw_free(e->hnsw_idx); e->hnsw_idx = NULL; }
+    free(e->tids);         e->tids         = NULL;
+    free(e->rev_tids);     e->rev_tids     = NULL;
+    free(e->rev_item_ids); e->rev_item_ids = NULL;
+    e->file_current = 0;   /* CK-37: an entry without its graph no longer equals its files */
+}
+
+/* a rebuild that replaces an entry in place takes the old build's resources off it as one unit, installs the new ones, and then
+ * releases the old unit with entry_release. `old` is a copy of the entry made before anything changed, so the old resources are
+ * freed on the devices they were allocated on even when the rebuild moved the entry to another GPU, and nothing the old build
+ * cached (main BF, reverse map, CPU HNSW, IVF-PQ handle, shards) stays on the new one. Release happens where the old code freed:
+ * under g_index_mutex, at the swap, never earlier. */
+static void
+entry_detach(IndexEntry *e, IndexEntry *old)
+{
+    *old = *e;
+    e->xlog = NULL;
+    e->handle = NULL;          e->tids = NULL;
+    e->shards = NULL;          e->shard_count = 0;
+    e->delta_idx = NULL;       e->delta_rows = NULL;    e->n_delta = 0;
+    e->delta_n_indexed = 0;    e->delta_generation = 0; e->delta_vram_bytes = 0;
+    e->delta_file = (DeltaFileStamp) {0};   e->delta_tids_file = (DeltaFileStamp) {0};
+    e->delta_revision++;       /* as free_delta_cache: searches outside the lock see the change */
+    e->main_bf_idx = NULL;     e->main_bf_n = 0;        e->main_bf_vram_bytes = 0;
+    e->main_bf_mtime = 0;      e->main_bf_generation = 0;
+    e->rev_tids = NULL;        e->rev_item_ids = NULL;
+    e->hnsw_idx = NULL;        e->ivfpq_handle = NULL;
+    e->file_current = 0;       /* CK-37: the caller sets it again for the new build */
+}
+
+/* the one removal of an entry from the registry, after entry_release. The entries behind it move down one slot and the slot
+ * that falls off the end is zeroed, so it no longer holds a byte copy of a live entry's pointers (registry_new_slot still clears
+ * the per-index fields of a new slot). Paths that work outside the lock already found their entry again by key after re-locking,
+ * never by an old pointer; that is unchanged. Caller holds g_index_mutex. */
+static void
+registry_remove(IndexEntry *e)
+{
+    int slot = (int)(e - g_indexes);
+    for (int i = slot; i < g_n_indexes - 1; i++)
+        g_indexes[i] = g_indexes[i + 1];
+    g_n_indexes--;
+    memset(&g_indexes[g_n_indexes], 0, sizeof(g_indexes[0]));
+}
+
 /* ----------------------------------------------------------------
  * Phase 3C: detached upload thread — spawned after OK reply so that
  * CREATE INDEX returns immediately. Upload failure is non-fatal; the
@@ -8672,6 +10154,49 @@ objstore_upload_sharded_thread(void *arg)
     return NULL;
 }
 
+static bool build_publish_allowed(int fd);
+
+/* Put any prior vector sidecar out of reach of readers before publishing
+ * a new shard generation. Keep it available until the first base rename. */
+static bool
+retire_sharded_vectors(const char *dir, const char *path, char *saved, size_t saved_len)
+{
+    int len = snprintf(saved, saved_len, "%s/.sharded-vectors-XXXXXX", dir);
+    int fd;
+
+    if (len < 0 || (size_t)len >= saved_len || (fd = mkstemp(saved)) < 0)
+    {
+        saved[0] = '\0';
+        return false;
+    }
+    close(fd);
+    if (rename(path, saved) != 0)
+    {
+        int err = errno;
+
+        unlink(saved);
+        saved[0] = '\0';
+        if (err != ENOENT)
+            return false;
+    }
+#ifdef CUVS_TEST_HOOKS
+    if (cuvs_fault("CUVS_FAULT_SHARD_RETIRE_SYNC"))
+        return false;
+#endif
+    return fsync_path(dir) == 0;
+}
+
+static void
+restore_sharded_vectors(const char *dir, const char *path, const char *saved)
+{
+    if (saved[0] == '\0')
+        return;
+    if (rename(saved, path) != 0)
+        LOG_ERROR("[build_sharded] could not restore prior vectors; retained %s\n", saved);
+    else if (fsync_path(dir) != 0)
+        LOG_ERROR("[build_sharded] could not sync restored vectors %s\n", path);
+}
+
 /* ----------------------------------------------------------------
  * Phase 3F: sharded BUILD path (cuvs.shard_count >= 2).
  *
@@ -8734,18 +10259,15 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
     memcpy(new_tids, tids_in, tid_bytes);
 
     pthread_mutex_lock(&g_index_mutex);
-#ifdef CUVS_CAGRA_FOLD_ENABLED
     /* Drain before the first shard allocates. Both the round-robin devices
      * and the alternative selected by pick_gpu_for_index are covered. */
-    if (!page_fold_wait_locked(-1, client_fd, cmd, "BUILD_SHARD"))
+    if (!page_wait_before_build_locked(client_fd, cmd, "BUILD_SHARD"))
     {
         pthread_mutex_unlock(&g_index_mutex);
         free(new_tids); free(shards); free(recs); free(shard_tmp); free(shard_final);
         munmap(mem, total);
         return;
     }
-#endif
-
     /* --- Build + place each shard over a contiguous range. --- */
     int64_t base   = n_vecs / sc;
     int64_t rem    = n_vecs % sc;
@@ -8899,7 +10421,7 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
      * as the global `.tids`) while `vecs` is still mapped. Per-shard BF indexes
      * are sliced from this at load time by tid_offset. Best-effort: a failure
      * leaves brute_force unavailable but never fails the sharded build. */
-    char vecs_final[512], vecs_tmp[576];
+    char vecs_final[512], vecs_tmp[576], vecs_saved[576] = {0};
     int  vectors_committed = 0;
     vectors_file_path(vecs_final, sizeof(vecs_final), save_dir, cmd->db_oid, cmd->index_oid);
     snprintf(vecs_tmp, sizeof(vecs_tmp), "%s.tmp", vecs_final);
@@ -8917,7 +10439,6 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
             vectors_committed = 1;
         } else {
             if (vf) unlink(vecs_tmp);
-            unlink(vecs_final);   /* drop any stale prior sidecar */
             LOG_WARN("[build_sharded] .vectors sidecar not written for %u/%u; "
                      "brute_force unavailable until REINDEX\n",
                      cmd->db_oid, cmd->index_oid);
@@ -8974,20 +10495,41 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
             unlink(tids_tmp);
     }
 
+    const char *persist_error = NULL;
+    int persist_status = CUVS_STATUS_PERSIST_FAILED;
+
     if (!persisted)
+        persist_error = "sharded persist failed";
+    else if (!build_publish_allowed(client_fd))
     {
+        persist_error = "BUILD publication was not approved";
+        persist_status = CUVS_STATUS_ERROR;
+    }
+    /* Rebuilds can keep the same TID CRC with different vectors. Make the
+     * old sidecar durably absent before any new base files can become visible. */
+    else if (!retire_sharded_vectors(save_dir, vecs_final, vecs_saved, sizeof(vecs_saved)))
+        persist_error = "could not durably retire the prior sharded vectors";
+
+    if (persist_error)
+    {
+        restore_sharded_vectors(save_dir, vecs_final, vecs_saved);
         for (int j = 0; j < sc; j++)
         {
             cuvs_cagra_free(shards[j].handle, shards[j].gpu_device_id);
             unlink(shard_tmp[j]);
         }
+        unlink(tids_tmp);
+        unlink(shards_tmp);
         unlink(vecs_tmp);   /* Phase 3L: drop our un-committed sidecar tmp */
         pthread_mutex_unlock(&g_index_mutex);
         free(new_tids); free(shards); free(recs); free(shard_tmp); free(shard_final);
-        send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "sharded persist failed");
+        send_error_code(client_fd, persist_status, persist_error);
         return;
     }
 
+#ifdef CUVS_TEST_HOOKS
+    page_overlay_test_gate("CUVS_TEST_SHARD_AFTER_VECTOR_RETIRE_FIFO");
+#endif
     /* --- Commit: rename shard cagras, then .tids, then .shards LAST. --- */
     int commit_ok = 1, renamed = 0;
     for (int j = 0; j < sc; j++)
@@ -9001,7 +10543,14 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
     if (!commit_ok)
     {
         for (int j = 0; j < renamed; j++) unlink(shard_final[j]);
-        unlink(tids_final); unlink(shards_finalp);
+        if (renamed == 0)
+            restore_sharded_vectors(save_dir, vecs_final, vecs_saved);
+        else
+        {
+            unlink(tids_final); unlink(shards_finalp);
+            if (vecs_saved[0])
+                unlink(vecs_saved);
+        }
         unlink(tids_tmp);   unlink(shards_tmp);
         unlink(vecs_tmp);   /* Phase 3L: .vectors not yet renamed; drop tmp */
         for (int j = renamed; j < sc; j++) unlink(shard_tmp[j]);
@@ -9015,9 +10564,11 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
 
     int dir_fd = open(save_dir, O_RDONLY);
     if (dir_fd >= 0) { fsync(dir_fd); close(dir_fd); }
+    if (vecs_saved[0])
+        unlink(vecs_saved);
 
     /* Phase 3L: commit the global .vectors sidecar (non-fatal, like unsharded).
-     * The generation token guards a torn post-commit, pre-vectors crash. */
+     * A crash before this rename leaves no sidecar to pair with the new base. */
     if (vectors_committed) {
         if (rename(vecs_tmp, vecs_final) != 0) {
             LOG_WARN("[build_sharded] rename %s -> %s failed errno=%d; brute_force unavailable\n",
@@ -9033,30 +10584,16 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
     /* Clear staleness marker and any legacy unsharded .cagra for this OID so a
      * reload sees only the sharded artifacts. Also remove orphan shard files
      * left by a prior build with a HIGHER shard count (e.g. REINDEX 4->2). */
-    {
-        char stale_path[512], legacy_cagra[512];
-        stale_file_path(stale_path, sizeof(stale_path), save_dir, cmd->db_oid, cmd->index_oid);
-        unlink(stale_path);
-        index_file_path(legacy_cagra, sizeof(legacy_cagra), save_dir,
-                        cmd->db_oid, cmd->index_oid);
-        unlink(legacy_cagra);
-        for (uint32_t s = (uint32_t)sc; s < CUVS_SHARDS_MAX; s++)
-        {
-            char sp[512];
-            shard_cagra_path(sp, sizeof(sp), save_dir, cmd->db_oid, cmd->index_oid, s);
-            if (unlink(sp) != 0)
-                break;   /* contiguous ids: first miss => no more orphans */
-        }
-    }
+    remove_other_kind_artifacts(save_dir, cmd->db_oid, cmd->index_oid, ART_REMOVED_BY_BUILD_SHARDED, (uint32_t)sc);
 
     /* --- Register the entry (no more eviction past this point). --- */
     IndexEntry *e = find_index(cmd->db_oid, cmd->index_oid);
+    IndexEntry old_build = {0};
+    int        had_old = 0;
     if (e)
     {
-        free_delta_cache(e);
-        if (e->shard_count >= 2) free_index_shards(e);
-        else if (e->handle) cuvs_cagra_free(e->handle, e->gpu_device_id);
-        free(e->tids);
+        entry_detach(e, &old_build);   /* the old build's resources, released after the swap below */
+        had_old = 1;
     }
     else
     {
@@ -9091,12 +10628,16 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
     e->tids         = new_tids;
     e->vram_bytes   = 0;
     e->last_search  = time(NULL);
+    e->index_rfn = cmd->index_relfilenode;
+    e->heap_rfn = cmd->heap_relfilenode;
+    e->identity_legacy = 0;
     e->valid        = 1;
     e->stale        = 0;
     e->stale_since  = 0;
-    e->delta_idx = NULL; e->delta_tids = NULL; e->n_delta = 0;
-    e->delta_generation = 0; e->delta_mtime = 0; e->delta_vram_bytes = 0;
-    e->delta_vecs_host = NULL; e->delta_n_cached = 0;
+    e->delta_idx = NULL; e->delta_rows = NULL; e->n_delta = 0;
+    e->delta_generation = 0; e->delta_file = (DeltaFileStamp) {0}; e->delta_vram_bytes = 0;
+    e->delta_tids_file = (DeltaFileStamp) {0};
+    e->delta_n_indexed = 0; e->delta_revision = 0;
     /* Phase 3L: main BF cache starts empty; sharded uses per-shard bf_idx. */
     e->main_bf_idx = NULL; e->main_bf_n = 0; e->main_bf_vram_bytes = 0;
     e->main_bf_mtime = 0; e->main_bf_generation = 0; e->bf_precision = 0;
@@ -9106,6 +10647,8 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
     e->shards        = shards;        /* transfer ownership of the local array */
     e->inflight      = 0;             /* Phase 3G.4 */
     reset_entry_stats(e);
+    if (had_old)
+        entry_release(&old_build);    /* graph or shards, caches, reverse map, CPU HNSW, IVF-PQ of the replaced build */
 
     LOG_INFO("pg_cuvs_server: built sharded index %u/%u (%lld vecs, %d shards)\n",
              cmd->db_oid, cmd->index_oid, (long long)n_vecs, sc);
@@ -9359,20 +10902,460 @@ persist_empty_page_build(const CuvsCmdFrame *cmd, const CuvsPageBuildRequest *re
     return -1;
 }
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+_Static_assert(sizeof(CuvsPageManifest) == 120, "page manifest layout");
+_Static_assert(offsetof(CuvsPageManifest, manifest_crc) == 116, "page manifest CRC position");
+_Static_assert(offsetof(CuvsPageManifest, placeholder_boot) == CUVS_PAGE_MANIFEST_V1_SIZE,
+               "page manifest v1 prefix");
+_Static_assert(sizeof(CuvsPageRecoveryAuthority) == 24 && sizeof(CuvsPageRecoveryOffer) == 128,
+               "page recovery grant frame layout");
+_Static_assert(sizeof(CuvsPageCheckpointRef) == 72, "page reconciliation frame layout");
+
+static bool
+page_checkpoint_paths(const char *root, uint32_t db, uint32_t index, uint64_t incarnation,
+                      uint64_t nonce, char graph[512], char artifact[512], char manifest[512])
+{
+    return snprintf(graph, 512, "%s/%u_%u/%016llx/%016llx", root, db, index,
+                    (unsigned long long) incarnation, (unsigned long long) nonce) < 512 &&
+        snprintf(artifact, 512, "%s/index.cagra", graph) < 512 &&
+        snprintf(manifest, 512, "%s/manifest", graph) < 512;
+}
+
+static int
+open_page_child_dir(int parent, const char *name)
+{
+    int child = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_DIRECTORY);
+
+    close(parent);
+    return child;
+}
+
+static int
+open_page_incarnation(const char *root, const CuvsCmdFrame *cmd, uint64_t index_nonce)
+{
+    char name[32];
+    int dir = open(root, O_RDONLY | O_DIRECTORY);
+
+    if (dir < 0)
+        return -1;
+    snprintf(name, sizeof(name), "%u_%u", cmd->db_oid, cmd->index_oid);
+    dir = open_page_child_dir(dir, name);
+    if (dir < 0)
+        return -1;
+    snprintf(name, sizeof(name), "%016llx", (unsigned long long) index_nonce);
+    return open_page_child_dir(dir, name);
+}
+
+/* any_base admits a checkpoint of another base of the same incarnation,
+ * which only reconciliation may list, and then only to remove it. */
+static bool
+read_page_manifest_at(int dir, const CuvsCmdFrame *cmd, const CuvsPageRecoveryRequest *request,
+                      uint64_t nonce, CuvsPageManifest *manifest, bool any_base)
+{
+    struct stat st;
+    bool valid;
+    int fd = openat(dir, "manifest", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+
+    if (fd < 0)
+        return false;
+    memset(manifest, 0, sizeof(*manifest));
+    valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        (st.st_size == sizeof(*manifest) || st.st_size == CUVS_PAGE_MANIFEST_V1_SIZE) &&
+        read(fd, manifest, (size_t) st.st_size) == st.st_size;
+    close(fd);
+    if (!valid)
+        return false;
+    if (st.st_size == CUVS_PAGE_MANIFEST_V1_SIZE)
+    {
+        /* v1 lacks protection metadata. Keep its identity and receipt for
+         * checked GC, while disallowing native load under any PG boot. */
+        if (manifest->version != 1 ||
+            manifest->flags != cuvs_crc32(manifest, offsetof(CuvsPageManifest, flags)))
+            return false;
+        manifest->manifest_crc = manifest->flags;
+        manifest->flags = 0;
+    }
+    else if (manifest->version != CUVS_PAGE_MANIFEST_VERSION ||
+             manifest->manifest_crc != cuvs_crc32(manifest, offsetof(CuvsPageManifest, manifest_crc)) ||
+             !cuvs_page_manifest_protection_valid(manifest))
+        return false;
+    return manifest->magic == CUVS_PAGE_MANIFEST_MAGIC &&
+        manifest->graph_degree > 0 && manifest->graph_degree <= 512 &&
+        manifest->system_identifier == request->system_identifier &&
+        manifest->db_oid == cmd->db_oid && manifest->index_oid == cmd->index_oid &&
+        manifest->index_nonce == request->index_nonce && manifest->base_nonce &&
+        (any_base || manifest->base_nonce == request->base_nonce) &&
+        manifest->dim == cmd->dim && manifest->metric == cmd->metric && manifest->build_xid &&
+        manifest->head.graph_nonce == nonce &&
+        cuvs_page_recovery_lineage(&manifest->head, &manifest->head);
+}
+
+static bool
+read_page_manifest(const char *root, const CuvsCmdFrame *cmd,
+                   const CuvsPageRecoveryRequest *request, const CuvsPageRecoveryHead *head,
+                   CuvsPageManifest *manifest, int *artifact_fd)
+{
+    char name[17];
+    struct stat st;
+    bool valid;
+    int dir = open_page_incarnation(root, cmd, request->index_nonce);
+    int fd;
+
+    if (dir < 0)
+        return false;
+    snprintf(name, sizeof(name), "%016llx", (unsigned long long) head->graph_nonce);
+    dir = open_page_child_dir(dir, name);
+    if (dir < 0)
+        return false;
+    valid = read_page_manifest_at(dir, cmd, request, head->graph_nonce, manifest, false) &&
+        cuvs_page_manifest_boot_usable(manifest, request->boot_id) &&
+        cuvs_page_recovery_head_matches(&manifest->head, head);
+    if (valid)
+    {
+        fd = openat(dir, "index.cagra", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        valid = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+            (uint64_t) st.st_size == manifest->artifact_bytes;
+        if (valid && artifact_fd)
+            *artifact_fd = fd;
+        else if (fd >= 0)
+            close(fd);
+    }
+    close(dir);
+    return valid;
+}
+
+#define PAGE_CHECKPOINT_CRC_BLOCK_BYTES ((size_t) 64 << 20)
+
+/* Keep checkpoint reads bounded and pinned to the caller's /proc/self/fd
+ * path. Only background checkpoint verification uses this reader. */
+static bool
+crc32_page_checkpoint(const char *path, uint64_t artifact_bytes, uint32_t *out)
+{
+    unsigned char serial_buffer[65536];
+    const size_t block_bytes = artifact_bytes < PAGE_CHECKPOINT_CRC_BLOCK_BYTES ?
+        (size_t) artifact_bytes : PAGE_CHECKPOINT_CRC_BLOCK_BYTES;
+    const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    const int threads = cpus > 1 ? cuvs_crc_threads(cpus > INT_MAX ? INT_MAX : (int) cpus) : 1;
+    unsigned char *parallel_buffer;
+    unsigned char *buffer;
+    size_t capacity;
+    uint64_t remaining = artifact_bytes;
+    uint32_t crc;
+    bool complete;
+    FILE *file = fopen(path, "rb");
+
+    if (!file)
+        return false;
+    parallel_buffer = threads > 1 && block_bytes > CUVS_CRC_CHUNK_BYTES ? malloc(block_bytes) : NULL;
+    buffer = parallel_buffer ? parallel_buffer : serial_buffer;
+    capacity = parallel_buffer ? block_bytes : sizeof(serial_buffer);
+    /* The parallel helper returns a finalized IEEE CRC. Zero is the
+     * finalized CRC of an empty prefix for combine(). */
+    crc = parallel_buffer ? 0 : cuvs_crc32_stream_begin();
+    while (remaining)
+    {
+        size_t want = remaining < capacity ? (size_t) remaining : capacity;
+
+        if (fread(buffer, 1, want, file) != want)
+            break;
+        if (parallel_buffer)
+            crc = cuvs_crc32_combine(crc, cuvs_crc32_parallel(buffer, want, threads), want);
+        else
+            crc = cuvs_crc32_stream_update(crc, buffer, want);
+        remaining -= want;
+    }
+    complete = !remaining && fgetc(file) == EOF && !ferror(file);
+    if (complete && !parallel_buffer)
+        crc = cuvs_crc32_stream_end(crc);
+    free(parallel_buffer);
+    if (fclose(file) != 0 || !complete)
+        return false;
+    *out = crc;
+    return true;
+}
+
+/* Use the same inode for validation and native deserialization. */
+static bool
+validate_page_checkpoint(int fd, const CuvsPageManifest *manifest, char path[64])
+{
+    struct stat st;
+    uint32_t crc;
+
+    snprintf(path, 64, "/proc/self/fd/%d", fd);
+    return crc32_page_checkpoint(path, manifest->artifact_bytes, &crc) && crc == manifest->artifact_crc &&
+        fstat(fd, &st) == 0 && (uint64_t) st.st_size == manifest->artifact_bytes;
+}
+
+#ifdef CUVS_TEST_HOOKS
+static void
+page_checkpoint_test_point(const CuvsPageManifest *manifest, const char *phase)
+{
+    const char *selected = getenv("CUVS_TEST_PAGE_CHECKPOINT_PHASE");
+
+    if (!selected || manifest->head.folded < 256)
+        return;
+    LOG_INFO("[page_checkpoint_phase] nonce=%016llx phase=%s\n",
+             (unsigned long long) manifest->head.graph_nonce, phase);
+    if (!strcmp(selected, phase))
+        page_overlay_test_gate("CUVS_TEST_PAGE_CHECKPOINT_PHASE_FIFO");
+}
+#else
+#define page_checkpoint_test_point(manifest, phase) ((void) 0)
+#endif
+
+static int
+persist_page_checkpoint(const CuvsCmdFrame *cmd, const char *root, CuvsCagraIndex handle,
+                        int gpu, CuvsPageManifest *manifest, bool replace)
+{
+    CuvsPageBuildRequest build = {.index_nonce = manifest->index_nonce};
+    char index_path[512], incarnation[512], graph[512], temporary[512];
+    char artifact[512], filename[512];
+    struct stat st;
+    int parent, fd, result = -1;
+    bool renamed = false, exchanged = false, retain_old = false;
+
+    CuvsCagraFoldShape shape;
+
+    if (!cuvs_page_manifest_protection_valid(manifest) ||
+        cuvs_cagra_fold_shape(handle, &shape) != 0 ||
+        shape.rows != manifest->head.n_slots || shape.dim != manifest->dim ||
+        !shape.degree || shape.degree > 512)
+        return -1;
+    manifest->graph_degree = (uint32_t) shape.degree;
+    if (!page_checkpoint_paths(root, cmd->db_oid, cmd->index_oid, manifest->index_nonce,
+                               manifest->head.graph_nonce, graph, artifact, filename) ||
+        page_incarnation_dirs(cmd, &build, root, index_path, incarnation) != 0 ||
+        snprintf(temporary, sizeof(temporary), "%s/.save-XXXXXX", incarnation) >= (int) sizeof(temporary) ||
+        !mkdtemp(temporary))
+        return -1;
+
+    if (snprintf(artifact, sizeof(artifact), "%s/index.cagra", temporary) >= (int) sizeof(artifact) ||
+        snprintf(filename, sizeof(filename), "%s/manifest", temporary) >= (int) sizeof(filename))
+        goto done;
+#ifdef CUVS_TEST_HOOKS
+    if (cuvs_fault("CUVS_FAULT_PAGE_PERSIST"))
+        goto done;
+#endif
+    if (cuvs_cagra_serialize(handle, artifact, gpu) != 0 ||
+        lstat(artifact, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        crc32_file(artifact, &manifest->artifact_crc) != 0 ||
+        sync_build_path(artifact, O_NOFOLLOW) != 0)
+        goto done;
+    page_checkpoint_test_point(manifest, "artifact-fsynced");
+    manifest->magic = CUVS_PAGE_MANIFEST_MAGIC;
+    manifest->version = CUVS_PAGE_MANIFEST_VERSION;
+    manifest->artifact_bytes = (uint64_t) st.st_size;
+    manifest->manifest_crc = cuvs_crc32(manifest, offsetof(CuvsPageManifest, manifest_crc));
+    fd = open(filename, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        goto done;
+    bool synced = write(fd, manifest, sizeof(*manifest)) == sizeof(*manifest) && fsync(fd) == 0;
+    if (close(fd) != 0 || !synced ||
+        write_page_build_xid(temporary, "build.xid", manifest->build_xid) != 0)
+        goto done;
+    page_checkpoint_test_point(manifest, "before-staging-fsync");
+    if (sync_build_path(temporary, O_DIRECTORY) != 0)
+        goto done;
+    page_checkpoint_test_point(manifest, "after-staging-fsync");
+
+    /* A rehydration can replace a corrupt checkpoint of the same head.
+     * The exchanged directory stays private until it is removed below. */
+    if (rename(temporary, graph) == 0)
+        renamed = true;
+#ifdef __linux__
+    else if (replace && renameat2(AT_FDCWD, temporary, AT_FDCWD, graph, RENAME_EXCHANGE) == 0)
+        renamed = exchanged = true;
+#else
+    (void) replace;
+#endif
+    if (renamed)
+    {
+        page_checkpoint_test_point(manifest, "after-rename");
+        if (sync_page_incarnation(root, index_path, incarnation) == 0)
+        {
+            page_checkpoint_test_point(manifest, "after-parent-fsync");
+            result = 0;
+        }
+    }
+#ifdef __linux__
+    if (exchanged && result != 0)
+    {
+        if (renameat2(AT_FDCWD, temporary, AT_FDCWD, graph, RENAME_EXCHANGE) == 0)
+            (void) sync_page_incarnation(root, index_path, incarnation);
+        else
+            retain_old = true;
+    }
+#endif
+done:
+    parent = open(incarnation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (parent >= 0)
+    {
+        if (!retain_old)
+            remove_page_tree_at(parent, strrchr(temporary, '/') + 1);
+        if (renamed && result != 0 && !replace)
+            remove_page_tree_at(parent, strrchr(graph, '/') + 1);
+        (void) fsync(parent);
+        close(parent);
+    }
+    if (result != 0)
+    {
+        rmdir(incarnation);
+        rmdir(index_path);
+    }
+    return result;
+}
+#endif
+
+static int write_all_fd(int fd, const void *buf, size_t len);
+
+static bool
+page_hnsw_file_paths(const char *graph, char path[512], char record[512])
+{
+    return snprintf(path, 512, "%s/index.hnsw", graph) < 512 &&
+        snprintf(record, 512, "%s/index.hnsw.crc", graph) < 512;
+}
+
+/* Sync the build's hnswlib file, record its size and CRC-32 beside it and
+ * sync the graph directory. Records the file's identity on success. */
+static bool
+page_hnsw_file_seal(const char *graph, PageHnswFile *out)
+{
+    char path[512], record_path[512], temporary[528];
+    PageHnswFileRecord record = {.magic = PAGE_HNSW_FILE_MAGIC, .version = PAGE_HNSW_FILE_VERSION};
+    unsigned char buffer[65536];
+    uint32_t crc = cuvs_crc32_stream_begin();
+    struct stat st;
+    off_t offset = 0;
+    bool ok;
+    int fd;
+
+    memset(out, 0, sizeof(*out));
+    if (!page_hnsw_file_paths(graph, path, record_path) ||
+        snprintf(temporary, sizeof(temporary), "%s.tmp", record_path) >= (int) sizeof(temporary))
+        return false;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    ok = fsync(fd) == 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    while (ok && offset < st.st_size)
+    {
+        size_t want = (size_t) (st.st_size - offset) < sizeof(buffer) ?
+            (size_t) (st.st_size - offset) : sizeof(buffer);
+        ssize_t n = pread(fd, buffer, want, offset);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            ok = false;
+        else
+        {
+            crc = cuvs_crc32_stream_update(crc, buffer, (size_t) n);
+            offset += n;
+        }
+    }
+    close(fd);
+    if (!ok)
+        return false;
+    record.bytes = (uint64_t) st.st_size;
+    record.crc = cuvs_crc32_stream_end(crc);
+    record.record_crc = cuvs_crc32(&record, offsetof(PageHnswFileRecord, record_crc));
+    fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    ok = fd >= 0 && write_all_fd(fd, &record, sizeof(record)) == 0 && fsync(fd) == 0;
+    if (fd >= 0 && close(fd) != 0)
+        ok = false;
+    if (!ok || rename(temporary, record_path) != 0 || sync_build_path(graph, O_DIRECTORY) != 0)
+    {
+        unlink(temporary);
+        return false;
+    }
+    memcpy(out->path, path, sizeof(out->path));
+    out->device = (uint64_t) st.st_dev;
+    out->inode = (uint64_t) st.st_ino;
+    out->bytes = record.bytes;
+    out->crc = record.crc;
+    return true;
+}
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+/* Recovery: accept the restored base's hnswlib file only with a valid
+ * record of the same size. Its content is checked when it is exported. */
+static bool
+page_hnsw_file_load(const char *graph, PageHnswFile *out)
+{
+    char path[512], record_path[512];
+    PageHnswFileRecord record;
+    struct stat st;
+    bool ok;
+    int fd;
+
+    memset(out, 0, sizeof(*out));
+    if (!page_hnsw_file_paths(graph, path, record_path))
+        return false;
+    fd = open(record_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    ok = pread(fd, &record, sizeof(record), 0) == (ssize_t) sizeof(record) &&
+        fstat(fd, &st) == 0 && st.st_size == (off_t) sizeof(record) &&
+        record.magic == PAGE_HNSW_FILE_MAGIC && record.version == PAGE_HNSW_FILE_VERSION &&
+        record.bytes > 0 &&
+        record.record_crc == cuvs_crc32(&record, offsetof(PageHnswFileRecord, record_crc));
+    close(fd);
+    if (!ok)
+        return false;
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t) st.st_size == record.bytes;
+    close(fd);
+    if (!ok)
+        return false;
+    memcpy(out->path, path, sizeof(out->path));
+    out->device = (uint64_t) st.st_dev;
+    out->inode = (uint64_t) st.st_ino;
+    out->bytes = record.bytes;
+    out->crc = record.crc;
+    return true;
+}
+#endif
+
 /* An unregistered page-format graph is identified by both nonces. */
 static int
 persist_page_build(const CuvsCmdFrame *cmd, const CuvsPageBuildRequest *request,
                    const char *root, CuvsCagraIndex handle, int gpu, uint64_t *graph_nonce,
-                   CuvsHnswIndex *cpu_hnsw)
+                   CuvsHnswIndex *cpu_hnsw, PageHnswFile *hnsw_file)
 {
-    char index_path[512], incarnation[512], graph[512], filename[512], graph_name[17];
+    char index_path[512], incarnation[512], graph[512], filename[512];
+#ifndef CUVS_CAGRA_FOLD_ENABLED
+    char graph_name[17];
     bool graph_created = false;
+#endif
     uint64_t nonce;
 
     do {
         if (shm_key_random((unsigned char *) &nonce, sizeof(nonce)) != 0)
             return -1;
     } while (nonce == 0);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    CuvsPageManifest manifest = {
+        .system_identifier = request->system_identifier, .index_nonce = request->index_nonce,
+        .base_nonce = nonce, .build_xid = request->build_xid,
+        .head = {.graph_nonce = nonce, .n_slots = cmd->n_vecs},
+        .db_oid = cmd->db_oid, .index_oid = cmd->index_oid, .dim = cmd->dim, .metric = cmd->metric,
+    };
+
+    PageStorageScope *scope = page_storage_get(cmd->db_oid, cmd->index_oid);
+
+    if (!scope)
+        return -1;
+    pthread_mutex_lock(&scope->gate);
+    int result = persist_page_checkpoint(cmd, root, handle, gpu, &manifest, false);
+    pthread_mutex_unlock(&scope->gate);
+    page_storage_put(scope);
+    if (result != 0 ||
+        !page_checkpoint_paths(root, cmd->db_oid, cmd->index_oid, request->index_nonce,
+                               nonce, graph, index_path, incarnation))
+        return -1;
+#else
     snprintf(graph_name, sizeof(graph_name), "%016llx", (unsigned long long) nonce);
     if (page_incarnation_dirs(cmd, request, root, index_path, incarnation) != 0)
         return -1;
@@ -9391,16 +11374,26 @@ persist_page_build(const CuvsCmdFrame *cmd, const CuvsPageBuildRequest *request,
         sync_build_path(graph, O_DIRECTORY) != 0 ||
         sync_page_incarnation(root, index_path, incarnation) != 0)
         goto failed;
+#endif
+    memset(hnsw_file, 0, sizeof(*hnsw_file));
     if (cmd->use_cpu_hnsw &&
         snprintf(filename, sizeof(filename), "%s/index.hnsw", graph) < (int) sizeof(filename) &&
         cuvs_hnsw_serialize(handle, filename, gpu) == CUVS_HNSW_SERIALIZE_OK)
+    {
         *cpu_hnsw = cuvs_hnsw_deserialize(filename, (int) cmd->dim, cmd->metric, gpu);
+        /* Offer the file to mode hnswlib_file only when it loaded, and only
+         * once it and its record are durable. */
+        if (*cpu_hnsw && !page_hnsw_file_seal(graph, hnsw_file))
+            LOG_WARN("pg_cuvs_server: cannot record the page-format hnswlib file of %u/%u; "
+                     "mode hnswlib_file is unavailable for it\n", cmd->db_oid, cmd->index_oid);
+    }
     if (cmd->use_cpu_hnsw && !*cpu_hnsw)
         LOG_WARN("pg_cuvs_server: page-format CPU HNSW unavailable for %u/%u; using CAGRA\n",
                  cmd->db_oid, cmd->index_oid);
     *graph_nonce = nonce;
     return 0;
 
+#ifndef CUVS_CAGRA_FOLD_ENABLED
 failed:
     if (graph_created)
     {
@@ -9414,6 +11407,7 @@ failed:
     rmdir(incarnation);
     rmdir(index_path);
     return -1;
+#endif
 }
 
 static bool
@@ -9673,14 +11667,12 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
                                                     cmd->graph_degree,
                                                     cmd->intermediate_graph_degree,
                                                     cmd->build_algo)};
-#ifdef CUVS_CAGRA_FOLD_ENABLED
-    if (!page_fold_wait_locked(-1, client_fd, cmd, "BUILD"))
+    if (!page_wait_before_build_locked(client_fd, cmd, "BUILD"))
     {
         pthread_mutex_unlock(&g_index_mutex);
         munmap(mem, total);
         return;
     }
-#endif
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     /* The same-OID legacy graph remains available until the new page
      * relation commits, so it cannot finance the placement preview. */
@@ -9812,6 +11804,8 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
     al.build_finished_us = admission_mono_us();
     bool force_no_dataset = false;
 #ifdef CUVS_TEST_HOOKS
+    if (new_handle)
+        page_overlay_test_gate("CUVS_TEST_SHUTDOWN_BUILD_FIFO");
     if (page_build && new_handle && cuvs_fault("CUVS_FAULT_PAGE_ATTACH"))
     {
         cuvs_cagra_free(new_handle, target_gpu);
@@ -9826,16 +11820,18 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
         (force_no_dataset || cuvs_last_build_attach_failed());
     uint64_t page_graph_nonce = 0;
     CuvsHnswIndex page_cpu_hnsw = NULL;
-    int page_status = page_build && new_handle ?
+    PageHnswFile page_hnsw_file = {{0}};
+    bool page_denied = page_build && (new_handle || build_att) &&
+        !build_publish_allowed(client_fd);
+    int page_status = page_build && new_handle && !page_denied ?
         persist_page_build(cmd, page_build, page_root, new_handle, target_gpu,
-                           &page_graph_nonce, &page_cpu_hnsw) : 0;
-    if (page_build && build_att)
+                           &page_graph_nonce, &page_cpu_hnsw, &page_hnsw_file) : 0;
+    if (page_build && build_att && !page_denied)
         page_status = persist_empty_page_build(cmd, page_build, page_root);
 #ifdef CUVS_TEST_HOOKS
-    /* With no production BF builder in this stage, a fixture can attach one
-     * while BUILD still owns the input corpus and does not hold L0. */
+    /* Some fixtures need a BF copy from the first query. */
     CuvsBfIndex fixture_bf = NULL;
-    if (page_build && new_handle && page_status == 0 && cuvs_fault("CUVS_FAULT_PAGE_BF_FIXTURE"))
+    if (page_build && new_handle && !page_denied && page_status == 0 && cuvs_fault("CUVS_FAULT_PAGE_BF_FIXTURE"))
         fixture_bf = cuvs_bf_build(vecs, cmd->n_vecs, cmd->dim, cmd->metric, 0, target_gpu);
 #endif
 
@@ -9855,12 +11851,26 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
     log_release("BUILD", target_gpu, cmd->db_oid, cmd->index_oid, needed,
                 new_handle ? "built" : build_oom ? "oom" : build_att ? "att" : "failed");
 
+    if (page_denied)
+    {
+        if (new_handle)
+            cuvs_cagra_free(new_handle, target_gpu);
+        pthread_mutex_unlock(&g_index_mutex);
+        munmap(mem, total);
+        send_error_code(client_fd, CUVS_STATUS_ERROR, "BUILD publication was not approved");
+        return;
+    }
+
     if (page_build && build_att && page_status == 0)
     {
         CuvsReplyHeader reply = {.status = CUVS_STATUS_OK};
 
         if (page_build->flags & CUVS_PAGE_BUILD_DEFER_LEGACY)
             ++g_page_deferral_epoch;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        page_sweep_lost_locked(page_build->system_identifier, cmd->db_oid, cmd->index_oid,
+                               page_build->index_nonce);
+#endif
         pthread_mutex_unlock(&g_index_mutex);
         munmap(mem, total);
         LOG_WARN("pg_cuvs_server: page-format BUILD %u/%u has no attached dataset; using exact heap search\n",
@@ -9935,7 +11945,16 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
             entry->loaded_at = time(NULL);
             entry->registered_order = ++g_page_access;
             entry->cpu_hnsw = page_cpu_hnsw;
+            entry->hnsw_file = page_hnsw_file;
             entry->bytes = final;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+            entry->boundary.graph_rows = entry->n_slots;
+            entry->saved_head = (CuvsPageRecoveryHead) {
+                .graph_nonce = entry->graph_nonce, .n_slots = entry->n_slots,
+            };
+            entry->saved_at_us = admission_mono_us();
+            memcpy(entry->storage_root, page_root, sizeof(entry->storage_root));
+#endif
             entry->next = g_page_graphs;
             g_page_graphs = entry;
             ++g_n_page_graphs;
@@ -9961,6 +11980,11 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
         }
         if (page_status == 0 && (page_build->flags & CUVS_PAGE_BUILD_DEFER_LEGACY))
             ++g_page_deferral_epoch;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (page_status == 0 && entry == NULL)
+            page_sweep_lost_locked(page_build->system_identifier, cmd->db_oid, cmd->index_oid,
+                               page_build->index_nonce);
+#endif
         pthread_mutex_unlock(&g_index_mutex);
         munmap(mem, total);
         if (page_status != 0)
@@ -10094,9 +12118,9 @@ cagra_direct_verify(CuvsCagraIndex handle, const char *direct_path, int target_g
 }
 
 typedef struct CagraBuildBackup {
-    char dir[64];
-    char tids[80], graph[80];
-    bool had_tids, had_graph;
+    char dir[576];
+    char tids[592], graph[592], vectors[592];
+    bool had_tids, had_graph, had_vectors;
 } CagraBuildBackup;
 
 static bool
@@ -10114,10 +12138,10 @@ backup_cagra_file(const char *path, const char *backup, bool *present)
 }
 
 static bool
-backup_cagra_base(const ExtraSearchRoot *root, const char *tids, const char *graph,
-                  CagraBuildBackup *backup)
+backup_cagra_base(const char *dir, const char *tids, const char *graph,
+                  const char *vectors, CagraBuildBackup *backup)
 {
-    snprintf(backup->dir, sizeof(backup->dir), "%s/.cagra-build-XXXXXX", root->path);
+    snprintf(backup->dir, sizeof(backup->dir), "%s/.cagra-build-XXXXXX", dir);
     if (!mkdtemp(backup->dir))
     {
         backup->dir[0] = '\0';
@@ -10125,8 +12149,10 @@ backup_cagra_base(const ExtraSearchRoot *root, const char *tids, const char *gra
     }
     snprintf(backup->tids, sizeof(backup->tids), "%s/tids", backup->dir);
     snprintf(backup->graph, sizeof(backup->graph), "%s/graph", backup->dir);
+    snprintf(backup->vectors, sizeof(backup->vectors), "%s/vectors", backup->dir);
     return backup_cagra_file(tids, backup->tids, &backup->had_tids) &&
-           backup_cagra_file(graph, backup->graph, &backup->had_graph);
+           backup_cagra_file(graph, backup->graph, &backup->had_graph) &&
+           backup_cagra_file(vectors, backup->vectors, &backup->had_vectors);
 }
 
 static void
@@ -10138,6 +12164,8 @@ discard_cagra_build_backup(const CagraBuildBackup *backup)
         unlink(backup->tids);
     if (backup->had_graph)
         unlink(backup->graph);
+    if (backup->had_vectors)
+        unlink(backup->vectors);
     if (rmdir(backup->dir) != 0)
         LOG_WARN("[handle_build] cannot remove backup directory %s: %s\n",
                  backup->dir, strerror(errno));
@@ -10170,6 +12198,86 @@ restore_cagra_file(const char *path, const char *backup, bool had_prior)
  * index; on a shape mismatch or an error, or when PG_CUVS_DIRECT_CAGRA_VERIFY=1
  * does not confirm the file, it deletes it and serializes with
  * cuvs_cagra_serialize as before. On failure the temp file is deleted. */
+/* A BUILD owner that cancelled or disappeared must not receive a late
+ * publication. The backend never writes after its request, so readable/EOF,
+ * HUP or ERR means the owner is gone; no input means it is still waiting. */
+static int
+build_owner_connected(int fd)
+{
+    for (;;)
+    {
+        struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
+        int pr = poll(&pfd, 1, 0);
+        if (pr < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            return 0;
+        }
+        if (pr == 0)
+            return 1;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+            return 0;
+        if (pfd.revents & POLLIN)
+        {
+            char byte;
+            ssize_t n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (n == 0)
+                return 0;
+            if (n > 0)
+                return 1;
+            if (errno == EINTR)
+                continue;
+            return errno == EAGAIN || errno == EWOULDBLOCK;
+        }
+        return 1;
+    }
+}
+
+static bool
+build_publish_allowed(int fd)
+{
+    const CuvsReplyHeader ready = {.status = CUVS_STATUS_BUILD_READY};
+    uint64_t expires;
+
+    if (!t_build_publish_approval)
+        return build_owner_connected(fd);
+#ifdef CUVS_TEST_HOOKS
+    page_overlay_test_gate("CUVS_TEST_BUILD_BEFORE_APPROVAL_FIFO");
+#endif
+    if (send_all(fd, &ready, sizeof(ready)) != 0)
+        return false;
+
+    /* Bound the local approval exchange, which may hold the registry lock.
+     * This is not a deadline for the build or for its terminal result. */
+    expires = admission_mono_us() + UINT64_C(30000000);
+    for (;;)
+    {
+        uint64_t now = admission_mono_us();
+        struct pollfd peer = {.fd = fd, .events = POLLIN};
+        unsigned char answer;
+        int rc;
+        ssize_t len;
+
+        if (now >= expires)
+            return false;
+        rc = poll(&peer, 1, (int)((expires - now + 999) / 1000));
+        if (rc < 0 && errno == EINTR)
+            continue;
+        if (rc <= 0 || !(peer.revents & POLLIN))
+            return false;
+        len = recv(fd, &answer, sizeof(answer), MSG_DONTWAIT);
+        if (len < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
+        if (len != (ssize_t) sizeof(answer) || answer != CUVS_BUILD_APPROVE_BYTE)
+            return false;
+#ifdef CUVS_TEST_HOOKS
+        page_overlay_test_gate("CUVS_TEST_BUILD_AFTER_APPROVAL_FIFO");
+#endif
+        return true;
+    }
+}
+
 static void
 finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir,
                     const ExtraSearchRoot *root,
@@ -10181,18 +12289,17 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
 {
     char idx_final[512],  idx_tmp[576];
     char tids_final[512], tids_tmp[576];
-    char hnsw_path[512], hnsw_tmp[96] = "";
+    char hnsw_path[512], hnsw_tmp[592] = "";
     int hnsw_rc = CUVS_HNSW_SERIALIZE_SKIPPED;
     const char *io_dir = root ? root->path : save_dir;
     const char *persist_error = "disk persistence failed";
     const ExtraSearchRoot *attested_root = NULL;
     int  cagra_fd = pre_cagra_fd;
     int  cagra_direct = 0;
-    bool tids_published = false, graph_published = false;
+    bool vectors_retired = false, tids_published = false, graph_published = false;
     CagraBuildBackup backup = {0};
     IndexEntry *previous = find_index(cmd->db_oid, cmd->index_oid);
-    if (previous)
-        previous->extra_search_generation = 0;
+    int previous_file_current = previous ? previous->file_current : 0;
     index_file_path(idx_final,  sizeof(idx_final),  io_dir, cmd->db_oid, cmd->index_oid);
     tids_file_path(tids_final,  sizeof(tids_final), io_dir, cmd->db_oid, cmd->index_oid);
     snprintf(idx_tmp,  sizeof(idx_tmp),  "%s.tmp", idx_final);
@@ -10254,9 +12361,22 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
     }
     LOG_DEBUG("[handle_build] cagra.tmp written + fsynced\n");
 
-    /* Commit point: atomic renames. tids first, then cagra (the file
-     * startup_load_indexes scans for). If second rename fails, log and
-     * unlink whatever we renamed to leave consistent state. */
+#ifdef CUVS_TEST_HOOKS
+    {
+        const char *delay = getenv("CUVS_FAULT_BUILD_PUBLISH_DELAY_MS");
+        if (delay)
+            usleep((useconds_t)strtoul(delay, NULL, 10) * 1000u);
+    }
+#endif
+
+    if (!build_publish_allowed(client_fd))
+    {
+        persist_error = "BUILD publication was not approved";
+        LOG_WARN("[handle_build] %u/%u: %s\n", cmd->db_oid, cmd->index_oid, persist_error);
+        goto persist_fail;
+    }
+
+    /* Retain the prior files for rollback without copying the corpus. */
 #ifdef CUVS_TEST_HOOKS
     if (cuvs_fault("CUVS_FAULT_RENAME_TIDS")) {
         LOG_ERROR("[handle_build] fault injection: CUVS_FAULT_RENAME_TIDS\n");
@@ -10265,35 +12385,47 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
 #endif
     if (!extra_search_build_root_matches(root, save_dir))
         goto root_changed;
-    if (root)
+    if (!backup_cagra_base(io_dir, tids_final, idx_final, vecs_final, &backup))
     {
-        /* Both old names must be recoverable before either is replaced.
-         * Hard links retain the prior pair without copying the corpus. */
-        if (!backup_cagra_base(root, tids_final, idx_final, &backup))
-        {
-            persist_error = "could not back up the prior CAGRA artifacts";
-            LOG_WARN("[handle_build] %u/%u: %s: %s\n",
-                     cmd->db_oid, cmd->index_oid, persist_error, strerror(errno));
-            goto persist_fail;
-        }
-        if (!extra_search_build_root_matches(root, save_dir))
-            goto root_changed;
+        persist_error = "could not back up the prior CAGRA artifacts";
+        LOG_WARN("[handle_build] %u/%u: %s: %s\n",
+                 cmd->db_oid, cmd->index_oid, persist_error, strerror(errno));
+        goto persist_fail;
     }
+    if (!extra_search_build_root_matches(root, save_dir))
+        goto root_changed;
+
+    /* A rebuild can keep the same TID array while replacing its vectors.
+     * Make the old .vectors name durably absent before publishing either
+     * base file, so a restart can never pair it with the new graph. */
+    if (previous)
+        previous->extra_search_generation = 0;
+    if (unlink(vecs_final) == 0)
+        vectors_retired = true;
+    else if (errno != ENOENT)
+    {
+        persist_error = "could not retire the prior CAGRA vectors";
+        goto persist_fail;
+    }
+    if (fsync_path(io_dir) != 0)
+    {
+        persist_error = "could not sync retirement of the prior CAGRA vectors";
+        goto persist_fail;
+    }
+
     if (rename(tids_tmp, tids_final) != 0) {
         LOG_ERROR("[handle_build] rename %s -> %s FAILED errno=%d (%s)\n",
                 tids_tmp, tids_final, errno, strerror(errno));
         goto persist_fail;
     }
     tids_published = true;
-    if (root && previous)
+    if (previous)
         previous->file_current = 0;    /* I-FC: the prior pair changed on disk */
     if (!extra_search_build_root_matches(root, save_dir))
         goto root_changed;
 #ifdef CUVS_TEST_HOOKS
     if (cuvs_fault("CUVS_FAULT_RENAME_CAGRA")) {
         LOG_ERROR("[handle_build] fault injection: CUVS_FAULT_RENAME_CAGRA\n");
-        if (!root)
-            unlink(tids_final);
         goto persist_fail;
     }
 #endif
@@ -10301,20 +12433,15 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
         LOG_ERROR("[handle_build] rename %s -> %s FAILED errno=%d (%s); "
                   "recovering tids to avoid mismatch\n",
                 idx_tmp, idx_final, errno, strerror(errno));
-        if (!root)
-        {
-            char pp[512];
-
-            unlink(tids_final);
-            pair_file_path(pp, sizeof(pp), io_dir, cmd->db_oid, cmd->index_oid);
-            unlink(pp);
-        }
         goto persist_fail;
     }
     graph_published = true;
-    /* fsync directory so the rename(s) are durable. */
-    int dir_fd = open(io_dir, O_RDONLY);
-    if (dir_fd >= 0) { fsync(dir_fd); close(dir_fd); }
+    /* The new base must be durable before its .vectors becomes visible. */
+    if (fsync_path(io_dir) != 0)
+    {
+        persist_error = "could not sync the new CAGRA base";
+        goto persist_fail;
+    }
     if (!extra_search_build_root_matches(root, save_dir))
         goto root_changed;
 
@@ -10356,7 +12483,7 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
     }
 
     /* Both a resident publish and the registry-full disk-only success
-     * depend on this check. Do not retire any prior sidecars above it. */
+     * depend on this check. The prior base and vectors can still be restored. */
     if (!extra_search_build_root_matches(root, save_dir))
         goto root_changed;
 
@@ -10374,48 +12501,35 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
     pair_write(io_dir, cmd->db_oid, cmd->index_oid, cmd->n_vecs,
                cuvs_crc32(new_tids, (size_t) cmd->n_vecs * sizeof(uint64_t)));
 
-    /* A failed or missing .vectors stage leaves BF unavailable for this
-     * newly committed base. All changes to its final name happen here. */
-    if (vectors_committed && rename(vecs_tmp, vecs_final) != 0)
+    /* BF reads the daemon directory. A different spelling of the same
+     * directory still publishes the vectors where BF can find them. */
+    bool vectors_in_daemon_dir = strcmp(save_dir, g_index_dir) == 0;
+    if (!vectors_in_daemon_dir)
     {
-        LOG_WARN("[handle_build] rename %s -> %s failed errno=%d; brute_force unavailable\n",
-                 vecs_tmp, vecs_final, errno);
-        unlink(vecs_tmp);
-        vectors_committed = 0;
+        struct stat build_dir, daemon_dir;
+        vectors_in_daemon_dir = stat(io_dir, &build_dir) == 0 &&
+                                stat(g_index_dir, &daemon_dir) == 0 &&
+                                build_dir.st_dev == daemon_dir.st_dev &&
+                                build_dir.st_ino == daemon_dir.st_ino;
     }
+
+    /* A failed or missing .vectors stage leaves BF unavailable for this
+     * newly committed base. The old final name is already absent. */
     if (vectors_committed)
     {
-        int vdir_fd = open(io_dir, O_RDONLY);
-        if (vdir_fd >= 0) { fsync(vdir_fd); close(vdir_fd); }
-    }
-    else
-        unlink(vecs_final);
-
-    /* A rebuild produces a fresh graph reflecting the current heap — clear any
-     * persisted staleness marker. */
-    {
-        char stale_path[512];
-        stale_file_path(stale_path, sizeof(stale_path), io_dir,
-                        cmd->db_oid, cmd->index_oid);
-        unlink(stale_path);
-    }
-
-    /* Phase 3F: this unsharded build replaces any prior sharded artifacts for
-     * the same OID. Remove the .shards manifest FIRST (so a reload can never
-     * take the sharded path), then the contiguous shard .cagra files. */
-    {
-        char shards_path[512];
-        shards_manifest_path(shards_path, sizeof(shards_path), io_dir,
-                             cmd->db_oid, cmd->index_oid);
-        unlink(shards_path);
-        for (uint32_t s = 0; s < CUVS_SHARDS_MAX; s++)
+        if (rename(vecs_tmp, vecs_final) != 0)
         {
-            char sp[512];
-            shard_cagra_path(sp, sizeof(sp), io_dir, cmd->db_oid, cmd->index_oid, s);
-            if (unlink(sp) != 0)
-                break;   /* contiguous ids: first miss => no more shards */
+            LOG_WARN("[handle_build] rename %s -> %s failed errno=%d; brute_force unavailable\n",
+                     vecs_tmp, vecs_final, errno);
+            unlink(vecs_tmp);
         }
+        else if (fsync_path(io_dir) != 0)
+            LOG_WARN("[handle_build] cannot sync %s after publishing vectors: %s\n",
+                     io_dir, strerror(errno));
     }
+
+    /* Retire old sidecars only after the publication check, in the pinned directory. */
+    remove_other_kind_artifacts(io_dir, cmd->db_oid, cmd->index_oid, ART_REMOVED_BY_BUILD_CAGRA, 0);
 
     /* Phase 3I-1: write CPU HNSW fallback sidecar — only when the backend
      * requested it (cuvs.cpu_hnsw_fallback=on or a 3I import_hnsw flow).
@@ -10459,17 +12573,10 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
 
     /* --- Swap into registry --- */
     if (existing) {
-        /* Phase 3F: a prior sharded instance is replaced by this unsharded
-         * build — free all its shard handles, not a (NULL) single handle. */
-        if (existing->shard_count >= 2)
-            free_index_shards(existing);
-        else
-            cuvs_cagra_free(existing->handle, existing->gpu_device_id);
-        free(existing->tids);
-        free(existing->rev_tids);     existing->rev_tids     = NULL;
-        free(existing->rev_item_ids); existing->rev_item_ids = NULL;
-        existing->shard_count = 0;
-        existing->shards      = NULL;
+        /* take the old build off as one unit before anything changes, so it is released on the device it lives on (the
+         * device id changes just below) and nothing it cached (sharded graphs, main BF, reverse map, CPU HNSW, IVF-PQ) stays. */
+        IndexEntry old_build;
+        entry_detach(existing, &old_build);
         existing->gpu_device_id = (uint32_t)target_gpu;
         existing->dim         = cmd->dim;
         existing->metric      = cmd->metric;
@@ -10478,18 +12585,17 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
         existing->tids        = new_tids;
         existing->vram_bytes  = needed;
         existing->last_search = time(NULL);
+        existing->index_rfn = cmd->index_relfilenode;
+        existing->heap_rfn = cmd->heap_relfilenode;
+        existing->identity_legacy = 0;
         existing->valid       = 1;
         existing->stale       = 0;     /* rebuilt -> fresh */
         existing->stale_since = 0;
-        /* The rebuilt base obsoletes the old delta cache (the backend unlinks
-         * .delta on a successful build); drop the resident GPU delta now. */
-        free_delta_cache(existing);
-        /* Phase 3I-1: drop cached CPU HNSW (new sidecar was just written). */
-        if (existing->hnsw_idx) { cuvs_hnsw_free(existing->hnsw_idx); existing->hnsw_idx = NULL; }
-        /* 3P: CAGRA rebuild clears any prior IVF-PQ handle on the same slot. */
-        if (existing->ivfpq_handle) { cuvs_ivfpq_free(existing->ivfpq_handle, existing->gpu_device_id); existing->ivfpq_handle = NULL; }
+        /* The rebuilt base obsoletes the old delta cache (the backend unlinks .delta on a successful build), the old CPU HNSW (a new
+         * sidecar was just written) and any IVF-PQ handle on the same slot: all of them went with old_build. */
         existing->last_search_mode = 0;
         reset_entry_stats(existing);   /* fresh index instance */
+        existing->legacy_vectors_stale = !vectors_in_daemon_dir;
         existing->graph_degree = (int)cmd->graph_degree;  /* for extend/compact VRAM est */
         existing->n_extended = 0;      /* REINDEX resets the extend counter */
         /* I-FC (i): build saved its files first, but eviction saves/reloads
@@ -10503,6 +12609,7 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
         existing->compact_count++;     /* every rebuild counts as a compaction */
         existing->last_compact_at = time(NULL);
         build_rev_tid_map(existing);   /* rebuild map for new tids/n_vecs */
+        entry_release(&old_build);     /* where the old code freed: at the swap, under the lock */
     } else {
         if (registry_full) {
             /* Registry full and the LRU couldn't be evicted (e.g. all entries
@@ -10537,12 +12644,16 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
         e->tids        = new_tids;
         e->vram_bytes  = needed;
         e->last_search = time(NULL);
+        e->index_rfn = cmd->index_relfilenode;
+        e->heap_rfn = cmd->heap_relfilenode;
+        e->identity_legacy = 0;
         e->valid       = 1;
         e->stale       = 0;
         e->stale_since = 0;
-        e->delta_idx = NULL; e->delta_tids = NULL; e->n_delta = 0;
-        e->delta_generation = 0; e->delta_mtime = 0; e->delta_vram_bytes = 0;
-        e->delta_vecs_host = NULL; e->delta_n_cached = 0;
+        e->delta_idx = NULL; e->delta_rows = NULL; e->n_delta = 0;
+        e->delta_generation = 0; e->delta_file = (DeltaFileStamp) {0}; e->delta_vram_bytes = 0;
+        e->delta_tids_file = (DeltaFileStamp) {0};
+        e->delta_n_indexed = 0; e->delta_revision = 0;
         /* Phase 3L: main BF cache starts empty; lazily built on a BF search. */
         e->main_bf_idx = NULL; e->main_bf_n = 0; e->main_bf_vram_bytes = 0;
         e->main_bf_mtime = 0; e->main_bf_generation = 0; e->bf_precision = 0;
@@ -10567,6 +12678,7 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
          * handle_build and handle_build_multi (both finalize through here). */
         build_rev_tid_map(e);
         reset_entry_stats(e);
+        e->legacy_vectors_stale = !vectors_in_daemon_dir;
         e->graph_degree = (int)cmd->graph_degree;  /* for extend/compact VRAM est */
         e->file_current = same_dir(save_dir, g_index_dir);   /* I-FC (i), as above */
         extra_search_attest_directory(e, attested_root);
@@ -10649,22 +12761,32 @@ root_changed:
 persist_fail:
     if (hnsw_tmp[0])
         unlink(hnsw_tmp);
-    if (root && tids_published)
+    if (vectors_retired || tids_published || graph_published)
     {
-        bool restored = restore_cagra_file(tids_final, backup.tids, backup.had_tids);
+        bool restored = true;
+        if (tids_published && !restore_cagra_file(tids_final, backup.tids, backup.had_tids))
+            restored = false;
         if (graph_published && !restore_cagra_file(idx_final, backup.graph, backup.had_graph))
             restored = false;
+        /* Expose the prior vectors only once their own base is durable. */
+        if (fsync_path(io_dir) != 0)
+            restored = false;
+        if (restored && vectors_retired &&
+            (!restore_cagra_file(vecs_final, backup.vectors, backup.had_vectors) ||
+             fsync_path(io_dir) != 0))
+            restored = false;
         if (restored)
+        {
+            if (previous && extra_search_build_root_matches(root, save_dir))
+                previous->file_current = previous_file_current;
             discard_cagra_build_backup(&backup);
+        }
         else
         {
             persist_error = "CAGRA publication failed and prior artifacts need recovery";
             LOG_ERROR("[handle_build] %u/%u: %s; retained backups in %s\n",
                       cmd->db_oid, cmd->index_oid, persist_error, backup.dir);
         }
-        if (fsync(root->fd) != 0)
-            LOG_WARN("[handle_build] cannot fsync rolled back index directory: %s\n",
-                     strerror(errno));
     }
     else
         discard_cagra_build_backup(&backup);
@@ -11000,15 +13122,13 @@ handle_build_multi(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir
     {
         size_t final  = estimate_vram_bytes(total, (int)cmd->dim, (int)cmd->graph_degree);
         size_t needed = admission_needed_bytes(final);
-#ifdef CUVS_CAGRA_FOLD_ENABLED
-        if (!page_fold_wait_locked(-1, client_fd, cmd, "BUILD_MULTI"))
+        if (!page_wait_before_build_locked(client_fd, cmd, "BUILD_MULTI"))
         {
             pthread_mutex_unlock(&g_index_mutex);
             status = CUVS_STATUS_CANCELED;
             err = "build owner disconnected";
             goto fail;
         }
-#endif
         int    target_gpu = pick_gpu_for_build(needed, CUVS_RQ_BUILD_CAGRA);
         CuvsCagraIndex new_handle;
         CuvsAdmissionFields oom_rej;
@@ -11298,6 +13418,34 @@ fail:
         send_error_code(client_fd, status, err ? err : "multi-partial build failed");
 }
 
+static void
+fill_search_stats(CuvsIndexStats *s, const SearchStats *st)
+{
+    s->last_status      = st->last_status;
+    s->search_count     = st->search_count;
+    s->error_count      = st->error_count;
+    s->total_latency_us = st->total_latency_us;
+    s->p50_us = cuvs_lat_percentile(st->lat_buckets, CUVS_LAT_BUCKETS, 0.50);
+    s->p95_us = cuvs_lat_percentile(st->lat_buckets, CUVS_LAT_BUCKETS, 0.95);
+    s->p99_us = cuvs_lat_percentile(st->lat_buckets, CUVS_LAT_BUCKETS, 0.99);
+    strncpy(s->last_error, st->last_error, sizeof(s->last_error) - 1);
+}
+
+/* One row per page index: its registered graph used or registered most
+ * recently. A rolled-back REINDEX leaves another incarnation registered
+ * under the same OID until eviction. Caller holds g_index_mutex. */
+static bool
+page_graph_reported_locked(const PageCagraGraph *page)
+{
+    uint64_t age = page->last_use ? page->last_use : page->registered_order;
+
+    for (const PageCagraGraph *p = g_page_graphs; p; p = p->next)
+        if (p != page && p->db_oid == page->db_oid && p->index_oid == page->index_oid &&
+            (p->last_use ? p->last_use : p->registered_order) > age)
+            return false;
+    return true;
+}
+
 /* ----------------------------------------------------------------
  * Handle STATS command (CUVS_OP_STATUS)
  *
@@ -11306,16 +13454,19 @@ fail:
  * individual PG sessions (but reset on index rebuild/reload). With
  * cmd->index_oid == 0, every resident index in cmd->db_oid is returned;
  * otherwise just that one. Reply is the standard header (n_results = count)
- * followed by n_results × CuvsIndexStats.
+ * followed by n_results × CuvsIndexStats: legacy rows, cold rows, then one
+ * page_format row per page-format index.
  * ---------------------------------------------------------------- */
 static void
 handle_stats(int client_fd, const CuvsCmdFrame *cmd)
 {
     pthread_mutex_lock(&g_index_mutex);
 
-    /* Bounded by g_max_indexes; gather under the lock, send after unlocking.
-     * Heap-allocated — g_max_indexes can be large, so never a stack VLA. */
-    CuvsIndexStats *stats = malloc((size_t)g_max_indexes * sizeof(CuvsIndexStats));
+    /* Bounded by g_max_indexes plus the page graphs; gather under the lock,
+     * send after unlocking. Heap-allocated — g_max_indexes can be large, so
+     * never a stack VLA. */
+    uint32_t capacity = (uint32_t)g_max_indexes + (uint32_t)g_n_page_graphs;
+    CuvsIndexStats *stats = malloc((size_t)capacity * sizeof(CuvsIndexStats));
     uint32_t n = 0;
 
     if (!stats)
@@ -11354,19 +13505,12 @@ handle_stats(int client_fd, const CuvsCmdFrame *cmd)
         else
             s->vram_bytes = e->vram_bytes;
         s->resident         = 1;
-        s->last_status      = e->last_status;
+        fill_search_stats(s, &e->stats);
         s->last_requested_k = e->last_requested_k;
         s->last_returned_k  = e->last_returned_k;
-        s->search_count     = e->search_count;
-        s->error_count      = e->error_count;
-        s->total_latency_us = e->total_latency_us;
-        s->p50_us = cuvs_lat_percentile(e->lat_buckets, CUVS_LAT_BUCKETS, 0.50);
-        s->p95_us = cuvs_lat_percentile(e->lat_buckets, CUVS_LAT_BUCKETS, 0.95);
-        s->p99_us = cuvs_lat_percentile(e->lat_buckets, CUVS_LAT_BUCKETS, 0.99);
         s->last_search_at   = (int64_t)e->last_search;
         s->stale            = (uint32_t)e->stale;
         s->stale_since      = (int64_t)e->stale_since;
-        strncpy(s->last_error, e->last_error, sizeof(s->last_error) - 1);
         s->delta_rows         = e->n_delta;
         s->delta_generation   = e->delta_generation;
         s->delta_vram_bytes   = e->delta_vram_bytes;
@@ -11412,6 +13556,38 @@ handle_stats(int client_fd, const CuvsCmdFrame *cmd)
         s->cache_miss_count   = ce->cache_miss_count;
         s->gpu_device_id      = 0xFFFFFFFF;
         s->shard_count        = 0;   /* cold entries are reported unsharded */
+    }
+
+    /* Page-format graphs come after every legacy row. The extension shows
+     * these rows for page indexes and ignores legacy rows under their OIDs. */
+    for (const PageCagraGraph *page = g_page_graphs; page && n < capacity; page = page->next)
+    {
+        if (page->fold_retired || page->db_oid != cmd->db_oid)
+            continue;
+        if (cmd->index_oid != 0 && page->index_oid != cmd->index_oid)
+            continue;
+        if (!page_graph_reported_locked(page))
+            continue;
+
+        CuvsIndexStats *s = &stats[n++];
+        memset(s, 0, sizeof(*s));
+        s->db_oid           = page->db_oid;
+        s->index_oid        = page->index_oid;
+        s->dim              = page->dim;
+        s->metric           = page->metric;
+        s->n_vecs           = (int64_t)page->n_slots;   /* graph rows, dead slots included */
+        s->vram_bytes       = page->bytes + page->bf_bytes[0] + page->bf_bytes[1];
+        s->resident         = 1;
+        fill_search_stats(s, &page->stats);
+        s->last_requested_k = page->last_requested_k;
+        s->last_returned_k  = page->last_returned_k;
+        s->last_search_at   = (int64_t)page->last_search_at;
+        s->warmup_state     = WARMUP_HOT;
+        s->gpu_device_id    = (uint32_t)page->gpu;
+        s->shard_count      = 1;
+        s->search_mode      = page->last_search_mode;
+        s->n_extended       = (int64_t)page->folded;   /* slots folded since the base graph */
+        s->page_format      = 1;
     }
 
     pthread_mutex_unlock(&g_index_mutex);
@@ -11474,14 +13650,46 @@ handle_mark_stale(int client_fd, const CuvsCmdFrame *cmd)
  * (this is why sharded indexes need no inflight guard here; see ADR-022/023).
  * Idempotent: a missing index or missing files are not errors.
  * ---------------------------------------------------------------- */
+/* DROP removes every file of the index in g_index_dir by its name prefix "<db>_<idx>." (.cagra, .tids, .shards, .sNNN.cagra,
+ * .ivfpq, .vectors, .hnsw, .delta, .tombstone, .stale, .relfilenode and their .tmp files), instead of a list of extensions that had
+ * to be kept in step with every new artifact. The trailing dot keeps "<db>_<idx>" from matching "<db>_<idx>0". Only regular files
+ * and links are removed. Only DROP removes by prefix; a rebuild removes the artifacts of the other index kinds by name
+ * (remove_other_kind_artifacts). A per-index index_dir (reloption) is not reached here. */
+static void
+drop_unlink_index_files(uint32_t db, uint32_t idx)
+{
+    char prefix[32];
+    int  n = snprintf(prefix, sizeof(prefix), "%u_%u.", db, idx);
+    DIR *dir = opendir(g_index_dir);
+    if (!dir || n <= 0 || n >= (int)sizeof(prefix))
+    {
+        if (dir) closedir(dir);
+        return;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL)
+    {
+        if (strncmp(ent->d_name, prefix, (size_t)n) != 0)
+            continue;
+        struct stat st;
+        if (fstatat(dirfd(dir), ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+            continue;
+        if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode))
+            (void) unlinkat(dirfd(dir), ent->d_name, 0);
+    }
+    closedir(dir);
+}
+
 static void
 handle_drop(int client_fd, const CuvsCmdFrame *cmd)
 {
     uint32_t db  = cmd->db_oid;
     uint32_t idx = cmd->index_oid;
-    char     p[512];
     char     root[CUVS_PAGE_INDEX_DIR_SIZE];
     const char *directory = g_index_dir;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    PageStorageScope *scope = NULL;
+#endif
 
     if (cmd->op == CUVS_OP_DROP_PAGES_INDEX)
     {
@@ -11492,40 +13700,62 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
         directory = resolve_page_root(requested, root) ? root : NULL;
     }
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (cmd->op == CUVS_OP_DROP_PAGES_INDEX && directory)
+    {
+        scope = page_storage_get(db, idx);
+        if (scope)
+            pthread_mutex_lock(&scope->gate);
+        else
+            directory = NULL;
+    }
+#endif
     pthread_mutex_lock(&g_index_mutex);
 
-    drop_page_graphs(db, idx);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    page_storage_invalidate(db, idx);
+#endif
+    bool page_dropped = drop_page_graphs(db, idx);
 
     /* Free the resident entry (if any) and compact the registry. */
     IndexEntry *e = find_index(db, idx);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    /* A page DROP can inherit the legacy graph of the same OID. The
+     * committed cleanup must outlive the socket, but that graph must stay
+     * alive until its existing export releases the last in-flight reference. */
+    if (cmd->op == CUVS_OP_DROP_PAGES_INDEX)
+    {
+        while (e && e->handle && e->inflight > 0 && !g_shutdown)
+        {
+            pthread_mutex_unlock(&g_index_mutex);
+            (void) poll(NULL, 0, 10);
+            pthread_mutex_lock(&g_index_mutex);
+            e = find_index(db, idx);
+        }
+    }
+#endif
     if (e && e->handle && e->inflight > 0)
     {
         pthread_mutex_unlock(&g_index_mutex);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (scope)
+        {
+            pthread_mutex_unlock(&scope->gate);
+            page_storage_put(scope);
+        }
+#endif
         send_error_code(client_fd, CUVS_STATUS_BUILD_FAILED,
                         "source graph is being exported; retry drop");
         return;
     }
     if (e)
     {
-        xlog_retire(e);
-        free_delta_cache(e);
-        /* ADR-073: free the resident main BF cache — flat's ONLY GPU allocation
-         * (handle is NULL), and a cagra index's secondary BF cache. NULL-safe.
-         * (Note: e->ivfpq_handle is still not freed here — a pre-existing IVF-PQ
-         * VRAM-on-drop leak, out of scope for ADR-073.) */
-        free_main_bf_cache(e);
-        if (e->shard_count >= 2) free_index_shards(e);
-        else if (e->handle)      cuvs_cagra_free(e->handle, e->gpu_device_id);
-        free(e->tids);
-        free(e->rev_tids);     e->rev_tids     = NULL;
-        free(e->rev_item_ids); e->rev_item_ids = NULL;
-
-        int slot = (int)(e - g_indexes);
-        for (int i = slot; i < g_n_indexes - 1; i++)
-            g_indexes[i] = g_indexes[i + 1];
-        g_n_indexes--;
+        entry_release(e);    /* everything the entry holds, as eviction releases it */
+        registry_remove(e);
         g_cache_drops++;   /* EV-7: DROP cleanup is not a policy eviction */
     }
+    else if (page_dropped)
+        g_cache_drops++;   /* a page-format index counts once, like a legacy entry */
     evict_history_drop(db, idx);   /* C8: history goes with the index */
     cuvs_admit_log_forget(&g_admit_log, db, idx);  /* its rejects stop driving F */
 
@@ -11549,33 +13779,44 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
     }
 
     /* Unlink every per-index artifact so a restart won't reload a zombie. */
-    index_file_path(p, sizeof(p), directory, db, idx);       unlink(p); /* .cagra */
-    tids_file_path(p, sizeof(p), directory, db, idx);        unlink(p); /* .tids */
-    shards_manifest_path(p, sizeof(p), directory, db, idx);  unlink(p); /* .shards */
-    delta_file_path(p, sizeof(p), directory, db, idx);       unlink(p); /* .delta */
-    vectors_file_path(p, sizeof(p), directory, db, idx);     unlink(p); /* .vectors */
-    stale_file_path(p, sizeof(p), directory, db, idx);       unlink(p); /* .stale */
-    relfilenode_file_path(p, sizeof(p), directory, db, idx); unlink(p); /* .relfilenode */
-    snprintf(p, sizeof(p), "%s/%u_%u.tombstone", directory, db, idx); unlink(p);
-    snprintf(p, sizeof(p), "%s/%u_%u.hnsw%s", directory, db, idx,
-             CUVS_HNSW_SOURCE_SUFFIX); unlink(p);
-
-    xlog_file_path(p, sizeof(p), g_index_dir, db, idx);      unlink(p); /* .xlog */
-    pair_file_path(p, sizeof(p), directory, db, idx);        unlink(p); /* .pair */
-    absorbed_file_path(p, sizeof(p), db, idx);                 unlink(p); /* .absorbed */
-    /* Shard artifacts have contiguous ids; stop at the first missing one. */
-    for (uint32_t s = 0; s < CUVS_SHARDS_MAX; s++)
+    if (cmd->op == CUVS_OP_DROP_PAGES_INDEX)
     {
-        shard_cagra_path(p, sizeof(p), directory, db, idx, s);
-        if (unlink(p) != 0)
-            break;
+        char p[512];
+
+        index_file_path(p, sizeof(p), directory, db, idx);       unlink(p); /* .cagra */
+        tids_file_path(p, sizeof(p), directory, db, idx);        unlink(p); /* .tids */
+        shards_manifest_path(p, sizeof(p), directory, db, idx);  unlink(p); /* .shards */
+        delta_file_path(p, sizeof(p), directory, db, idx);       unlink(p); /* .delta */
+        vectors_file_path(p, sizeof(p), directory, db, idx);     unlink(p); /* .vectors */
+        stale_file_path(p, sizeof(p), directory, db, idx);       unlink(p); /* .stale */
+        relfilenode_file_path(p, sizeof(p), directory, db, idx); unlink(p); /* .relfilenode */
+        ivfpq_file_path(p, sizeof(p), directory, db, idx);       unlink(p); /* .ivfpq */
+        hnsw_file_path(p, sizeof(p), directory, db, idx);        unlink(p); /* .hnsw */
+        snprintf(p, sizeof(p), "%s/%u_%u.tombstone", directory, db, idx); unlink(p);
+        snprintf(p, sizeof(p), "%s/%u_%u.hnsw%s", directory, db, idx,
+                 CUVS_HNSW_SOURCE_SUFFIX); unlink(p);
+        /* Shard artifacts have contiguous ids; stop at the first missing one. */
+        for (uint32_t s = 0; s < CUVS_SHARDS_MAX; s++)
+        {
+            shard_cagra_path(p, sizeof(p), directory, db, idx, s);
+            if (unlink(p) != 0)
+                break;
+        }
+    }
+    else
+    {
+        drop_unlink_index_files(db, idx);
     }
 
     LOG_INFO("pg_cuvs_server: dropped index %u/%u (freed + artifacts unlinked)\n", db, idx);
 
     pthread_mutex_unlock(&g_index_mutex);
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    int rootfd = scope ? open(directory, O_RDONLY | O_DIRECTORY) : -1;
+#else
     int rootfd = open(directory, O_RDONLY | O_DIRECTORY);
+#endif
     if (rootfd >= 0)
     {
         char name[32];
@@ -11591,6 +13832,13 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
         close(rootfd);
     }
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (scope)
+    {
+        pthread_mutex_unlock(&scope->gate);
+        page_storage_put(scope);
+    }
+#endif
     CuvsReplyHeader hdr = {0};
     hdr.status = CUVS_STATUS_OK;
     send_all(client_fd, &hdr, sizeof(hdr));
@@ -11609,56 +13857,13 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
  *   delta_merged = dim
  *   error[]    = shm_key (null-terminated)
  * ---------------------------------------------------------------- */
+/* Pack an extracted graph, its vectors and its TIDs into a sealed segment and
+ * reply. Takes ownership of adj, vecs and tids. */
 static void
-handle_export_adjacency(int client_fd, const CuvsCmdFrame *cmd)
+export_adjacency_send(int client_fd, uint32_t db, uint32_t idx, uint32_t *adj, float *vecs,
+                      uint64_t *tids, size_t n_vecs, int graph_degree, uint32_t dim,
+                      uint32_t metric, uint64_t lock_held_us)
 {
-    uint32_t db  = cmd->db_oid;
-    uint32_t idx = cmd->index_oid;
-
-    pthread_mutex_lock(&g_index_mutex);
-    uint64_t lock_t0 = cuvs_hnsw_monotonic_us();
-    IndexEntry *e = find_index(db, idx);
-    if (!e || !e->valid || !e->handle || e->shard_count >= 2)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
-                        "index not loaded or sharded (call after CREATE INDEX USING cagra)");
-        return;
-    }
-
-    /* Hold the mutex while extracting from VRAM to prevent eviction. */
-    uint32_t *adj  = NULL;
-    float    *vecs = NULL;
-    size_t    n_vecs;
-    int       graph_degree;
-    int       gpu  = (int)e->gpu_device_id;
-
-    int       vec_dim = 0;
-    if (cuvs_cagra_extract_adjacency(e->handle, &adj, &vecs, &n_vecs,
-                                      &graph_degree, &vec_dim, gpu) != 0)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "cuvs_cagra_extract_adjacency failed");
-        return;
-    }
-
-    uint32_t dim     = e->dim;
-    int64_t   n_vecs_i = e->n_vecs;
-    /* I3-B: copy the TIDs under the lock; the registry's array can be freed
-     * by an eviction (e.g. the reclaim thread) once the lock is released. */
-    uint64_t *tids   = malloc((size_t)n_vecs_i * sizeof(uint64_t));
-    if (!tids)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "out of memory for export");
-        return;
-    }
-    memcpy(tids, e->tids, (size_t)n_vecs_i * sizeof(uint64_t));
-    uint64_t lock_held_us = cuvs_hnsw_monotonic_us() - lock_t0;
-    pthread_mutex_unlock(&g_index_mutex);
-
     /* Pack into shared memory:
      *   [uint32_t n_vecs][uint32_t graph_degree][uint32_t dim][uint32_t pad]
      *   [uint32_t adj[n_vecs * graph_degree]]
@@ -11742,7 +13947,7 @@ handle_export_adjacency(int client_fd, const CuvsCmdFrame *cmd)
     hp[0] = (uint32_t)n_vecs;
     hp[1] = (uint32_t)graph_degree;
     hp[2] = (uint32_t)dim;
-    hp[3] = e->metric;  /* CUVS_METRIC_* for source metric validation */
+    hp[3] = metric;  /* CUVS_METRIC_* for source metric validation */
 
     char *dp = (char *)mem + hdr_bytes;
     memcpy(dp, adj,  adj_bytes);   dp += adj_bytes;
@@ -11769,7 +13974,66 @@ handle_export_adjacency(int client_fd, const CuvsCmdFrame *cmd)
     if (cuvs_fd_send(client_fd, pass_fd, &reply, sizeof(reply)) != 0)
         LOG_ERROR("[handle_export_adjacency] fd handoff failed for %u/%u\n", db, idx);
     close(pass_fd);
-    (void)n_vecs_i;
+}
+
+static void
+handle_export_adjacency(int client_fd, const CuvsCmdFrame *cmd)
+{
+    uint32_t db  = cmd->db_oid;
+    uint32_t idx = cmd->index_oid;
+
+    pthread_mutex_lock(&g_index_mutex);
+    uint64_t lock_t0 = cuvs_hnsw_monotonic_us();
+    IndexEntry *e = find_index(db, idx);
+    if (!e || !e->valid || !e->handle || e->shard_count >= 2)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
+                        "index not loaded or sharded (call after CREATE INDEX USING cagra)");
+        return;
+    }
+    if (!entry_current_as(e, cmd, 1))   /* never export a build of another index or heap state */
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_NOT_CURRENT, ENTRY_NOT_CURRENT_TEXT);
+        return;
+    }
+
+    /* Hold the mutex while extracting from VRAM to prevent eviction. */
+    uint32_t *adj  = NULL;
+    float    *vecs = NULL;
+    size_t    n_vecs;
+    int       graph_degree;
+    int       gpu  = (int)e->gpu_device_id;
+
+    int       vec_dim = 0;
+    if (cuvs_cagra_extract_adjacency(e->handle, &adj, &vecs, &n_vecs,
+                                      &graph_degree, &vec_dim, gpu) != 0)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "cuvs_cagra_extract_adjacency failed");
+        return;
+    }
+
+    uint32_t dim     = e->dim;
+    int64_t   n_vecs_i = e->n_vecs;
+    /* I3-B: copy the TIDs under the lock; the registry's array can be freed
+     * by an eviction (e.g. the reclaim thread) once the lock is released. */
+    uint64_t *tids   = malloc((size_t)n_vecs_i * sizeof(uint64_t));
+    if (!tids)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "out of memory for export");
+        return;
+    }
+    memcpy(tids, e->tids, (size_t)n_vecs_i * sizeof(uint64_t));
+    uint32_t metric = e->metric;
+    uint64_t lock_held_us = cuvs_hnsw_monotonic_us() - lock_t0;
+    pthread_mutex_unlock(&g_index_mutex);
+    export_adjacency_send(client_fd, db, idx, adj, vecs, tids, n_vecs, graph_degree, dim,
+                          metric, lock_held_us);
 }
 
 /* ----------------------------------------------------------------
@@ -11810,6 +14074,84 @@ hnsw_export_tids_fd(int64_t n, uint32_t dim, uint32_t metric, const uint64_t *ti
     return fd;
 }
 
+/* Reply to a serialization of one CAGRA graph into mfd, with its paired TID
+ * file when requested. Takes ownership of mfd and tids_fd. */
+static void
+export_hnsw_shm_send(int client_fd, uint32_t db, uint32_t idx, int mfd, int hrc,
+                     bool paired, int tids_fd)
+{
+    if (hrc != CUVS_HNSW_SERIALIZE_OK)
+    {
+        /*
+         * A failed serialize may have written into the memfd — the CPU shim
+         * opens before it can fail on write or close, and the GPU wrapper
+         * catches serialization exceptions after the stream exists. There is
+         * nothing to unlink: closing the descriptor frees the inode.
+         */
+        close(mfd);
+        if (hrc == CUVS_HNSW_SERIALIZE_SKIPPED)
+            send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
+                            "index too small for an HNSW sidecar");
+        else
+            send_error(client_fd, "from_cagra/serialize failed");
+        return;
+    }
+    if (paired && tids_fd < 0)
+    {
+        close(mfd);
+        send_error(client_fd, "cannot export matching HNSW TIDs");
+        return;
+    }
+
+    /*
+     * Seal the sidecar read-only before it leaves this process.
+     *
+     * memfd_create returns an O_RDWR description, and SCM_RIGHTS hands the
+     * receiver that same description — so without this the PG backend (a
+     * different uid) would gain write access the previous scheme never gave
+     * it: the old code passed a descriptor from open(path, O_RDONLY). Sealing
+     * is stronger than restoring O_RDONLY, because it makes the bytes
+     * immutable for *every* holder rather than for one descriptor, so neither
+     * side can mutate the buffer between the importer's two read passes.
+     *
+     * F_SEAL_WRITE can only fail with EBUSY if a writable mapping exists; the
+     * serializers write through stdio/ofstream, never mmap. Treat a failure as
+     * fatal rather than shipping a writable descriptor.
+     */
+    if (fcntl(mfd, F_ADD_SEALS,
+              F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) != 0)
+    {
+        LOG_ERROR("[handle_export_hnsw_shm] F_ADD_SEALS failed errno=%d\n", errno);
+        close(mfd);
+        if (tids_fd >= 0) close(tids_fd);
+        send_error(client_fd, "cannot seal hnsw sidecar");
+        return;
+    }
+
+    LOG_INFO("[handle_export_hnsw_shm] %u/%u → memfd (sealed, fd-passed)\n", db, idx);
+
+    /*
+     * #165: hand the serialized sidecar over as an SCM_RIGHTS fd. There is no
+     * path to unlink and no reopen to fail — the memfd created above *is* what
+     * gets passed. The serializers write through their own file description,
+     * but the page hnswlib_file copy writes through this one and leaves its
+     * offset at the end. The consumer dup()s it and rewind()s the dup
+     * (hnsw_open_stream), and the preflight reads with pread.
+     */
+    CuvsReplyHeader reply = {0};
+    reply.status = CUVS_STATUS_OK;
+    reply.n_results = paired ? 2 : 0;
+    /* error[] carries a label for log correlation only (#165); there is no
+     * longer a filesystem path to report. */
+    snprintf(reply.error, sizeof(reply.error), "memfd:pg_cuvs_hnsw %u/%u", db, idx);
+    if (cuvs_fd_send(client_fd, mfd, &reply, sizeof(reply)) != 0)
+        LOG_ERROR("[handle_export_hnsw_shm] fd handoff failed for %u/%u\n", db, idx);
+    else if (paired && cuvs_fd_send(client_fd, tids_fd, "", 1) != 0)
+        LOG_ERROR("[handle_export_hnsw_shm] TID handoff failed for %u/%u\n", db, idx);
+    close(mfd);
+    if (tids_fd >= 0) close(tids_fd);
+}
+
 static void
 handle_export_hnsw_shm(int client_fd, const CuvsCmdFrame *cmd)
 {
@@ -11825,6 +14167,12 @@ handle_export_hnsw_shm(int client_fd, const CuvsCmdFrame *cmd)
         pthread_mutex_unlock(&g_index_mutex);
         send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
                         "index not loaded or sharded");
+        return;
+    }
+    if (!entry_current_as(e, cmd, 1))   /* never export a build of another index or heap state */
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_NOT_CURRENT, ENTRY_NOT_CURRENT_TEXT);
         return;
     }
     CuvsCagraIndex handle = e->handle;
@@ -11910,75 +14258,7 @@ handle_export_hnsw_shm(int client_fd, const CuvsCmdFrame *cmd)
     if (e && e->handle == handle && e->inflight > 0)
         e->inflight--;
     pthread_mutex_unlock(&g_index_mutex);
-    if (hrc != CUVS_HNSW_SERIALIZE_OK)
-    {
-        /*
-         * A failed serialize may have written into the memfd — the CPU shim
-         * opens before it can fail on write or close, and the GPU wrapper
-         * catches serialization exceptions after the stream exists. There is
-         * nothing to unlink: closing the descriptor frees the inode.
-         */
-        close(mfd);
-        if (hrc == CUVS_HNSW_SERIALIZE_SKIPPED)
-            send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
-                            "index too small for an HNSW sidecar");
-        else
-            send_error(client_fd, "from_cagra/serialize failed");
-        return;
-    }
-    if (paired && tids_fd < 0)
-    {
-        close(mfd);
-        send_error(client_fd, "cannot export matching HNSW TIDs");
-        return;
-    }
-
-    /*
-     * Seal the sidecar read-only before it leaves this process.
-     *
-     * memfd_create returns an O_RDWR description, and SCM_RIGHTS hands the
-     * receiver that same description — so without this the PG backend (a
-     * different uid) would gain write access the previous scheme never gave
-     * it: the old code passed a descriptor from open(path, O_RDONLY). Sealing
-     * is stronger than restoring O_RDONLY, because it makes the bytes
-     * immutable for *every* holder rather than for one descriptor, so neither
-     * side can mutate the buffer between the importer's two read passes.
-     *
-     * F_SEAL_WRITE can only fail with EBUSY if a writable mapping exists; the
-     * serializers write through stdio/ofstream, never mmap. Treat a failure as
-     * fatal rather than shipping a writable descriptor.
-     */
-    if (fcntl(mfd, F_ADD_SEALS,
-              F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) != 0)
-    {
-        LOG_ERROR("[handle_export_hnsw_shm] F_ADD_SEALS failed errno=%d\n", errno);
-        close(mfd);
-        if (tids_fd >= 0) close(tids_fd);
-        send_error(client_fd, "cannot seal hnsw sidecar");
-        return;
-    }
-
-    LOG_INFO("[handle_export_hnsw_shm] %u/%u → memfd (sealed, fd-passed)\n", db, idx);
-
-    /*
-     * #165: hand the serialized sidecar over as an SCM_RIGHTS fd. There is no
-     * path to unlink and no reopen to fail — the memfd created above *is* what
-     * gets passed. The serializer wrote through its own file description, so
-     * this descriptor's offset is untouched; the consumer dup()s it and
-     * rewind()s the dup anyway (hnsw_open_stream).
-     */
-    CuvsReplyHeader reply = {0};
-    reply.status = CUVS_STATUS_OK;
-    reply.n_results = paired ? 2 : 0;
-    /* error[] carries a label for log correlation only (#165); there is no
-     * longer a filesystem path to report. */
-    snprintf(reply.error, sizeof(reply.error), "memfd:pg_cuvs_hnsw %u/%u", db, idx);
-    if (cuvs_fd_send(client_fd, mfd, &reply, sizeof(reply)) != 0)
-        LOG_ERROR("[handle_export_hnsw_shm] fd handoff failed for %u/%u\n", db, idx);
-    else if (paired && cuvs_fd_send(client_fd, tids_fd, "", 1) != 0)
-        LOG_ERROR("[handle_export_hnsw_shm] TID handoff failed for %u/%u\n", db, idx);
-    close(mfd);
-    if (tids_fd >= 0) close(tids_fd);
+    export_hnsw_shm_send(client_fd, db, idx, mfd, hrc, paired, tids_fd);
 }
 
 static int
@@ -12146,6 +14426,13 @@ extra_search_source(IndexEntry *e, const CuvsCmdFrame *cmd,
         *error = "resident CAGRA generation changed";
         return CUVS_EXTRA_SEARCH_GENERATION;
     }
+    /* the build answers only for the index relfilenode the request carries, as an ordinary SEARCH (entry_current). Checked
+     * here, so the initial request (before and after its ANN) and every chunk of a supplemental one are checked. */
+    if (e && !entry_current(e, cmd))
+    {
+        *error = ENTRY_NOT_CURRENT_TEXT;
+        return CUVS_STATUS_NOT_CURRENT;
+    }
     if (!e || !entry_is_cagra_single(e) || !e->tids ||
         e->metric != CUVS_METRIC_L2 || e->dim != cmd->dim ||
         !cuvs_cagra_extra_search_supported(e->handle, e->n_vecs, (int) cmd->dim))
@@ -12234,7 +14521,7 @@ extra_search_initial(const CuvsCmdFrame *cmd, const CuvsExtraSearchRequest *requ
         goto unlock;
     }
     details->generation = e->extra_search_generation;
-    reply->n_results = (uint32_t) cagra_finish_one(e, raw, (int) cmd->k, NULL, 0, results, NULL);
+    reply->n_results = (uint32_t) cagra_finish_one(e, raw, (int) cmd->k, results);
 
     /* One search/hit per successful initial ANN. A supplemental request can
      * refresh last use but must not add a second hit for the statement. */
@@ -12489,62 +14776,16 @@ done:
  * over those copies (cuvs_hnsw_upper.c: no GPU memory, several threads,
  * stopped when the client goes) and written as the hnswlib file.
  * ---------------------------------------------------------------- */
+/* Build the upper layers over an extracted graph on the host, then reply with
+ * the hnswlib file and its TID file. Takes ownership of adj, vecs and tids. */
 static void
-export_hnsw_upper_locked_out(int client_fd, const CuvsCmdFrame *cmd)
+export_hnsw_upper_send(int client_fd, uint32_t db, uint32_t idx, uint32_t *adj, float *vecs,
+                       uint64_t *tids, size_t n_vecs, int graph_degree, uint32_t dim,
+                       uint32_t metric, uint64_t lock_held_us)
 {
-    uint32_t  db  = cmd->db_oid;
-    uint32_t  idx = cmd->index_oid;
-    uint32_t *adj  = NULL;
-    float    *vecs = NULL;
-    uint64_t *tids = NULL;
-    size_t    n_vecs = 0;
-    int       graph_degree = 0, vec_dim = 0;
     int       hfd = -1, tfd = -1;
     char      err[160];
     CuvsHnswUpperStats st;
-
-    pthread_mutex_lock(&g_index_mutex);
-    uint64_t lock_t0 = cuvs_hnsw_monotonic_us();
-    IndexEntry *e = find_index(db, idx);
-    if (!e || !e->valid || !e->handle || e->shard_count >= 2)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
-                        "index not loaded or sharded (call after CREATE INDEX USING cagra)");
-        return;
-    }
-    int      gpu    = (int)e->gpu_device_id;
-    uint32_t dim    = e->dim;
-    uint32_t metric = e->metric;
-    int64_t  n_reg  = e->n_vecs;
-    if (cuvs_cagra_extract_adjacency(e->handle, &adj, &vecs, &n_vecs,
-                                      &graph_degree, &vec_dim, gpu) != 0)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "cuvs_cagra_extract_adjacency failed");
-        return;
-    }
-    if ((int64_t)n_vecs != n_reg || n_vecs > UINT32_MAX || vec_dim != (int)dim)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "graph rows or vector width do not match the registered index");
-        return;
-    }
-    tids = malloc(n_vecs * sizeof(uint64_t));
-    if (!tids)
-    {
-        pthread_mutex_unlock(&g_index_mutex);
-        free(adj); free(vecs);
-        send_error(client_fd, "out of memory for export");
-        return;
-    }
-    memcpy(tids, e->tids, n_vecs * sizeof(uint64_t));
-    uint64_t lock_held_us = cuvs_hnsw_monotonic_us() - lock_t0;
-    pthread_mutex_unlock(&g_index_mutex);
-    e = NULL;   /* not read again */
-    (void)gpu;
 
     /* Level 0 as the backend's own conversion takes it: the first
      * min(graph_degree, 64) CAGRA neighbors, rounded down to even. */
@@ -12644,22 +14885,517 @@ export_hnsw_upper_locked_out(int client_fd, const CuvsCmdFrame *cmd)
 }
 
 static void
-handle_export_hnsw_upper(int client_fd, const CuvsCmdFrame *cmd)
+export_hnsw_upper_locked_out(int client_fd, const CuvsCmdFrame *cmd)
 {
-    /* Wait for the one running build, as long as the client still waits. */
+    uint32_t  db  = cmd->db_oid;
+    uint32_t  idx = cmd->index_oid;
+    uint32_t *adj  = NULL;
+    float    *vecs = NULL;
+    uint64_t *tids = NULL;
+    size_t    n_vecs = 0;
+    int       graph_degree = 0, vec_dim = 0;
+
+    pthread_mutex_lock(&g_index_mutex);
+    uint64_t lock_t0 = cuvs_hnsw_monotonic_us();
+    IndexEntry *e = find_index(db, idx);
+    if (!e || !e->valid || !e->handle || e->shard_count >= 2)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
+                        "index not loaded or sharded (call after CREATE INDEX USING cagra)");
+        return;
+    }
+    if (!entry_current_as(e, cmd, 1))   /* never export a build of another index or heap state */
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_NOT_CURRENT, ENTRY_NOT_CURRENT_TEXT);
+        return;
+    }
+    int      gpu    = (int)e->gpu_device_id;
+    uint32_t dim    = e->dim;
+    uint32_t metric = e->metric;
+    int64_t  n_reg  = e->n_vecs;
+    if (cuvs_cagra_extract_adjacency(e->handle, &adj, &vecs, &n_vecs,
+                                      &graph_degree, &vec_dim, gpu) != 0)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "cuvs_cagra_extract_adjacency failed");
+        return;
+    }
+    if ((int64_t)n_vecs != n_reg || n_vecs > UINT32_MAX || vec_dim != (int)dim)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "graph rows or vector width do not match the registered index");
+        return;
+    }
+    tids = malloc(n_vecs * sizeof(uint64_t));
+    if (!tids)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(adj); free(vecs);
+        send_error(client_fd, "out of memory for export");
+        return;
+    }
+    memcpy(tids, e->tids, n_vecs * sizeof(uint64_t));
+    uint64_t lock_held_us = cuvs_hnsw_monotonic_us() - lock_t0;
+    pthread_mutex_unlock(&g_index_mutex);
+    e = NULL;   /* not read again */
+    (void)gpu;
+    export_hnsw_upper_send(client_fd, db, idx, adj, vecs, tids, n_vecs, graph_degree, dim,
+                           metric, lock_held_us);
+}
+
+/* Wait for the one running build, as long as the client still waits. False
+ * when the client went away; true with g_upper_mutex held. */
+static bool
+export_hnsw_upper_enter(int client_fd, const CuvsCmdFrame *cmd)
+{
     while (pthread_mutex_trylock(&g_upper_mutex) != 0)
     {
         if (client_gone(&client_fd))
         {
             LOG_INFO("[handle_export_hnsw_upper] %u/%u: client gone while queued\n",
                      cmd->db_oid, cmd->index_oid);
-            return;
+            return false;
         }
         (void)poll(NULL, 0, 50);
     }
+    return true;
+}
+
+static void
+handle_export_hnsw_upper(int client_fd, const CuvsCmdFrame *cmd)
+{
+    if (!export_hnsw_upper_enter(client_fd, cmd))
+        return;
     export_hnsw_upper_locked_out(client_fd, cmd);
     pthread_mutex_unlock(&g_upper_mutex);
 }
+
+/* Add one page graph's brute-force copies on dev to a CACHE_STATS row. */
+static void
+page_cache_stats_bf(CuvsCacheStats *cs, const PageCagraGraph *page, int dev)
+{
+    if (page->gpu != dev)
+        return;
+    for (uint32_t precision = 0; precision < 2; ++precision)
+        if (page->bf[precision])
+        {
+            cs->bf_vram_bytes += page->bf_bytes[precision];
+            cs->bf_precision = precision;
+        }
+}
+
+#ifdef CUVS_PAGE_FORMAT
+/* ----------------------------------------------------------------
+ * Page-format HNSW source exports (CUVS_OP_EXPORT_PAGE_*, cuvs_ipc.h).
+ *
+ * A page graph keeps no TID array, so the backend names the exact published
+ * head and supplies the heap TIDs of its slots. It holds AccessShareLock on
+ * the source index and has checked that the head has no pending position and
+ * no dead slot. The export pins the registered graph of that head, reads it
+ * without the registry lock and replies as the legacy opcode does.
+ * ---------------------------------------------------------------- */
+typedef struct PageExport
+{
+    CuvsPageSearchRequest request;
+    uint64_t *tids;
+    uint64_t rows;      /* graph rows exported: slots [0, rows) */
+    PageGraphFoldRef ref;
+    CuvsCagraIndex handle;
+    int gpu;
+    PageHnswFile hnsw_file;  /* EXPORT_PAGE_HNSW_FILE: copied under the registry lock */
+    bool gpu_job;
+} PageExport;
+
+static const char *
+page_export_name(uint32_t op)
+{
+    return op == CUVS_OP_EXPORT_PAGE_ADJACENCY ? "adjacency" :
+        op == CUVS_OP_EXPORT_PAGE_HNSW_SHM ? "hnswlib" :
+        op == CUVS_OP_EXPORT_PAGE_HNSW_FILE ? "hnswlib_file" : "upper";
+}
+
+/* Read the head and its slot TIDs. On failure the reply has been sent. */
+static bool
+page_export_read(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex)
+{
+    CuvsTidsHeader header = {0};
+    int tids_fd = -1, reader;
+    FILE *file;
+    bool valid;
+
+    memset(ex, 0, sizeof(*ex));
+    valid = cuvs_fd_recv(client_fd, &ex->request, sizeof(ex->request), &tids_fd) == 0 &&
+        tids_fd >= 0 && ex->request.length == sizeof(ex->request) &&
+        ex->request.resume_count == 0 && ex->request.resume_distance == 0 &&
+        ex->request.reserved == 0 && ex->request.system_identifier &&
+        ex->request.index_nonce && ex->request.base_nonce && ex->request.graph_nonce &&
+        ex->request.n_slots > 0 && ex->request.n_slots <= INT32_MAX &&
+        ex->request.tail == ex->request.folded && ex->request.dead_slots == 0 &&
+        cmd->dim > 0 && cmd->dim <= 65535 && cmd->metric <= CUVS_METRIC_IP;
+    /* Read the file only for a valid head. The duplicate shares the file
+     * offset with the backend's descriptor, so read from the start. */
+    reader = valid ? dup(tids_fd) : -1;
+    if (tids_fd >= 0)
+        close(tids_fd);
+    file = reader >= 0 ? fdopen(reader, "rb") : NULL;
+    if (file == NULL && reader >= 0)
+        close(reader);
+    valid = file != NULL && fseek(file, 0, SEEK_SET) == 0 &&
+        cuvs_tids_read(file, &header, &ex->tids) == 0 &&
+        (uint64_t) header.n_vecs == ex->request.n_slots &&
+        header.dim == cmd->dim && header.metric == cmd->metric;
+    if (file != NULL)
+        fclose(file);
+    if (!valid)
+    {
+        free(ex->tids);
+        ex->tids = NULL;
+        send_error(client_fd, "invalid page HNSW export request or TID file");
+    }
+    return valid;
+}
+
+/* Pin the registered graph of exactly that head and count the unlocked GPU
+ * work that follows. On failure the TIDs are freed and the reply is sent. */
+static bool
+page_export_pin(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex)
+{
+    uint32_t status = CUVS_STATUS_NOT_FOUND;
+    const char *why = "the page graph of this head is not resident";
+    uint64_t rows = 0;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    /* The backend inserts the slots past the graph rows from the heap. */
+    const bool prefix_ok = cmd->n_vecs == CUVS_PAGE_EXPORT_PREFIX_OK;
+#endif
+
+    pthread_mutex_lock(&g_index_mutex);
+    PageCagraGraph *graph = find_page_graph(cmd, &ex->request);
+    if (graph && (graph->dim != cmd->dim || graph->metric != cmd->metric))
+        graph = NULL;
+    if (graph)
+        rows = graph->n_slots;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (graph)
+        rows = graph->boundary.graph_rows;
+#endif
+    if (!graph)
+        status = CUVS_STATUS_NOT_FOUND;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    /* Recovery from an older checkpoint holds slots [graph_rows, n_slots) as
+     * proxy vectors outside the graph. Export the graph rows only to a
+     * backend that inserts the rest from the heap.
+     *
+     * Recovery gives a row it finds dead a copy of one live row's vector.
+     * Exported, such a row keeps that vector if a later PostgreSQL boot finds
+     * it live again, and the copies crowd the target's results around that
+     * vector. Refuse a graph whose own rows carry placeholders; proxy rows,
+     * which the backend reads from the heap instead, may. */
+    else if (!prefix_ok && (graph->boundary.graph_rows != graph->n_slots || graph->proxy_rows ||
+                            graph->placeholder_boot || graph->recovery_placeholders))
+    {
+        status = CUVS_STATUS_PAGE_GRAPH_PARTIAL;
+        why = "the page graph of this head was restored without every slot as a graph row";
+    }
+    else if ((graph->placeholder_boot || graph->recovery_placeholders) &&
+             !graph->proxy_placeholders_only)
+    {
+        status = CUVS_STATUS_PAGE_GRAPH_PLACEHOLDERS;
+        why = "the page graph of this head was rebuilt with placeholder rows";
+    }
+    else if (rows == 0 || rows > graph->n_slots || (rows < graph->n_slots && !graph->proxy_rows))
+    {
+        status = CUVS_STATUS_ERROR;
+        why = "the page graph of this head has an invalid graph row boundary";
+    }
+#endif
+    else if (cmd->op == CUVS_OP_EXPORT_PAGE_HNSW_FILE &&
+             (graph->folded != 0 || graph->graph_nonce != graph->base_nonce ||
+              !graph->hnsw_file.path[0]))
+    {
+        status = CUVS_STATUS_PAGE_HNSW_FILE_ABSENT;
+        why = "the page graph of this head has no hnswlib file from its build";
+    }
+    else if ((ex->handle = page_graph_fold_pin_locked(graph, &ex->ref)) != NULL)
+    {
+        ex->gpu = graph->gpu;
+        ex->rows = rows;
+        ex->hnsw_file = graph->hnsw_file;
+        /* A file copy uses no GPU. Counting it would hold admission, folds
+         * and BF allocation on every device for the duration of the copy. */
+        ex->gpu_job = cmd->op != CUVS_OP_EXPORT_PAGE_HNSW_FILE;
+        if (ex->gpu_job)
+            ++g_unlocked_gpu_jobs;
+        status = CUVS_STATUS_OK;
+    }
+    pthread_mutex_unlock(&g_index_mutex);
+    if (status == CUVS_STATUS_OK)
+    {
+        LOG_INFO("[page_hnsw_export] op=%s db=%u index=%u graph_nonce=%016llx slots=%llu pinned graph_rows=%llu\n",
+                 page_export_name(cmd->op), cmd->db_oid, cmd->index_oid,
+                 (unsigned long long) ex->request.graph_nonce,
+                 (unsigned long long) ex->request.n_slots, (unsigned long long) ex->rows);
+        return true;
+    }
+    LOG_INFO("[page_hnsw_export] op=%s db=%u index=%u graph_nonce=%016llx status=%u: %s\n",
+             page_export_name(cmd->op), cmd->db_oid, cmd->index_oid,
+             (unsigned long long) ex->request.graph_nonce, status, why);
+    free(ex->tids);
+    ex->tids = NULL;
+    send_error_code(client_fd, status, why);
+    return false;
+}
+
+/* End the GPU work on the pinned graph. Unpin can dispose a retired graph. */
+static void
+page_export_unpin(PageExport *ex)
+{
+    if (ex->gpu_job)
+    {
+        pthread_mutex_lock(&g_index_mutex);
+        --g_unlocked_gpu_jobs;
+        pthread_mutex_unlock(&g_index_mutex);
+        ex->gpu_job = false;
+    }
+    page_graph_fold_unpin(&ex->ref);
+    ex->handle = NULL;
+}
+
+/* Copy the pinned graph and its vectors, which must hold ex->rows rows. */
+static bool
+page_export_extract(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex, uint32_t **adj,
+                    float **vecs, int *graph_degree)
+{
+    size_t n_vecs = 0;
+    int vec_dim = 0;
+    int rc;
+
+    *adj = NULL;
+    *vecs = NULL;
+    rc = cuvs_cagra_extract_adjacency(ex->handle, adj, vecs, &n_vecs, graph_degree, &vec_dim,
+                                      ex->gpu);
+    page_export_unpin(ex);
+    if (rc == 0 && n_vecs == ex->rows && vec_dim == (int) cmd->dim)
+        return true;
+    free(*adj);
+    free(*vecs);
+    free(ex->tids);
+    *adj = NULL;
+    *vecs = NULL;
+    ex->tids = NULL;
+    send_error(client_fd, rc != 0 ? "cuvs_cagra_extract_adjacency failed"
+                                  : "page graph rows or vector width do not match its head");
+    return false;
+}
+
+static void
+handle_export_page_adjacency(int client_fd, const CuvsCmdFrame *cmd)
+{
+    PageExport ex;
+    uint32_t *adj = NULL;
+    float *vecs = NULL;
+    int graph_degree = 0;
+
+    if (!page_export_read(client_fd, cmd, &ex) || !page_export_pin(client_fd, cmd, &ex) ||
+        !page_export_extract(client_fd, cmd, &ex, &adj, &vecs, &graph_degree))
+        return;
+    export_adjacency_send(client_fd, cmd->db_oid, cmd->index_oid, adj, vecs, ex.tids,
+                          (size_t) ex.rows, graph_degree, cmd->dim, cmd->metric, 0);
+}
+
+static void
+handle_export_page_hnsw_shm(int client_fd, const CuvsCmdFrame *cmd)
+{
+    PageExport ex;
+    char path[64];
+    int mfd, hrc, tids_fd = -1;
+
+    if (cmd->k != CUVS_HNSW_EXPORT_PAIRED)
+    {
+        send_error(client_fd, "a page HNSW export always pairs its TID file");
+        return;
+    }
+    if (!page_export_read(client_fd, cmd, &ex))
+        return;
+    /* An anonymous sealed memfd, as in handle_export_hnsw_shm. */
+    mfd = memfd_create("pg_cuvs_hnsw", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (mfd < 0)
+    {
+        LOG_ERROR("[page_hnsw_export] memfd_create failed errno=%d\n", errno);
+        free(ex.tids);
+        send_error(client_fd, "memfd_create failed for hnsw sidecar");
+        return;
+    }
+    if (!page_export_pin(client_fd, cmd, &ex))
+    {
+        close(mfd);
+        return;
+    }
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", mfd);
+    hrc = cuvs_hnsw_serialize(ex.handle, path, ex.gpu);
+    page_export_unpin(&ex);
+    if (hrc == CUVS_HNSW_SERIALIZE_OK)
+        tids_fd = hnsw_export_tids_fd((int64_t) ex.rows, cmd->dim, cmd->metric, ex.tids);
+    free(ex.tids);
+    export_hnsw_shm_send(client_fd, cmd->db_oid, cmd->index_oid, mfd, hrc, true, tids_fd);
+}
+
+/* Copy the recorded hnswlib file into a memfd that export_hnsw_shm_send
+ * seals, and verify the copy against the build's CRC-32. Returns OK, FILE_ABSENT
+ * when the file is gone or is not the recorded one, or FILE_IO with *error_number. */
+static uint32_t
+page_export_copy_hnsw_file(const PageHnswFile *file, int target, int *error_number)
+{
+    struct stat st;
+    off_t offset = 0;
+    void *map;
+    uint32_t crc;
+    int source;
+
+    *error_number = 0;
+    source = open(file->path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (source < 0)
+    {
+        *error_number = errno;
+        return errno == ENOENT ? CUVS_STATUS_PAGE_HNSW_FILE_ABSENT : CUVS_STATUS_PAGE_HNSW_FILE_IO;
+    }
+    if (fstat(source, &st) != 0)
+    {
+        *error_number = errno;
+        close(source);
+        return CUVS_STATUS_PAGE_HNSW_FILE_IO;
+    }
+    if (!S_ISREG(st.st_mode) || (uint64_t) st.st_dev != file->device ||
+        (uint64_t) st.st_ino != file->inode || (uint64_t) st.st_size != file->bytes)
+    {
+        close(source);
+        return CUVS_STATUS_PAGE_HNSW_FILE_ABSENT;
+    }
+    while ((uint64_t) offset < file->bytes)
+    {
+        ssize_t n = sendfile(target, source, &offset, (size_t) (file->bytes - (uint64_t) offset));
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n > 0)
+            continue;
+        if (n < 0 && (errno == EINVAL || errno == ENOSYS))
+        {
+            /* No in-kernel copy for this pair: read and write. */
+            char buffer[1 << 16];
+            ssize_t got = pread(source, buffer, sizeof(buffer), offset);
+
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got > 0)
+            {
+                if (write_all_fd(target, buffer, (size_t) got) == 0)
+                {
+                    offset += got;
+                    continue;
+                }
+                n = -1;
+            }
+            else
+                n = got;
+        }
+        /* A short source (n == 0) changed after its identity was checked. */
+        *error_number = n < 0 ? errno : EIO;
+        close(source);
+        return CUVS_STATUS_PAGE_HNSW_FILE_IO;
+    }
+    close(source);
+    map = mmap(NULL, (size_t) file->bytes, PROT_READ, MAP_SHARED, target, 0);
+    if (map == MAP_FAILED)
+    {
+        *error_number = errno;
+        return CUVS_STATUS_PAGE_HNSW_FILE_IO;
+    }
+    crc = cuvs_crc32(map, (size_t) file->bytes);
+    munmap(map, (size_t) file->bytes);
+    return crc == file->crc ? CUVS_STATUS_OK : CUVS_STATUS_PAGE_HNSW_FILE_ABSENT;
+}
+
+/* Mode hnswlib_file: the reply of handle_export_page_hnsw_shm, with the file
+ * that this head's build serialized instead of a new serialization. */
+static void
+handle_export_page_hnsw_file(int client_fd, const CuvsCmdFrame *cmd)
+{
+    PageExport ex;
+    int mfd, tids_fd = -1, error_number;
+    uint32_t status;
+
+    if (cmd->k != CUVS_HNSW_EXPORT_PAIRED)
+    {
+        send_error(client_fd, "a page HNSW export always pairs its TID file");
+        return;
+    }
+    if (!page_export_read(client_fd, cmd, &ex))
+        return;
+    mfd = memfd_create("pg_cuvs_hnsw", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (mfd < 0)
+    {
+        LOG_ERROR("[page_hnsw_export] memfd_create failed errno=%d\n", errno);
+        free(ex.tids);
+        send_error(client_fd, "memfd_create failed for hnsw sidecar");
+        return;
+    }
+    if (!page_export_pin(client_fd, cmd, &ex))
+    {
+        close(mfd);
+        return;
+    }
+    status = page_export_copy_hnsw_file(&ex.hnsw_file, mfd, &error_number);
+    page_export_unpin(&ex);
+    if (status != CUVS_STATUS_OK)
+    {
+        LOG_ERROR("[page_hnsw_export] %u/%u hnswlib file %s: %s errno=%d\n",
+                  cmd->db_oid, cmd->index_oid, ex.hnsw_file.path,
+                  status == CUVS_STATUS_PAGE_HNSW_FILE_ABSENT ? "does not match its build record"
+                                                               : "cannot be copied",
+                  error_number);
+        close(mfd);
+        free(ex.tids);
+        send_error_code(client_fd, (int) status,
+                        status == CUVS_STATUS_PAGE_HNSW_FILE_ABSENT
+                        ? "the build's hnswlib file does not match its record"
+                        : "cannot copy the build's hnswlib file");
+        return;
+    }
+    tids_fd = hnsw_export_tids_fd((int64_t) ex.rows, cmd->dim, cmd->metric, ex.tids);
+    free(ex.tids);
+    export_hnsw_shm_send(client_fd, cmd->db_oid, cmd->index_oid, mfd, CUVS_HNSW_SERIALIZE_OK,
+                         true, tids_fd);
+}
+
+static void
+handle_export_page_hnsw_upper(int client_fd, const CuvsCmdFrame *cmd)
+{
+    PageExport ex;
+    uint32_t *adj = NULL;
+    float *vecs = NULL;
+    int graph_degree = 0;
+
+    /* Queue without a pin: a waiting export must not hold a graph or count
+     * as unlocked GPU work. */
+    if (!page_export_read(client_fd, cmd, &ex))
+        return;
+    if (!export_hnsw_upper_enter(client_fd, cmd))
+    {
+        free(ex.tids);
+        return;
+    }
+    if (page_export_pin(client_fd, cmd, &ex) &&
+        page_export_extract(client_fd, cmd, &ex, &adj, &vecs, &graph_degree))
+        export_hnsw_upper_send(client_fd, cmd->db_oid, cmd->index_oid, adj, vecs, ex.tids,
+                               (size_t) ex.rows, graph_degree, cmd->dim,
+                               cmd->metric, 0);
+    pthread_mutex_unlock(&g_upper_mutex);
+}
+#endif
 
 /* ----------------------------------------------------------------
  * Handle CACHE_STATS command (CUVS_OP_CACHE_STATS): per-GPU counters.
@@ -12717,6 +15453,13 @@ handle_cache_stats(int client_fd)
                 }
             }
         }
+        /* #297: page-format brute-force copies, on registered graphs and on
+         * fold ancestors that still serve older snapshots. A retired graph
+         * awaiting its last unpin stays only in vram_used_bytes. */
+        for (const PageCagraGraph *page = g_page_graphs; page; page = page->next)
+            page_cache_stats_bf(cs, page, dev);
+        for (const PageCagraGraph *page = g_page_ancestors; page; page = page->next)
+            page_cache_stats_bf(cs, page, dev);
         cs->vram_used_bytes  = total_vram_used(dev);
         cs->vram_budget_bytes = g_max_vram_per_gpu[dev];
     }
@@ -12934,12 +15677,23 @@ handle_build_flat(int client_fd, const CuvsCmdFrame *cmd)
      * loader rejects a torn (stale) sidecar after a crash. */
     uint32_t tids_gen = cuvs_crc32(new_tids, (size_t)cmd->n_vecs * sizeof(uint64_t));
 
-    char tids_final[512], tids_tmp[576];
-    char vecs_final[512], vecs_tmp[576];
+    char tids_final[512], vecs_final[512], stage_dir[576];
+    char tids_tmp[sizeof(stage_dir) + sizeof("/tids")];
+    char vecs_tmp[sizeof(stage_dir) + sizeof("/vectors")];
     tids_file_path(tids_final, sizeof(tids_final), save_dir, cmd->db_oid, cmd->index_oid);
     vectors_file_path(vecs_final, sizeof(vecs_final), save_dir, cmd->db_oid, cmd->index_oid);
-    snprintf(tids_tmp, sizeof(tids_tmp), "%s.tmp", tids_final);
-    snprintf(vecs_tmp, sizeof(vecs_tmp), "%s.tmp", vecs_final);
+    /* A canceled owner can release its PG lock while this daemon thread
+     * still holds the old corpus. A retry must use its own staged pair. */
+    int stage_len = snprintf(stage_dir, sizeof(stage_dir), "%s/.flat-build-XXXXXX", save_dir);
+    if (stage_len < 0 || (size_t) stage_len >= sizeof(stage_dir) || !mkdtemp(stage_dir))
+    {
+        free(new_tids);
+        munmap(mem, total);
+        send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "flat staging directory failed");
+        return;
+    }
+    snprintf(tids_tmp, sizeof(tids_tmp), "%s/tids", stage_dir);
+    snprintf(vecs_tmp, sizeof(vecs_tmp), "%s/vectors", stage_dir);
 
     /* .vectors (float32 body + generation token) while the corpus is still mapped. */
     {
@@ -12954,6 +15708,7 @@ handle_build_flat(int client_fd, const CuvsCmdFrame *cmd)
         if (!vok)
         {
             unlink(vecs_tmp);
+            rmdir(stage_dir);
             free(new_tids);
             munmap(mem, total);
             send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "flat .vectors persist failed");
@@ -12965,58 +15720,62 @@ handle_build_flat(int client_fd, const CuvsCmdFrame *cmd)
     if (write_tids_atomic(tids_tmp, cmd->n_vecs, cmd->dim, cmd->metric, new_tids) != 0)
     {
         unlink(vecs_tmp);
+        rmdir(stage_dir);
         free(new_tids);
         send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "flat .tids persist failed");
         return;
     }
 
+    if (!build_publish_allowed(client_fd))
+    {
+        LOG_WARN("[handle_build_flat] %u/%u: BUILD publication was not approved\n",
+                 cmd->db_oid, cmd->index_oid);
+        unlink(vecs_tmp); unlink(tids_tmp);
+        rmdir(stage_dir);
+        free(new_tids);
+        send_error_code(client_fd, CUVS_STATUS_ERROR, "BUILD publication was not approved");
+        return;
+    }
+
+    pthread_mutex_lock(&g_index_mutex);
     /* Commit: rename .vectors then .tids. On a failure, unlink both so a partial
      * (e.g. .vectors but no .tids) never registers — load_index needs .tids. */
     if (rename(vecs_tmp, vecs_final) != 0)
     {
         unlink(vecs_tmp); unlink(tids_tmp);
+        rmdir(stage_dir);
         free(new_tids);
+        pthread_mutex_unlock(&g_index_mutex);
         send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "flat .vectors rename failed");
         return;
     }
     if (rename(tids_tmp, tids_final) != 0)
     {
         unlink(tids_tmp); unlink(vecs_final);
+        rmdir(stage_dir);
         free(new_tids);
+        pthread_mutex_unlock(&g_index_mutex);
         send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "flat .tids rename failed");
         return;
     }
+    rmdir(stage_dir);
     {
         int dir_fd = open(save_dir, O_RDONLY);
         if (dir_fd >= 0) { fsync(dir_fd); close(dir_fd); }
     }
 
-    /* Remove any stale CAGRA / IVF-PQ / .shards / .stale artifacts for this OID so
-     * load_index unambiguously takes the flat branch. */
-    {
-        char p[512];
-        index_file_path(p, sizeof(p), save_dir, cmd->db_oid, cmd->index_oid);   unlink(p);
-        ivfpq_file_path(p, sizeof(p), save_dir, cmd->db_oid, cmd->index_oid);   unlink(p);
-        stale_file_path(p, sizeof(p), save_dir, cmd->db_oid, cmd->index_oid);   unlink(p);
-        shards_manifest_path(p, sizeof(p), save_dir, cmd->db_oid, cmd->index_oid); unlink(p);
-    }
+    /* Remove what a prior build of another kind left for this OID so load_index unambiguously takes the flat branch. */
+    remove_other_kind_artifacts(save_dir, cmd->db_oid, cmd->index_oid, ART_REMOVED_BY_BUILD_FLAT, 0);
 
     /* Register (or replace) in the hot registry — handle == NULL, is_flat = 1. */
-    pthread_mutex_lock(&g_index_mutex);
     {
         int fgpu = pick_gpu_for_index(0);
         if (fgpu < 0) fgpu = usable_gpu(0);
         IndexEntry *existing = find_index(cmd->db_oid, cmd->index_oid);
         if (existing)
         {
-            if (existing->handle)       cuvs_cagra_free(existing->handle, existing->gpu_device_id);
-            if (existing->ivfpq_handle) cuvs_ivfpq_free(existing->ivfpq_handle, existing->gpu_device_id);
-            free(existing->tids);
-            free_delta_cache(existing);
-            free_main_bf_cache(existing);
-            if (existing->hnsw_idx) { cuvs_hnsw_free(existing->hnsw_idx); existing->hnsw_idx = NULL; }
-            existing->handle         = NULL;
-            existing->ivfpq_handle   = NULL;
+            IndexEntry old_build;
+            entry_detach(existing, &old_build);   /* shards included (they were overwritten with NULL before) */
             existing->ivfpq_n_vecs   = 0;
             existing->ivfpq_vram_bytes = 0;
             existing->tids           = new_tids;
@@ -13029,6 +15788,9 @@ handle_build_flat(int client_fd, const CuvsCmdFrame *cmd)
             existing->inflight       = 0;
             existing->gpu_device_id  = (uint32_t) fgpu;
             existing->last_search    = time(NULL);
+            existing->index_rfn = cmd->index_relfilenode;
+            existing->heap_rfn = cmd->heap_relfilenode;
+            existing->identity_legacy = 0;
             existing->valid          = 1;
             existing->stale          = 0;
             existing->stale_since    = 0;
@@ -13037,11 +15799,10 @@ handle_build_flat(int client_fd, const CuvsCmdFrame *cmd)
             existing->last_compact_at = 0;
             existing->warmup_state   = WARMUP_HOT;
             existing->last_search_mode = 3; /* gpu_bf */
-            free(existing->rev_tids);     existing->rev_tids     = NULL;
-            free(existing->rev_item_ids); existing->rev_item_ids = NULL;
             build_rev_tid_map(existing);
             reset_entry_stats(existing);
             existing->is_flat        = 1;   /* MUST be after reset_entry_stats */
+            entry_release(&old_build);
         }
         else
         {
@@ -13076,6 +15837,9 @@ handle_build_flat(int client_fd, const CuvsCmdFrame *cmd)
             build_rev_tid_map(e);
             e->vram_bytes      = 0;
             e->last_search     = time(NULL);
+            e->index_rfn = cmd->index_relfilenode;
+            e->heap_rfn = cmd->heap_relfilenode;
+            e->identity_legacy = 0;
             e->valid           = 1;
             e->stale           = 0;
             e->stale_since     = 0;
@@ -13083,9 +15847,10 @@ handle_build_flat(int client_fd, const CuvsCmdFrame *cmd)
             e->shards          = NULL;
             e->inflight        = 0;
             e->gpu_device_id   = (uint32_t) fgpu;
-            e->delta_idx = NULL; e->delta_tids = NULL; e->n_delta = 0;
-            e->delta_generation = 0; e->delta_mtime = 0; e->delta_vram_bytes = 0;
-            e->delta_vecs_host = NULL; e->delta_n_cached = 0;
+            e->delta_idx = NULL; e->delta_rows = NULL; e->n_delta = 0;
+            e->delta_generation = 0; e->delta_file = (DeltaFileStamp) {0}; e->delta_vram_bytes = 0;
+            e->delta_tids_file = (DeltaFileStamp) {0};
+            e->delta_n_indexed = 0; e->delta_revision = 0;
             e->main_bf_idx = NULL; e->main_bf_n = 0; e->main_bf_vram_bytes = 0;
             e->main_bf_mtime = 0; e->main_bf_generation = 0; e->bf_precision = 0;
             e->hnsw_idx        = NULL;
@@ -13167,15 +15932,12 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
     size_t needed = (size_t)cmd->n_vecs * pq_dim * (pq_bits / 8 + 1);
 
     pthread_mutex_lock(&g_index_mutex);
-#ifdef CUVS_CAGRA_FOLD_ENABLED
-    if (!page_fold_wait_locked(-1, client_fd, cmd, "BUILD_IVFPQ"))
+    if (!page_wait_before_build_locked(client_fd, cmd, "BUILD_IVFPQ"))
     {
         pthread_mutex_unlock(&g_index_mutex);
         munmap(mem, total);
         return;
     }
-#endif
-
     /* I3 (C5, UC-2 (a)): IVF-PQ admission rejections carry err_out; its own
      * estimate is unchanged (C3's N applies to CAGRA). */
     CuvsAdmissionFields rej;
@@ -13272,6 +16034,13 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
         goto persist_fail;
     }
 
+    if (!build_publish_allowed(client_fd))
+    {
+        LOG_WARN("[handle_build_ivfpq] %u/%u: BUILD publication was not approved\n",
+                 cmd->db_oid, cmd->index_oid);
+        goto persist_fail;
+    }
+
     if (rename(tids_tmp, tids_final) != 0)
         goto persist_fail;
     if (rename(ivfpq_tmp, ivfpq_final) != 0)
@@ -13285,28 +16054,16 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
         if (dir_fd >= 0) { fsync(dir_fd); close(dir_fd); }
     }
 
-    /* Remove any stale CAGRA artifacts for this OID so load_index takes the IVF-PQ path. */
-    {
-        char cagra_path[512];
-        index_file_path(cagra_path, sizeof(cagra_path), save_dir, cmd->db_oid, cmd->index_oid);
-        unlink(cagra_path);
-        char stale_path[512];
-        stale_file_path(stale_path, sizeof(stale_path), save_dir, cmd->db_oid, cmd->index_oid);
-        unlink(stale_path);
-    }
+    /* Remove what a prior build of another kind left for this OID so load_index takes the IVF-PQ path. */
+    remove_other_kind_artifacts(save_dir, cmd->db_oid, cmd->index_oid, ART_REMOVED_BY_BUILD_IVFPQ, 0);
 
     /* Register (or replace) in the hot index registry. */
     {
         IndexEntry *existing = find_index(cmd->db_oid, cmd->index_oid);
         if (existing)
         {
-            if (existing->handle)       cuvs_cagra_free(existing->handle, existing->gpu_device_id);
-            if (existing->ivfpq_handle) cuvs_ivfpq_free(existing->ivfpq_handle, existing->gpu_device_id);
-            free(existing->tids);
-            free_delta_cache(existing);
-            free_main_bf_cache(existing);
-            if (existing->hnsw_idx) { cuvs_hnsw_free(existing->hnsw_idx); existing->hnsw_idx = NULL; }
-            existing->handle         = NULL;
+            IndexEntry old_build;
+            entry_detach(existing, &old_build);   /* shards included (they were left on the entry before) */
             existing->ivfpq_handle   = new_handle;
             existing->ivfpq_n_vecs   = cmd->n_vecs;
             existing->ivfpq_vram_bytes = needed;
@@ -13317,15 +16074,17 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
             existing->vram_bytes     = needed;
             existing->gpu_device_id  = (uint32_t)target_gpu;
             existing->last_search    = time(NULL);
+            existing->index_rfn = cmd->index_relfilenode;
+            existing->heap_rfn = cmd->heap_relfilenode;
+            existing->identity_legacy = 0;
             existing->valid          = 1;
             existing->stale          = 0;
             existing->stale_since    = 0;
             existing->last_search_mode = 5; /* ivfpq */
             reset_entry_stats(existing);
             existing->n_extended = 0;
-            free(existing->rev_tids);     existing->rev_tids     = NULL;
-            free(existing->rev_item_ids); existing->rev_item_ids = NULL;
             build_rev_tid_map(existing);
+            entry_release(&old_build);
         }
         else
         {
@@ -13361,15 +16120,19 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
             e->tids            = new_tids;
             e->vram_bytes      = needed;
             e->last_search     = time(NULL);
+            e->index_rfn = cmd->index_relfilenode;
+            e->heap_rfn = cmd->heap_relfilenode;
+            e->identity_legacy = 0;
             e->valid           = 1;
             e->stale           = 0;
             e->stale_since     = 0;
             e->shard_count     = 0;
             e->shards          = NULL;
             e->gpu_device_id   = (uint32_t)target_gpu;
-            e->delta_idx = NULL; e->delta_tids = NULL; e->n_delta = 0;
-            e->delta_generation = 0; e->delta_mtime = 0; e->delta_vram_bytes = 0;
-            e->delta_vecs_host = NULL; e->delta_n_cached = 0;
+            e->delta_idx = NULL; e->delta_rows = NULL; e->n_delta = 0;
+            e->delta_generation = 0; e->delta_file = (DeltaFileStamp) {0}; e->delta_vram_bytes = 0;
+            e->delta_tids_file = (DeltaFileStamp) {0};
+            e->delta_n_indexed = 0; e->delta_revision = 0;
             e->main_bf_idx = NULL; e->main_bf_n = 0; e->main_bf_vram_bytes = 0;
             e->main_bf_mtime = 0; e->main_bf_generation = 0; e->bf_precision = 0;
             e->hnsw_idx        = NULL;
@@ -13428,6 +16191,15 @@ handle_search_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
         hdr.status = e ? CUVS_STATUS_NOT_FOUND : CUVS_STATUS_NOT_FOUND;
         snprintf(hdr.error, sizeof(hdr.error), "IVF-PQ index %u/%u not found",
                  cmd->db_oid, cmd->index_oid);
+        send_all(client_fd, &hdr, sizeof(hdr));
+        return;
+    }
+    if (!entry_current(e, cmd))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        CuvsReplyHeader hdr = {0};
+        hdr.status = CUVS_STATUS_NOT_CURRENT;
+        strncpy(hdr.error, ENTRY_NOT_CURRENT_TEXT, sizeof(hdr.error) - 1);
         send_all(client_fd, &hdr, sizeof(hdr));
         return;
     }
@@ -13613,21 +16385,15 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
 
     pthread_mutex_lock(&g_index_mutex);
 
-    IndexEntry *e = find_index(cmd->db_oid, cmd->index_oid);
-#ifdef CUVS_CAGRA_FOLD_ENABLED
+    IndexEntry *e;
     int waited_device = -1;
-    while (e && e->handle && g_fold_active[e->gpu_device_id])
+
+    if (!page_wait_before_legacy_mutation_locked(client_fd, cmd, "EXTEND", &e, &waited_device))
     {
-        waited_device = (int) e->gpu_device_id;
-        if (!page_fold_wait_locked(waited_device, client_fd, cmd, "EXTEND"))
-        {
-            pthread_mutex_unlock(&g_index_mutex);
-            munmap(mem, total);
-            return;
-        }
-        e = find_index(cmd->db_oid, cmd->index_oid);
+        pthread_mutex_unlock(&g_index_mutex);
+        munmap(mem, total);
+        return;
     }
-#endif
     if (!e || !e->handle)
     {
         pthread_mutex_unlock(&g_index_mutex);
@@ -13641,6 +16407,24 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
                  "index %u/%u not loaded or not extendable (extend is cagra-only)",
                  cmd->db_oid, cmd->index_oid);
         send_foreground_reply(client_fd, &hdr);
+        return;
+    }
+    if (!entry_current(e, cmd))   /* never extend a build of another index state */
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        munmap(mem, total);
+        send_error_code(client_fd, CUVS_STATUS_NOT_CURRENT, ENTRY_NOT_CURRENT_TEXT);
+        return;
+    }
+
+    /* A retained tombstone can refer to a slot this INSERT is reusing. */
+    if (e->stale || e->compact_save_pending)
+    {
+        const char *error = e->stale ? "index is stale; REINDEX required" :
+                                      "previous compaction has not finished";
+        pthread_mutex_unlock(&g_index_mutex);
+        munmap(mem, total);
+        send_error_code(client_fd, CUVS_STATUS_STALE, error);
         return;
     }
 
@@ -13777,6 +16561,8 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
     e->n_vecs     += n_new;
     e->n_extended += n_new;
     e->file_current = 0;   /* I-FC (1): graph now differs from the files */
+    e->legacy_vectors_stale = true;
+    free_main_bf_cache(e); /* `.vectors` does not contain the extended rows. */
     e->vram_bytes  = estimate_vram_bytes(e->n_vecs, (int)e->dim, e->graph_degree);
 
     /* Rebuild rev_tids to include new item_ids (needed for 3O prefilter). */
@@ -13873,6 +16659,48 @@ compact_dead_tid_cmp(const void *key, const void *elem)
     return (k > t) - (k < t);
 }
 
+/* Caller holds g_index_mutex. Record the directory that owns the guard. */
+static void
+mark_compact_pending(IndexEntry *e, const char *dir, bool unapplied)
+{
+    e->compact_tombstones_unapplied = unapplied;
+    if (e->compact_save_pending)
+        return;
+    struct stat st;
+    e->compact_tombstone_ino = 0;
+    if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode))
+    {
+        e->compact_tombstone_dev = st.st_dev;
+        e->compact_tombstone_ino = st.st_ino;
+    }
+    e->compact_save_pending = true;
+}
+
+/* A retained tombstone must not outlive the guard against TID reuse. */
+static bool
+finish_compact_tombstones(IndexEntry *e, const char *dir, const char *path)
+{
+    if (unlink(path) != 0 && errno != ENOENT)
+    {
+        mark_compact_pending(e, dir, false);
+        return false;
+    }
+    e->compact_save_pending = false;
+    e->compact_tombstones_unapplied = false;
+    if (same_dir(dir, g_index_dir))
+        absorbed_unlink(e->db_oid, e->index_oid);
+    return true;
+}
+
+static bool
+compact_tombstones_absent(const IndexEntry *e, const char *dir, const char *path)
+{
+    struct stat st;
+    return e->compact_tombstone_ino != 0 && stat(dir, &st) == 0 &&
+           st.st_dev == e->compact_tombstone_dev && st.st_ino == e->compact_tombstone_ino &&
+           lstat(path, &st) != 0 && errno == ENOENT;
+}
+
 /* ----------------------------------------------------------------
  * 3Q: handle_compact — remove tombstoned vectors via cagra::merge.
  *
@@ -13904,6 +16732,34 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     FILE *tf = fopen(tombstone_path, "rb");
     if (!tf)
     {
+        int open_error = errno;
+        pthread_mutex_lock(&g_index_mutex);
+        IndexEntry *e = find_index(cmd->db_oid, cmd->index_oid);
+        /* An absent tombstone only permits resuming if its dead rows were
+         * already removed. Otherwise the existing TIDs must not be reused. */
+        if (e && e->compact_save_pending && open_error == ENOENT &&
+            compact_tombstones_absent(e, save_dir, tombstone_path))
+        {
+            if (e->compact_tombstones_unapplied)
+            {
+                if (mark_unapplied_compact_stale(e) != 0)
+                    LOG_ERROR("compact: could not persist stale marker for %u/%u\n",
+                              e->db_oid, e->index_oid);
+            }
+            else if (save_pending_compact(e) == 0 &&
+                     compact_tombstones_absent(e, save_dir, tombstone_path))
+                e->compact_save_pending = false;
+        }
+        bool pending = e && e->compact_save_pending;
+        bool needs_reindex = pending && e->compact_tombstones_unapplied && e->stale;
+        pthread_mutex_unlock(&g_index_mutex);
+        if (pending)
+        {
+            send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
+                            needs_reindex ? "unapplied tombstones are missing; REINDEX required" :
+                                            "cannot finish pending compaction");
+            return;
+        }
         /* No tombstone: nothing to compact. Reply OK. */
         CuvsReplyHeader ok = {0};
         ok.status = CUVS_STATUS_OK;
@@ -13947,25 +16803,27 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
 
     pthread_mutex_lock(&g_index_mutex);
 
-    IndexEntry *e = find_index(cmd->db_oid, cmd->index_oid);
-#ifdef CUVS_CAGRA_FOLD_ENABLED
-    while (e && e->handle && g_fold_active[e->gpu_device_id])
+    IndexEntry *e;
+
+    if (!page_wait_before_legacy_mutation_locked(client_fd, cmd, "COMPACT", &e, NULL))
     {
-        if (!page_fold_wait_locked((int) e->gpu_device_id, client_fd, cmd, "COMPACT"))
-        {
-            pthread_mutex_unlock(&g_index_mutex);
-            free(dead_tids);
-            return;
-        }
-        e = find_index(cmd->db_oid, cmd->index_oid);
+        pthread_mutex_unlock(&g_index_mutex);
+        free(dead_tids);
+        return;
     }
-#endif
     if (!e || !e->handle)
     {
         pthread_mutex_unlock(&g_index_mutex);
         free(dead_tids);
         send_error_code(client_fd, CUVS_STATUS_NOT_FOUND,
                         "CAGRA index not loaded for compact");
+        return;
+    }
+    if (!entry_current(e, cmd))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        free(dead_tids);
+        send_error_code(client_fd, CUVS_STATUS_NOT_CURRENT, ENTRY_NOT_CURRENT_TEXT);
         return;
     }
 
@@ -13985,9 +16843,15 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
                                            e->xlog_base_crc, e->xlog_rows))
     {
         /* an earlier compaction saved these records away and the file stayed behind */
-        tombstone_drop_absorbed(cmd->db_oid, cmd->index_oid, e->xlog_base_crc, e->xlog_rows);
+        bool removed = finish_compact_tombstones(e, save_dir, tombstone_path);
         pthread_mutex_unlock(&g_index_mutex);
         free(dead_tids);
+        if (!removed)
+        {
+            send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
+                            "cannot remove compacted tombstones");
+            return;
+        }
         CuvsReplyHeader ok = {0};
         ok.status = CUVS_STATUS_OK;
         send_all(client_fd, &ok, sizeof(ok));
@@ -14046,10 +16910,34 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
 
     if (dead_count == 0)
     {
-        pthread_mutex_unlock(&g_index_mutex);
         free(keep_bits);
-        if ((unlink(tombstone_path) == 0 || errno == ENOENT) && !by_tid)
-            absorbed_unlink(cmd->db_oid, cmd->index_oid);
+        if (e->compact_save_pending && e->compact_tombstones_unapplied)
+        {
+            if (mark_unapplied_compact_stale(e) != 0)
+                LOG_ERROR("compact: could not persist stale marker for %u/%u\n",
+                          e->db_oid, e->index_oid);
+            pthread_mutex_unlock(&g_index_mutex);
+            send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
+                            "no matching unapplied tombstones; REINDEX required");
+            return;
+        }
+        /* A previous attempt may have published the compacted TIDs before
+         * failing. Retry its resident graph without replaying the merge. */
+        if (e->compact_save_pending && save_pending_compact(e) != 0)
+        {
+            pthread_mutex_unlock(&g_index_mutex);
+            send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
+                            "save_index failed after compact");
+            return;
+        }
+        if (!finish_compact_tombstones(e, save_dir, tombstone_path))
+        {
+            pthread_mutex_unlock(&g_index_mutex);
+            send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
+                            "cannot remove compacted tombstones");
+            return;
+        }
+        pthread_mutex_unlock(&g_index_mutex);
         CuvsReplyHeader ok = {0};
         ok.status = CUVS_STATUS_OK;
         send_foreground_reply(client_fd, &ok);
@@ -14101,8 +16989,13 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     if (strcmp(save_dir, g_index_dir) != 0)
         e->extra_search_default_dir = 0;
     int ivfpq_retry = 0;
+    const int width_before = cuvs_cagra_graph_degree(e->handle);
+    /* #261: rebuild with the index's own graph degrees. The backend sends its
+     * reloptions in the BUILD fields; a frame without them (0) keeps the
+     * resident graph's width (cuvs_cagra_compact). */
     CuvsCagraIndex new_handle = cuvs_cagra_compact(
-        e->handle, keep_bits, n_vecs, e->metric, (int)e->gpu_device_id, &ivfpq_retry);
+        e->handle, keep_bits, n_vecs, e->metric, (int)cmd->graph_degree,
+        (int)cmd->intermediate_graph_degree, (int)e->gpu_device_id, &ivfpq_retry);
     free(keep_bits);
 
     char compact_notice[256] = {0};
@@ -14135,47 +17028,60 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
                  cmd->db_oid, cmd->index_oid, errno, strerror(errno));
         cuvs_cagra_free(new_handle, (int)e->gpu_device_id);
         free(new_tids);
+        mark_compact_pending(e, save_dir, true);
         pthread_mutex_unlock(&g_index_mutex);
         send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
-                        "cannot write the absorbed mark before the save; not compacted");
+                        "cannot write the absorbed mark before the save");
         return;
     }
 
-    /* Swap handle + tids. */
-    CuvsCagraIndex old_handle = e->handle;
-    uint64_t *old_tids         = e->tids;
-    int64_t   old_n_extended   = e->n_extended;
-    size_t    old_vram_bytes   = e->vram_bytes;
-    time_t    old_compact_at   = e->last_compact_at;
-    e->handle = new_handle;
-    e->tids = new_tids;
-    e->n_vecs      = new_n;
-    e->file_current = 0;   /* I-FC: merged in memory; save_index sets 1 */
-    e->n_extended       = 0;
-    e->compact_count++;
-    e->last_compact_at  = time(NULL);
-    e->vram_bytes  = estimate_vram_bytes(new_n, (int)e->dim, e->graph_degree);
-
-    /* Persist to disk before the old graph goes: the positions change only together with the files
-     * (and the journal goes with the save), so the tombstone and the journal that stay after a failed
-     * save still name the items of the old graph, which is put back. */
-    if (save_index(e) != 0)
+    /* Stage the candidate without replacing the resident graph. Once its
+     * TIDs have been published, keep that candidate for a save retry. */
+    IndexEntry compacted = *e;
+    compacted.handle = new_handle;
+    compacted.tids = new_tids;
+    compacted.n_vecs = new_n;
+    compacted.file_current = 0;
+    compacted.compact_save_pending = false;
+    compacted.legacy_vectors_stale = true;
+    int save_status = save_index_files(&compacted);
+    if (save_status != 0 && save_status != SAVE_INDEX_PUBLISH_FAILED)
     {
+        mark_compact_pending(e, save_dir, true);
         cuvs_cagra_free(new_handle, (int)e->gpu_device_id);
         free(new_tids);
-        e->handle          = old_handle;
-        e->tids            = old_tids;
-        e->n_vecs          = n_vecs;
-        e->n_extended      = old_n_extended;
-        e->vram_bytes      = old_vram_bytes;
-        e->last_compact_at = old_compact_at;
-        e->file_current    = 0;         /* a failed save may have removed a file */
-        e->compact_count--;
         pthread_mutex_unlock(&g_index_mutex);
         send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
                         "save_index failed after compact");
         return;
     }
+
+    /* Swap handle + tids. */
+    free_delta_cache(e);
+    e->delta_residency = 0;
+    CuvsCagraIndex old_handle = e->handle;
+    uint64_t *old_tids         = e->tids;
+    e->handle = new_handle;
+    e->tids = new_tids;
+    e->n_vecs      = new_n;
+    e->file_current = save_status == 0;
+    e->legacy_vectors_stale = true;
+    free_main_bf_cache(e); /* Compact changed the item-id to TID mapping. */
+    e->n_extended       = 0;
+    e->compact_count++;
+    e->last_compact_at  = time(NULL);
+    const int width_after = cuvs_cagra_graph_degree(new_handle);
+    if (width_after > 0)
+        e->graph_degree = width_after;
+    else if (cmd->graph_degree > 0)
+        e->graph_degree = (int)cmd->graph_degree;
+    e->vram_bytes  = estimate_vram_bytes(new_n, (int)e->dim, e->graph_degree);
+
+    if (save_status == 0)
+        finish_saved_index(e);
+    else
+        xlog_retire(e);
+
     cuvs_cagra_free(old_handle, (int)e->gpu_device_id);
     free(old_tids);
 
@@ -14184,17 +17090,33 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     free(e->rev_item_ids); e->rev_item_ids = NULL;
     build_rev_tid_map(e);
 
-    /* Retain the mark if removing its tombstone failed. */
-    if ((unlink(tombstone_path) == 0 || errno == ENOENT) && !by_tid)
-        absorbed_unlink(cmd->db_oid, cmd->index_oid);
+    if (save_status != 0)
+    {
+        mark_compact_pending(e, save_dir, false);
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
+                        "save_index failed after compact");
+        return;
+    }
+    if (!finish_compact_tombstones(e, save_dir, tombstone_path))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
+                        "cannot remove compacted tombstones");
+        return;
+    }
 
     pthread_mutex_unlock(&g_index_mutex);
 
-    LOG_INFO("[handle_compact] %u/%u: compact OK, %lld vecs remaining\n",
-             cmd->db_oid, cmd->index_oid, (long long)new_n);
+    LOG_INFO("[handle_compact] %u/%u: compact OK, %lld vecs remaining, graph width %d -> %d\n",
+             cmd->db_oid, cmd->index_oid, (long long)new_n, width_before, width_after);
 
     CuvsReplyHeader ok = {0};
     ok.status = CUVS_STATUS_OK;
+    /* The graph width before and after this compaction (0 = unknown); the
+     * backend reports a change or a kept width (cuvs_ipc_compact). */
+    ok.latency_us = width_before > 0 ? (uint32_t)width_before : 0;
+    ok.n_results  = width_after > 0 ? (uint32_t)width_after : 0;
     if (compact_notice[0])
         cuvs_notice_append(ok.notice_out, sizeof(ok.notice_out), compact_notice, "");
     send_foreground_reply(client_fd, &ok);
@@ -15695,6 +18617,135 @@ map_page_shm(const char *key, size_t key_size, size_t bytes)
     return mem;
 }
 
+typedef struct PageBfBuild
+{
+    PageGraphFoldRef graph_ref;
+    CuvsCagraIndex source;
+    size_t resident_bytes;
+    size_t reservation;
+    uint32_t precision;
+} PageBfBuild;
+
+/* Before replying to a BF miss, reserve capacity and pin the exact graph.
+ * Optional BF copies do not evict another graph to obtain capacity. */
+static void
+page_bf_claim_locked(PageCagraGraph *graph, uint32_t precision, PageBfBuild *build)
+{
+    const int gpu = graph->gpu;
+    const size_t vector_width = (size_t) graph->dim * (precision == 1 ? 2 : 4);
+    const size_t row_bytes = vector_width + sizeof(float); /* includes cuVS norms */
+    uint64_t now = cuvs_hnsw_monotonic_us();
+    size_t limit, used, resident, peak;
+
+    if (g_shutdown || g_unlocked_gpu_jobs || g_pending_build_vram[gpu] || g_page_bf_waiters[gpu] ||
+        now < graph->bf_retry_after[precision] || graph->n_slots > SIZE_MAX / row_bytes)
+        return;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (__atomic_load_n(&g_fold_waiters[gpu], __ATOMIC_SEQ_CST))
+        return;
+#endif
+    graph->bf_retry_after[precision] = now + UINT64_C(1000000);
+    resident = (size_t) graph->n_slots * row_bytes;
+    peak = admission_needed_bytes(resident);
+    limit = budget_eff_bytes(gpu);
+    used = total_vram_used(gpu);
+    if (peak >= CUVS_ADMISSION_BYTES_SATURATED ||
+        resident > SIZE_MAX - g_page_graph_bytes[gpu] ||
+        (limit && (used >= limit || peak > limit - used)) || peak > gpu_free_vram_bytes(gpu))
+        return;
+
+    build->source = page_graph_fold_pin_locked(graph, &build->graph_ref);
+    if (!build->source)
+        return;
+    build->resident_bytes = resident;
+    build->reservation = peak;
+    build->precision = precision;
+    reserve_build_vram(peak, gpu);
+    g_page_bf_claim[gpu] = peak;
+    ++g_page_bf_owners;
+    ++g_unlocked_gpu_jobs;
+}
+
+/* Caller holds the registry lock and found no copy at this precision. Returns
+ * true for the first miss, which the caller logs after unlocking. */
+static bool
+page_bf_miss_locked(PageCagraGraph *graph, uint32_t precision, PageBfBuild *build)
+{
+    uint32_t bit = 1u << precision;
+    bool first = (graph->bf_miss_reported & bit) == 0;
+
+    graph->bf_miss_reported |= bit;
+    page_bf_claim_locked(graph, precision, build);
+    return first;
+}
+
+static void
+page_bf_log_miss(const CuvsCmdFrame *cmd)
+{
+    LOG_INFO("[page-bf] %u/%u precision=%u missing; use exact heap search\n",
+             cmd->db_oid, cmd->index_oid, cmd->bf_precision);
+}
+
+/* The connection thread can materialize the copy after delivering the
+ * fallback reply. GPU allocation and copying happen outside g_index_mutex. */
+static void
+page_bf_complete(PageBfBuild *build, bool replied)
+{
+    PageCagraGraph *graph = build->graph_ref.entry;
+    CuvsBfIndex bf = NULL;
+    CuvsBfBuildStatus status = CUVS_BF_BUILD_FAILED;
+    uint32_t precision = build->precision;
+
+    if (!graph)
+        return;
+    if (replied && !g_shutdown)
+    {
+#ifdef CUVS_TEST_HOOKS
+        page_overlay_test_gate("CUVS_TEST_PAGE_BF_ALLOC_FIFO");
+#endif
+        status = cuvs_bf_build_from_cagra(build->source, graph->n_slots, graph->dim,
+                                         graph->metric, precision, graph->gpu, &bf);
+    }
+    if (status == CUVS_BF_BUILD_CUDA_UNCONFIRMED)
+    {
+        /* Preserve the borrowed graph and its charge until context teardown. */
+        LOG_ERROR("[page-bf] CUDA completion unconfirmed gpu=%d db=%u index=%u precision=%u\n",
+                  graph->gpu, graph->db_oid, graph->index_oid, precision);
+        _Exit(EXIT_FAILURE);
+    }
+
+    pthread_mutex_lock(&g_index_mutex);
+    if (bf && !graph->fold_retired && !g_shutdown)
+    {
+        graph->bf[precision] = bf;
+        graph->bf_bytes[precision] = build->resident_bytes;
+        g_page_graph_bytes[graph->gpu] += build->resident_bytes;
+        bf = NULL;
+    }
+    if (bf)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        cuvs_bf_free(bf, graph->gpu);
+        pthread_mutex_lock(&g_index_mutex);
+    }
+    graph->bf_retry_after[precision] = cuvs_hnsw_monotonic_us() + UINT64_C(1000000);
+    release_build_vram(build->reservation, graph->gpu);
+    g_page_bf_claim[graph->gpu] = 0;
+    --g_unlocked_gpu_jobs;
+    pthread_cond_broadcast(&g_page_bf_finished);
+    pthread_mutex_unlock(&g_index_mutex);
+
+#ifdef CUVS_TEST_HOOKS
+    if (status == CUVS_BF_BUILD_OK)
+        page_overlay_test_gate("CUVS_TEST_PAGE_BF_UNPIN_FIFO");
+#endif
+    /* Unpin can destroy a retired graph. Keep ownership through that free. */
+    page_graph_fold_unpin(&build->graph_ref);
+    pthread_mutex_lock(&g_index_mutex);
+    --g_page_bf_owners;
+    pthread_mutex_unlock(&g_index_mutex);
+}
+
 static int
 page_graph_search(PageCagraGraph *graph, const CuvsCmdFrame *cmd, const float *queries,
                   int nq, int k, const uint32_t *excluded, CuvsSearchResult *raw)
@@ -15731,6 +18782,7 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
 {
     CuvsPageSearchRequest request;
     CuvsReplyHeader reply = {0};
+    PageBfBuild bf_build = {0};
     void *query = MAP_FAILED, *filter = MAP_FAILED;
     const float *vectors;
     CuvsSearchResult *raw = NULL;
@@ -15738,6 +18790,7 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
     size_t bytes = 0, filter_bytes = 0;
     int nq = 1;
     bool report_missing_bf = false;
+    bool replied;
     bool batch = cmd->op == CUVS_OP_SEARCH_PAGES_BATCH;
     bool filtered = cmd->op == CUVS_OP_SEARCH_PAGES_FILTERED;
     uint32_t prefix = batch ? 2 * sizeof(uint32_t) : 0;
@@ -15786,15 +18839,25 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
     clock_gettime(CLOCK_MONOTONIC, &start);
     pthread_mutex_lock(&g_index_mutex);
     PageCagraGraph *graph = find_page_graph(cmd, &request);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (!graph)
+        page_sweep_absent_locked(cmd->db_oid, cmd->index_oid, &request);
+#endif
     if (!graph || graph->dim != cmd->dim || graph->metric != cmd->metric)
         reply.status = CUVS_STATUS_NOT_FOUND;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    else if (graph->placeholder_boot)
+        reply.status = filtered || batch ? CUVS_STATUS_NOT_FOUND :
+            CUVS_STATUS_PAGE_NEED; /* An ordinary scan retries with its PG boot ID. */
+    else if (graph->proxy_rows)
+        reply.status = CUVS_STATUS_NOT_FOUND; /* This opcode has no slot-overlay merge. */
+#endif
     else if ((filtered || cmd->search_mode == 1) && !graph->bf[cmd->bf_precision])
     {
-        uint32_t bit = 1u << cmd->bf_precision;
-
-        report_missing_bf = (graph->bf_miss_reported & bit) == 0;
-        graph->bf_miss_reported |= bit;
+        report_missing_bf = page_bf_miss_locked(graph, cmd->bf_precision, &bf_build);
         reply.status = CUVS_STATUS_NO_VECTORS;
+        record_page_search_stat(graph, cmd, reply.status, 0, 0,
+                                "page brute-force vectors are not resident");
     }
     else
     {
@@ -15827,12 +18890,19 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
                         row[written++].tid = CUVS_PAGE_SLOT_INVALID;
                 reply.n_results += written;
             }
+            clock_gettime(CLOCK_MONOTONIC, &finish);
+            record_page_search_stat(graph, cmd, CUVS_STATUS_OK,
+                                    (uint32_t) ((finish.tv_sec - start.tv_sec) * 1000000 +
+                                                (finish.tv_nsec - start.tv_nsec) / 1000),
+                                    reply.n_results / (uint32_t) nq, NULL);
         }
+        else
+            record_page_search_stat(graph, cmd, reply.status, 0, 0,
+                                    "page search failed on the GPU");
     }
     pthread_mutex_unlock(&g_index_mutex);
     if (report_missing_bf)
-        LOG_INFO("[page-bf] %u/%u precision=%u missing; use exact heap search\n",
-                 cmd->db_oid, cmd->index_oid, cmd->bf_precision);
+        page_bf_log_miss(cmd);
     clock_gettime(CLOCK_MONOTONIC, &finish);
     reply.latency_us = (uint32_t) ((finish.tv_sec - start.tv_sec) * 1000000 +
                                   (finish.tv_nsec - start.tv_nsec) / 1000);
@@ -15841,9 +18911,11 @@ done:
     if (query != MAP_FAILED) munmap(query, bytes);
     if (filter != MAP_FAILED) munmap(filter, filter_bytes);
     free(raw);
-    if (send_all(client_fd, &reply, sizeof(reply)) == 0 && reply.n_results)
+    replied = send_all(client_fd, &reply, sizeof(reply)) == 0;
+    if (replied && reply.n_results)
         send_all(client_fd, results, reply.n_results * sizeof(*results));
     free(results);
+    page_bf_complete(&bf_build, replied);
 }
 
 static void
@@ -15859,9 +18931,212 @@ initialize_page_daemon_id(void)
 #define PAGE_FOLD_MIN_POSITIONS 100U
 #define PAGE_FOLD_MAX_POSITIONS (4U * CUVS_PAGE_BATCH_MAX)
 #define PAGE_FOLD_IDLE_US (300 * UINT64_C(1000000))
+#define PAGE_FOLD_CACHE_IDLE_US (30 * UINT64_C(1000000))
+
+static uint32_t g_page_fold_batch_rows;
+static bool g_page_fold_profile;
+
+typedef struct PageFoldHostGraphBinding
+{
+    const void *device_graph;
+    uint64_t daemon_id;
+    uint64_t boot_id;
+    uint64_t graph_nonce;
+    uint64_t registered_order;
+    uint64_t rows;
+    uint64_t degree;
+} PageFoldHostGraphBinding;
+
+typedef struct PageFoldHostGraphCache
+{
+    uint32_t *graph;
+    size_t bytes;
+    uint64_t expires_us;
+    PageFoldHostGraphBinding binding;
+} PageFoldHostGraphCache;
+
+static pthread_mutex_t g_page_fold_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+static PageFoldHostGraphCache g_page_fold_idle_cache[CUVS_MAX_GPUS];
+static uint64_t g_page_fold_cache_epoch;
+
+static void
+page_fold_configure(void)
+{
+    const char *batch = getenv("CUVS_PAGE_FOLD_BATCH_ROWS");
+    const char *profile = getenv("CUVS_PAGE_FOLD_PROFILE");
+
+    if (batch)
+    {
+        char *end;
+        unsigned long rows;
+
+        errno = 0;
+        rows = strtoul(batch, &end, 10);
+        if (*batch < '0' || *batch > '9' || *end || errno || rows > PAGE_FOLD_MAX_POSITIONS)
+            LOG_WARN("[page_fold] CUVS_PAGE_FOLD_BATCH_ROWS must be 0..%u; using the default fold policy\n",
+                     PAGE_FOLD_MAX_POSITIONS);
+        else
+            g_page_fold_batch_rows = (uint32_t) rows;
+    }
+    if (profile)
+    {
+        g_page_fold_profile = strcmp(profile, "1") == 0;
+        if (!g_page_fold_profile && strcmp(profile, "0") != 0)
+            LOG_WARN("[page_fold] CUVS_PAGE_FOLD_PROFILE must be 0 or 1; profiling is off\n");
+    }
+    if (batch || profile)
+        LOG_INFO("[page_fold] optimized=%d min_positions=%u max_positions=%u profile=%d\n",
+                 g_page_fold_batch_rows != 0, g_page_fold_batch_rows ? 1U : PAGE_FOLD_MIN_POSITIONS,
+                 g_page_fold_batch_rows ? g_page_fold_batch_rows : PAGE_FOLD_MAX_POSITIONS,
+                 g_page_fold_profile);
+}
+
+static void
+page_fold_host_graph_release(PageFoldHostGraphCache *cache)
+{
+    if (cache->graph)
+    {
+        free(cache->graph);
+        cuvs_page_overlay_unreserve(&g_page_overlay_budget, cache->bytes);
+        *cache = (PageFoldHostGraphCache) {0};
+    }
+}
+
+static void
+page_fold_host_graph_return(int device, PageFoldHostGraphCache *cache, uint64_t epoch)
+{
+    if (!cache->graph)
+        return;
+    pthread_mutex_lock(&g_page_fold_cache_mutex);
+    if (epoch == g_page_fold_cache_epoch)
+    {
+        g_page_fold_idle_cache[device] = *cache;
+        *cache = (PageFoldHostGraphCache) {0};
+    }
+    pthread_mutex_unlock(&g_page_fold_cache_mutex);
+    page_fold_host_graph_release(cache);
+}
+
+static uint64_t
+page_fold_host_graph_take(int device, PageFoldHostGraphCache *cache)
+{
+    uint64_t epoch;
+
+    pthread_mutex_lock(&g_page_fold_cache_mutex);
+    epoch = g_page_fold_cache_epoch;
+    *cache = g_page_fold_idle_cache[device];
+    g_page_fold_idle_cache[device] = (PageFoldHostGraphCache) {0};
+    pthread_mutex_unlock(&g_page_fold_cache_mutex);
+    return epoch;
+}
+
+static void
+page_fold_host_graph_expire(int device, uint64_t now)
+{
+    pthread_mutex_lock(&g_page_fold_cache_mutex);
+    if (g_page_fold_idle_cache[device].graph && now >= g_page_fold_idle_cache[device].expires_us)
+        page_fold_host_graph_release(&g_page_fold_idle_cache[device]);
+    pthread_mutex_unlock(&g_page_fold_cache_mutex);
+}
+
+/* Caller holds the cache mutex across reclaim and retry. Borrowed mirrors
+ * stay with their producers until CUDA completes and cannot return idle
+ * after any request registers pressure. */
+static void
+page_fold_reclaim_idle_caches_locked(void)
+{
+    ++g_page_fold_cache_epoch;
+    for (int gpu = 0; gpu < CUVS_MAX_GPUS; ++gpu)
+        page_fold_host_graph_release(&g_page_fold_idle_cache[gpu]);
+}
+
+static uint32_t
+page_fold_retry_host_alloc(const CuvsPageOverlayRequest *request, size_t bytes,
+                           CuvsPageOverlayChunk **result)
+{
+    uint32_t status;
+
+    pthread_mutex_lock(&g_page_fold_cache_mutex);
+    page_fold_reclaim_idle_caches_locked();
+    status = cuvs_page_overlay_alloc(&g_page_overlay_budget, request, bytes, result);
+    pthread_mutex_unlock(&g_page_fold_cache_mutex);
+    return status;
+}
+
+static bool
+page_fold_host_graph_grow(PageFoldHostGraphCache *cache, size_t bytes)
+{
+    if (bytes <= cache->bytes)
+        return true;
+
+    /* A little spare capacity lets successive folds reuse the allocation.
+     * Charge both buffers while realloc can still need the old storage. */
+    size_t capacity = bytes + bytes / 8;
+    if (capacity < bytes || !cuvs_page_overlay_reserve(&g_page_overlay_budget, capacity))
+    {
+        capacity = bytes;
+        if (!cuvs_page_overlay_reserve(&g_page_overlay_budget, capacity))
+            return false;
+    }
+    uint32_t *graph = realloc(cache->graph, capacity);
+    if (!graph)
+    {
+        cuvs_page_overlay_unreserve(&g_page_overlay_budget, capacity);
+        return false;
+    }
+    if (cache->bytes)
+        cuvs_page_overlay_unreserve(&g_page_overlay_budget, cache->bytes);
+    cache->graph = graph;
+    cache->bytes = capacity;
+    return true;
+}
+
+/* The SDK can own the graph mirror when the retained allocation cannot fit.
+ * Reserve any dataset mirror before growing the cache so that its spare
+ * capacity cannot consume the active fold's dataset budget. */
+static bool
+page_fold_reserve_mirrors(size_t mirrors, size_t graph_bytes,
+                          PageFoldHostGraphCache *cache, CuvsCagraFoldControl *control,
+                          const void **result_device_graph, size_t *charge)
+{
+    if (control->optimized)
+    {
+        size_t dataset_bytes = mirrors - graph_bytes;
+        const void *cached_device_graph = cache->binding.device_graph;
+
+        /* The SDK may overwrite the host graph even on failure. */
+        cache->binding = (PageFoldHostGraphBinding) {0};
+        if (!dataset_bytes || cuvs_page_overlay_reserve(&g_page_overlay_budget, dataset_bytes))
+        {
+            if (page_fold_host_graph_grow(cache, graph_bytes))
+            {
+                control->host_graph = cache->graph;
+                control->cached_device_graph = cached_device_graph;
+                control->result_device_graph = result_device_graph;
+                *charge = dataset_bytes;
+                return true;
+            }
+            if (dataset_bytes)
+                cuvs_page_overlay_unreserve(&g_page_overlay_budget, dataset_bytes);
+        }
+        page_fold_host_graph_release(cache);
+    }
+
+    bool reserved = cuvs_page_overlay_reserve(&g_page_overlay_budget, mirrors);
+    if (!reserved && control->optimized)
+    {
+        pthread_mutex_lock(&g_page_fold_cache_mutex);
+        page_fold_reclaim_idle_caches_locked();
+        reserved = cuvs_page_overlay_reserve(&g_page_overlay_budget, mirrors);
+        pthread_mutex_unlock(&g_page_fold_cache_mutex);
+    }
+    if (reserved)
+        *charge = mirrors;
+    return reserved;
+}
 
 static PageCagraGraph *
-page_fold_pick_locked(int device, uint64_t now)
+page_fold_pick_locked(int device, uint64_t now, bool ignore_retry, uint64_t registered_order)
 {
     PageCagraGraph *best = NULL;
     uint64_t best_priority = 0;
@@ -15871,6 +19146,8 @@ page_fold_pick_locked(int device, uint64_t now)
     {
         uint64_t pending, priority;
 
+        if (registered_order && entry->registered_order != registered_order)
+            continue;
         if (entry->gpu != device || !entry->handle || !entry->n_slots ||
             !entry->overlay.boot_id || entry->overlay.covered_upto <= entry->folded)
         {
@@ -15881,8 +19158,11 @@ page_fold_pick_locked(int device, uint64_t now)
         if (!entry->fold_pending_since)
             entry->fold_pending_since = now;
         pending = entry->overlay.covered_upto - entry->folded;
-        if (entry->fold_candidate || entry->fold_retry_after > now ||
-            (pending < PAGE_FOLD_MIN_POSITIONS && now - entry->fold_pending_since < PAGE_FOLD_IDLE_US))
+        /* A manual fold lifts only the default policy's size and idle wait. */
+        if (entry->fold_candidate || (!ignore_retry && entry->fold_retry_after > now) ||
+            (!g_page_fold_batch_rows && pending < PAGE_FOLD_MIN_POSITIONS &&
+             entry->fold_urgent_upto <= entry->folded &&
+             now - entry->fold_pending_since < PAGE_FOLD_IDLE_US))
             continue;
         priority = pending * (1 + (entry->last_search >= recent ? (uint64_t) entry->hits : 0));
         if (priority > best_priority)
@@ -15894,15 +19174,39 @@ page_fold_pick_locked(int device, uint64_t now)
     return best;
 }
 
-/* The retained prefix is immutable. Copy packed vectors into slot order and
- * fill dead positions from the first live row of their 64-slot batch. */
+#ifdef CUVS_PAGE_OVERLAY_GPU
+static void
+page_gpu_clear_host_hold_locked(void)
+{
+    g_page_gpu_host_fold_order = 0;
+    __atomic_store_n(&g_page_gpu_host_fold_device, -1, __ATOMIC_RELEASE);
+}
+
+static uint32_t
+page_gpu_allocated_devices_locked(bool include_pending)
+{
+    uint32_t mask = 0;
+
+    for (int device = 0; device < CUVS_MAX_GPUS; ++device)
+        if (g_page_gpu_live[device] || (include_pending && g_page_gpu_reserved[device]))
+            mask |= UINT32_C(1) << device;
+    return mask;
+}
+#endif
+
+/* Copy the pinned overlay into slot order. A live row in the chunk is the
+ * first choice for filling dead positions. An optimized fold without a live
+ * base slot may use another supplied vector when its batch is all dead. */
 static uint32_t
 page_fold_copy_rows(const CuvsPageOverlayChunk *chunk, uint64_t from, uint64_t upto,
-                     uint32_t dim, float *vectors, unsigned char *live, bool base_sample)
+                     uint32_t dim, float *vectors, unsigned char *live, bool base_sample,
+                     bool allow_overlay_sample)
 {
     size_t row_bytes = (size_t) dim * sizeof(float);
     uint32_t count = (uint32_t) (upto - from);
     uint64_t cursor = chunk ? chunk->from + chunk->positions : 0;
+    const float *overlay_sample = NULL;
+    uint64_t sample_position = UINT64_MAX;
 
     while (chunk && cursor > from)
     {
@@ -15914,12 +19218,19 @@ page_fold_copy_rows(const CuvsPageOverlayChunk *chunk, uint64_t from, uint64_t u
         {
             uint64_t position = chunk->from + i;
 
-            if (position >= upto)
+            if (position >= upto && (!allow_overlay_sample || position >= sample_position))
                 break;
             if (chunk->marks[i].state != CUVS_PAGE_POSITION_VECTOR)
                 continue;
             if (position >= from)
             {
+                if (allow_overlay_sample && position < sample_position)
+                {
+                    overlay_sample = packed;
+                    sample_position = position;
+                }
+                if (position >= upto)
+                    break;
                 uint32_t slot = (uint32_t) (position - from);
 
                 memcpy(vectors + (size_t) slot * dim, packed, row_bytes);
@@ -15943,8 +19254,15 @@ page_fold_copy_rows(const CuvsPageOverlayChunk *chunk, uint64_t from, uint64_t u
         if (sample == end)
         {
             if (!base_sample)
-                return first;
-            memset(vectors + (size_t) first * dim, 0, (end - first) * row_bytes);
+            {
+                if (!overlay_sample)
+                    return first;
+                for (uint32_t row = first; row < end; ++row)
+                    memcpy(vectors + (size_t) row * dim, overlay_sample, row_bytes);
+                memset(live + first, 1, end - first);
+            }
+            else
+                memset(vectors + (size_t) first * dim, 0, (end - first) * row_bytes);
             continue;
         }
         for (uint32_t i = first; i < end; ++i)
@@ -15966,42 +19284,113 @@ page_fold_run(int device)
     CuvsPageFoldEvent event;
     CuvsCagraIndex old_handle, new_handle = NULL;
     CuvsCagraFoldShape shape;
-    CuvsCagraFoldControl control = {.should_yield = page_fold_should_yield, .context = &device};
+    CuvsCagraFoldPhases phases;
+    CuvsCagraFoldControl control = {
+        .should_yield = page_fold_should_yield, .context = &device,
+        .optimized = g_page_fold_batch_rows != 0,
+    };
     CuvsCagraFoldStatus status = CUVS_CAGRA_FOLD_INVALID;
     uint64_t now = admission_mono_us();
+    uint64_t staging_us = 0;
+    PageFoldHostGraphCache cache = {0};
+    uint64_t cache_epoch = 0;
+    const void *result_device_graph = NULL;
+    float *rows = NULL;
     size_t peak, limit, used, host_bytes, host_mirror_charge = 0;
     uint64_t pending, retained, claim;
-    uint32_t wanted, dim, base_sample;
+    uint32_t max_positions = control.optimized ? g_page_fold_batch_rows : PAGE_FOLD_MAX_POSITIONS;
+    uint32_t wanted, dim, base_sample, proxy_count;
     uint32_t staging_status;
-    bool offered = false;
+    bool offered = false, mirrors_reserved = false;
+#ifdef CUVS_PAGE_OVERLAY_GPU
+    bool retried_after_reclaim = false;
+    uint64_t selected_order = 0;
+    bool host_fold_can_fit;
+    uint64_t fold_retry_after;
+    uint32_t reclaim_devices = 0;
+#endif
 
     (void) pthread_once(&g_page_daemon_once, initialize_page_daemon_id);
     if (!g_page_daemon_id)
         return;
 
+#ifdef CUVS_PAGE_OVERLAY_GPU
+retry_admission:
+#endif
     pthread_mutex_lock(&g_index_mutex);
     if (g_pending_build_vram[device] || g_unlocked_gpu_jobs || page_fold_should_yield(&device))
         goto defer;
-    parent = page_fold_pick_locked(device, now);
+#ifdef CUVS_PAGE_OVERLAY_GPU
+    if (g_page_gpu_fold_waiting[device] &&
+        !page_fold_pick_locked(device, now, true, g_page_gpu_fold_waiting[device]))
+        __atomic_store_n(&g_page_gpu_fold_waiting[device], 0, __ATOMIC_RELEASE);
+    if (g_page_gpu_host_fold_device == device &&
+        !page_fold_pick_locked(device, now, true, g_page_gpu_host_fold_order))
+        page_gpu_clear_host_hold_locked();
+    if (!retried_after_reclaim)
+    {
+        /* Host staging shares its budget across devices. Give its blocked
+         * fold the pinned workspaces from all devices before the retry. */
+        if (g_page_gpu_host_fold_device == device)
+            reclaim_devices = page_gpu_allocated_devices_locked(false);
+        if (g_page_gpu_fold_waiting[device] && g_page_gpu_live[device])
+            reclaim_devices |= UINT32_C(1) << device;
+        if (reclaim_devices)
+            goto reclaim_cache;
+    }
+#endif
+    parent = NULL;
+#ifdef CUVS_PAGE_OVERLAY_GPU
+    /* Give a ready hold owner the reclaimed capacity before ordinary
+     * priority can pick another graph. Backoff still applies. */
+    if (g_page_gpu_host_fold_device == device)
+        parent = page_fold_pick_locked(device, now, false, g_page_gpu_host_fold_order);
+    if (!parent && g_page_gpu_fold_waiting[device])
+        parent = page_fold_pick_locked(device, now, false, g_page_gpu_fold_waiting[device]);
+#endif
+    if (!parent)
+        parent = page_fold_pick_locked(device, now, false, 0);
     if (!parent)
         goto defer;
+#ifdef CUVS_PAGE_OVERLAY_GPU
+    selected_order = parent->registered_order;
+    fold_retry_after = parent->fold_retry_after;
+#endif
     parent->fold_retry_after = now + UINT64_C(1000000);
     pending = parent->overlay.covered_upto - parent->folded;
-    wanted = pending < PAGE_FOLD_MAX_POSITIONS ? (uint32_t) pending : PAGE_FOLD_MAX_POSITIONS;
+    wanted = pending < max_positions ? (uint32_t) pending : max_positions;
     dim = parent->dim;
     base_sample = parent->fold_live_base_slot;
-    if (!dim || wanted > (SIZE_MAX - wanted) / sizeof(float) / dim ||
+    proxy_count = (uint32_t) (parent->n_slots - parent->boundary.graph_rows);
+    if (!dim || wanted + proxy_count > (SIZE_MAX - wanted - proxy_count) / sizeof(float) / dim ||
         cuvs_cagra_fold_shape(parent->handle, &shape) != 0 ||
-        shape.rows != parent->n_slots || shape.dim != dim)
+        shape.rows != parent->boundary.graph_rows || shape.dim != dim ||
+        (proxy_count && !parent->proxy_rows))
         goto defer;
-    claim = cuvs_cagra_fold_peak_bytes(shape.rows, wanted, dim, shape.stride, shape.degree, &retained);
+    claim = cuvs_cagra_fold_peak_bytes(shape.rows, wanted + proxy_count, dim, shape.stride,
+                                       shape.degree, &retained);
     if (claim >= CUVS_ADMISSION_BYTES_SATURATED || claim > SIZE_MAX)
         goto defer;
     peak = (size_t) claim;
     limit = budget_eff_bytes(device);
     used = total_vram_used(device);
     if ((limit && (used >= limit || peak > limit - used)) || peak > gpu_free_vram_bytes(device))
+    {
+#ifdef CUVS_PAGE_OVERLAY_GPU
+        if (!retried_after_reclaim && g_page_gpu_live[device])
+        {
+            /* Stop new scoring and allocations before trying to surrender
+             * optional backing. The active search owns the workspace until
+             * its result has been assembled. Retry without a stale graph pin. */
+            if (!g_page_gpu_fold_waiting[device])
+                __atomic_store_n(&g_page_gpu_fold_waiting[device], selected_order, __ATOMIC_RELEASE);
+            parent->fold_retry_after = fold_retry_after;
+            reclaim_devices = UINT32_C(1) << device;
+            goto reclaim_cache;
+        }
+#endif
         goto defer;
+    }
 
     event = (CuvsPageFoldEvent) {
         .length = sizeof(event), .db_oid = parent->db_oid, .index_oid = parent->index_oid,
@@ -16020,46 +19409,115 @@ page_fold_run(int device)
     reserve_build_vram(peak, device);
     g_fold_claim[device] = peak;
     __atomic_store_n(&g_fold_active[device], true, __ATOMIC_SEQ_CST);
+#ifdef CUVS_PAGE_OVERLAY_GPU
+    if (g_page_gpu_fold_waiting[device] == selected_order)
+        __atomic_store_n(&g_page_gpu_fold_waiting[device], 0, __ATOMIC_RELEASE);
+#endif
     uint64_t started = admission_mono_us();
     pthread_mutex_unlock(&g_index_mutex);
     LOG_INFO("[page_fold_begin] gpu=%d db=%u index=%u positions=%u reserve=%zu mono_us=%llu daemon_id=%llu\n",
              device, event.db_oid, event.index_oid, wanted, peak,
              (unsigned long long) started, (unsigned long long) event.daemon_id);
 
-    host_bytes = (size_t) wanted * dim * sizeof(float);
-    staging_status = cuvs_page_overlay_alloc(&g_page_overlay_budget, &(CuvsPageOverlayRequest) {0},
-                                             host_bytes + wanted, &staging);
+    uint64_t staging_started = 0;
+    if (g_page_fold_profile)
+    {
+        phases = (CuvsCagraFoldPhases) {0};
+        control.phases = &phases;
+        staging_started = admission_mono_us();
+    }
+    if (control.optimized)
+    {
+        /* Select and pin the source before borrowing its cache so no-work
+         * polls leave the cache available to concurrent supply. */
+        cache_epoch = page_fold_host_graph_take(device, &cache);
+        const PageFoldHostGraphBinding *binding = &cache.binding;
+        if (cache.graph &&
+            (started >= cache.expires_us ||
+             binding->daemon_id != event.daemon_id || binding->boot_id != event.boot_id ||
+             binding->graph_nonce != event.parent_graph_nonce || binding->registered_order != parent->registered_order ||
+             binding->rows != shape.rows || binding->degree != shape.degree))
+            page_fold_host_graph_release(&cache);
+    }
+
+    host_bytes = (size_t) (wanted + proxy_count) * dim * sizeof(float);
+    size_t staging_bytes = host_bytes + wanted + proxy_count;
+    const CuvsPageOverlayRequest staging_request = {0};
+#ifdef CUVS_PAGE_OVERLAY_GPU
+    size_t staging_charge;
+    uint64_t minimum_mirror = (retained / (shape.rows + proxy_count + wanted)) *
+        (shape.rows + proxy_count + 1);
+
+    host_fold_can_fit = cuvs_page_overlay_allocation_bytes(staging_bytes, &staging_charge) &&
+        staging_charge <= g_page_overlay_budget.limit &&
+        minimum_mirror <= g_page_overlay_budget.limit - staging_charge;
+#endif
+    staging_status = cuvs_page_overlay_alloc(&g_page_overlay_budget, &staging_request,
+                                             staging_bytes, &staging);
+    if (staging_status == CUVS_STATUS_PAGE_OVERLAY_HOST_FULL && cache.graph)
+    {
+        page_fold_host_graph_release(&cache);
+        staging_status = cuvs_page_overlay_alloc(&g_page_overlay_budget, &staging_request,
+                                                 staging_bytes, &staging);
+    }
+    if (staging_status == CUVS_STATUS_PAGE_OVERLAY_HOST_FULL && control.optimized)
+        staging_status = page_fold_retry_host_alloc(&staging_request, staging_bytes, &staging);
     if (staging_status == CUVS_STATUS_OK)
     {
-        float *rows = (float *) staging->marks;
+        rows = (float *) staging->marks;
         unsigned char *live = (unsigned char *) rows + host_bytes;
+        size_t proxy_bytes = (size_t) proxy_count * dim * sizeof(float);
+        bool base_placeholder = base_sample && base_sample <= shape.rows;
 
-        memset(live, 0, wanted);
+        if (proxy_count)
+            memcpy(rows, parent->proxy_rows->marks, proxy_bytes);
+        memset(live, 1, proxy_count);
+        memset(live + proxy_count, 0, wanted);
         event.positions = page_fold_copy_rows(snapshot, event.parent_folded,
-                                             event.parent_folded + wanted, dim, rows, live, base_sample != 0);
-        if (memchr(live, 0, event.positions))
+                                             event.parent_folded + wanted, dim,
+                                             rows + (size_t) proxy_count * dim,
+                                             live + proxy_count, base_sample != 0,
+                                             control.optimized && !base_sample);
+        if (memchr(live + proxy_count, 0, event.positions))
         {
-            control.filled_rows = live;
-            control.placeholder_slot = base_sample - 1;
+            if (base_placeholder)
+            {
+                control.filled_rows = live;
+                control.placeholder_slot = base_sample - 1;
+            }
+            else if (base_sample)
+            {
+                const float *sample = rows + (size_t) (base_sample - 1 - shape.rows) * dim;
+
+                for (uint32_t i = proxy_count; i < proxy_count + event.positions; ++i)
+                    if (!live[i])
+                        memcpy(rows + (size_t) i * dim, sample, (size_t) dim * sizeof(float));
+            }
         }
         if (event.positions && shm_key_random((unsigned char *) &event.graph_nonce, sizeof(event.graph_nonce)) == 0 &&
             event.graph_nonce && event.graph_nonce != event.parent_graph_nonce && event.graph_nonce != event.base_nonce)
         {
-            /* SDK host_graph and host_dataset mirror the output layout.
-             * Account for both while the packed input and overlay are live. */
-            retained = retained / (shape.rows + wanted) * (shape.rows + event.positions);
-            size_t mirrors = (size_t) retained;
+            uint64_t output_rows = shape.rows + proxy_count + event.positions;
+            /* The peak check bounded the graph, proxy rows and pending batch. */
+            retained = retained / (shape.rows + proxy_count + wanted) * output_rows;
+            size_t graph_bytes = control.optimized ? (size_t) (output_rows * shape.degree * sizeof(uint32_t)) : 0;
+            size_t mirrors = control.optimized && shape.stride == dim ? graph_bytes : (size_t) retained;
 
-            if (cuvs_page_overlay_reserve(&g_page_overlay_budget, mirrors))
-            {
-                host_mirror_charge = mirrors;
-                status = cuvs_cagra_fold_reuse_with_yield(old_handle, rows, event.positions,
-                                                          (int) dim, device, &new_handle, &control);
-            }
-            else
+#ifdef CUVS_PAGE_OVERLAY_GPU
+            host_fold_can_fit = staging->charged_bytes <= g_page_overlay_budget.limit &&
+                mirrors <= g_page_overlay_budget.limit - staging->charged_bytes;
+#endif
+            mirrors_reserved = page_fold_reserve_mirrors(mirrors, graph_bytes, &cache, &control,
+                                                         &result_device_graph, &host_mirror_charge);
+            if (!mirrors_reserved)
                 staging_status = CUVS_STATUS_PAGE_OVERLAY_HOST_FULL;
         }
     }
+    if (control.phases)
+        staging_us = admission_mono_us() - staging_started;
+    if (mirrors_reserved)
+        status = cuvs_cagra_fold_reuse_with_yield(old_handle, rows, proxy_count + event.positions,
+                                                 (int) dim, device, &new_handle, &control);
 
     if (status == CUVS_CAGRA_FOLD_CUDA_UNCONFIRMED)
     {
@@ -16078,11 +19536,25 @@ page_fold_run(int device)
             offered = page_graph_register_fold_locked(&source, &event, new_handle, (size_t) retained);
         if (offered)
         {
+            if (control.host_graph && result_device_graph)
+            {
+                const PageCagraGraph *candidate = parent->fold_candidate;
+
+                /* ACK installs this same candidate object as the next source. */
+                cache.binding = (PageFoldHostGraphBinding) {
+                    .device_graph = result_device_graph, .daemon_id = event.daemon_id,
+                    .boot_id = event.boot_id, .graph_nonce = candidate->graph_nonce,
+                    .registered_order = candidate->registered_order,
+                    .rows = candidate->n_slots, .degree = shape.degree,
+                };
+            }
             release_build_vram(peak, device);
             g_fold_claim[device] = 0;
         }
         pthread_mutex_unlock(&g_index_mutex);
     }
+    if (control.host_graph && !cache.binding.device_graph)
+        page_fold_host_graph_release(&cache);
     if (new_handle && !offered)
         cuvs_cagra_free(new_handle, device);
     cuvs_page_overlay_release(staging);
@@ -16095,19 +19567,175 @@ page_fold_run(int device)
         release_build_vram(peak, device);
         g_fold_claim[device] = 0;
     }
+#ifdef CUVS_PAGE_OVERLAY_GPU
+    /* The pool may have enough aggregate bytes and still refuse a backing
+     * allocation. Let the next fold attempt reclaim before it tries again. */
+    if (g_page_gpu_live[device] && status == CUVS_CAGRA_FOLD_OOM && !g_page_gpu_fold_waiting[device])
+        __atomic_store_n(&g_page_gpu_fold_waiting[device], selected_order, __ATOMIC_RELEASE);
+    if (g_page_gpu_min_rows && staging_status == CUVS_STATUS_PAGE_OVERLAY_HOST_FULL && host_fold_can_fit &&
+        page_gpu_allocated_devices_locked(true))
+    {
+        if (g_page_gpu_host_fold_device < 0)
+        {
+            g_page_gpu_host_fold_order = selected_order;
+            __atomic_store_n(&g_page_gpu_host_fold_device, device, __ATOMIC_RELEASE);
+        }
+    }
+    else if (g_page_gpu_host_fold_device == device && g_page_gpu_host_fold_order == selected_order)
+        /* This fold reached an actual retry. With no optional claims left,
+         * further suspension would not make its host budget larger. */
+        page_gpu_clear_host_hold_locked();
+#endif
     __atomic_store_n(&g_fold_active[device], false, __ATOMIC_SEQ_CST);
     uint64_t finished = admission_mono_us();
     pthread_cond_broadcast(&g_fold_finished);
     pthread_mutex_unlock(&g_index_mutex);
+    if (offered && cache.binding.device_graph)
+        cache.expires_us = finished + PAGE_FOLD_CACHE_IDLE_US;
+    page_fold_host_graph_return(device, &cache, cache_epoch);
     LOG_INFO("[page_fold] gpu=%d db=%u index=%u positions=%u status=%d offered=%d elapsed_us=%llu staging_status=%u"
              " daemon_id=%llu started_us=%llu mono_us=%llu\n",
              device, event.db_oid, event.index_oid, event.positions, status, offered,
              (unsigned long long) (finished - now), staging_status, (unsigned long long) event.daemon_id,
              (unsigned long long) started, (unsigned long long) finished);
+    if (control.phases)
+        LOG_INFO("[page_fold_phases] gpu=%d db=%u index=%u positions=%u status=%d offered=%d"
+                 " daemon_id=%llu started_us=%llu staging_us=%llu input_us=%llu dataset_us=%llu"
+                 " graph_setup_us=%llu incoming_us=%llu search_us=%llu rank_us=%llu reverse_us=%llu"
+                 " scatter_us=%llu final_graph_us=%llu host_graph_cache_hit=%d\n",
+                 device, event.db_oid, event.index_oid, event.positions, status, offered,
+                 (unsigned long long) event.daemon_id, (unsigned long long) started, (unsigned long long) staging_us,
+                 (unsigned long long) phases.input_us, (unsigned long long) phases.dataset_us,
+                 (unsigned long long) phases.graph_setup_us, (unsigned long long) phases.incoming_us,
+                 (unsigned long long) phases.search_us, (unsigned long long) phases.rank_us,
+                 (unsigned long long) phases.reverse_us, (unsigned long long) phases.scatter_us,
+                 (unsigned long long) phases.final_graph_us, phases.host_graph_cache_hit);
     return;
 
 defer:
+#ifdef CUVS_PAGE_OVERLAY_GPU
+    if (selected_order)
+    {
+        /* A retry reached selection and failed before staging. Keep a hold
+         * only while there are still optional allocations to surrender. */
+        if (g_page_gpu_host_fold_device == device && g_page_gpu_host_fold_order == selected_order &&
+            !page_gpu_allocated_devices_locked(true))
+            page_gpu_clear_host_hold_locked();
+        if (g_page_gpu_fold_waiting[device] == selected_order &&
+            !g_page_gpu_live[device] && !g_page_gpu_reserved[device])
+            __atomic_store_n(&g_page_gpu_fold_waiting[device], 0, __ATOMIC_RELEASE);
+    }
+#endif
     pthread_mutex_unlock(&g_index_mutex);
+    return;
+#ifdef CUVS_PAGE_OVERLAY_GPU
+reclaim_cache:
+    pthread_mutex_unlock(&g_index_mutex);
+    bool reclaimed = true;
+
+    for (int cached = 0; cached < CUVS_MAX_GPUS; ++cached)
+    {
+        if (!(reclaim_devices & (UINT32_C(1) << cached)))
+            continue;
+        if (!cuvs_page_overlay_gpu_reclaim(cached))
+            reclaimed = false;
+        else
+            LOG_INFO("[page_overlay_gpu_reclaim] gpu=%d fold_gpu=%d released cache\n", cached, device);
+    }
+    if (!reclaimed)
+        return;
+    retried_after_reclaim = true;
+    selected_order = 0;
+    goto retry_admission;
+#endif
+}
+
+#define PAGE_CHECKPOINT_INTERVAL_US (UINT64_C(60) * 1000000)
+#define PAGE_CHECKPOINT_ROWS UINT64_C(100000)
+
+static void
+page_checkpoint_run(int device)
+{
+    PageGraphFoldRef ref = {0};
+    CuvsPageManifest manifest;
+    CuvsPageRecoveryHead previous;
+    uint64_t now = admission_mono_us();
+    int saved = -1;
+    char requested[CUVS_PAGE_INDEX_DIR_SIZE], root[CUVS_PAGE_INDEX_DIR_SIZE];
+
+    pthread_mutex_lock(&g_index_mutex);
+    for (PageCagraGraph *entry = g_page_graphs; entry; entry = entry->next)
+    {
+        if (entry->gpu != device || !entry->storage_root[0] || entry->proxy_rows ||
+            entry->graph_nonce == entry->saved_head.graph_nonce ||
+            now < entry->save_retry_us ||
+            (entry->saved_head.graph_nonce && now - entry->saved_at_us < PAGE_CHECKPOINT_INTERVAL_US &&
+             entry->n_slots - entry->saved_head.n_slots < PAGE_CHECKPOINT_ROWS))
+            continue;
+        if (!page_graph_fold_pin_locked(entry, &ref))
+            continue;
+        entry->save_retry_us = now + UINT64_C(5000000);
+        previous = entry->saved_head;
+        memcpy(requested, entry->storage_root, sizeof(requested));
+        manifest = (CuvsPageManifest) {
+            .system_identifier = entry->system_identifier, .index_nonce = entry->index_nonce,
+            .base_nonce = entry->base_nonce, .build_xid = entry->build_xid,
+            .head = {.graph_nonce = entry->graph_nonce, .n_slots = entry->n_slots,
+                     .folded = entry->folded},
+            .db_oid = entry->db_oid, .index_oid = entry->index_oid,
+            .dim = entry->dim, .metric = entry->metric,
+            .flags = entry->recovery_placeholders ? CUVS_PAGE_MANIFEST_RECOVERY_PLACEHOLDERS : 0,
+            .placeholder_boot = entry->placeholder_boot, .physical_dead_slots = entry->recovery_physical_dead,
+        };
+        break;
+    }
+    pthread_mutex_unlock(&g_index_mutex);
+    if (!ref.entry)
+        return;
+
+    PageCagraGraph *source = ref.entry;
+    CuvsCmdFrame cmd = {.db_oid = manifest.db_oid, .index_oid = manifest.index_oid};
+
+#ifdef CUVS_TEST_HOOKS
+    page_overlay_test_gate("CUVS_TEST_PAGE_CHECKPOINT_PIN_FIFO");
+#endif
+    PageStorageScope *scope = page_storage_get(cmd.db_oid, cmd.index_oid);
+
+    if (!scope)
+    {
+        page_graph_fold_unpin(&ref);
+        return;
+    }
+    pthread_mutex_lock(&scope->gate);
+    pthread_mutex_lock(&g_index_mutex);
+    bool retired = source->fold_retired;
+    pthread_mutex_unlock(&g_index_mutex);
+    if (!retired && resolve_page_root(requested, root))
+        saved = persist_page_checkpoint(&cmd, root, source->handle, device, &manifest, true);
+    if (saved == 0)
+    {
+        pthread_mutex_lock(&g_index_mutex);
+        /* ACK may have advanced the same lineage during the save. */
+        for (PageCagraGraph *entry = g_page_graphs; entry; entry = entry->next)
+            if (entry->db_oid == manifest.db_oid && entry->index_oid == manifest.index_oid &&
+                entry->system_identifier == manifest.system_identifier &&
+                entry->index_nonce == manifest.index_nonce && entry->base_nonce == manifest.base_nonce &&
+                entry->n_slots >= manifest.head.n_slots &&
+                entry->saved_head.graph_nonce == previous.graph_nonce)
+            {
+                entry->saved_head = manifest.head;
+                strcpy(entry->storage_root, root);
+                entry->saved_at_us = now;
+                entry->reconcile_after_us = 0;
+            }
+        pthread_mutex_unlock(&g_index_mutex);
+        LOG_INFO("[page_checkpoint] db=%u index=%u nonce=%016llx slots=%llu\n",
+                 manifest.db_oid, manifest.index_oid, (unsigned long long) manifest.head.graph_nonce,
+                 (unsigned long long) manifest.head.n_slots);
+    }
+    page_graph_fold_unpin(&ref);
+    pthread_mutex_unlock(&scope->gate);
+    page_storage_put(scope);
 }
 
 static void *
@@ -16117,11 +19745,17 @@ page_fold_thread(void *arg)
 
     while (!g_shutdown)
     {
-        page_fold_run(device);
-        struct timespec delay = {.tv_nsec = 100000000};
+        const struct timespec delay = {.tv_nsec = 100000000};
+        page_checkpoint_run(device);
 
+        page_fold_run(device);
+        if (g_page_fold_batch_rows)
+            page_fold_host_graph_expire(device, admission_mono_us());
         nanosleep(&delay, NULL);
     }
+    pthread_mutex_lock(&g_page_fold_cache_mutex);
+    page_fold_host_graph_release(&g_page_fold_idle_cache[device]);
+    pthread_mutex_unlock(&g_page_fold_cache_mutex);
     return NULL;
 }
 #endif
@@ -16247,8 +19881,19 @@ page_fold_result_with_history_locked(const CuvsPageFoldResult *result, uint64_t 
         parent->retired_boots = NULL;
         candidate->fold_lsn = result->transition_lsn;
         candidate->loaded_at = time(NULL);
+        /* Search stats belong to the logical index. Searches the candidate
+         * served before this ACK were already counted on the parent. */
+        candidate->stats = parent->stats;
+        candidate->last_search_at = parent->last_search_at;
+        candidate->last_requested_k = parent->last_requested_k;
+        candidate->last_returned_k = parent->last_returned_k;
+        candidate->last_search_mode = parent->last_search_mode;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
         candidate->fold_pending_since = parent->fold_pending_since;
+        candidate->fold_urgent_upto = parent->fold_urgent_upto;
+        candidate->saved_head = parent->saved_head;
+        candidate->saved_at_us = parent->saved_at_us;
+        candidate->reconcile_after_us = parent->reconcile_after_us;
 #endif
         candidate->next = parent->next;
         *link = candidate;
@@ -16374,6 +20019,11 @@ handle_page_fold_result(int client_fd, const CuvsCmdFrame *cmd)
                 page_fold_result_locked(&result, received_us);
         else
             reply.status = CUVS_STATUS_NOT_FOUND;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (result.transition_lsn && reply.status != CUVS_STATUS_OK)
+            page_sweep_lost_locked(result.event.system_identifier, result.event.db_oid,
+                                   result.event.index_oid, result.event.index_nonce);
+#endif
         pthread_mutex_unlock(&g_index_mutex);
     }
     (void) send_all(client_fd, &reply, sizeof(reply));
@@ -16415,6 +20065,10 @@ find_page_overlay_graph(const CuvsCmdFrame *cmd, const CuvsPageOverlayRequest *r
 
     if (graph)
     {
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (graph->placeholder_boot && graph->placeholder_boot != request->boot_id)
+            return NULL;
+#endif
         *overlay_owner = graph;
         return graph->dim == cmd->dim && graph->metric == cmd->metric ? graph : NULL;
     }
@@ -16491,6 +20145,10 @@ read_page_overlay_chunk(const CuvsPageOverlayRequest *request, uint32_t dim, boo
     if (fd < 0)
         return CUVS_STATUS_ERROR;
     status = cuvs_page_overlay_alloc(&g_page_overlay_budget, request, bytes, result);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (shared && g_page_fold_batch_rows && status == CUVS_STATUS_PAGE_OVERLAY_HOST_FULL)
+        status = page_fold_retry_host_alloc(request, bytes, result);
+#endif
     if (status == CUVS_STATUS_OK)
     {
 #ifdef CUVS_TEST_HOOKS
@@ -16613,6 +20271,17 @@ handle_page_history_prune(int fd, const CuvsCmdFrame *cmd)
 }
 #endif
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+/* Caller holds the registry lock. Rows supplied later are not urgent. */
+static void
+page_fold_mark_urgent_locked(PageCagraGraph *owner, const CuvsCmdFrame *cmd)
+{
+    if ((cmd->shard_overfetch & CUVS_PAGE_SUPPLY_FOLD_NOW) &&
+        owner->overlay.covered_upto > owner->fold_urgent_upto)
+        owner->fold_urgent_upto = owner->overlay.covered_upto;
+}
+#endif
+
 static void
 handle_page_supply(int client_fd, const CuvsCmdFrame *cmd)
 {
@@ -16646,7 +20315,10 @@ handle_page_supply(int client_fd, const CuvsCmdFrame *cmd)
     reply.status = cuvs_page_overlay_supply(&owner->overlay, &request, &chunk, &obsolete);
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     if (reply.status == CUVS_STATUS_OK)
+    {
         graph->fold_live_base_slot = request.base.reserved;
+        page_fold_mark_urgent_locked(owner, cmd);
+    }
 #endif
     progress.covered_upto = owner->overlay.covered_upto;
     registered_order = graph->registered_order;
@@ -16667,6 +20339,10 @@ handle_page_supply(int client_fd, const CuvsCmdFrame *cmd)
     if (graph && graph->registered_order == registered_order && owner->overlay.generation == generation)
     {
         reply.status = cuvs_page_overlay_supply(&owner->overlay, &request, &chunk, &obsolete);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (reply.status == CUVS_STATUS_OK)
+            page_fold_mark_urgent_locked(owner, cmd);
+#endif
         progress.covered_upto = owner->overlay.covered_upto;
     }
     else
@@ -16688,9 +20364,39 @@ page_overlay_search_status(const CuvsCmdFrame *cmd, const CuvsPageOverlayRequest
         return CUVS_STATUS_PAGE_OVERLAY_FULL;
     if (request->from > overlay->covered_upto)
         return CUVS_STATUS_PAGE_NEED;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    /* The resident window cannot carry a recovery slot suffix or its
+     * placeholder guard. Let its caller fall back through the exact path. */
+    if (cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT &&
+        (graph->proxy_rows || graph->recovery_placeholders))
+        return CUVS_STATUS_NOT_FOUND;
+    if (graph->recovery_physical_dead > request->base.dead_slots)
+        return CUVS_STATUS_NOT_FOUND;
+    if (graph->proxy_rows && cmd->search_mode == 1)
+        return CUVS_STATUS_NO_VECTORS;
+#endif
     if (cmd->search_mode == 1 && !graph->bf[cmd->bf_precision])
         return CUVS_STATUS_NO_VECTORS;
     return CUVS_STATUS_OK;
+}
+
+/* Caller holds the registry lock. A NO_VECTORS status for a missing copy
+ * claims it as SEARCH_PAGES does, but only for the selected registry graph.
+ * A FOLD_READY candidate (owned by its parent) and an ancestor kept for old
+ * snapshots do not start a copy. Neither does a graph SEARCH_PAGES would not
+ * serve: one with a recovery slot suffix or a placeholder guard. */
+static bool
+page_overlay_bf_missing_locked(const CuvsCmdFrame *cmd, const PageCagraGraph *graph,
+                               const PageCagraGraph *owner, uint32_t status)
+{
+    if (status != CUVS_STATUS_NO_VECTORS || cmd->search_mode != 1 ||
+        graph->bf[cmd->bf_precision] || graph != owner || graph->ancestor_until_xid)
+        return false;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (graph->placeholder_boot || graph->proxy_rows)
+        return false;
+#endif
+    return true;
 }
 
 /* A valid PostgreSQL horizon can release ancestors but cannot invalidate an
@@ -16706,6 +20412,10 @@ find_resident_search_graph_locked(const CuvsCmdFrame *cmd, const CuvsPageOverlay
                                     request->base.index_nonce, request->base.base_nonce, request->boot_id,
                                     request->base.reserved);
     graph = find_page_overlay_graph(cmd, request, owner, observe);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (!graph)
+        page_sweep_absent_locked(cmd->db_oid, cmd->index_oid, &request->base);
+#endif
     if (cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT && graph &&
         !(*owner)->ancestor_until_xid && (*owner)->overlay.boot_id == request->boot_id)
         defer_page_overlay_release(
@@ -16771,6 +20481,199 @@ page_resident_descending(const void *a, const void *b)
     return page_resident_compare(a, b, true);
 }
 
+/* The pointer stays pinned by every producer. It denotes one immutable
+ * database/index incarnation, graph generation, device and metric. READY
+ * can borrow its parent's overlay, so also bind the actual overlay owner. */
+typedef struct PageResidentBatchKey
+{
+    PageCagraGraph *graph;
+    uint64_t boot;
+    uint64_t owner_order;
+    uint64_t overlay_generation;
+    uint32_t k;
+    uint32_t itopk_size;
+    uint32_t search_width;
+    uint32_t wait_us;
+} PageResidentBatchKey;
+
+typedef struct PageResidentBatchRequest
+{
+    const float *query;
+    CuvsSearchResult *out;
+    int status;
+    bool done;
+} PageResidentBatchRequest;
+
+typedef struct PageResidentBatch
+{
+    struct PageResidentBatch *next;
+    PageResidentBatchKey key;
+    uint64_t deadline;
+    unsigned count;
+    PageResidentBatchRequest *members[CUVS_RESIDENT_CAGRA_BATCH_MAX];
+} PageResidentBatch;
+
+/* The first connection owns each group on its stack. Joining readers remain
+ * parked until their result is stable, even after the group is unlinked. */
+static pthread_mutex_t g_page_resident_batch_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_page_resident_batch_done = PTHREAD_COND_INITIALIZER;
+static PageResidentBatch *g_page_resident_batches;
+static unsigned g_page_resident_batch_groups;
+
+enum { PAGE_RESIDENT_BATCH_DECLINED = -1 };
+
+static bool
+page_resident_batch_same_key(const PageResidentBatchKey *a, const PageResidentBatchKey *b)
+{
+    return a->graph == b->graph && a->boot == b->boot && a->owner_order == b->owner_order &&
+        a->overlay_generation == b->overlay_generation && a->k == b->k &&
+        a->itopk_size == b->itopk_size && a->search_width == b->search_width && a->wait_us == b->wait_us;
+}
+
+/* Under the batch mutex, only the first reader still within its deadline
+ * can accept another member. No CUDA or registry work runs under this lock. */
+static bool
+page_resident_batch_accepts(const PageResidentBatch *batch, const PageResidentBatchKey *key, uint64_t now)
+{
+    return now < batch->deadline && batch->count < CUVS_RESIDENT_CAGRA_BATCH_MAX &&
+        page_resident_batch_same_key(&batch->key, key);
+}
+
+static void
+page_resident_batch_deliver(PageResidentBatch *batch, int status, const CuvsSearchResult *out)
+{
+    size_t stride = batch->key.k;
+
+    for (unsigned i = 0; i < batch->count; i++)
+    {
+        PageResidentBatchRequest *member = batch->members[i];
+
+        if (status == 0)
+            memcpy(member->out, out + i * stride, stride * sizeof(*out));
+        member->status = status;
+        member->done = true;
+    }
+}
+
+/* Released queue lock and live producer pins. Returning DECLINED hands each
+ * producer back to its existing individual cursor path. */
+static int
+page_resident_batch_dispatch(const PageResidentBatch *batch, const CuvsCmdFrame *cmd,
+                             const CuvsPageOverlayRequest *request, CuvsSearchResult *out)
+{
+    const PageResidentBatchKey *key = &batch->key;
+    PageCagraGraph *graph = key->graph, *owner = NULL;
+    size_t dim = graph->dim;
+    float *queries;
+    bool valid;
+
+    if (g_shutdown)
+        return 1;
+    if (dim > SIZE_MAX / sizeof(*queries) / batch->count)
+        return PAGE_RESIDENT_BATCH_DECLINED;
+    queries = malloc(batch->count * dim * sizeof(*queries));
+    if (!queries)
+        return PAGE_RESIDENT_BATCH_DECLINED;
+    for (unsigned i = 0; i < batch->count; i++)
+        memcpy(queries + i * dim, batch->members[i]->query, dim * sizeof(*queries));
+
+    pthread_mutex_lock(&g_index_mutex);
+    valid = !g_shutdown && !graph->search_invalidated && graph->fold_pins >= batch->count &&
+        find_page_overlay_graph(cmd, request, &owner, false) == graph && owner &&
+        owner->registered_order == key->owner_order &&
+        owner->overlay.generation == key->overlay_generation && owner->overlay.boot_id == key->boot;
+    if (valid)
+        ++g_unlocked_gpu_jobs;
+    pthread_mutex_unlock(&g_index_mutex);
+    if (!valid)
+    {
+        free(queries);
+        return g_shutdown ? 1 : PAGE_RESIDENT_BATCH_DECLINED;
+    }
+
+    CuvsCagraResidentSearchStatus status =
+        cuvs_cagra_search_resident_batch(graph->handle, queries, (int)batch->count, graph->dim,
+                                        key->k, out, graph->gpu, key->itopk_size, key->search_width);
+    if (status == CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED)
+    {
+        LOG_ERROR("[page_resident_batch] CUDA completion unconfirmed gpu=%d db=%u index=%u"
+                  " graph_nonce=%llu size=%u\n", graph->gpu, graph->db_oid, graph->index_oid,
+                  (unsigned long long)graph->graph_nonce, batch->count);
+        _Exit(EXIT_FAILURE); /* Keep pins, inputs, staging and the GPU job live. */
+    }
+    pthread_mutex_lock(&g_index_mutex);
+    --g_unlocked_gpu_jobs;
+    pthread_mutex_unlock(&g_index_mutex);
+    LOG_INFO("[page_resident_batch] gpu=%d db=%u index=%u index_nonce=%llu graph_nonce=%llu"
+             " overlay_generation=%llu size=%u k=%u itopk=%u width=%u wait_us=%u status=%d mono_us=%llu\n",
+             graph->gpu, graph->db_oid, graph->index_oid, (unsigned long long)graph->index_nonce,
+             (unsigned long long)graph->graph_nonce, (unsigned long long)key->overlay_generation,
+             batch->count, key->k, key->itopk_size, key->search_width, key->wait_us, status,
+             (unsigned long long)admission_mono_us());
+    free(queries);
+    return status == CUVS_CAGRA_RESIDENT_SEARCH_OK ? 0 : 1;
+}
+
+static int
+page_resident_batch_search(const PageResidentBatchKey *key, const CuvsCmdFrame *cmd,
+                           const CuvsPageOverlayRequest *request, const float *query, CuvsSearchResult *raw)
+{
+    PageResidentBatchRequest member = {.query = query, .out = raw};
+    PageResidentBatch leader;
+    CuvsSearchResult *out = NULL;
+    int status = PAGE_RESIDENT_BATCH_DECLINED;
+    uint64_t now;
+
+    pthread_mutex_lock(&g_page_resident_batch_mutex);
+    now = admission_mono_us();
+    for (PageResidentBatch *batch = g_page_resident_batches; batch; batch = batch->next)
+        if (page_resident_batch_accepts(batch, key, now))
+        {
+            batch->members[batch->count++] = &member;
+            while (!member.done)
+                pthread_cond_wait(&g_page_resident_batch_done, &g_page_resident_batch_mutex);
+            pthread_mutex_unlock(&g_page_resident_batch_mutex);
+            return member.status;
+        }
+    if (g_page_resident_batch_groups >= CUVS_BATCH_MAX || g_shutdown)
+    {
+        pthread_mutex_unlock(&g_page_resident_batch_mutex);
+        return g_shutdown ? 1 : PAGE_RESIDENT_BATCH_DECLINED;
+    }
+    leader = (PageResidentBatch) {.next = g_page_resident_batches, .key = *key,
+        .deadline = now + key->wait_us, .count = 1, .members = {&member}};
+    g_page_resident_batches = &leader;
+    ++g_page_resident_batch_groups;
+    pthread_mutex_unlock(&g_page_resident_batch_mutex);
+
+    while (!g_shutdown && (now = admission_mono_us()) < leader.deadline)
+    {
+        const struct timespec delay = {.tv_nsec = (long)(leader.deadline - now) * 1000};
+
+        nanosleep(&delay, NULL);
+    }
+    pthread_mutex_lock(&g_page_resident_batch_mutex);
+    PageResidentBatch **link = &g_page_resident_batches;
+    while (*link != &leader)
+        link = &(*link)->next;
+    *link = leader.next;
+    pthread_mutex_unlock(&g_page_resident_batch_mutex);
+
+    if (g_shutdown)
+        status = 1;
+    else if (leader.count > 1 &&
+             (out = malloc((size_t)leader.count * key->k * sizeof(*out))) != NULL)
+        status = page_resident_batch_dispatch(&leader, cmd, request, out);
+    pthread_mutex_lock(&g_page_resident_batch_mutex);
+    page_resident_batch_deliver(&leader, status, out);
+    --g_page_resident_batch_groups;
+    if (leader.count > 1)
+        pthread_cond_broadcast(&g_page_resident_batch_done);
+    pthread_mutex_unlock(&g_page_resident_batch_mutex);
+    free(out);
+    return status;
+}
+
 /* The graph pin protects its storage. The admission counter protects the
  * separate lifetime of temporary GPU allocations made by this call. */
 static int
@@ -16816,21 +20719,110 @@ page_resident_base_results(const PageCagraGraph *graph, const CuvsSearchResult *
     return count;
 }
 
+/* An idle resident cursor must yield its graph when shutdown begins, even
+ * if its client still holds the socket after a keepalive. */
 static bool
-page_resident_recv_advance(int fd, CuvsPageResidentAdvance *advance)
+page_resident_recv(int fd, void *data, size_t bytes, unsigned timeout_seconds)
 {
-    const struct timeval work_timeout = {.tv_sec = 30};
+    const uint64_t deadline = admission_mono_us() + timeout_seconds * UINT64_C(1000000);
+    char *next = data;
 
-    while (recv_all(fd, advance, sizeof(*advance)) == 0)
+    while (bytes && !g_shutdown && admission_mono_us() < deadline)
+    {
+        ssize_t got = recv(fd, next, bytes, MSG_DONTWAIT);
+
+        if (got > 0)
+        {
+            next += got;
+            bytes -= (size_t) got;
+        }
+        else if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        {
+            struct pollfd ready = {.fd = fd, .events = POLLIN};
+
+            if (poll(&ready, 1, 100) < 0 && errno != EINTR)
+                return false;
+        }
+        else if (!got || errno != EINTR)
+            return false;
+    }
+    return bytes == 0 && !g_shutdown;
+}
+
+static bool
+page_resident_recv_advance(int fd, CuvsPageResidentAdvance *advance, unsigned *timeout_seconds)
+{
+    while (page_resident_recv(fd, advance, sizeof(*advance), *timeout_seconds))
     {
         if (advance->reserved != CUVS_PAGE_RESIDENT_KEEPALIVE)
             return true;
-        if (advance->base_k || advance->pending_limit || advance->filter_words ||
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &work_timeout, sizeof(work_timeout)) < 0)
+        if (advance->base_k || advance->pending_limit || advance->filter_words)
             return false;
+        *timeout_seconds = 30;
     }
     return false;
 }
+
+#ifdef CUVS_PAGE_OVERLAY_GPU
+static bool
+page_gpu_reserve(int device, size_t bytes)
+{
+    CuvsRmmPoolStats stats;
+    size_t cap = (size_t) g_page_gpu_cache_mib * 1024 * 1024;
+    bool reserved = false;
+
+    pthread_mutex_lock(&g_index_mutex);
+    size_t claimed = g_page_gpu_live[device] + g_page_gpu_reserved[device];
+    size_t limit = budget_eff_bytes(device);
+    size_t used = total_vram_used(device);
+
+    /* Cache hits allocate nothing during a fold. Defer new RMM allocations
+     * while a fold is live, and leave the rest of the backing to claims
+     * already made by the existing admission controller. */
+    if (!g_fold_active[device] && !g_page_gpu_fold_waiting[device] && g_page_gpu_host_fold_device < 0 &&
+        claimed <= cap && bytes <= cap - claimed &&
+        (!limit || (used <= limit && bytes <= limit - used)) &&
+        cuvs_rmm_pool_stats(device, &stats) == 0 && stats.used_bytes <= stats.reserved_bytes)
+    {
+        uint64_t available = stats.reserved_bytes - stats.used_bytes;
+        size_t pending = g_pending_rmm_build_vram[device];
+
+        if (pending <= available && bytes <= available - pending)
+        {
+            g_page_gpu_reserved[device] += bytes;
+            reserve_build_vram(bytes, device);
+            reserved = true;
+        }
+    }
+    pthread_mutex_unlock(&g_index_mutex);
+    return reserved;
+}
+
+static void
+page_gpu_finish(int device, size_t bytes, bool resident)
+{
+    pthread_mutex_lock(&g_index_mutex);
+    g_page_gpu_reserved[device] -= bytes;
+    release_build_vram(bytes, device);
+    if (resident)
+        g_page_gpu_live[device] += bytes;
+    pthread_mutex_unlock(&g_index_mutex);
+}
+
+static void
+page_gpu_release(int device, size_t bytes)
+{
+    pthread_mutex_lock(&g_index_mutex);
+    g_page_gpu_live[device] -= bytes;
+    pthread_mutex_unlock(&g_index_mutex);
+}
+
+static const CuvsPageOverlayGpuAdmission page_gpu_admission = {
+    .reserve = page_gpu_reserve,
+    .finish = page_gpu_finish,
+    .release = page_gpu_release,
+};
+#endif
 
 /* The connection is the cursor. It owns the query, fixed range and graph
  * pin for every reply. Pending distances are computed once. A larger ANN
@@ -16850,6 +20842,7 @@ serve_page_resident_search(int fd, const CuvsCmdFrame *cmd, const CuvsPageOverla
     CuvsPageResidentAdvance advance = {.base_k = cmd->k, .pending_limit = cmd->k};
     uint32_t base_k = cmd->k;
     bool filtered = false;
+    unsigned read_timeout_seconds = 5;
     const struct timeval timeout = {.tv_sec = 5};
 
     if (!cuvs_page_overlay_reserve(&g_page_overlay_budget, charge))
@@ -16859,23 +20852,44 @@ serve_page_resident_search(int fd, const CuvsCmdFrame *cmd, const CuvsPageOverla
     }
     if (charge && !(pending = malloc(charge)))
         goto fail;
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0)
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0)
     {
         reply.status = CUVS_STATUS_ERROR;
         goto fail;
     }
 
-    for (const CuvsPageOverlayChunk *chunk = snapshot; chunk; chunk = chunk->next)
+#ifdef CUVS_PAGE_OVERLAY_GPU
+    uint64_t score_start = g_page_gpu_trace ? admission_mono_us() : 0;
+    uint32_t gpu_rows = 0;
+
+    if (g_page_gpu_min_rows && !g_shutdown &&
+        __atomic_load_n(&g_page_gpu_host_fold_device, __ATOMIC_ACQUIRE) < 0 &&
+        !__atomic_load_n(&g_page_gpu_fold_waiting[graph->gpu], __ATOMIC_ACQUIRE))
+        gpu_rows = cuvs_page_overlay_gpu_collect(graph->gpu, g_page_gpu_min_rows,
+            &page_gpu_admission, &g_page_overlay_budget, snapshot, request->from,
+            &request->base, query, cmd, pending, &npending);
+
+    if (!gpu_rows)
+#endif
     {
-        if (chunk->from < request->base.folded &&
-            request->base.folded - chunk->from >= chunk->positions)
-            break;
-        cuvs_page_overlay_collect_range(chunk, request->base.folded, request->from,
-                                         &request->base, query, cmd, pending, &npending);
+        for (const CuvsPageOverlayChunk *chunk = snapshot; chunk; chunk = chunk->next)
+        {
+            if (chunk->from < request->base.folded &&
+                request->base.folded - chunk->from >= chunk->positions)
+                break;
+            cuvs_page_overlay_collect_range(chunk, request->base.folded, request->from,
+                                             &request->base, query, cmd, pending, &npending);
+        }
     }
     cuvs_page_overlay_collect_range(supplement, request->from, request->base.tail,
                                      &request->base, query, cmd, pending, &npending);
+#ifdef CUVS_PAGE_OVERLAY_GPU
+    if (g_page_gpu_trace)
+        LOG_INFO("[page_overlay_gpu_score] gpu=%d index=%u resident_positions=%llu pending_rows=%d cuda_rows=%u score_us=%llu\n",
+                 graph->gpu, graph->index_oid,
+                 (unsigned long long) (request->from - request->base.folded), npending, gpu_rows,
+                 (unsigned long long) (admission_mono_us() - score_start));
+#endif
     if (npending > 1)
         qsort(pending, (size_t) npending, sizeof(*pending),
               cmd->metric == CUVS_METRIC_IP ? page_resident_descending : page_resident_ascending);
@@ -16886,7 +20900,7 @@ serve_page_resident_search(int fd, const CuvsCmdFrame *cmd, const CuvsPageOverla
         bool valid;
 
         pthread_mutex_lock(&g_index_mutex);
-        valid = !graph->search_invalidated &&
+        valid = !g_shutdown && !graph->search_invalidated &&
             (graph->fold_retired || !graph->overlay.boot_id ||
              graph->overlay.boot_id == request->boot_id);
         pthread_mutex_unlock(&g_index_mutex);
@@ -16916,7 +20930,7 @@ serve_page_resident_search(int fd, const CuvsCmdFrame *cmd, const CuvsPageOverla
             break;
         pending_read += window.pending_count;
         if ((!window.pending_left && !filtered && base_k >= graph->n_slots) ||
-            !page_resident_recv_advance(fd, &advance))
+            !page_resident_recv_advance(fd, &advance, &read_timeout_seconds))
             break;
         if (advance.reserved || advance.base_k > CUVS_PAGE_RESIDENT_BASE_MAX_K ||
             (advance.filter_words && ((!filtered && base_k != CUVS_PAGE_RESIDENT_BASE_MAX_K) ||
@@ -16931,6 +20945,8 @@ serve_page_resident_search(int fd, const CuvsCmdFrame *cmd, const CuvsPageOverla
 #ifdef CUVS_TEST_HOOKS
         page_overlay_test_gate("CUVS_TEST_PAGE_OVERLAY_NEXT_FIFO");
 #endif
+        if (g_shutdown)
+            break;
         if (advance.base_k)
         {
             uint32_t search_k = graph->n_slots < advance.base_k ? (uint32_t) graph->n_slots : advance.base_k;
@@ -16946,7 +20962,7 @@ serve_page_resident_search(int fd, const CuvsCmdFrame *cmd, const CuvsPageOverla
                     goto fail;
                 }
                 excluded = malloc(filter_bytes);
-                if (!excluded || recv_all(fd, excluded, filter_bytes) < 0)
+                if (!excluded || !page_resident_recv(fd, excluded, filter_bytes, read_timeout_seconds))
                 {
                     free(excluded);
                     cuvs_page_overlay_unreserve(&g_page_overlay_budget, filter_bytes);
@@ -16988,6 +21004,7 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
     CuvsPageOverlayChunk *supplement = NULL, *obsolete = NULL;
     CuvsPageOverlayChunk *snapshot = NULL, *clipped = NULL;
     PageGraphFoldRef search_ref = {0};
+    PageBfBuild bf_build = {0};
     CuvsSearchResult *raw = NULL;
     CuvsPageOverlayResult *results = NULL;
     void *query = MAP_FAILED;
@@ -16995,10 +21012,17 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
     bool batch = cmd->op == CUVS_OP_SEARCH_PAGE_OVERLAY_BATCH;
     bool resident = cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT;
     bool resident_sent = false;
+    bool report_missing_bf = false;
+    bool replied = false;
     bool normalize_hnsw_ip = false;
     uint32_t prefix = batch ? 2 * sizeof(uint32_t) : 0;
+    uint64_t graph_rows;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    CuvsPageOverlayChunk *proxy = NULL;
+#endif
     uint64_t started;
     uint64_t registered_order = 0, generation = 0;
+    uint64_t resident_owner_order = 0;
     int k = 0;
     const float *vectors;
     PageCagraGraph *graph, *owner;
@@ -17023,8 +21047,15 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
             generation = owner->overlay.generation;
             progress.covered_upto = owner->overlay.covered_upto;
             reply.status = page_overlay_search_status(cmd, &request, graph, &owner->overlay);
+            if (reply.status == CUVS_STATUS_NO_VECTORS)
+                record_page_search_stat(graph, cmd, reply.status, 0, 0,
+                                        "page brute-force vectors are not resident");
+            if (page_overlay_bf_missing_locked(cmd, graph, owner, reply.status))
+                report_missing_bf = page_bf_miss_locked(graph, cmd->bf_precision, &bf_build);
             if (resident && reply.status == CUVS_STATUS_OK)
             {
+                if (cmd->cagra_batch_wait_us)
+                    resident_owner_order = owner->registered_order;
                 if (!page_graph_fold_pin_locked(graph, &search_ref))
                     reply.status = CUVS_STATUS_NOT_FOUND;
                 else if (request.from > request.base.folded)
@@ -17079,6 +21110,11 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
         }
         progress.covered_upto = owner->overlay.covered_upto;
         reply.status = page_overlay_search_status(cmd, &request, graph, &owner->overlay);
+        if (reply.status == CUVS_STATUS_NO_VECTORS)
+            record_page_search_stat(graph, cmd, reply.status, 0, 0,
+                                    "page brute-force vectors are not resident");
+        if (page_overlay_bf_missing_locked(cmd, graph, owner, reply.status))
+            report_missing_bf = page_bf_miss_locked(graph, cmd->bf_precision, &bf_build);
         if (reply.status != CUVS_STATUS_OK)
             goto unlock;
         if (resident)
@@ -17088,6 +21124,11 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
                 reply.status = CUVS_STATUS_NOT_FOUND;
                 goto unlock;
             }
+            if (cmd->cagra_batch_wait_us)
+            {
+                resident_owner_order = owner->registered_order;
+                generation = owner->overlay.generation;
+            }
             if (request.from > request.base.folded)
             {
                 snapshot = owner->overlay.head;
@@ -17096,23 +21137,42 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
         }
     }
 
-    k = (int) (graph->n_slots < cmd->k ? graph->n_slots : cmd->k);
+    graph_rows = graph->n_slots;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    graph_rows = graph->boundary.graph_rows;
+#endif
+    k = (int) (graph_rows < cmd->k ? graph_rows : cmd->k);
     if (resident)
     {
         int rc;
 
         pthread_mutex_unlock(&g_index_mutex);
-        rc = page_resident_graph_search(graph, cmd, vectors, k, NULL, raw);
+        if (resident_owner_order && k > 0 && cmd->search_mode == 0 &&
+            (!cmd->use_cpu_hnsw || !graph->cpu_hnsw))
+        {
+            const PageResidentBatchKey key = {.graph = graph, .boot = request.boot_id,
+                .owner_order = resident_owner_order, .overlay_generation = generation, .k = (uint32_t)k,
+                .itopk_size = cmd->itopk_size, .search_width = cmd->search_width,
+                .wait_us = cmd->cagra_batch_wait_us > 10000 ? 10000 : cmd->cagra_batch_wait_us};
+
+            rc = page_resident_batch_search(&key, cmd, &request, vectors, raw);
+            if (rc == PAGE_RESIDENT_BATCH_DECLINED)
+                rc = page_resident_graph_search(graph, cmd, vectors, k, NULL, raw);
+        }
+        else
+            rc = page_resident_graph_search(graph, cmd, vectors, k, NULL, raw);
         pthread_mutex_lock(&g_index_mutex);
         if (rc != 0)
         {
             reply.status = CUVS_STATUS_OOM_FALLBACK;
+            record_page_search_stat(graph, cmd, reply.status, 0, 0, "page search failed on the GPU");
             goto unlock;
         }
     }
     else if (page_graph_search(graph, cmd, vectors, (int) cmd->n_vecs, k, NULL, raw) != 0)
     {
         reply.status = CUVS_STATUS_OOM_FALLBACK;
+        record_page_search_stat(graph, cmd, reply.status, 0, 0, "page search failed on the GPU");
         goto unlock;
     }
 
@@ -17120,7 +21180,16 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
     graph->last_search = time(NULL);
     if (graph->hits < UINT32_MAX)
         ++graph->hits;
+    /* The base graph search is complete; overlay rows are merged below. */
+    record_page_search_stat(graph, cmd, CUVS_STATUS_OK, (uint32_t) (admission_mono_us() - started),
+                            (uint32_t) k, NULL);
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (graph->recovery_placeholders)
+        reply.delta_merged = CUVS_PAGE_OVERLAY_RECOVERY_PLACEHOLDERS;
+    proxy = graph->proxy_rows;
+    cuvs_page_overlay_retain(proxy);
+#endif
     normalize_hnsw_ip = cmd->metric == CUVS_METRIC_IP && cmd->search_mode == 0 &&
                        cmd->use_cpu_hnsw && graph->cpu_hnsw;
     if (!resident)
@@ -17176,7 +21245,7 @@ unlock:
         for (int i = 0; i < k; ++i)
         {
             const CuvsSearchResult *candidate = &raw[(size_t) q * k + i];
-            if (candidate->item_id >= 0 && (uint64_t) candidate->item_id < request.base.n_slots)
+            if (candidate->item_id >= 0 && (uint64_t) candidate->item_id < graph_rows)
             {
                 float distance = candidate->distance;
 
@@ -17191,6 +21260,10 @@ unlock:
                 row[written++].distance = distance;
             }
         }
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (proxy)
+            cuvs_page_proxy_score(proxy, graph_rows, request.base.n_slots, vector, cmd, row, &written);
+#endif
         for (const CuvsPageOverlayChunk *chunk = first;
              chunk && chunk->from >= request.base.folded; chunk = chunk->next)
             cuvs_page_overlay_score(chunk, request.from, &request.base, vector, cmd, row, &written);
@@ -17217,14 +21290,1451 @@ done:
     if (query != MAP_FAILED)
         munmap(query, bytes);
     free(raw);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    cuvs_page_overlay_release(proxy);
+#endif
     cuvs_page_overlay_release(supplement);
     cuvs_page_overlay_release(clipped);
     cuvs_page_overlay_release(snapshot);
-    if (!resident_sent && send_page_overlay_reply(client_fd, &reply, &progress) && reply.n_results)
-        (void) send_all(client_fd, results, reply.n_results * sizeof(*results));
+    if (report_missing_bf)
+        page_bf_log_miss(cmd);
+    if (!resident_sent)
+    {
+        if (reply.status == CUVS_STATUS_NO_VECTORS)
+            replied = send_all(client_fd, &reply, sizeof(reply)) == 0; /* no progress or rows */
+        else if (send_page_overlay_reply(client_fd, &reply, &progress) && reply.n_results)
+            (void) send_all(client_fd, results, reply.n_results * sizeof(*results));
+    }
     page_graph_fold_unpin(&search_ref);
     free(results);
+    /* As in SEARCH_PAGES, build a claimed copy after the client has its reply. */
+    page_bf_complete(&bf_build, replied);
 }
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+/* Exact resident identity used to tie a reconciliation to the PG life
+ * that requested it. An unresolved FOLD_READY candidate grants no authority. */
+static PageCagraGraph *
+page_reconcile_current_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryRequest *request)
+{
+    CuvsPageSearchRequest head = {
+        .system_identifier = request->system_identifier, .index_nonce = request->index_nonce,
+        .base_nonce = request->base_nonce, .graph_nonce = request->target.graph_nonce,
+        .n_slots = request->target.n_slots, .folded = request->target.folded,
+    };
+    PageCagraGraph *entry = find_page_graph(cmd, &head);
+
+    return entry && entry->overlay.boot_id == request->boot_id &&
+        entry->dim == cmd->dim && entry->metric == cmd->metric ? entry : NULL;
+}
+
+static bool
+read_page_checkpoint_ref(int dir, const CuvsCmdFrame *cmd,
+                         const CuvsPageRecoveryRequest *request, uint64_t nonce,
+                         CuvsPageCheckpointRef *ref)
+{
+    CuvsPageManifest manifest;
+    struct stat dir_stat, marker_stat;
+    char expected[32], marker[32];
+    int length, fd;
+    bool valid;
+
+    /* A checkpoint of a base that a rebuild replaced, or of a rebuild PG
+     * never published, is listed so that PG can classify it as foreign. */
+    if (fstat(dir, &dir_stat) != 0 || !S_ISDIR(dir_stat.st_mode) ||
+        dir_stat.st_uid != geteuid() || !read_page_manifest_at(dir, cmd, request, nonce, &manifest, true) ||
+        (manifest.base_nonce == request->base_nonce &&
+         manifest.head.n_slots - manifest.head.folded != request->target.n_slots - request->target.folded))
+        return false;
+    length = snprintf(expected, sizeof(expected), "%llu\n", (unsigned long long) manifest.build_xid);
+    fd = openat(dir, "build.xid", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+    valid = fstat(fd, &marker_stat) == 0 && S_ISREG(marker_stat.st_mode) &&
+        marker_stat.st_uid == geteuid() && marker_stat.st_size == length &&
+        read(fd, marker, sizeof(marker)) == length && memcmp(marker, expected, length) == 0;
+    close(fd);
+    if (!valid)
+        return false;
+    *ref = (CuvsPageCheckpointRef) {
+        .head = manifest.head, .build_xid = manifest.build_xid,
+        .device = dir_stat.st_dev, .inode = dir_stat.st_ino,
+        .change_sec = dir_stat.st_ctim.tv_sec, .change_nsec = dir_stat.st_ctim.tv_nsec,
+        .manifest_crc = manifest.manifest_crc,
+    };
+    return true;
+}
+
+static int
+page_checkpoint_ref_cmp(const void *a, const void *b)
+{
+    const CuvsPageCheckpointRef *left = a, *right = b;
+
+    return (left->head.graph_nonce > right->head.graph_nonce) -
+           (left->head.graph_nonce < right->head.graph_nonce);
+}
+
+/* readdir order is filesystem-dependent. Keep the next lowest nonces
+ * above the cursor so a removed entry cannot shift later pages. */
+static bool reap_page_checkpoint_staging(int incarnation, const char *name);
+
+static uint32_t
+list_page_checkpoints(int incarnation, const CuvsCmdFrame *cmd,
+                      const CuvsPageRecoveryRequest *request, CuvsPageCheckpointRef *refs,
+                      uint32_t *count)
+{
+    int scanfd = dup(incarnation);
+    DIR *scan = scanfd < 0 ? NULL : fdopendir(scanfd);
+    uint32_t used = 0;
+    uint32_t status = CUVS_STATUS_OK;
+
+    if (!scan)
+    {
+        if (scanfd >= 0)
+            close(scanfd);
+        return CUVS_STATUS_ERROR;
+    }
+    for (;;)
+    {
+        struct dirent *entry;
+        uint64_t nonce;
+        int dir;
+        CuvsPageCheckpointRef ref;
+
+        errno = 0;
+        entry = readdir(scan);
+        if (!entry)
+        {
+            if (errno)
+                status = CUVS_STATUS_ERROR;
+            break;
+        }
+        if (!strncmp(entry->d_name, ".save-", 6))
+        {
+#ifdef CUVS_TEST_HOOKS
+            if (cuvs_fault("CUVS_TEST_PAGE_RECONCILE_DRY_RUN"))
+                continue;
+#endif
+            if (reap_page_checkpoint_staging(incarnation, entry->d_name))
+                LOG_INFO("[page_checkpoint_reconcile] db=%u index=%u reclaimed staging %s\n",
+                         cmd->db_oid, cmd->index_oid, entry->d_name);
+            continue;
+        }
+        nonce = cuvs_page_checkpoint_name_nonce(entry->d_name);
+        if (!nonce || nonce <= request->source.graph_nonce ||
+            (used == CUVS_PAGE_RECOVERY_BATCH && nonce >= refs[used - 1].head.graph_nonce))
+            continue;
+        dir = openat(incarnation, entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (dir < 0)
+            continue;
+        bool matched = read_page_checkpoint_ref(dir, cmd, request, nonce, &ref);
+        close(dir);
+        if (!matched)
+            continue;
+        if (used < CUVS_PAGE_RECOVERY_BATCH)
+            ++used;
+        refs[used - 1] = ref;
+        qsort(refs, used, sizeof(*refs), page_checkpoint_ref_cmp);
+    }
+    closedir(scan);
+    if (status == CUVS_STATUS_OK)
+        *count = used;
+    return status;
+}
+
+static bool
+page_checkpoint_in_use_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryRequest *request,
+                              uint64_t nonce)
+{
+    for (const PageCagraGraph *entry = g_page_graphs; entry; entry = entry->next)
+        if (entry->system_identifier == request->system_identifier && entry->db_oid == cmd->db_oid &&
+            entry->index_oid == cmd->index_oid && entry->index_nonce == request->index_nonce &&
+            (entry->graph_nonce == nonce || entry->saved_head.graph_nonce == nonce ||
+             (entry->fold_candidate && entry->fold_candidate->graph_nonce == nonce)))
+            return true;
+    return false;
+}
+
+/* index.hnsw.crc.tmp: a build that stopped while recording index.hnsw. */
+static const char *const page_checkpoint_files[] = {"index.cagra", "index.hnsw", "index.hnsw.crc",
+                                                    "index.hnsw.crc.tmp", "build.xid", "manifest"};
+
+static bool
+page_checkpoint_has_only_owned_files(int dir)
+{
+    int scanfd = dup(dir);
+    DIR *scan = scanfd < 0 ? NULL : fdopendir(scanfd);
+    bool valid = false;
+
+    if (!scan)
+    {
+        if (scanfd >= 0)
+            close(scanfd);
+        return false;
+    }
+    for (;;)
+    {
+        struct dirent *entry;
+        struct stat st;
+        size_t file;
+
+        errno = 0;
+        entry = readdir(scan);
+        if (!entry)
+        {
+            valid = errno == 0;
+            break;
+        }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+            continue;
+        for (file = 0; file < sizeof(page_checkpoint_files) / sizeof(page_checkpoint_files[0]); ++file)
+            if (!strcmp(entry->d_name, page_checkpoint_files[file]))
+                break;
+        if (file == sizeof(page_checkpoint_files) / sizeof(page_checkpoint_files[0]) ||
+            fstatat(dir, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1)
+            break;
+    }
+    closedir(scan);
+    return valid;
+}
+
+/* LIST holds the same per-index storage gate as every checkpoint writer.
+ * Within the authorized incarnation, only remove private mkdtemp directories
+ * containing names and inode types the writer itself could have produced. */
+static bool
+reap_page_checkpoint_staging(int incarnation, const char *name)
+{
+    const char *suffix = name + 6;
+    const char *alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    struct stat opened, named;
+    bool removed = false;
+    int dir;
+
+    if (strlen(suffix) != 6 || strspn(suffix, alphabet) != 6)
+        return false;
+    dir = openat(incarnation, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dir < 0)
+        return false;
+    if (fstat(dir, &opened) != 0 || opened.st_uid != geteuid() || (opened.st_mode & 0777) != 0700 ||
+        !page_checkpoint_has_only_owned_files(dir) ||
+        fstatat(incarnation, name, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
+        opened.st_dev != named.st_dev || opened.st_ino != named.st_ino ||
+        opened.st_ctim.tv_sec != named.st_ctim.tv_sec || opened.st_ctim.tv_nsec != named.st_ctim.tv_nsec)
+        goto done;
+    for (size_t i = 0; i < sizeof(page_checkpoint_files) / sizeof(page_checkpoint_files[0]); ++i)
+        if (unlinkat(dir, page_checkpoint_files[i], 0) != 0 && errno != ENOENT)
+            goto done;
+    removed = fstatat(incarnation, name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+        opened.st_dev == named.st_dev && opened.st_ino == named.st_ino &&
+        unlinkat(incarnation, name, AT_REMOVEDIR) == 0 && fsync(incarnation) == 0;
+done:
+    close(dir);
+    return removed;
+}
+
+/* L1 (the storage mutex) spans candidate revalidation and unlink. The
+ * relation identity and WAL decision are supplied by the connected PG worker. */
+static bool
+prune_page_checkpoint(int client_fd, int incarnation, const char *root, const CuvsCmdFrame *cmd,
+                      const CuvsPageRecoveryRequest *request, const CuvsPageCheckpointRef *ref)
+{
+    char name[17];
+    uint64_t nonce = ref->head.graph_nonce;
+    CuvsPageCheckpointRef actual;
+    struct stat named;
+    bool usable, replaceable;
+    int dir;
+
+    if (!nonce || nonce == request->target.graph_nonce || ref->reserved ||
+        (ref->action != CUVS_PAGE_CHECKPOINT_PRUNE_FOREIGN &&
+         ref->action != CUVS_PAGE_CHECKPOINT_PRUNE_ANCESTOR))
+        return false;
+    snprintf(name, sizeof(name), "%016llx", (unsigned long long) nonce);
+#ifdef CUVS_TEST_HOOKS
+    page_overlay_test_gate("CUVS_TEST_PAGE_RECONCILE_PRUNE_FIFO");
+#endif
+    dir = openat(incarnation, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dir < 0)
+        return false;
+    bool same_ref = read_page_checkpoint_ref(dir, cmd, request, nonce, &actual) &&
+        cuvs_page_checkpoint_ref_matches(ref, &actual);
+#ifdef CUVS_TEST_HOOKS
+    if (!same_ref && cuvs_fault("CUVS_TEST_PAGE_RECONCILE_DRY_RUN"))
+        LOG_INFO("[page_checkpoint_reconcile] nonce=%016llx stale_ref=1\n", (unsigned long long) nonce);
+#endif
+    usable = same_ref && page_checkpoint_has_only_owned_files(dir) &&
+        fstatat(incarnation, name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISDIR(named.st_mode) && (uint64_t) named.st_dev == actual.device &&
+        (uint64_t) named.st_ino == actual.inode &&
+        named.st_ctim.tv_sec == actual.change_sec && named.st_ctim.tv_nsec == actual.change_nsec;
+    pthread_mutex_lock(&g_index_mutex);
+    PageCagraGraph *current = page_reconcile_current_locked(cmd, request);
+    replaceable = current && !strcmp(current->storage_root, root) &&
+        !page_checkpoint_in_use_locked(cmd, request, nonce) &&
+        (ref->action != CUVS_PAGE_CHECKPOINT_PRUNE_ANCESTOR ||
+         cuvs_page_recovery_head_matches(&current->saved_head, &request->target));
+    pthread_mutex_unlock(&g_index_mutex);
+    if (!usable || !replaceable || client_gone(&client_fd))
+    {
+        close(dir);
+        return false;
+    }
+#ifdef CUVS_TEST_HOOKS
+    if (cuvs_fault("CUVS_TEST_PAGE_RECONCILE_DRY_RUN"))
+    {
+        LOG_INFO("[page_checkpoint_reconcile] db=%u index=%u nonce=%016llx action=%u dry_run=1\n",
+                 cmd->db_oid, cmd->index_oid, (unsigned long long) nonce, ref->action);
+        close(dir);
+        return true;
+    }
+#endif
+    for (size_t file = 0; file < sizeof(page_checkpoint_files) / sizeof(page_checkpoint_files[0]); ++file)
+        if (unlinkat(dir, page_checkpoint_files[file], 0) != 0 && errno != ENOENT)
+        {
+            close(dir);
+            return false;
+        }
+    usable = fstatat(incarnation, name, &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISDIR(named.st_mode) && (uint64_t) named.st_dev == actual.device &&
+        (uint64_t) named.st_ino == actual.inode;
+    close(dir);
+    return usable && unlinkat(incarnation, name, AT_REMOVEDIR) == 0 && fsync(incarnation) == 0;
+}
+
+/* A validated copy may have been placed in the cache root since startup.
+ * Make the replacement durable locally before reclaiming a WAL ancestor. */
+static bool
+sync_page_reconcile_anchor(int incarnation, const char *root, const CuvsCmdFrame *cmd,
+                           const CuvsPageRecoveryRequest *request)
+{
+    char graph[512], artifact[512], manifest_path[512], marker[512], index_path[512];
+    CuvsPageManifest manifest;
+    CuvsPageCheckpointRef ref;
+    char pinned[64], name[17];
+    int fd = -1, dir;
+    bool durable;
+
+    if (!page_checkpoint_paths(root, cmd->db_oid, cmd->index_oid, request->index_nonce,
+                               request->target.graph_nonce, graph, artifact, manifest_path) ||
+        snprintf(marker, sizeof(marker), "%s/build.xid", graph) >= (int) sizeof(marker) ||
+        snprintf(index_path, sizeof(index_path), "%s/%u_%u", root,
+                 cmd->db_oid, cmd->index_oid) >= (int) sizeof(index_path))
+        return false;
+    snprintf(name, sizeof(name), "%016llx", (unsigned long long) request->target.graph_nonce);
+    dir = openat(incarnation, name, O_RDONLY | O_NOFOLLOW | O_DIRECTORY);
+    if (dir < 0)
+        return false;
+    durable = read_page_checkpoint_ref(dir, cmd, request, request->target.graph_nonce, &ref) &&
+        read_page_manifest(root, cmd, request, &request->target, &manifest, &fd) &&
+        !manifest.placeholder_boot && validate_page_checkpoint(fd, &manifest, pinned) && fsync(fd) == 0 &&
+        sync_build_path(manifest_path, O_NOFOLLOW) == 0 && sync_build_path(marker, O_NOFOLLOW) == 0 &&
+        fsync(dir) == 0 && fsync(incarnation) == 0 &&
+        sync_build_path(index_path, O_DIRECTORY | O_NOFOLLOW) == 0 &&
+        sync_build_path(root, O_DIRECTORY) == 0;
+    if (fd >= 0)
+        close(fd);
+    close(dir);
+    return durable;
+}
+
+static uint32_t
+reconcile_page_checkpoints(int client_fd, const char *root, const CuvsCmdFrame *cmd,
+                           const CuvsPageRecoveryRequest *request, CuvsPageCheckpointRef *refs,
+                           uint32_t *count)
+{
+    uint32_t status = CUVS_STATUS_NOT_FOUND;
+    int incarnation = -1;
+
+    PageStorageScope *scope = page_storage_get(cmd->db_oid, cmd->index_oid);
+
+    if (!scope)
+        return CUVS_STATUS_ERROR;
+    pthread_mutex_lock(&scope->gate);
+    pthread_mutex_lock(&g_index_mutex);
+    PageCagraGraph *current = page_reconcile_current_locked(cmd, request);
+    bool authorized = current && !strcmp(current->storage_root, root);
+    bool exact_checkpoint = authorized &&
+        cuvs_page_recovery_head_matches(&current->saved_head, &request->target);
+    pthread_mutex_unlock(&g_index_mutex);
+    if (!authorized)
+        goto done;
+    if (request->operation == CUVS_PAGE_RECOVERY_LIST && exact_checkpoint)
+    {
+        CuvsPageManifest manifest;
+
+        if (!read_page_manifest(root, cmd, request, &request->target, &manifest, NULL))
+        {
+            pthread_mutex_lock(&g_index_mutex);
+            current = page_reconcile_current_locked(cmd, request);
+            if (current && cuvs_page_recovery_head_matches(&current->saved_head, &request->target))
+            {
+                current->saved_head = (CuvsPageRecoveryHead) {0};
+                current->save_retry_us = 0;
+            }
+            pthread_mutex_unlock(&g_index_mutex);
+        }
+    }
+    incarnation = open_page_incarnation(root, cmd, request->index_nonce);
+    if (incarnation < 0)
+        goto done;
+    if (request->operation == CUVS_PAGE_RECOVERY_LIST)
+        status = list_page_checkpoints(incarnation, cmd, request, refs, count);
+    else
+    {
+        bool anchor_checked = false, anchor_valid = false;
+
+        for (uint32_t i = 0; i < request->count; ++i)
+        {
+            if (refs[i].action == CUVS_PAGE_CHECKPOINT_PRUNE_ANCESTOR)
+            {
+                if (!anchor_checked && exact_checkpoint)
+                {
+                    anchor_valid = sync_page_reconcile_anchor(incarnation, root, cmd, request);
+                    anchor_checked = true;
+                }
+            }
+            if (!cuvs_page_checkpoint_can_prune(refs[i].action, anchor_valid))
+                continue;
+            if (prune_page_checkpoint(client_fd, incarnation, root, cmd, request, &refs[i]))
+                ++*count;
+        }
+        status = CUVS_STATUS_OK;
+    }
+done:
+    if (incarnation >= 0)
+        close(incarnation);
+    pthread_mutex_unlock(&scope->gate);
+    page_storage_put(scope);
+    return status;
+}
+
+static PageCagraGraph *
+page_recovery_lookup_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryRequest *request,
+                           PageCagraGraph **owner)
+{
+    CuvsPageOverlayRequest query = {
+        .base = {.system_identifier = request->system_identifier, .index_nonce = request->index_nonce,
+                 .base_nonce = request->base_nonce, .graph_nonce = request->target.graph_nonce,
+                 .n_slots = request->target.n_slots, .folded = request->target.folded},
+        .boot_id = request->boot_id,
+    };
+
+    return find_page_overlay_graph(cmd, &query, owner, false);
+}
+
+static bool
+page_recovery_serving_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryRequest *request)
+{
+    PageCagraGraph *owner;
+
+    return page_recovery_lookup_locked(cmd, request, &owner) && owner->overlay.boot_id == request->boot_id;
+}
+
+static bool
+page_recovery_resident_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryRequest *request)
+{
+    PageCagraGraph *owner;
+    PageCagraGraph *graph = page_recovery_lookup_locked(cmd, request, &owner);
+    CuvsPageOverlayChunk *obsolete;
+
+    if (!graph || !page_graph_use_boot_locked(owner, request->boot_id, &obsolete))
+        return false;
+    if (graph != owner)
+        graph->fold_seen_by_pg = true;
+    defer_page_overlay_release(obsolete);
+    return true;
+}
+
+static int
+page_recovery_device_locked(size_t needed)
+{
+    for (int i = 0; i < n_usable_gpus(); ++i)
+    {
+        int dev = usable_gpu(i);
+        size_t limit = budget_eff_bytes(dev);
+        size_t used = total_vram_used(dev);
+
+        if (!g_page_recovery_active[dev] && !g_pending_build_vram[dev] &&
+            needed < CUVS_ADMISSION_BYTES_SATURATED &&
+            (!limit || (used < limit && needed <= limit - used)) &&
+            needed <= gpu_free_vram_bytes(dev))
+            return dev;
+    }
+    return -1;
+}
+
+/* Recovery uses the usual build reservation. Promotion and refund each
+ * update the reservation, the graph charge and the active flag under L0. */
+static void
+page_recovery_reserve_locked(int device, size_t needed)
+{
+    g_page_recovery_active[device] = true;
+    reserve_build_vram(needed, device);
+}
+
+static void
+page_recovery_finish_claim_locked(int device, size_t needed, size_t retained)
+{
+    g_page_graph_bytes[device] += retained;
+    release_build_vram(needed, device);
+    g_page_recovery_active[device] = false;
+}
+
+/* A compaction rebuild replaces the base within an incarnation. A graph of
+ * another base is an older or unpublished base of the same index. */
+static bool
+page_recovery_same_incarnation(const PageCagraGraph *entry, const CuvsCmdFrame *cmd,
+                               const CuvsPageRecoveryRequest *request)
+{
+    return entry->system_identifier == request->system_identifier && entry->db_oid == cmd->db_oid &&
+        entry->index_oid == cmd->index_oid && entry->index_nonce == request->index_nonce;
+}
+
+static const PageCagraGraph *
+page_recovery_previous_ancestor_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryRequest *request)
+{
+    for (const PageCagraGraph *old = g_page_ancestors; old; old = old->next)
+        if (page_recovery_same_incarnation(old, cmd, request) &&
+            old->overlay.boot_id && old->overlay.boot_id != request->boot_id)
+            return old;
+    return NULL;
+}
+
+/* A later release may run on the last pin's thread, rather than the
+ * recovery connection. Keep ownership on the exact retired graph. */
+static void
+retire_recovery_graph_locked(PageCagraGraph *entry)
+{
+    entry->recovery_retire_owner = true;
+    ++g_page_recovery_owners;
+    if (entry->fold_candidate)
+    {
+        entry->fold_candidate->recovery_retire_owner = true;
+        ++g_page_recovery_owners;
+    }
+    retire_page_graph_locked(entry, true);
+    entry->search_invalidated = true;
+}
+
+/* A confirmed recovery grant belongs to the live PG boot. */
+static void
+retire_recovery_ancestors_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryRequest *request)
+{
+    PageCagraGraph **link = &g_page_ancestors;
+
+    while (*link)
+    {
+        PageCagraGraph *old = *link;
+
+        if (page_recovery_same_incarnation(old, cmd, request) &&
+            old->overlay.boot_id && old->overlay.boot_id != request->boot_id)
+        {
+            *link = old->next;
+            retire_recovery_graph_locked(old);
+        }
+        else
+            link = &old->next;
+    }
+}
+
+/* A boot change alone leaves a clean exact checkpoint usable. A candidate
+ * from the current PG life retains its parent until normal fold publication. */
+static bool
+page_recovery_supersedes(const PageCagraGraph *entry, const CuvsCmdFrame *cmd,
+                         const CuvsPageRecoveryRequest *request, bool previous_boot_only)
+{
+    if (!page_recovery_same_incarnation(entry, cmd, request) ||
+        (entry->fold_candidate && entry->fold_candidate->fold_event.boot_id == request->boot_id))
+        return false;
+    if (entry->placeholder_boot && entry->placeholder_boot != request->boot_id)
+        return true;
+    if (entry->producer_boot && entry->producer_boot != request->boot_id &&
+        (entry->graph_nonce != request->target.graph_nonce ||
+         entry->n_slots != request->target.n_slots || entry->folded != request->target.folded))
+        return true;
+    return !previous_boot_only && entry->n_slots < request->target.n_slots;
+}
+
+static bool
+page_recovery_has_victim_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryRequest *request,
+                                bool previous_boot_only)
+{
+    for (const PageCagraGraph *entry = g_page_graphs; entry; entry = entry->next)
+        if (page_recovery_supersedes(entry, cmd, request, previous_boot_only))
+            return true;
+    return false;
+}
+
+static bool
+page_recovery_has_slot_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryRequest *request)
+{
+    return g_n_indexes + g_n_page_graphs < g_max_indexes ||
+        page_recovery_has_victim_locked(cmd, request, false);
+}
+
+static uint32_t
+retire_page_recovery_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryRequest *request,
+                            bool previous_boot_only)
+{
+    PageCagraGraph **link = &g_page_graphs;
+    uint32_t retired = 0;
+
+    while (*link)
+    {
+        PageCagraGraph *entry = *link;
+
+        if (page_recovery_supersedes(entry, cmd, request, previous_boot_only))
+        {
+            *link = entry->next;
+            --g_n_page_graphs;
+            retire_recovery_graph_locked(entry);
+            ++retired;
+        }
+        else
+            link = &entry->next;
+    }
+    return retired;
+}
+
+/* A trusted worker's CHECK can invalidate work still staged for an
+ * earlier PG life or head. Scope fields are protected by L0. */
+static void
+page_storage_observe_locked(PageStorageScope *scope, const CuvsPageRecoveryRequest *request)
+{
+    if (scope->authority_sysid != request->system_identifier ||
+        scope->authority_index_nonce != request->index_nonce ||
+        scope->authority_base_nonce != request->base_nonce ||
+        scope->authority_boot_id != request->boot_id ||
+        !cuvs_page_recovery_head_matches(&scope->authority_target, &request->target))
+    {
+        scope->authority_sysid = request->system_identifier;
+        scope->authority_index_nonce = request->index_nonce;
+        scope->authority_base_nonce = request->base_nonce;
+        scope->authority_boot_id = request->boot_id;
+        scope->authority_target = request->target;
+        ++scope->authority_epoch;
+    }
+}
+
+static bool
+page_storage_recovery_epoch_locked(PageStorageScope *scope, const CuvsPageRecoveryRequest *request,
+                                   uint64_t *epoch)
+{
+    if (!scope->authority_boot_id)
+        page_storage_observe_locked(scope, request);
+    *epoch = scope->authority_epoch;
+    return scope->authority_sysid == request->system_identifier &&
+        scope->authority_index_nonce == request->index_nonce &&
+        scope->authority_base_nonce == request->base_nonce &&
+        scope->authority_boot_id == request->boot_id &&
+        cuvs_page_recovery_head_matches(&scope->authority_target, &request->target);
+}
+
+static bool
+page_recovery_grant(int client_fd, const CuvsCmdFrame *cmd, const CuvsPageRecoveryRequest *request,
+                    const CuvsPageRecoveryAuthority *authority)
+{
+    CuvsPageRecoveryOffer offer = {
+        .db_oid = cmd->db_oid, .index_oid = cmd->index_oid,
+        .system_identifier = request->system_identifier, .boot_id = request->boot_id,
+        .index_nonce = request->index_nonce, .base_nonce = request->base_nonce,
+        .target = request->target, .source = request->source, .authority = *authority,
+    };
+    CuvsPageRecoveryOffer reply;
+    CuvsReplyHeader ready = {.status = CUVS_STATUS_OK, .n_results = 1};
+    uint64_t deadline = admission_mono_us() + UINT64_C(5000000);
+
+    (void) pthread_once(&g_page_daemon_once, initialize_page_daemon_id);
+    offer.daemon_id = g_page_daemon_id;
+    if (!offer.daemon_id ||
+        shm_key_random((unsigned char *) &offer.challenge, sizeof(offer.challenge)) != 0 ||
+        !offer.challenge)
+        return false;
+    return extra_search_io(client_fd, &ready, sizeof(ready), true, deadline) == CUVS_STATUS_OK &&
+        extra_search_io(client_fd, &offer, sizeof(offer), true, deadline) == CUVS_STATUS_OK &&
+        extra_search_io(client_fd, &reply, sizeof(reply), false, deadline) == CUVS_STATUS_OK &&
+        memcmp(&offer, &reply, sizeof(offer)) == 0;
+}
+
+static void
+handle_page_recovery_retire(int client_fd, const CuvsCmdFrame *cmd,
+                            const CuvsPageRecoveryRequest *request,
+                            const CuvsPageRecoveryAuthority *authority)
+{
+    PageStorageScope *scope = page_storage_get(cmd->db_oid, cmd->index_oid);
+    CuvsReplyHeader reply = {.status = CUVS_STATUS_NOT_FOUND};
+    uint64_t epoch, deadline;
+    uint32_t retired = 0;
+
+    if (!scope)
+    {
+        send_all(client_fd, &reply, sizeof(reply));
+        return;
+    }
+    pthread_mutex_lock(&scope->gate);
+    pthread_mutex_lock(&g_index_mutex);
+    bool current = !g_shutdown && !client_gone(&client_fd) &&
+        page_storage_recovery_epoch_locked(scope, request, &epoch);
+    bool needs_grant = current && !page_recovery_serving_locked(cmd, request) &&
+        (page_recovery_has_victim_locked(cmd, request, true) ||
+         page_recovery_previous_ancestor_locked(cmd, request));
+    pthread_mutex_unlock(&g_index_mutex);
+
+    if (current && !needs_grant)
+        reply.status = CUVS_STATUS_OK;
+    if (needs_grant)
+    {
+        deadline = admission_mono_us() + UINT64_C(5000000);
+        if (page_recovery_grant(client_fd, cmd, request, authority))
+        {
+            pthread_mutex_lock(&g_index_mutex);
+            if (!g_shutdown && admission_mono_us() < deadline && !client_gone(&client_fd) &&
+                scope->authority_epoch == epoch)
+            {
+                if (!page_recovery_serving_locked(cmd, request))
+                {
+                    retired = retire_page_recovery_locked(cmd, request, true);
+                    retire_recovery_ancestors_locked(cmd, request);
+                }
+                reply.status = CUVS_STATUS_OK;
+            }
+            pthread_mutex_unlock(&g_index_mutex);
+        }
+    }
+    /* Release PG's FCL before destructors. A later INSTALL takes this same
+     * gate, so admission sees the true charge after any unpinned frees. */
+    (void) send_all(client_fd, &reply, sizeof(reply));
+    release_retired_fold_graphs();
+    release_retired_page_overlays();
+    pthread_mutex_unlock(&scope->gate);
+    page_storage_put(scope);
+    if (retired)
+        LOG_INFO("[page_recovery_retire] db=%u index=%u retired=%u\n", cmd->db_oid, cmd->index_oid, retired);
+}
+
+static uint32_t
+install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
+                      const CuvsPageRecoveryRequest *request, const CuvsPageRecoveryAuthority *authority, int fd)
+{
+    const bool restore = request->source.graph_nonce != 0;
+    const uint64_t graph_rows = restore ? request->source.n_slots : request->target.n_slots;
+    const uint64_t input_rows = restore ? request->target.n_slots - graph_rows : graph_rows;
+    const size_t row_bytes = (size_t) cmd->dim * sizeof(float);
+    size_t final = estimate_vram_bytes(graph_rows, cmd->dim, cmd->graph_degree);
+    size_t needed = restore ? final : admission_needed_bytes(final);
+    CuvsPageManifest manifest;
+    char artifact[64];
+    CuvsPageOverlayChunk *proxy = NULL;
+    CuvsCagraIndex handle = NULL;
+    PageCagraGraph *entry = NULL;
+    void *rows = MAP_FAILED;
+    int device, artifact_fd = -1;
+    PageHnswFile hnsw_file = {{0}};
+    uint64_t authority_epoch;
+    uint32_t status = CUVS_STATUS_ERROR;
+    bool registered = false, owns_gpu = false;
+    PageStorageScope *scope = NULL;
+
+    if ((restore && !cuvs_page_recovery_lineage(&request->source, &request->target)) ||
+        (!restore && !request->build_xid) ||
+        (restore && input_rows > CUVS_PAGE_OVERLAY_MAX) ||
+        request->placeholder_rows > input_rows ||
+        (!!input_rows != (fd >= 0)) || input_rows > SIZE_MAX / row_bytes)
+        return status;
+    size_t bytes = (size_t) input_rows * row_bytes;
+    if (fd >= 0)
+    {
+        struct stat st;
+
+        if (!shm_check_peer_owner(fd, g_peer_uid) || fstat(fd, &st) != 0 ||
+            !S_ISREG(st.st_mode) || (uint64_t) st.st_size != bytes)
+            return status;
+        rows = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
+        if (rows == MAP_FAILED)
+            return status;
+    }
+    scope = page_storage_get(cmd->db_oid, cmd->index_oid);
+    if (!scope)
+        goto done;
+    pthread_mutex_lock(&scope->gate);
+    pthread_mutex_lock(&g_index_mutex);
+    bool same_authority = page_storage_recovery_epoch_locked(scope, request, &authority_epoch);
+    pthread_mutex_unlock(&g_index_mutex);
+    if (!same_authority)
+        goto done;
+    if (restore)
+    {
+        if (!read_page_manifest(root, cmd, request, &request->source, &manifest, &artifact_fd) ||
+            !validate_page_checkpoint(artifact_fd, &manifest, artifact))
+        {
+            status = CUVS_STATUS_NOT_FOUND;
+            goto done;
+        }
+        final = estimate_vram_bytes(graph_rows, cmd->dim, manifest.graph_degree);
+        needed = final;
+        /* A restored base head keeps the hnswlib file its build wrote. */
+        if (!input_rows && request->source.folded == 0 &&
+            request->source.graph_nonce == request->base_nonce)
+        {
+            char graph[512], unused_artifact[512], unused_manifest[512];
+
+            if (page_checkpoint_paths(root, cmd->db_oid, cmd->index_oid, request->index_nonce,
+                                      request->source.graph_nonce, graph, unused_artifact,
+                                      unused_manifest))
+                (void) page_hnsw_file_load(graph, &hnsw_file);
+        }
+        if (input_rows)
+        {
+            status = cuvs_page_overlay_alloc(&g_page_overlay_budget, &(CuvsPageOverlayRequest) {0},
+                                             bytes, &proxy);
+            if (status != CUVS_STATUS_OK)
+                goto done;
+            memcpy(proxy->marks, rows, bytes);
+        }
+    }
+    entry = calloc(1, sizeof(*entry));
+    if (!entry)
+    {
+        status = CUVS_STATUS_ERROR;
+        goto done;
+    }
+
+    pthread_mutex_lock(&g_index_mutex);
+    if (g_shutdown || scope->authority_epoch != authority_epoch || client_gone(&client_fd))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        status = CUVS_STATUS_ERROR;
+        goto done;
+    }
+    if (page_recovery_serving_locked(cmd, request))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        status = CUVS_STATUS_OK;
+        goto done;
+    }
+    device = page_recovery_device_locked(needed);
+    if (device < 0 || !page_recovery_has_slot_locked(cmd, request))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+#ifdef CUVS_TEST_HOOKS
+        if (cuvs_fault("CUVS_TEST_PAGE_CHECKPOINT_PIN_FIFO"))
+            LOG_INFO("[page_recovery_defer] db=%u index=%u no_capacity=1 needed=%zu\n",
+                     cmd->db_oid, cmd->index_oid, needed);
+#endif
+        status = CUVS_STATUS_OOM_FALLBACK;
+        goto done;
+    }
+    page_recovery_reserve_locked(device, needed);
+    ++g_page_recovery_owners;
+    owns_gpu = true;
+    pthread_mutex_unlock(&g_index_mutex);
+
+    if (restore)
+        handle = cuvs_cagra_deserialize(artifact, cmd->dim, device);
+    else
+        handle = cuvs_cagra_build(rows, graph_rows, cmd->dim, cmd->metric,
+                                  cmd->graph_degree, cmd->intermediate_graph_degree,
+                                  cmd->build_algo, device, CUVS_LW_OVERFLOW_ERROR, NULL);
+
+    CuvsCagraFoldShape shape;
+    bool usable = handle && cuvs_cagra_fold_shape(handle, &shape) == 0 &&
+        shape.rows == graph_rows && shape.dim == cmd->dim &&
+        (!restore || shape.degree == manifest.graph_degree);
+#ifdef CUVS_TEST_HOOKS
+    if (usable && proxy)
+        page_overlay_test_gate("CUVS_TEST_PAGE_RECOVERY_INSTALL_FIFO");
+#endif
+    uint64_t grant_deadline = admission_mono_us() + UINT64_C(5000000);
+    bool granted = usable && !g_shutdown && page_recovery_grant(client_fd, cmd, request, authority);
+    status = !usable && restore ? CUVS_STATUS_NOT_FOUND : CUVS_STATUS_ERROR;
+    pthread_mutex_lock(&g_index_mutex);
+    if (granted && !g_shutdown && admission_mono_us() < grant_deadline && !client_gone(&client_fd) &&
+        authority_epoch == scope->authority_epoch)
+    {
+        if (page_recovery_serving_locked(cmd, request))
+            status = CUVS_STATUS_OK;
+        else if (page_recovery_has_slot_locked(cmd, request))
+        {
+            retire_page_recovery_locked(cmd, request, false);
+            *entry = (PageCagraGraph) {
+                .system_identifier = request->system_identifier,
+                .db_oid = cmd->db_oid, .index_oid = cmd->index_oid,
+                .index_nonce = request->index_nonce, .base_nonce = request->base_nonce,
+                .graph_nonce = request->target.graph_nonce, .n_slots = request->target.n_slots,
+                .folded = request->target.folded,
+                .build_xid = restore ? manifest.build_xid : request->build_xid,
+                .dim = cmd->dim, .metric = cmd->metric, .gpu = device,
+                .handle = handle, .bytes = final,
+                .boundary = {.graph_rows = graph_rows}, .proxy_rows = proxy,
+                .producer_boot = request->boot_id,
+                .placeholder_boot = request->placeholder_rows ? request->boot_id :
+                    restore ? manifest.placeholder_boot : 0,
+                .recovery_placeholders = request->placeholder_rows > 0 ||
+                    (restore && (manifest.flags & CUVS_PAGE_MANIFEST_RECOVERY_PLACEHOLDERS)),
+                .proxy_placeholders_only = proxy && request->placeholder_rows > 0 &&
+                    !(manifest.flags & CUVS_PAGE_MANIFEST_RECOVERY_PLACEHOLDERS),
+                .recovery_physical_dead = authority->physical_dead_slots +
+                    (restore ? manifest.physical_dead_slots : 0),
+                .saved_head = request->source, .saved_at_us = admission_mono_us(),
+                .loaded_at = time(NULL), .registered_order = ++g_page_access,
+                .next = g_page_graphs,
+            };
+            strcpy(entry->storage_root, root);
+            entry->hnsw_file = hnsw_file;
+            (void) cuvs_page_overlay_start_boot(&entry->overlay, request->boot_id, entry->folded);
+            g_page_graphs = entry;
+            ++g_n_page_graphs;
+            entry = NULL;
+            proxy = NULL;
+            handle = NULL;
+            registered = true;
+            status = CUVS_STATUS_OK;
+            /* Reserve-to-resident is one L0 transition. An abandoned
+             * handle keeps its reservation until destruction instead. */
+            page_recovery_finish_claim_locked(device, needed, final);
+        }
+    }
+    pthread_mutex_unlock(&g_index_mutex);
+    if (handle)
+        cuvs_cagra_free(handle, device);
+    if (!registered)
+    {
+        pthread_mutex_lock(&g_index_mutex);
+        page_recovery_finish_claim_locked(device, needed, 0);
+        pthread_mutex_unlock(&g_index_mutex);
+    }
+done:
+    if (registered)
+        LOG_INFO("[page_recovery] db=%u index=%u nonce=%016llx mode=%s graph_rows=%llu slots=%llu placeholders=%u\n",
+                 cmd->db_oid, cmd->index_oid, (unsigned long long) request->target.graph_nonce,
+                 !restore ? "hydrate" : input_rows ? "proxy" : "checkpoint",
+                 (unsigned long long) graph_rows, (unsigned long long) request->target.n_slots,
+                 request->placeholder_rows > 0 ||
+                 (restore && (manifest.flags & CUVS_PAGE_MANIFEST_RECOVERY_PLACEHOLDERS)) ? 1U : 0U);
+    if (artifact_fd >= 0)
+        close(artifact_fd);
+    if (scope)
+    {
+        pthread_mutex_unlock(&scope->gate);
+        page_storage_put(scope);
+    }
+    if (rows != MAP_FAILED)
+        munmap(rows, bytes);
+    free(entry);
+    cuvs_page_overlay_release(proxy);
+    release_retired_page_overlays();
+    if (owns_gpu)
+    {
+        pthread_mutex_lock(&g_index_mutex);
+        --g_page_recovery_owners;
+        pthread_mutex_unlock(&g_index_mutex);
+    }
+    return status;
+}
+
+static void
+handle_page_sweep(int client_fd, const CuvsCmdFrame *cmd)
+{
+    CuvsPageSweepRequest request;
+    CuvsReplyHeader reply = {.status = CUVS_STATUS_ERROR};
+    PageSweepState *state = NULL;
+    uint64_t now = admission_mono_us();
+
+    if (recv_all(client_fd, &request, sizeof(request)) != 0 || request.length != sizeof(request) ||
+        !cmd->db_oid || !request.system_identifier || !request.boot_id ||
+        (request.operation != CUVS_PAGE_SWEEP_QUERY && request.operation != CUVS_PAGE_SWEEP_DONE))
+    {
+        (void) send_all(client_fd, &reply, sizeof(reply));
+        return;
+    }
+    pthread_mutex_lock(&g_index_mutex);
+    for (state = g_page_sweeps; state; state = state->next)
+        if (state->system_identifier == request.system_identifier && state->db_oid == cmd->db_oid)
+            break;
+    if (request.operation == CUVS_PAGE_SWEEP_QUERY)
+    {
+        bool work;
+
+        if (!state && (state = calloc(1, sizeof(*state))) != NULL)
+        {
+            /* Start from this daemon's random ID, so a worker granted a
+             * generation by an earlier daemon cannot report this one quiet. */
+            (void) pthread_once(&g_page_daemon_once, initialize_page_daemon_id);
+            state->generation = g_page_daemon_id;
+            state->system_identifier = request.system_identifier;
+            state->db_oid = cmd->db_oid;
+            state->next = g_page_sweeps;
+            g_page_sweeps = state;
+        }
+        if (state && state->boot_id != request.boot_id)
+        {
+            state->boot_id = request.boot_id;
+            ++state->generation;
+            state->quiet = false;
+        }
+        /* Routine work on resident graphs (a due reconciliation, a fold
+         * PostgreSQL may have committed, a build no check adopted yet) waits
+         * for the periodic sweep, so graphs whose timers fall apart do not
+         * add sweeps. */
+        work = !state || !state->quiet || now >= state->quiet_until_us || g_page_sweep_untracked;
+        for (const PageSweepMissing *missing = g_page_sweep_missing; missing && !work; missing = missing->next)
+            work = missing->system_identifier == request.system_identifier &&
+                missing->db_oid == cmd->db_oid && now >= missing->quiet_until_us;
+        request.generation = state ? state->generation : 0;
+        reply.status = CUVS_STATUS_OK;
+        reply.n_results = work ? 1 : 0;
+    }
+    else if (state && state->boot_id == request.boot_id && state->generation == request.generation)
+    {
+        /* The sweep checked every index PostgreSQL could see. What it could
+         * not settle (an old incarnation, an index not committed yet, already
+         * dropped or unlogged) waits before it asks for another sweep. */
+        for (PageSweepMissing *missing = g_page_sweep_missing; missing; missing = missing->next)
+            if (missing->system_identifier == request.system_identifier &&
+                missing->db_oid == cmd->db_oid && now >= missing->quiet_until_us)
+                missing->quiet_until_us = now + PAGE_SWEEP_QUIET_US;
+        if (!state->quiet)
+            LOG_INFO("[page_sweep] db=%u quiet generation=%llu mono_us=%llu\n", cmd->db_oid,
+                     (unsigned long long) state->generation, (unsigned long long) now);
+        state->quiet = true;
+        state->quiet_until_us = now + PAGE_SWEEP_QUIET_US;
+        reply.status = CUVS_STATUS_OK;
+    }
+    else
+        reply.status = CUVS_STATUS_NOT_FOUND;
+    pthread_mutex_unlock(&g_index_mutex);
+    if (send_all(client_fd, &reply, sizeof(reply)) == 0 && reply.status == CUVS_STATUS_OK &&
+        request.operation == CUVS_PAGE_SWEEP_QUERY)
+        (void) send_all(client_fd, &request.generation, sizeof(request.generation));
+}
+
+static void
+handle_page_recovery(int client_fd, const CuvsCmdFrame *cmd)
+{
+    CuvsPageRecoveryRequest request;
+    CuvsPageRecoveryHead found = {0};
+    CuvsPageRecoveryAuthority authority;
+    CuvsPageCheckpointRef refs[CUVS_PAGE_RECOVERY_BATCH];
+    CuvsReplyHeader reply = {.status = CUVS_STATUS_ERROR};
+    char requested[CUVS_PAGE_INDEX_DIR_SIZE], root[CUVS_PAGE_INDEX_DIR_SIZE];
+    int rows_fd = -1;
+
+    if (recv_all(client_fd, &request, sizeof(request)) != 0 ||
+        cuvs_fd_recv(client_fd, requested, sizeof(requested), &rows_fd) != 0)
+        goto done;
+    if (request.length != sizeof(request) ||
+        !cmd->db_oid || !cmd->index_oid || !cmd->dim || cmd->dim > INT16_MAX ||
+        cmd->metric > CUVS_METRIC_IP || cmd->graph_degree < 8 || cmd->graph_degree > 512 ||
+        cmd->intermediate_graph_degree < cmd->graph_degree || cmd->intermediate_graph_degree > 1024 ||
+        cmd->build_algo > CUVS_CAGRA_BUILD_NN_DESCENT || !request.system_identifier || !request.index_nonce ||
+        !request.base_nonce || !request.boot_id || request.target.n_slots > INT32_MAX ||
+        !cuvs_page_recovery_lineage(&request.target, &request.target) ||
+        request.count > CUVS_PAGE_RECOVERY_BATCH ||
+        (request.count && request.operation != CUVS_PAGE_RECOVERY_FIND &&
+         request.operation != CUVS_PAGE_RECOVERY_PRUNE) ||
+        request.operation == CUVS_PAGE_RECOVERY_INSTALL ||
+        (request.operation != CUVS_PAGE_RECOVERY_INSTALL_AUTHORIZED && (rows_fd >= 0 || request.placeholder_rows)))
+        goto done;
+
+    if (request.operation == CUVS_PAGE_RECOVERY_CHECK)
+    {
+        PageStorageScope *scope = page_storage_get(cmd->db_oid, cmd->index_oid);
+
+        pthread_mutex_lock(&g_index_mutex);
+        if (scope)
+            page_storage_observe_locked(scope, &request);
+        reply.status = page_recovery_resident_locked(cmd, &request) ?
+            CUVS_STATUS_OK : CUVS_STATUS_NOT_FOUND;
+        /* This incarnation is committed and the sweep sees it, so its result
+         * decides. A missing graph counts as lost until a later check finds
+         * it resident: the database may already be quiet, and the recovery
+         * after this check can still fail. */
+        if (reply.status == CUVS_STATUS_OK)
+            page_sweep_found_locked(request.system_identifier, cmd->db_oid, cmd->index_oid,
+                                    request.index_nonce);
+        else
+            page_sweep_lost_locked(request.system_identifier, cmd->db_oid, cmd->index_oid,
+                                   request.index_nonce);
+        if (reply.status == CUVS_STATUS_OK)
+        {
+            PageCagraGraph *entry = page_reconcile_current_locked(cmd, &request);
+            uint64_t now = admission_mono_us();
+
+            if (entry && now >= entry->reconcile_after_us)
+            {
+                entry->reconcile_after_us = now + PAGE_CHECKPOINT_INTERVAL_US;
+                reply.n_results = 1;
+            }
+        }
+        pthread_mutex_unlock(&g_index_mutex);
+        page_storage_put(scope);
+        release_retired_page_overlays();
+        goto done;
+    }
+    if (request.operation == CUVS_PAGE_RECOVERY_INSTALL_AUTHORIZED ||
+        request.operation == CUVS_PAGE_RECOVERY_RETIRE_AUTHORIZED)
+    {
+        if (recv_all(client_fd, &authority, sizeof(authority)) != 0 ||
+            !authority.wal_lsn || !authority.tablespace_oid || authority.database_oid != cmd->db_oid ||
+            !authority.rel_number || authority.physical_dead_slots > request.placeholder_rows)
+            goto done;
+        if (request.operation == CUVS_PAGE_RECOVERY_RETIRE_AUTHORIZED)
+        {
+            if (request.source.graph_nonce || request.source.n_slots || request.source.folded)
+                goto done;
+            handle_page_recovery_retire(client_fd, cmd, &request, &authority);
+            return;
+        }
+    }
+    if (!resolve_page_root(requested, root))
+    {
+        /* A missing cache root need not prevent recovery in memory. */
+        if (request.operation != CUVS_PAGE_RECOVERY_INSTALL_AUTHORIZED || request.source.graph_nonce)
+        {
+            reply.status = CUVS_STATUS_NOT_FOUND;
+            goto done;
+        }
+        if (!memchr(requested, '\0', sizeof(requested)))
+            goto done;
+        strcpy(root, requested);
+    }
+    if (request.operation == CUVS_PAGE_RECOVERY_LIST ||
+        request.operation == CUVS_PAGE_RECOVERY_PRUNE)
+    {
+        if (request.operation == CUVS_PAGE_RECOVERY_PRUNE &&
+            (!request.count || recv_all(client_fd, refs, request.count * sizeof(*refs)) != 0))
+            goto done;
+        reply.status = reconcile_page_checkpoints(client_fd, root, cmd, &request, refs, &reply.n_results);
+        goto done;
+    }
+    if (request.operation == CUVS_PAGE_RECOVERY_FIND)
+    {
+        CuvsPageRecoveryHead lineage[CUVS_PAGE_RECOVERY_BATCH];
+
+        if (!request.count || recv_all(client_fd, lineage, request.count * sizeof(*lineage)) != 0)
+            goto done;
+        reply.status = CUVS_STATUS_NOT_FOUND;
+        PageStorageScope *scope = page_storage_get(cmd->db_oid, cmd->index_oid);
+
+        if (!scope)
+            goto done;
+        pthread_mutex_lock(&scope->gate);
+        for (uint32_t i = request.count; i > 0; --i)
+        {
+            CuvsPageManifest manifest;
+            const CuvsPageRecoveryHead *candidate = &lineage[i - 1];
+
+            if (cuvs_page_recovery_lineage(candidate, &request.target) &&
+                request.target.n_slots - candidate->n_slots <= CUVS_PAGE_OVERLAY_MAX &&
+                read_page_manifest(root, cmd, &request, candidate, &manifest, NULL))
+            {
+                found = *candidate;
+                reply.n_results = 1;
+                reply.status = CUVS_STATUS_OK;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&scope->gate);
+        page_storage_put(scope);
+    }
+    else if (request.operation == CUVS_PAGE_RECOVERY_INSTALL_AUTHORIZED)
+        reply.status = install_page_recovery(client_fd, cmd, root, &request, &authority, rows_fd);
+
+done:
+    if (rows_fd >= 0)
+        close(rows_fd);
+    if (send_all(client_fd, &reply, sizeof(reply)) == 0 && reply.status == CUVS_STATUS_OK)
+    {
+        if (found.graph_nonce)
+            (void) send_all(client_fd, &found, sizeof(found));
+        else if (request.operation == CUVS_PAGE_RECOVERY_LIST && reply.n_results)
+            (void) send_all(client_fd, refs, reply.n_results * sizeof(*refs));
+    }
+}
+
+/* Under L0. The graph a rebuild reads must be the exact head PG named,
+ * with every slot a graph row. Recovery placeholders and proxy rows have
+ * no trustworthy vector to keep. */
+static PageCagraGraph *
+page_rebuild_source_locked(const CuvsCmdFrame *cmd, const CuvsPageRebuildRequest *request)
+{
+    CuvsPageSearchRequest head = {
+        .system_identifier = request->system_identifier, .index_nonce = request->index_nonce,
+        .base_nonce = request->base_nonce, .graph_nonce = request->graph_nonce,
+        .n_slots = request->n_slots, .folded = request->folded,
+    };
+    PageCagraGraph *entry = find_page_graph(cmd, &head);
+
+    if (!entry || !entry->handle || entry->fold_retired || entry->dim != cmd->dim ||
+        entry->metric != cmd->metric || entry->proxy_rows || entry->recovery_placeholders ||
+        entry->boundary.graph_rows != entry->n_slots ||
+        (entry->placeholder_boot && entry->placeholder_boot != request->boot_id))
+        return NULL;
+    return entry;
+}
+
+/*
+ * Compaction rebuild of a page-format graph (pg_cuvs_compact, VACUUM). The
+ * kept rows of the resident graph are rebuilt at the requested width, in
+ * slot order, as legacy COMPACT does with cuvs_cagra_compact. Admission is
+ * the fold rule: no eviction, the build reservation covers the new graph
+ * while the source stays resident. The new graph is registered and
+ * checkpointed under its own base nonce before the reply. PG names it only
+ * after publishing the new base, and REBUILD_RESULT retires the old graphs.
+ */
+static void
+handle_page_rebuild(int client_fd, const CuvsCmdFrame *cmd)
+{
+    CuvsPageRebuildRequest request;
+    CuvsPageRebuildReply out = {0};
+    CuvsReplyHeader reply = {.status = CUVS_STATUS_ERROR};
+    CuvsAdmissionFields rejected;
+    PageGraphFoldRef source = {0};
+    PageCagraGraph *entry, *rebuilt = NULL;
+    CuvsCagraIndex handle = NULL;
+    uint32_t *keep = NULL;
+    size_t words, final = 0, needed = 0;
+    uint64_t kept = 0, nonce = 0;
+    uint32_t width = 0, degree;
+    char requested[CUVS_PAGE_INDEX_DIR_SIZE], root[CUVS_PAGE_INDEX_DIR_SIZE];
+    int device = -1, retry = 0;
+    bool reserved = false, persisted = false;
+
+    if (recv_all(client_fd, &request, sizeof(request)) != 0 || request.length != sizeof(request) ||
+        request.flags || !cmd->db_oid || !cmd->index_oid || !cmd->dim || cmd->dim > INT16_MAX ||
+        cmd->metric > CUVS_METRIC_IP || cmd->graph_degree > 512 ||
+        cmd->intermediate_graph_degree > 1024 || !request.system_identifier ||
+        !request.boot_id || !request.index_nonce || !request.base_nonce || !request.graph_nonce ||
+        !request.build_xid || request.n_slots < 2 || request.n_slots > INT32_MAX ||
+        request.live_slots > request.n_slots || request.folded > request.n_slots)
+    {
+        (void) send_all(client_fd, &reply, sizeof(reply));
+        return;
+    }
+    words = (size_t) ((request.n_slots + 31) / 32);
+    keep = malloc(words * sizeof(*keep));
+    if (!keep || recv_all(client_fd, keep, words * sizeof(*keep)) != 0)
+        goto done;
+    if (request.n_slots % 32 && (keep[words - 1] >> (request.n_slots % 32)))
+        goto done;
+    for (size_t i = 0; i < words; ++i)
+        kept += (uint64_t) __builtin_popcount(keep[i]);
+    if (kept != request.live_slots)
+        goto done;
+    (void) pthread_once(&g_page_daemon_once, initialize_page_daemon_id);
+
+    pthread_mutex_lock(&g_index_mutex);
+    entry = page_rebuild_source_locked(cmd, &request);
+    while (entry && g_fold_active[entry->gpu])
+    {
+        if (!page_fold_wait_locked(entry->gpu, client_fd, cmd, "REBUILD"))
+        {
+            pthread_mutex_unlock(&g_index_mutex);
+            goto done;
+        }
+        entry = page_rebuild_source_locked(cmd, &request);
+    }
+    reply.status = CUVS_STATUS_NOT_FOUND;
+    if (!entry)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        goto done;
+    }
+    device = entry->gpu;
+    width = (uint32_t) cuvs_cagra_graph_degree(entry->handle);
+    degree = cmd->graph_degree ? cmd->graph_degree : width;
+    /* cuVS builds a graph narrower than the row count. Such a graph already
+     * has the widest width this row count allows. */
+    if (kept == request.n_slots &&
+        (degree == width || (width < degree && (uint64_t) width + 1 >= kept)))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        out.width_before = out.width_after = width;
+        reply.status = CUVS_STATUS_OK;
+        goto done;
+    }
+    reply.status = CUVS_STATUS_OOM_FALLBACK;
+    if (kept < 2)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        reply.status = CUVS_STATUS_NOT_FOUND;
+        goto done;
+    }
+    final = estimate_vram_bytes((int64_t) kept, (int) cmd->dim, (int) degree);
+    needed = admission_needed_bytes(final);
+    size_t limit = budget_eff_bytes(device);
+    size_t used = total_vram_used(device);
+
+    if ((limit && (used >= limit || needed > limit - used)) || needed > gpu_free_vram_bytes(device) ||
+        g_n_indexes + g_n_page_graphs >= g_max_indexes ||
+        physical_build_check(device, "COMPACT", cmd, &rejected) ||
+        !page_graph_fold_pin_locked(entry, &source))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        LOG_INFO("[page_rebuild] db=%u index=%u gpu=%d deferred needed=%zu used=%zu limit=%zu\n",
+                 cmd->db_oid, cmd->index_oid, device, needed, used, limit);
+        goto done;
+    }
+    reserve_build_vram(needed, device);
+    reserved = true;
+    memcpy(requested, entry->storage_root, sizeof(requested));
+    pthread_mutex_unlock(&g_index_mutex);
+
+    LOG_INFO("[page_rebuild_begin] db=%u index=%u gpu=%d slots=%llu kept=%llu width=%u degree=%u\n",
+             cmd->db_oid, cmd->index_oid, device, (unsigned long long) request.n_slots,
+             (unsigned long long) kept, width, degree);
+    handle = cuvs_cagra_compact(source.entry->handle, keep, (int64_t) request.n_slots, cmd->metric,
+                                (int) cmd->graph_degree, (int) cmd->intermediate_graph_degree,
+                                device, &retry);
+    reply.status = CUVS_STATUS_BUILD_FAILED;
+    CuvsCagraFoldShape shape = {0};
+
+    if (!handle || cuvs_cagra_fold_shape(handle, &shape) != 0 || shape.rows != kept ||
+        shape.dim != cmd->dim)
+        goto done;
+    do {
+        if (shm_key_random((unsigned char *) &nonce, sizeof(nonce)) != 0)
+            goto done;
+    } while (!nonce || nonce == request.graph_nonce || nonce == request.base_nonce);
+
+    /* Like CREATE INDEX, make the new base recoverable before PG can
+     * publish it. A failed save only leaves a later restart to rehydrate. */
+    if (requested[0] && resolve_page_root(requested, root))
+    {
+        PageStorageScope *scope = page_storage_get(cmd->db_oid, cmd->index_oid);
+        CuvsPageManifest manifest = {
+            .system_identifier = request.system_identifier, .index_nonce = request.index_nonce,
+            .base_nonce = nonce, .build_xid = request.build_xid,
+            .head = {.graph_nonce = nonce, .n_slots = kept},
+            .db_oid = cmd->db_oid, .index_oid = cmd->index_oid, .dim = cmd->dim, .metric = cmd->metric,
+        };
+
+        if (scope)
+        {
+            pthread_mutex_lock(&scope->gate);
+            persisted = persist_page_checkpoint(cmd, root, handle, device, &manifest, false) == 0;
+            pthread_mutex_unlock(&scope->gate);
+            page_storage_put(scope);
+        }
+        if (!persisted)
+            LOG_WARN("[page_rebuild] db=%u index=%u could not checkpoint graph %016llx\n",
+                     cmd->db_oid, cmd->index_oid, (unsigned long long) nonce);
+    }
+
+    rebuilt = calloc(1, sizeof(*rebuilt));
+    pthread_mutex_lock(&g_index_mutex);
+    release_build_vram(needed, device);
+    reserved = false;
+    if (!rebuilt || source.entry->fold_retired || g_n_indexes + g_n_page_graphs >= g_max_indexes)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        reply.status = CUVS_STATUS_NOT_FOUND;
+        goto done;
+    }
+    *rebuilt = (PageCagraGraph) {
+        .system_identifier = request.system_identifier,
+        .db_oid = cmd->db_oid, .index_oid = cmd->index_oid,
+        .index_nonce = request.index_nonce, .base_nonce = nonce, .graph_nonce = nonce,
+        .n_slots = kept, .build_xid = request.build_xid,
+        .dim = cmd->dim, .metric = cmd->metric, .gpu = device, .handle = handle,
+        .bytes = estimate_vram_bytes((int64_t) kept, (int) cmd->dim, (int) shape.degree),
+        .boundary = {.graph_rows = kept}, .producer_boot = request.boot_id,
+        .saved_head = {.graph_nonce = persisted ? nonce : 0, .n_slots = persisted ? kept : 0},
+        .saved_at_us = admission_mono_us(), .loaded_at = time(NULL),
+        .registered_order = ++g_page_access, .next = g_page_graphs,
+    };
+    memcpy(rebuilt->storage_root, source.entry->storage_root, sizeof(rebuilt->storage_root));
+    (void) cuvs_page_overlay_start_boot(&rebuilt->overlay, request.boot_id, 0);
+    g_page_graphs = rebuilt;
+    ++g_n_page_graphs;
+    g_page_graph_bytes[device] += rebuilt->bytes;
+    pthread_mutex_unlock(&g_index_mutex);
+    rebuilt = NULL;
+    handle = NULL;
+    out = (CuvsPageRebuildReply) {
+        .graph_nonce = nonce, .n_slots = kept, .width_before = width,
+        .width_after = (uint32_t) shape.degree,
+    };
+    reply.status = CUVS_STATUS_OK;
+    LOG_INFO("[page_rebuild] db=%u index=%u gpu=%d nonce=%016llx parent=%016llx slots=%llu kept=%llu"
+             " width=%u->%llu checkpoint=%d ivfpq_retry=%d\n",
+             cmd->db_oid, cmd->index_oid, device, (unsigned long long) nonce,
+             (unsigned long long) request.graph_nonce, (unsigned long long) request.n_slots,
+             (unsigned long long) kept, width, (unsigned long long) shape.degree, persisted, retry);
+
+done:
+    if (reserved)
+    {
+        pthread_mutex_lock(&g_index_mutex);
+        release_build_vram(needed, device);
+        pthread_mutex_unlock(&g_index_mutex);
+    }
+    if (handle)
+        cuvs_cagra_free(handle, device);
+    free(rebuilt);
+    page_graph_fold_unpin(&source);
+    free(keep);
+    if (send_all(client_fd, &reply, sizeof(reply)) == 0 && reply.status == CUVS_STATUS_OK)
+        (void) send_all(client_fd, &out, sizeof(out));
+    release_retired_page_overlays();
+}
+
+/* PG published the rebuilt base, or discarded it. Old graphs leave through
+ * the retirement path, which releases their BF copies and overlays after
+ * the last pinned search. */
+static void
+handle_page_rebuild_result(int client_fd, const CuvsCmdFrame *cmd)
+{
+    CuvsPageRebuildResult result = {0};
+    CuvsReplyHeader reply = {.status = CUVS_STATUS_ERROR};
+    uint32_t retired = 0;
+
+    if (recv_all(client_fd, &result, sizeof(result)) == 0 && result.length == sizeof(result) &&
+        !result.reserved && cmd->db_oid && cmd->index_oid && result.system_identifier &&
+        result.index_nonce && result.graph_nonce && result.parent_base_nonce &&
+        result.parent_base_nonce != result.graph_nonce)
+    {
+        pthread_mutex_lock(&g_index_mutex);
+        /* After publication no PG request can name the replaced base, even
+         * if the new graph was evicted meanwhile. A delayed result for an
+         * earlier rebuild names only its own parent base. */
+        reply.status = result.transition_lsn ? CUVS_STATUS_OK : CUVS_STATUS_NOT_FOUND;
+        for (PageCagraGraph **link = &g_page_graphs; *link;)
+        {
+            PageCagraGraph *entry = *link;
+            bool lineage = entry->system_identifier == result.system_identifier &&
+                entry->db_oid == cmd->db_oid && entry->index_oid == cmd->index_oid &&
+                entry->index_nonce == result.index_nonce;
+            bool retire = lineage && (result.transition_lsn ?
+                entry->base_nonce == result.parent_base_nonce :
+                entry->base_nonce == result.graph_nonce && entry->graph_nonce == result.graph_nonce);
+
+            if (retire)
+            {
+                *link = entry->next;
+                --g_n_page_graphs;
+                retire_page_graph_locked(entry, true);
+                ++retired;
+                reply.status = CUVS_STATUS_OK;
+            }
+            else
+                link = &entry->next;
+        }
+        if (result.transition_lsn)
+            prune_page_ancestors_locked(cmd->db_oid, cmd->index_oid, result.system_identifier,
+                                        result.index_nonce, result.parent_base_nonce, 0, 0);
+        pthread_mutex_unlock(&g_index_mutex);
+    }
+    (void) send_all(client_fd, &reply, sizeof(reply));
+    release_retired_fold_graphs();
+    release_retired_page_overlays();
+    LOG_INFO("[page_rebuild_%s] db=%u index=%u nonce=%016llx lsn=%llX retired=%u status=%u\n",
+             result.transition_lsn ? "commit" : "discard", cmd->db_oid, cmd->index_oid,
+             (unsigned long long) result.graph_nonce, (unsigned long long) result.transition_lsn,
+             retired, reply.status);
+}
+#endif
 
 static void *
 connection_thread(void *arg)
@@ -17294,6 +22804,38 @@ connection_thread(void *arg)
         close(client_fd);
         return NULL;
     }
+
+    t_build_publish_approval = true;
+    switch (cmd.op)
+    {
+        case CUVS_OP_BUILD_APPROVAL:       cmd.op = CUVS_OP_BUILD; break;
+        case CUVS_OP_BUILD_PAGES_APPROVAL: cmd.op = CUVS_OP_BUILD_PAGES; break;
+        case CUVS_OP_BUILD_FLAT_APPROVAL:  cmd.op = CUVS_OP_BUILD_FLAT; break;
+        case CUVS_OP_BUILD_IVFPQ_APPROVAL: cmd.op = CUVS_OP_BUILD_IVFPQ; break;
+        default: t_build_publish_approval = false; break;
+    }
+    if (t_build_publish_approval)
+    {
+        const CuvsReplyHeader accepted = {.status = CUVS_STATUS_BUILD_ACCEPTED};
+
+        if (send_all(client_fd, &accepted, sizeof(accepted)) != 0)
+        {
+            close(client_fd);
+            return NULL;
+        }
+    }
+
+#ifdef CUVS_PAGE_FORMAT
+    pthread_mutex_lock(&g_index_mutex);
+    if (g_shutdown)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        close(client_fd);
+        return NULL;
+    }
+    ++g_shutdown_commands;
+    pthread_mutex_unlock(&g_index_mutex);
+#endif
 
     LOG_DEBUG("pg_cuvs_server: received cmd op=%u db=%u idx=%u dim=%u n_vecs=%lld shm=%s\n",
             cmd.op, cmd.db_oid, cmd.index_oid, cmd.dim, (long long)cmd.n_vecs, cmd.shm_key);
@@ -17372,6 +22914,20 @@ connection_thread(void *arg)
 #ifdef CUVS_PAGE_FORMAT
         case CUVS_OP_PAGE_HISTORY_PRUNE:
             handle_page_history_prune(client_fd, &cmd);
+            break;
+#endif
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        case CUVS_OP_PAGE_RECOVERY:
+            handle_page_recovery(client_fd, &cmd);
+            break;
+        case CUVS_OP_PAGE_REBUILD:
+            handle_page_rebuild(client_fd, &cmd);
+            break;
+        case CUVS_OP_PAGE_REBUILD_RESULT:
+            handle_page_rebuild_result(client_fd, &cmd);
+            break;
+        case CUVS_OP_PAGE_SWEEP:
+            handle_page_sweep(client_fd, &cmd);
             break;
 #endif
         case CUVS_OP_FOLD_READY:
@@ -17461,6 +23017,20 @@ connection_thread(void *arg)
         case CUVS_OP_EXPORT_HNSW_UPPER:
             handle_export_hnsw_upper(client_fd, &cmd);
             break;
+#ifdef CUVS_PAGE_FORMAT
+        case CUVS_OP_EXPORT_PAGE_ADJACENCY:
+            handle_export_page_adjacency(client_fd, &cmd);
+            break;
+        case CUVS_OP_EXPORT_PAGE_HNSW_SHM:
+            handle_export_page_hnsw_shm(client_fd, &cmd);
+            break;
+        case CUVS_OP_EXPORT_PAGE_HNSW_UPPER:
+            handle_export_page_hnsw_upper(client_fd, &cmd);
+            break;
+        case CUVS_OP_EXPORT_PAGE_HNSW_FILE:
+            handle_export_page_hnsw_file(client_fd, &cmd);
+            break;
+#endif
         case CUVS_OP_BUILD_IVFPQ:
             handle_build_ivfpq(client_fd, &cmd);
             break;
@@ -17526,9 +23096,18 @@ connection_thread(void *arg)
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     if (t_fold_request)
         page_fold_log_reply(NULL, false, admission_mono_us());
+#ifdef CUVS_TEST_HOOKS
+    if (cmd.op == CUVS_OP_DROP_PAGES_INDEX && g_retired_fold_graphs)
+        page_overlay_test_gate("CUVS_TEST_PAGE_DROP_FREE_FIFO");
+#endif
 #endif
     release_retired_fold_graphs();
     release_retired_page_overlays();
+#ifdef CUVS_PAGE_FORMAT
+    pthread_mutex_lock(&g_index_mutex);
+    --g_shutdown_commands;
+    pthread_mutex_unlock(&g_index_mutex);
+#endif
     close(client_fd);
     return NULL;
 }
@@ -17668,14 +23247,12 @@ bf_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
  * Requests may ask for different k, so the dispatch uses max(k) and each
  * request reads back only its own prefix — the batch kernel writes results
  * row-major [q*maxk + j] with TAIL CONTRACT padding beyond what the corpus
- * could fill, and cagra_finish_one drops the padding by id range.
+ * could fill, and cagra_collect_candidates drops the padding by id range.
  *
  * The .delta is folded in exactly as the immediate path does, via one extra
  * batched brute-force dispatch over the resident delta cache shared by the
- * whole group (not one per request), then cagra_finish_one merges per request.
- * All per-request post-processing — delta merge, id-range filtering, metric-
- * aware ordering, per-request stat recording — goes through the same helper the
- * immediate path uses, so the batched answer is the immediate answer. */
+ * whole group. The worker pins one tail for the group and scores it after
+ * materializing each request's base and GPU delta TIDs. */
 static void
 cagra_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
 {
@@ -17705,6 +23282,9 @@ cagra_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
         status = CUVS_STATUS_STALE;
     else if (e->handle == NULL)
         status = CUVS_STATUS_NO_VECTORS;   /* ADR-073: flat/BF-only index */
+    int delta_ready = 0;
+    if (status == CUVS_STATUS_OK)
+        status = prepare_delta_cache(&e, r0->key.delta_search_mode, &delta_ready);
     if (status != CUVS_STATUS_OK)
     {
         if (e)
@@ -17749,13 +23329,14 @@ cagra_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
      * results with delta_merged=0, the same fail-open the immediate path has. */
     CuvsSearchResult *draw = NULL;
     int               n_dc = 0;
-    int gpu_delta = !r0->key.delta_cpu; /* part of the key: the same for the whole group */
-    e->delta_cpu_last = !gpu_delta;
-    if (gpu_delta)
-        refresh_delta_cache(e);
-    if (gpu_delta && e->delta_idx && e->n_delta > 0)
+    /* Bound the tail work of a coalesced group. Optional: a failed rebuild keeps the current index. */
+    if (delta_ready && e->delta_idx && (e->n_delta - e->delta_n_indexed) * Q * dim > DELTA_TAIL_BATCH_OPS
+        && !delta_build_backoff(e) && !delta_rebuild_recent(e)
+        && delta_vram_fits(e, delta_gpu_of(e), e->n_delta, true))
+        (void) delta_reindex(e, delta_gpu_of(e), true);
+    if (delta_ready && e->delta_idx)
     {
-        n_dc = (int) ((int64_t) maxk < e->n_delta ? (int64_t) maxk : e->n_delta);
+        n_dc = (int) ((int64_t) maxk < e->delta_n_indexed ? (int64_t) maxk : e->delta_n_indexed);
         draw = malloc((size_t) Q * (size_t) n_dc * sizeof(CuvsSearchResult));
         if (!draw
             || cuvs_bf_search_batch(e->delta_idx, queries, Q, dim, n_dc, draw,
@@ -17767,27 +23348,51 @@ cagra_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
         }
     }
 
+    CuvsResult *merge[CUVS_BATCH_MAX];
     for (int i = 0; i < Q; i++)
     {
         CuvsBatchRequest *r = batch[idx[i]];
-        /* This request's delta depth is min(its k, n_delta) — what the
-         * immediate path would have used for the same k. */
         int di = (n_dc < r->k) ? n_dc : r->k;
-        int dm = 0;
 
-        r->n_out = cagra_finish_one(e, raw + (size_t) i * maxk, r->k,
-                                    draw ? draw + (size_t) i * n_dc : NULL, di,
-                                    r->out, &dm);
-        r->delta_merged = dm;
+        r->n_out = cagra_collect_candidates(e, raw + (size_t) i * maxk, r->k,
+                                            draw ? draw + (size_t) i * n_dc : NULL, di,
+                                            r->out, &merge[i]);
+    }
+
+    /* The statistics go in before the merges, which run without the lock. */
+    DeltaTail tail = draw ? delta_tail_pin(e) : (DeltaTail) {0};
+    int merged = 0;
+    for (int i = 0; i < Q; i++)
+        merged += merge[i] != NULL;
+    e->delta_cpu_last = r0->key.delta_search_mode == CUVS_DELTA_SEARCH_CPU;
+    for (int i = 0; i < Q; i++)
+        record_search_stat(e, CUVS_STATUS_OK, latency_us, NULL);
+    e->delta_merged_count += merged;
+    e->cagra_batch_count++;
+    e->last_search_mode = 0;
+    e->last_requested_k = (uint32_t) r0->k;
+    e->last_returned_k  = (uint32_t) (merge[0] ? delta_finish_count(&tail, r0->n_out, r0->k)
+                                               : r0->n_out);
+    pthread_mutex_unlock(&g_index_mutex);
+
+#ifdef CUVS_TEST_HOOKS
+    if (tail.rows)
+        delta_test_pause("score");
+#endif
+    for (int i = 0; i < Q; i++)
+    {
+        CuvsBatchRequest *r = batch[idx[i]];
+        r->delta_merged = merge[i] != NULL;
+        if (merge[i])
+        {
+            r->n_out = delta_finish_candidates(&tail, queries + (size_t) i * dim,
+                                               merge[i], r->n_out, r->k, r->out);
+            free(merge[i]);
+        }
         r->latency_us   = latency_us;
         r->status       = CUVS_STATUS_OK;
-        record_search_stat(e, CUVS_STATUS_OK, latency_us, NULL);   /* per request */
     }
-    e->cagra_batch_count++;         /* one coalesced GPU dispatch served Q requests */
-    e->last_search_mode = 0;        /* gpu_cagra */
-    e->last_requested_k = (uint32_t) r0->k;
-    e->last_returned_k  = (uint32_t) batch[idx[0]]->n_out;
-    pthread_mutex_unlock(&g_index_mutex);
+    delta_rows_release(tail.rows);
     free(queries);
     free(raw);
     free(draw);
@@ -17888,25 +23493,169 @@ sigterm_handler(int sig)
     g_shutdown = 1;
 }
 
-/* Graceful shutdown — main-thread context, safe to use mutex/CUDA/file I/O.
- * Locking g_index_mutex waits for any in-flight connection thread to finish
- * its critical section before we serialize. Does NOT call exit(); the caller
- * returns from main() normally. */
+static void
+shutdown_wait(uint64_t deadline, const char *label, unsigned owners)
+{
+    if (cuvs_hnsw_monotonic_us() >= deadline)
+    {
+        if (owners)
+            LOG_ERROR("[%s] shutdown timed out with %u active owners\n", label, owners);
+        else
+            LOG_ERROR("pg_cuvs_server: shutdown timed out waiting for %s\n", label);
+        /* A live owner can still use CUDA resources. Skip their destructors. */
+        _Exit(EXIT_FAILURE);
+    }
+    (void) poll(NULL, 0, 10);
+}
+
+static void
+shutdown_lock(pthread_mutex_t *mutex, uint64_t deadline, const char *label)
+{
+    if (!deadline)
+    {
+        pthread_mutex_lock(mutex);
+        return;
+    }
+
+    int status;
+    while ((status = pthread_mutex_trylock(mutex)) == EBUSY)
+        shutdown_wait(deadline, label, 0);
+    if (status != 0)
+    {
+        LOG_ERROR("pg_cuvs_server: shutdown could not lock %s: %s\n", label, strerror(status));
+        _Exit(EXIT_FAILURE);
+    }
+}
+
+static void
+shutdown_join(pthread_t thread, uint64_t deadline, const char *label)
+{
+#ifdef __linux__
+    if (deadline)
+    {
+        int status;
+        while ((status = pthread_tryjoin_np(thread, NULL)) == EBUSY)
+            shutdown_wait(deadline, label, 0);
+        if (status != 0)
+        {
+            LOG_ERROR("pg_cuvs_server: shutdown could not join %s: %s\n", label, strerror(status));
+            _Exit(EXIT_FAILURE);
+        }
+        return;
+    }
+#else
+    (void) deadline;
+    (void) label;
+#endif
+    pthread_join(thread, NULL);
+}
+
+static void save_shutdown_indexes_locked(bool dirty_only);
+
+/* Enter and return with g_index_mutex held. Each owner releases its count
+ * under the same lock, after returning its last GPU reference. */
+static void
+drain_shutdown_gpu_owners_locked(const unsigned *owners, const char *label, uint64_t deadline)
+{
+    if (*owners)
+        LOG_INFO("[%s] shutdown waiting for %u active owners\n", label, *owners);
+    while (*owners)
+    {
+        unsigned active = *owners;
+
+        if (cuvs_hnsw_monotonic_us() >= deadline)
+        {
+            /* A command that finished during the drain can leave a legacy
+             * entry dirty again. Save it before the fail-stop skips the
+             * final pass. */
+            save_shutdown_indexes_locked(true);
+            shutdown_wait(deadline, label, active);
+        }
+        pthread_mutex_unlock(&g_index_mutex);
+        (void) poll(NULL, 0, 10);
+        shutdown_lock(&g_index_mutex, deadline, "index registry lock");
+    }
+}
+
+static uint64_t
+shutdown_deadline(uint64_t seconds)
+{
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
+    return cuvs_hnsw_monotonic_us() + seconds * UINT64_C(1000000);
+#else
+    (void) seconds;
+    return 0;
+#endif
+}
+
+/* GPU owners and worker joins fail-stop after this limit. */
+#define SHUTDOWN_OWNER_SECONDS 10
+/* Legacy EXTEND, COMPACT and sharded builds hold the registry lock for their
+ * whole GPU call. Wait for them before the first save, but stay below the
+ * Brev unit's TimeoutStopSec=300 so the reason reaches the log. */
+#define SHUTDOWN_SAVE_LOCK_SECONDS 240
+
+static void
+save_shutdown_indexes_locked(bool dirty_only)
+{
+    int saved = 0, failed = 0;
+    for (int i = 0; i < g_n_indexes; i++)
+    {
+        IndexEntry *e = &g_indexes[i];
+        if (!e->valid || (dirty_only && e->file_current && !e->compact_save_pending))
+            continue;
+        int rc = 0;
+        if (e->compact_save_pending && e->compact_tombstones_unapplied &&
+            mark_unapplied_compact_stale(e) != 0)
+        {
+            LOG_ERROR("sigterm: could not persist stale marker for %u/%u\n",
+                      e->db_oid, e->index_oid);
+            rc = -1;
+        }
+        /* The registry lock excludes legacy writers. Unlocked readers only
+         * read the graph, as during the final pass. */
+        if (rc == 0)
+            rc = e->compact_save_pending ? save_pending_compact(e) : save_index(e);
+        if (rc == 0) {
+            saved++;
+        } else {
+            failed++;
+            LOG_ERROR("sigterm: save_index FAILED for %u/%u "
+                      "(operator must REINDEX after restart)\n",
+                      e->db_oid, e->index_oid);
+        }
+    }
+    LOG_INFO("sigterm%s: %d indexes saved, %d failed\n",
+             dirty_only ? " before drain" : "", saved, failed);
+}
+
 static void
 graceful_shutdown(void)
 {
+    uint64_t deadline = shutdown_deadline(SHUTDOWN_SAVE_LOCK_SECONDS);
+
     LOG_INFO("pg_cuvs_server: SIGTERM received, serializing indexes...\n");
+    /* Persist dirty legacy indexes before a blocked GPU owner can force
+     * process exit. The normal pass below also covers work that finishes
+     * during the drain. */
+    if (deadline)
+    {
+        shutdown_lock(&g_index_mutex, deadline, "index registry before save");
+        save_shutdown_indexes_locked(true);
+        pthread_mutex_unlock(&g_index_mutex);
+        deadline = shutdown_deadline(SHUTDOWN_OWNER_SECONDS);
+    }
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     for (int device = 0; device < CUVS_MAX_GPUS; ++device)
         if (g_fold_thread_started[device])
-            pthread_join(g_fold_threads[device], NULL);
+            shutdown_join(g_fold_threads[device], deadline, "page fold worker");
 #endif
     /* I3-B: stop the reclaim thread before the final saves so no tick
      * evicts concurrently with them (it checks g_shutdown every second). */
     if (g_reclaim_started)
     {
-        pthread_join(g_reclaim_tid, NULL);
+        shutdown_join(g_reclaim_tid, deadline, "reclaim worker");
         g_reclaim_started = 0;
     }
 
@@ -17914,42 +23663,36 @@ graceful_shutdown(void)
      * fails any queued requests and exits, then join it. Always spawned. */
     if (g_batch_worker_started)
     {
-        pthread_mutex_lock(&g_batch_mtx);
+        shutdown_lock(&g_batch_mtx, deadline, "batch queue lock");
         pthread_cond_broadcast(&g_batch_cond);
         pthread_mutex_unlock(&g_batch_mtx);
-        pthread_join(g_batch_worker_tid, NULL);
+        shutdown_join(g_batch_worker_tid, deadline, "batch worker");
         LOG_INFO("batch: worker thread joined\n");
     }
 
     /* Phase 3D: signal warmup workers to exit and wait for them. */
     if (g_snapshot_uri[0] != '\0')
     {
-        pthread_mutex_lock(&g_warmup_mutex);
+        shutdown_lock(&g_warmup_mutex, deadline, "warmup queue lock");
         pthread_cond_broadcast(&g_warmup_cond);
         pthread_mutex_unlock(&g_warmup_mutex);
 
-        for (int i = 0; i < g_warmup_nthreads; i++)
-            pthread_join(g_warmup_tids[i], NULL);
+        for (int i = 0; i < g_warmup_started; i++)
+            shutdown_join(g_warmup_tids[i], deadline, "warmup worker");
         LOG_INFO("warmup: all worker threads joined\n");
     }
 
-    pthread_mutex_lock(&g_index_mutex);
-    int saved = 0, failed = 0;
-    for (int i = 0; i < g_n_indexes; i++)
+    /* A slow join does not consume the GPU owners' drain window. */
+    deadline = shutdown_deadline(SHUTDOWN_OWNER_SECONDS);
+    shutdown_lock(&g_index_mutex, deadline, "index registry lock");
+    if (deadline)
     {
-        if (!g_indexes[i].valid)
-            continue;
-        if (save_index(&g_indexes[i]) == 0) {
-            saved++;
-        } else {
-            failed++;
-            LOG_ERROR("sigterm: save_index FAILED for %u/%u "
-                      "(operator must REINDEX after restart)\n",
-                    g_indexes[i].db_oid, g_indexes[i].index_oid);
-        }
+        drain_shutdown_gpu_owners_locked(&g_page_recovery_owners, "page_recovery", deadline);
+        drain_shutdown_gpu_owners_locked(&g_page_bf_owners, "page-bf", deadline);
+        drain_shutdown_gpu_owners_locked(&g_shutdown_commands, "commands", deadline);
     }
+    save_shutdown_indexes_locked(false);
     pthread_mutex_unlock(&g_index_mutex);
-    LOG_INFO("sigterm: %d indexes saved, %d failed\n", saved, failed);
 
     if (g_server_fd >= 0)
     {
@@ -18167,6 +23910,27 @@ main(int argc, char **argv)
                 return 1;
             }
         }
+#ifdef CUVS_PAGE_OVERLAY_GPU
+        else if (strcmp(argv[i], "--page-overlay-gpu-min-rows") == 0)
+        {
+            if (i + 1 >= argc || cuvs_parse_rmm_pool_mb(argv[++i], &g_page_gpu_min_rows) != 0 ||
+                g_page_gpu_min_rows > CUVS_PAGE_OVERLAY_MAX)
+            {
+                LOG_ERROR("--page-overlay-gpu-min-rows requires an integer from 0 to %u\n",
+                          CUVS_PAGE_OVERLAY_MAX);
+                return 1;
+            }
+        }
+        else if (strcmp(argv[i], "--page-overlay-gpu-cache-mb") == 0)
+        {
+            if (i + 1 >= argc || cuvs_parse_rmm_pool_mb(argv[++i], &g_page_gpu_cache_mib) != 0 ||
+                (uint64_t) g_page_gpu_cache_mib * 1024 * 1024 > SIZE_MAX)
+            {
+                LOG_ERROR("--page-overlay-gpu-cache-mb requires a nonnegative integer MiB value\n");
+                return 1;
+            }
+        }
+#endif
         else if (strcmp(argv[i], "--rmm-scratch-permille") == 0)
         {
             if (i + 1 >= argc ||
@@ -18281,6 +24045,9 @@ main(int argc, char **argv)
         }
     }
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    page_fold_configure();
+#endif
     {
         char err[256], scope[32];
         if (cuvs_reclaim_params_check(&g_reclaim, err, sizeof(err)) != 0)
@@ -18424,6 +24191,22 @@ main(int argc, char **argv)
         }
     }
     LOG_INFO("RMM initial pool reservation: %u MiB per GPU (0=disabled)\n", g_rmm_pool_mb);
+#ifdef CUVS_PAGE_OVERLAY_GPU
+    if (g_page_gpu_min_rows)
+    {
+        if (!g_rmm_pool_mb || !g_page_gpu_cache_mib)
+        {
+            LOG_ERROR("GPU page overlay scoring requires an RMM pool and a positive cache budget\n");
+            return 1;
+        }
+        cuvs_page_overlay_gpu_init();
+        LOG_INFO("GPU page overlay scoring: min_rows=%u cache_mib_per_gpu=%u\n",
+                  g_page_gpu_min_rows, g_page_gpu_cache_mib);
+    }
+    const char *page_gpu_trace = getenv("CUVS_PAGE_OVERLAY_GPU_TRACE");
+
+    g_page_gpu_trace = page_gpu_trace && strcmp(page_gpu_trace, "1") == 0;
+#endif
     LOG_INFO("RMM maximum pool quota: %u%% of total device memory\n",
              g_rmm_pool_mb > 0 ? g_rmm_pool_max_percent : 0);
     LOG_INFO("CAGRA build scratch: rmm_scratch_permille=%u (admission N = final + "
@@ -18609,8 +24392,10 @@ main(int argc, char **argv)
     if (g_snapshot_uri[0] != '\0')
     {
         for (int i = 0; i < g_warmup_nthreads; i++)
-            pthread_create(&g_warmup_tids[i], NULL, warmup_worker_thread, NULL);
-        LOG_INFO("warmup: spawned %d worker threads\n", g_warmup_nthreads);
+            if (pthread_create(&g_warmup_tids[g_warmup_started], NULL,
+                               warmup_worker_thread, NULL) == 0)
+                ++g_warmup_started;
+        LOG_INFO("warmup: spawned %d worker threads\n", g_warmup_started);
     }
 
     /* Phase 3L-9: spawn the single BF micro-batch consumer. Always running but
@@ -18664,10 +24449,16 @@ main(int argc, char **argv)
         pthread_attr_destroy(&attr);
     }
 
-    /* Deferred graceful shutdown in the main thread (safe for mutex / CUDA
-     * serialize / file I/O). In-flight detached connection threads holding
-     * g_index_mutex are waited on by the lock inside graceful_shutdown. */
+    /* Run shutdown in the main thread, where locking, CUDA and I/O are safe. */
     graceful_shutdown();
+
+#ifdef CUVS_PAGE_OVERLAY_GPU
+    /* Detached connections can still hold GPU scoring or mirror references.
+     * Let process exit retire them and the CUDA context together, after the
+     * existing index saves and socket cleanup. */
+    if (g_page_gpu_min_rows)
+        _Exit(EXIT_SUCCESS);
+#endif
 
     return 0;
 }

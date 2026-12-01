@@ -198,6 +198,10 @@ if [ -z "${CUDA_ARCH:-}" ]; then
     fi
 fi
 echo "  CUDA_ARCH        : $CUDA_ARCH"
+# The native page-format fold compiles three headers of the unpatched cuVS
+# source of the installed libcuvs release (scripts/fetch-cuvs-fold-source.sh).
+FOLD_SRC=$("$REPO/scripts/fetch-cuvs-fold-source.sh" "$USER_HOME/.cache/pg_cuvs/cuvs-fold-src")
+echo "  fold SDK source  : $FOLD_SRC"
 
 ENV_FILE="$USER_HOME/.pg_cuvs_env"
 cat > "$ENV_FILE" <<EOF
@@ -207,6 +211,7 @@ export LD_LIBRARY_PATH="$DEV/lib"
 export NVCC="nvcc -ccbin /usr/bin/g++"
 export PGHOST=/var/run/postgresql
 export CUDA_ARCH="$CUDA_ARCH"
+export CUVS_BETA3A_SDK_SOURCE="$FOLD_SRC"
 EOF
 # Hard gate: a truncated or unparseable env file would make every remote build
 # fail far from here, with an error that points at the Makefile instead.

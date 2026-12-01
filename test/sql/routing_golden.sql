@@ -5,7 +5,9 @@
 -- exact cost magnitudes — identical on the Tier-1 CPU shim and the Tier-2 A100,
 -- and unchanged by the physical cost model (which only moves cost-magnitude
 -- decisions). Those magnitude-dependent cases live in routing_golden_measured.sql
--- (Tier-2 only), where the hardware-anchored crossover is asserted.
+-- (Tier-2 only), where the hardware-anchored crossover is asserted. Case (6)
+-- turns the physical model off, so its legacy constants decide the same way on
+-- every deployment.
 --
 -- REQUIRES: pg_cuvs_server running (cagra index build + routing gates);
 -- cuvs.index_dir = the daemon's --index-dir.
@@ -77,5 +79,33 @@ SET enable_indexscan = off;
 SELECT plan_scan('SELECT id FROM rg_cagra_tbl ORDER BY embedding <-> ''[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'' LIMIT 5') AS cagra_idx_disabled;
 RESET enable_indexscan;
 
+-- (6) legacy constants, N=10000. With cuvs.enable_phys_cost = off the cagra
+-- path starts at CUVS_STARTUP_COST (1000) on every deployment, above this
+-- table's Seq Scan + top-N Sort (about 400), so seqscan wins; with Seq Scan
+-- disabled the same index is chosen, so the label comes from the cost model
+-- and not from a gate. Page-format cagra indexes (CUVS_PAGE_FORMAT=1) take the
+-- same model; a fixed page cost of 100 picked cagra here.
+CREATE TABLE rg_const_tbl (id int, embedding vector(8));
+INSERT INTO rg_const_tbl
+SELECT g,
+       format('[%s,%s,%s,%s,%s,%s,%s,%s]',
+              (g * 0.013)::numeric(12,6),
+              (g * g * 0.0007)::numeric(12,6),
+              sin(g * 0.10)::numeric(12,6),
+              cos(g * 0.17)::numeric(12,6),
+              ((g % 13) * 0.05)::numeric(12,6),
+              ((g % 7) * 0.08)::numeric(12,6),
+              sin(g * 0.30)::numeric(12,6),
+              cos(g * 0.23)::numeric(12,6))::vector
+FROM generate_series(1, 10000) g;
+CREATE INDEX rg_cagra_const ON rg_const_tbl USING cagra (embedding vector_l2_ops);
+ANALYZE rg_const_tbl;
+SET cuvs.enable_phys_cost = off;
+SELECT plan_scan('SELECT id FROM rg_const_tbl ORDER BY embedding <-> ''[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'' LIMIT 5') AS cagra_const_large_n;
+SET enable_seqscan = off;
+SELECT plan_scan('SELECT id FROM rg_const_tbl ORDER BY embedding <-> ''[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'' LIMIT 5') AS cagra_const_large_n_forced;
+RESET enable_seqscan;
+RESET cuvs.enable_phys_cost;
+
 DROP FUNCTION plan_scan(text);
-DROP TABLE rg_cagra_tbl, rg_noidx_tbl;
+DROP TABLE rg_cagra_tbl, rg_noidx_tbl, rg_const_tbl;

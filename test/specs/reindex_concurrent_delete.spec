@@ -29,7 +29,9 @@ teardown
 }
 
 session s1
-setup     { SET cuvs.index_dir = '/tmp/cuvs_indexes'; }
+# Page-format compaction reports an idle fold as a NOTICE. The ghost check
+# below is the assertion, so keep the output the same for both storages.
+setup     { SET cuvs.index_dir = '/tmp/cuvs_indexes'; SET client_min_messages = warning; }
 step s1_del     { DELETE FROM iso3 WHERE id = 99; }
 step s1_vac     { VACUUM iso3; }
 step s1_compact { SELECT pg_cuvs_compact('iso3_cagra'::regclass); }

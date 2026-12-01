@@ -11,7 +11,7 @@
 
 # ---- PGXS configuration -------------------------------------------------
 EXTENSION      = pg_cuvs
-EXTVERSION     = 0.9.3
+EXTVERSION     = 0.9.4
 DATA           = sql/pg_cuvs--0.1.0.sql \
                  sql/pg_cuvs--0.1.0--0.2.0.sql \
                  sql/pg_cuvs--0.2.0.sql \
@@ -38,9 +38,11 @@ DATA           = sql/pg_cuvs--0.1.0.sql \
                  sql/pg_cuvs--0.9.1--0.9.2.sql \
                  sql/pg_cuvs--0.9.2.sql \
                  sql/pg_cuvs--0.9.2--0.9.3.sql \
-                 sql/pg_cuvs--0.9.3.sql
+                 sql/pg_cuvs--0.9.3.sql \
+                 sql/pg_cuvs--0.9.3--0.9.4.sql \
+                 sql/pg_cuvs--0.9.4.sql
 MODULE_big     = pg_cuvs
-REGRESS        = smoke upgrade_path cpu_fallback edge_cases cpu_hnsw_fallback build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing hnsw_insert_shift hnsw_layer_status hnsw_build_m hnsw_build_ef hnsw_source_conversion hnsw_source_maintenance hnsw_source_conversion_file pg_cuvs_hnsw metrics brute_force pg_cuvs_batch reloption_dir gc_orphans release_hardening pending_delta delta_recall build_params drop_subxact partition_prune filter_comparison prefilter_short_fill_guard ivfpq_smoke cagra_streaming cagra_dynbatch cagra_search_params auto_compact extend_vram_fallback stream_bf_recall fallback_stat vram_accounting build_lock flat_smoke transient_bf hw_profile routing_golden routing_golden_measured multi_vector daemon_uid_owner unordered_scan null_query_vector rmm_pool admission_reject
+REGRESS        = smoke upgrade_path cpu_fallback edge_cases cpu_hnsw_fallback build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing hnsw_insert_shift hnsw_layer_status hnsw_build_m hnsw_build_ef hnsw_source_conversion hnsw_source_maintenance hnsw_source_conversion_file pg_cuvs_hnsw metrics brute_force brute_force_after_extend brute_force_after_compact pg_cuvs_batch reloption_dir gc_orphans release_hardening pending_delta delta_recall build_params variable_dimension_build drop_subxact partition_prune filter_comparison prefilter_short_fill_guard ivfpq_smoke ivfpq_drop_release empty_build_stale build_identity build_identity_legacy build_identity_hnsw cagra_streaming cagra_dynbatch cagra_search_params auto_compact extend_vram_fallback stream_bf_recall fallback_stat vram_accounting build_lock flat_smoke transient_bf hw_profile routing_golden routing_golden_measured multi_vector daemon_uid_owner unordered_scan null_query_vector rmm_pool admission_reject compact_graph_degree compact_width_notice delta_cache_same_second delta_tail_merge
 REGRESS_OPTS   = --inputdir=test --outputdir=test
 
 # Tier-1 CI (CPU-reference shim, PGCUVS_CPU_SHIM=1) runs a SUBSET of REGRESS.
@@ -48,7 +50,9 @@ REGRESS_OPTS   = --inputdir=test --outputdir=test
 #   build_hnsw/build_hnsw_edge/pg_cuvs_hnsw/build_hnsw_halfvec/
 #     build_hnsw_packing/hnsw_insert_shift/hnsw_build_m — CAGRA->pgvector HNSW *graph export* (real graph
 #     structure; a Tier-2 / real-GPU concern).
-REGRESS_TIER2_ONLY = build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing hnsw_insert_shift hnsw_build_m hnsw_build_ef hnsw_source_conversion_file pg_cuvs_hnsw routing_golden_measured
+#   compact_graph_degree — the width of the compacted CAGRA graph (#261); the shim
+#     keeps no graph and writes its own index file format.
+REGRESS_TIER2_ONLY = build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing hnsw_insert_shift hnsw_build_m hnsw_build_ef hnsw_source_conversion_file pg_cuvs_hnsw routing_golden_measured compact_graph_degree build_identity_hnsw
 REGRESS_TIER1      = $(filter-out $(REGRESS_TIER2_ONLY),$(REGRESS))
 
 # #124: build_oom, build_multi_oom, build_oom_evict_to_fit, and extend_cuda_oom
@@ -72,7 +76,7 @@ REGRESS_FAULT  = build_oom build_multi_oom build_oom_evict_to_fit extend_cuda_oo
 # pg_regress cannot express: snapshot-aware tombstone filtering and write/query
 # interleaving. Specs live in test/specs/*.spec, expected in test/expected/*.out.
 # The daemon + GPU must be up, same as REGRESS.
-ISOLATION      = delta_tombstone_snapshot delta_interleaving reindex_concurrent_delete flat_tombstone_snapshot flat_delta_interleaving flat_reindex_concurrent_delete
+ISOLATION      = drop_concurrently_notice drop_concurrently_dead_index build_hnsw_lock_order delta_tombstone_snapshot delta_interleaving reindex_concurrent_delete flat_tombstone_snapshot flat_delta_interleaving flat_reindex_concurrent_delete build_identity_cross
 ISOLATION_OPTS = --inputdir=test --outputdir=test
 # Specs that need a real GPU daemon (the CPU shim cannot build an HNSW graph from the heap), kept out of ISOLATION so that
 # the tier1-shim CI job's installcheck-isolation does not run them; run them with installcheck-isolation-gpu.
@@ -166,10 +170,12 @@ ifeq ($(CUVS_PAGE_FORMAT),1)
 PG_CPPFLAGS += -DCUVS_PAGE_FORMAT
 endif
 PG_CPPFLAGS += $(CUVS_FOLD_PRODUCT_CPPFLAGS)
+# A statement added before the body of an unbraced if silently moves out of it; -Wall warns, this fails.
+PG_CFLAGS     += -Werror=misleading-indentation
 # -Wl,-rpath embeds the cuVS lib path so postmaster finds libcuvs.so
 # without LD_LIBRARY_PATH being set (ADR-007).
 SHLIB_LINK     = $(CUVS_SO_LINK) $(CUVS_LOGGER_LINK) $(CUVS_SDK_PLAN_LINK) $(CUVS_FOLD_LINK) \
-                 -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -lrt -lcrypto
+                 -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -lrt -lcrypto -lpthread
 
 EXTRA_CLEAN += src/.cuvs-fold-mode src/cuvs_cagra_fold_sdk.o src/cuvs_cagra_fold_sdk.bc \
                src/cuvs_cagra_fold_unavailable.o src/cuvs_cagra_fold_unavailable.bc
@@ -197,8 +203,9 @@ endif
 
 src/cuvs_wrapper.o: src/cuvs_wrapper.cu src/cuvs_wrapper.h src/cuvs_hnsw_sdk_plan.cuh \
                     src/cuvs_hnsw_nn_sdk_params.cuh src/cuvs_hnsw_nn_precision.h src/cuvs_hnsw_nn_capacity.h src/cuvs_hnsw_nn_upper_contract.h src/cuvs_hnsw_nn_center.h \
-                    src/cuvs_failed_allocation.hpp src/cuvs_rmm_failure_resource.hpp \
-                    src/cuvs_cagra_fold.h src/cuvs_cagra_fold_capacity.h src/cuvs_cagra_fold_sdk.hpp src/.cuvs-fold-mode
+                    src/cuvs_failed_allocation.hpp src/cuvs_rmm_failure_resource.hpp src/cuvs_search_staging.hpp \
+                    src/cuvs_cagra_fold.h src/cuvs_cagra_fold_capacity.h src/cuvs_cagra_fold_sdk.hpp \
+                    src/cuvs_page_overlay_gpu_rmm.hpp src/.cuvs-fold-mode
 	$(CUVS_SDK_PLAN_NOTE)
 	$(NVCC) $(NVCC_FLAGS) $(CUVS_SDK_PLAN_FLAGS) $(CUVS_FOLD_CPPFLAGS) -I$(CUVS_INCLUDE) -I$(CUVS_RAPIDS_INCLUDE) -I./src -c $< -o $@
 
@@ -246,12 +253,30 @@ SERVER_OBJS    = src/pg_cuvs_server.o src/cuvs_ipc.o src/cuvs_util.o
 SERVER_BIN     = pg_cuvs_server
 
 CC             ?= gcc
-SERVER_CFLAGS  = -O2 -g -Wall -Wextra -I./src \
+SERVER_CFLAGS  = -O2 -g -Wall -Wextra -Werror=misleading-indentation -I./src \
                  -I$(CUVS_INCLUDE) -I$(CUVS_RAPIDS_INCLUDE) -std=gnu11 \
                  -D_POSIX_C_SOURCE=200809L
 # Optional sanitizer/debug hooks for the daemon (e.g. CI ASAN job passes
 # EXTRA_SERVER_CFLAGS="-fsanitize=address -fno-omit-frame-pointer"). Empty by default.
 SERVER_CFLAGS += $(EXTRA_SERVER_CFLAGS) $(CUVS_FOLD_PRODUCT_CPPFLAGS)
+EXTRA_CLEAN += src/cuvs_page_overlay_gpu.o
+ifeq ($(CUVS_FOLD_NATIVE),1)
+SERVER_CFLAGS += -DCUVS_PAGE_OVERLAY_GPU
+SERVER_PAGE_GPU_OBJ = src/cuvs_page_overlay_gpu.o
+
+src/cuvs_page_overlay_gpu.o: src/cuvs_page_overlay_gpu.cu src/cuvs_page_overlay_gpu_kernel.cuh \
+                             src/cuvs_page_overlay_gpu.h src/cuvs_page_overlay_gpu_rmm.hpp \
+                             src/cuvs_page_overlay.h src/cuvs_ipc.h src/cuvs_util.h src/.cuvs-fold-mode
+	$(NVCC) $(NVCC_FLAGS) -I$(CUVS_INCLUDE) -I$(CUVS_RAPIDS_INCLUDE) -I./src -c $< -o $@
+
+.PHONY: test-page-overlay-gpu-reclaim
+test-page-overlay-gpu-reclaim: test/gpu/test_page_overlay_gpu_reclaim.c $(SERVER_PAGE_GPU_OBJ) $(WRAPPER_OBJ) \
+                               src/cuvs_page_overlay_server.o src/cuvs_util_server.o src/cuvs_peak_meter_server.o
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I src -c $< -o $@.o
+	$(CXX) -o $@ $@.o $(filter %.o,$^) $(SERVER_LDFLAGS) -lm
+	./$@
+endif
+EXTRA_CLEAN += test-page-overlay-gpu-reclaim test-page-overlay-gpu-reclaim.o
 ifeq ($(CUVS_PAGE_FORMAT),1)
 SERVER_CFLAGS += -DCUVS_PAGE_FORMAT
 endif
@@ -323,7 +348,7 @@ src/cuvs_wrapper_shim_cpu.o: src/cuvs_wrapper_shim_cpu.c src/cuvs_wrapper.h src/
 src/cuvs_page_overlay_server.o: src/cuvs_page_overlay.c src/cuvs_page_overlay.h src/cuvs_ipc.h
 	$(CC) $(SERVER_CFLAGS) -c $< -o $@
 
-$(SERVER_BIN): src/pg_cuvs_server.o src/cuvs_ipc_server.o src/cuvs_util_server.o src/cuvs_objstore_server.o src/cuvs_build_corpus_server.o src/cuvs_cache_policy_server.o src/cuvs_peak_meter_server.o src/cuvs_hnsw_upper_server.o src/cuvs_page_overlay_server.o $(WRAPPER_OBJ)
+$(SERVER_BIN): src/pg_cuvs_server.o src/cuvs_ipc_server.o src/cuvs_util_server.o src/cuvs_objstore_server.o src/cuvs_build_corpus_server.o src/cuvs_cache_policy_server.o src/cuvs_peak_meter_server.o src/cuvs_hnsw_upper_server.o src/cuvs_page_overlay_server.o $(WRAPPER_OBJ) $(SERVER_PAGE_GPU_OBJ)
 	$(CXX) -o $@ $^ $(SERVER_LDFLAGS)
 
 server: $(SERVER_BIN)
@@ -368,7 +393,7 @@ src/cuvs_hnsw_upper_server_test.o: src/cuvs_hnsw_upper.c src/cuvs_hnsw_upper.h
 src/cuvs_page_overlay_server_test.o: src/cuvs_page_overlay.c src/cuvs_page_overlay.h src/cuvs_ipc.h
 	$(CC) $(SERVER_TEST_CFLAGS) -c $< -o $@
 
-$(SERVER_TEST_BIN): src/pg_cuvs_server_test.o src/cuvs_ipc_server_test.o src/cuvs_util_server_test.o src/cuvs_objstore_server_test.o src/cuvs_build_corpus_server_test.o src/cuvs_cache_policy_server_test.o src/cuvs_peak_meter_server_test.o src/cuvs_hnsw_upper_server_test.o src/cuvs_page_overlay_server_test.o $(WRAPPER_OBJ)
+$(SERVER_TEST_BIN): src/pg_cuvs_server_test.o src/cuvs_ipc_server_test.o src/cuvs_util_server_test.o src/cuvs_objstore_server_test.o src/cuvs_build_corpus_server_test.o src/cuvs_cache_policy_server_test.o src/cuvs_peak_meter_server_test.o src/cuvs_hnsw_upper_server_test.o src/cuvs_page_overlay_server_test.o $(WRAPPER_OBJ) $(SERVER_PAGE_GPU_OBJ)
 	$(CXX) -o $@ $^ $(SERVER_LDFLAGS)
 
 server-test: $(SERVER_TEST_BIN)
@@ -400,6 +425,14 @@ test-circuit-source: test/unit/check_circuit_source.py src/pg_cuvs.c
 
 .PHONY: test-unit test-circuit-source
 
+.PHONY: test-hnsw-disk-plan
+test-unit: test-hnsw-disk-plan
+test-hnsw-disk-plan: test/unit/test_hnsw_disk_plan.c src/cuvs_hnsw_disk_plan.h src/cuvs_hnsw_build_common.h
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I src -o $@ $<
+	./$@
+
+EXTRA_CLEAN += test-hnsw-disk-plan
+
 # Source structure checks of the HNSW build routes, run by the CPU job of
 # .github/workflows/ci.yml. The three check_* scripts read src/ as text, enforce
 # the invariants the approved route design relies on, and replay planted
@@ -414,6 +447,7 @@ test-circuit-source: test/unit/check_circuit_source.py src/pg_cuvs.c
 # no git history, PostgreSQL, CUDA or daemon.
 .PHONY: test-source-checks
 test-source-checks: test-hnsw-auto-overflow test-hnsw-explicit-route
+	python3 -I test/unit/check_shutdown_drains.py src/pg_cuvs_server.c
 	set -e; out=$$(mktemp -d "$${TMPDIR:-/tmp}/pgcuvs-source-checks.XXXXXX"); \
 	trap 'rm -rf "$$out"' EXIT; rc=0; \
 	for c in check_hnsw_auto_overflow_source check_hnsw_explicit_source \
@@ -613,6 +647,13 @@ test-hnsw-admission: test/unit/test_hnsw_admission.c src/cuvs_hnsw_build_common.
 
 # I3 shared admission contract: the estimate and the I4 hook, built as C11 and
 # as C++17 (the header is also included by the C++/CUDA wrapper).
+test-unit: test-ivfpq-resident-format
+test-ivfpq-resident-format: test/unit/test_ivfpq_resident_format.c src/cuvs_ivfpq_format.h
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -I src -o $@ test/unit/test_ivfpq_resident_format.c
+	./$@
+EXTRA_CLEAN += test-ivfpq-resident-format
+.PHONY: test-ivfpq-resident-format
+
 test-admission-contract: test/unit/test_admission_contract.c src/cuvs_admission_contract.h \
                          src/cuvs_util.c src/cuvs_util.h src/cuvs_ipc.h
 	$(CC) -std=c11 -Wall -Wextra -Werror -I src -o $@ test/unit/test_admission_contract.c \
@@ -655,6 +696,15 @@ test-gpu-wrapper-i3: test/gpu/test_wrapper_i3.c src/cuvs_wrapper.o $(CUVS_FOLD_O
 	$(CXX) -o $@ $@.o $(filter %.o,$^) $(SHLIB_LINK) -lpthread -lm
 	./$@
 
+# GPU-only: a failed request must not destroy the pooled stream that buffers
+# of an index built on the same slot still refer to. Run after `make all server`.
+test-gpu-pooled-stream-lifetime: test/gpu/test_pooled_stream_lifetime.c src/cuvs_wrapper.o $(CUVS_FOLD_OBJ) src/cuvs_util_server.o src/cuvs_peak_meter_server.o
+	$(CC) -std=gnu11 -Wall -Wextra -I src -c $< -o $@.o
+	$(CXX) -o $@ $@.o $(filter %.o,$^) $(SHLIB_LINK) -lpthread -lm
+	./$@
+EXTRA_CLEAN += test-gpu-pooled-stream-lifetime test-gpu-pooled-stream-lifetime.o
+.PHONY: test-gpu-pooled-stream-lifetime
+
 # Exercise the actual mode-selected wrapper and fold objects from plain C.
 .PHONY: test-cagra-fold-build
 test-cagra-fold-build: test/unit/test_cagra_fold_build.c test/gpu/test_cagra_fold_early.cpp $(WRAPPER_OBJ) src/cuvs_util_server.o src/cuvs_peak_meter_server.o
@@ -663,6 +713,35 @@ test-cagra-fold-build: test/unit/test_cagra_fold_build.c test/gpu/test_cagra_fol
 	$(CXX) -o $@ $@.o $@.early.o $(filter %.o,$^) $(SERVER_LDFLAGS) -Wl,--wrap=_Znwm -lm
 	./$@
 EXTRA_CLEAN += test-cagra-fold-build test-cagra-fold-build.o test-cagra-fold-build.early.o
+
+# C7: run real GPU search with pinned staging, with staging disabled, and over cap.
+.PHONY: test-gpu-search-staging
+ifdef PGCUVS_CPU_SHIM
+test-gpu-search-staging:
+	@echo "test-gpu-search-staging requires the native CUDA wrapper" >&2; exit 2
+else
+test-gpu-search-staging: test/gpu/test_search_staging.c $(WRAPPER_OBJ) src/cuvs_util_server.o src/cuvs_peak_meter_server.o
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -I src -c $< -o $@.o
+	$(CXX) -o $@ $@.o $(filter %.o,$^) $(SERVER_LDFLAGS) -lm
+	@set -eu; work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
+	page=$$(getconf PAGESIZE); \
+	run() { mode=$$1; shift; \
+		if ! env "$$@" ./$@ "$$mode" >"$$work/$$mode.log" 2>&1; then cat "$$work/$$mode.log"; return 1; fi; \
+		cat "$$work/$$mode.log"; \
+		grep -E '^(exact|anchor) ' "$$work/$$mode.log" >"$$work/$$mode.exact"; \
+	}; \
+	run pinned CUVS_PIN_STAGE_MAX_BYTES=67108864 CUVS_PIN_STAGE_PREWARM=2; \
+	run off CUVS_PIN_STAGE_MAX_BYTES=0 CUVS_PIN_STAGE_PREWARM=0; \
+	run over-cap CUVS_PIN_STAGE_MAX_BYTES="$$page" CUVS_PIN_STAGE_PREWARM=1; \
+	grep -Fq 'prewarmed 2 region(s)' "$$work/pinned.log"; \
+	! grep -Fq '[pin_stage]' "$$work/off.log" || exit 1; \
+	grep -Fq 'prewarmed 1 region(s)' "$$work/over-cap.log"; \
+	grep -Fq "exceeds pinned cap $$page; using pageable buffers" "$$work/over-cap.log"; \
+	diff -u "$$work/pinned.exact" "$$work/off.exact"; \
+	diff -u "$$work/pinned.exact" "$$work/over-cap.exact"; \
+	echo "test-gpu-search-staging: exact and CAGRA anchor IDs and distances match across all three modes"
+endif
+EXTRA_CLEAN += test-gpu-search-staging test-gpu-search-staging.o
 
 .PHONY: test-rmm-fold-backing
 test-rmm-fold-backing: test/i3b/gpu_failed_upstream.cu src/cuvs_rmm_failure_resource.hpp src/cuvs_admission_contract.h
@@ -696,6 +775,20 @@ test-admission-ipc: test/unit/test_admission_ipc.c src/cuvs_ipc.c src/cuvs_ipc.h
 		-lpthread -lm $(TEST_RT_LIB)
 	./$@
 
+# Linux UDS fixture with a shortened receive timeout injected at setsockopt().
+ifeq ($(shell uname -s),Linux)
+test-unit: test-build-terminal-wait
+endif
+test-build-terminal-wait: test/unit/test_build_terminal_wait.c src/cuvs_ipc.c \
+                          src/cuvs_util.c src/cuvs_build_corpus.c $(wildcard src/*.h)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror $(ADMISSION_TEST_SAN) -Wl,--wrap=setsockopt,--wrap=read,--wrap=send \
+		-I src -o $@ test/unit/test_build_terminal_wait.c src/cuvs_ipc.c \
+		src/cuvs_util.c src/cuvs_build_corpus.c -lpthread -lm $(TEST_RT_LIB)
+	./$@
+
+EXTRA_CLEAN += test-build-terminal-wait
+.PHONY: test-build-terminal-wait
+
 test-unit: test-extra-search-ipc
 test-extra-search-ipc: test/unit/test_extra_search_ipc.c src/cuvs_ipc.c src/cuvs_ipc.h \
                        src/cuvs_util.c src/cuvs_build_corpus.c $(wildcard src/*.h)
@@ -706,6 +799,17 @@ test-extra-search-ipc: test/unit/test_extra_search_ipc.c src/cuvs_ipc.c src/cuvs
 
 EXTRA_CLEAN += test-extra-search-ipc
 .PHONY: test-extra-search-ipc
+
+test-unit: test-resident-batch-ipc
+test-resident-batch-ipc: test/unit/test_resident_batch_ipc.c src/cuvs_ipc.c src/cuvs_ipc.h \
+                         src/cuvs_util.c src/cuvs_build_corpus.c $(wildcard src/*.h)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -I src -o $@ \
+		test/unit/test_resident_batch_ipc.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_build_corpus.c \
+		-lpthread -lm $(TEST_RT_LIB)
+	./$@
+
+EXTRA_CLEAN += test-resident-batch-ipc
+.PHONY: test-resident-batch-ipc
 
 # #224: a connect() that waits for a full listen backlog retries after EINTR
 # and expired slices within the call's budget, a pending cancel ends it as
@@ -765,10 +869,25 @@ test-i3b-source: test/unit/check_i3b_server_source.py src/pg_cuvs_server.c test/
 
 .PHONY: test-i3b-source
 
-test-unit: test-page-overlay
-.PHONY: test-page-overlay
+EXTRA_CLEAN += test-page-recovery
+.PHONY: test-page-recovery
+test-unit: test-page-recovery
+test-page-recovery:
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -DCUVS_CAGRA_FOLD_ENABLED -I src \
+	    test/unit/test_page_recovery.c src/cuvs_page_overlay.c -lm -o $@
+	./$@
+
+test-unit: test-page-overlay test-page-overlay-gpu-cache
+.PHONY: test-page-overlay test-page-overlay-gpu-cache
 test-page-overlay:
 	ulimit -c 0; CC="$(CC)" python3 -I -B test/unit/test_page_overlay_mutations.py
+
+test-page-overlay-gpu-cache:
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I src -o $@ \
+		test/unit/test_page_overlay_gpu_cache.c src/cuvs_page_overlay.c -lm
+	./$@
+
+EXTRA_CLEAN += test-page-overlay-gpu-cache
 
 
 # CK-34: the peak meter under 8 concurrent threads, reset, and off.
@@ -811,6 +930,14 @@ test-lw-guard: test/unit/test_lw_guard.cpp src/cuvs_lw_guard.hpp src/cuvs_lw_pol
                src/cuvs_admission_contract.h
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -pthread -I src -o $@ test/unit/test_lw_guard.cpp
 	./$@
+
+# C7: fake CUDA exercises staging ownership and stream-error cleanup.
+.PHONY: test-search-staging
+test-unit: test-search-staging
+test-search-staging: test/unit/test_search_staging.cpp src/cuvs_search_staging.hpp
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -pthread -I src -o $@ $<
+	./$@
+EXTRA_CLEAN += test-search-staging
 
 # Q6: RAFT host frees inside a request wait for its stream (cuvs_host_free_fence.hpp).
 test-host-free-fence: test/unit/test_host_free_fence.cpp src/cuvs_host_free_fence.hpp
@@ -1375,6 +1502,35 @@ test-page-fold-lifetime:
 	    -Wl,--gc-sections -Wl,--wrap=cuvs_cagra_free -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
 	./$@
 
+EXTRA_CLEAN += test-page-sweep
+.PHONY: test-page-sweep
+ifeq ($(shell uname -s),Linux)
+test-unit: test-page-sweep
+endif
+# the daemon's answer to the recovery launcher: a database is quiet only after
+# its own sweep at the current generation and for at most one interval, and
+# evictions, discarded folds, missed checks and scans ask for another.
+test-page-sweep:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_CAGRA_FOLD_ENABLED -ffunction-sections -fdata-sections -I src \
+	    test/unit/test_page_sweep.c src/cuvs_ipc.c src/cuvs_util.c \
+	    src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+	    src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+	    -Wl,--gc-sections -Wl,--wrap=cuvs_cagra_free -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
+	./$@
+
+EXTRA_CLEAN += test-page-recovery-lifetime
+.PHONY: test-page-recovery-lifetime
+ifeq ($(shell uname -s),Linux)
+test-unit: test-page-recovery-lifetime
+endif
+test-page-recovery-lifetime:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_CAGRA_FOLD_ENABLED -ffunction-sections -fdata-sections -I src \
+	    test/unit/test_page_fold_lifetime.c src/cuvs_ipc.c src/cuvs_util.c \
+	    src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+	    src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+	    -Wl,--gc-sections -Wl,--wrap=cuvs_cagra_free -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
+	./$@
+
 test-page-fold-events:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
 	    test/unit/test_page_fold_events.c src/cuvs_ipc.c src/cuvs_util.c \
@@ -1387,6 +1543,8 @@ EXTRA_CLEAN += test-physical-build-guard
 .PHONY: test-physical-build-guard test-physical-build-mutations
 ifeq ($(shell uname -s),Linux)
 test-unit: test-physical-build-guard
+test-unit: test-legacy-bf-sidecar
+test-unit: test-delta-cache-daemon
 
 # the host upper-layer builder: levels and file size fixed by the input whatever the thread count,
 # every element above level 0 linked on level 1, level 0 without self links or duplicates, the cancel stop.
@@ -1397,6 +1555,25 @@ test-hnsw-upper: test/unit/test_hnsw_upper.c src/cuvs_hnsw_upper.c src/cuvs_hnsw
 test-unit: test-hnsw-upper
 EXTRA_CLEAN += test-hnsw-upper
 .PHONY: test-hnsw-upper
+
+test-unit: test-build-identity-daemon
+# the restart cases (an UNLOGGED index after a crash restart, an in-place TRUNCATE committed with COMMIT PREPARED) restart a
+# disposable cluster: BI_PGDATA, BI_SOCK and BI_IDX name it, its daemon socket and its index_dir. Not part of installcheck.
+.PHONY: test-build-identity-restart test-build-identity-mutations
+test-build-identity-restart:
+	python3 -I test/build_identity_unlogged_restart.py $(BI_PGDATA) $(BI_SOCK) $(BI_IDX)
+	python3 -I test/build_identity_prepared.py $(BI_PGDATA) $(BI_SOCK) $(BI_IDX)
+# Builds each mutant with the CPU shim and runs build_identity, build_identity_cross and test-build-identity-daemon (as root in the
+# CPU CI container, with no cluster running).
+test-build-identity-mutations:
+	python3 -I test/build_identity_mutations.py
+test-build-identity-daemon:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
+		test/unit/test_build_identity_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
+	./$@
 test-admission-contract-mutations: test-physical-build-mutations
 endif
 test-physical-build-guard:
@@ -1409,6 +1586,37 @@ test-physical-build-guard:
 
 test-physical-build-mutations:
 	CC=$(CC) python3 -I test/unit/test_physical_build_mutations.py
+
+# Legacy sidecar validity through the actual daemon with a CPU wrapper.
+LEGACY_BF_CASES ?= reused-tid streaming alias rollback build-crash build-fsync-rollback \
+	compact-retry-unlink compact-retry-fsync compact-retry-publish compact-retry-tombstone binding-other-dir \
+	compact-shutdown-before compact-shutdown-after compact-shutdown-before-enoent \
+	compact-enoent-before compact-enoent-after sharded-bf-reload
+EXTRA_CLEAN += test-legacy-bf-sidecar
+.PHONY: test-legacy-bf-sidecar
+test-legacy-bf-sidecar:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_TEST_HOOKS -ffunction-sections -fdata-sections -I src \
+		test/unit/test_legacy_bf_sidecar.c src/cuvs_ipc.c src/cuvs_util.c \
+		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
+	@set -e; for scenario in $(LEGACY_BF_CASES); do ./$@ "$$scenario"; done
+
+# The .delta cache through the actual daemon source with the CPU wrapper: failed
+# rebuilds of the GPU delta index (cuvs_bf_build is a fixture that can fail) and
+# the .delta file lock around g_index_mutex (pthread_mutex_lock is a fixture).
+DELTA_CACHE_CASES ?= quiet-rebuild-failure append-rebuild-failure mandatory-rebuild-failure \
+	batch-rebuild-failure file-lock-released append-after-read truncate-after-read \
+	batch-one-registry-lock rebuild-once-a-second lock-free-read
+EXTRA_CLEAN += test-delta-cache-daemon
+.PHONY: test-delta-cache-daemon
+test-delta-cache-daemon:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
+		test/unit/test_delta_cache_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
+	@set -e; for scenario in $(DELTA_CACHE_CASES); do ./$@ "$$scenario"; done
 
 # I3-E / C8: rejection counters, memory_status I3-E columns, build_status rows
 # for in-flight unlocked CAGRA builds, through the actual daemon source (CPU
@@ -1495,6 +1703,21 @@ test-page-fold-admission:
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
 	./$@ $(FOLD_ADMISSION_CASE)
 
+# Actual fold re-selection after mock GPU cache reclamation, on CPU CI.
+EXTRA_CLEAN += test-page-overlay-gpu-admission
+.PHONY: test-page-overlay-gpu-admission
+ifeq ($(shell uname -s),Linux)
+test-unit: test-page-overlay-gpu-admission
+endif
+test-page-overlay-gpu-admission:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_CAGRA_FOLD_ENABLED -DCUVS_PAGE_OVERLAY_GPU \
+		-ffunction-sections -fdata-sections -I src test/unit/test_hnsw_route_daemon.c \
+		src/cuvs_ipc.c src/cuvs_util.c src/cuvs_objstore.c src/cuvs_build_corpus.c \
+		src/cuvs_wrapper_shim_cpu.c src/cuvs_cache_policy.c src/cuvs_peak_meter.c \
+		src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c src/cuvs_cagra_fold_unavailable.c \
+		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
+	./$@ gpu-host-retry-vram
+
 # Each planted AR8 defect must turn an AR8 test RED. The daemon cases need
 # Linux (elsewhere they are SKIP and the run fails). AR8_MUTATION_OUT must be
 # a new directory.
@@ -1514,6 +1737,14 @@ test-stale-interim:
 .PHONY: test-k3-digest
 test-k3-digest:
 	python3 test/k3_digest_integration.py
+
+.PHONY: test-hnsw-progress
+test-hnsw-progress:
+	python3 test/hnsw_progress_integration.py
+
+.PHONY: test-hnsw-disk-plan-live
+test-hnsw-disk-plan-live:
+	python3 test/hnsw_disk_plan_integration.py
 
 # #203: PostgreSQL/CUDA-free structural checks (real file adapter also lives in
 # test-hnsw-converter). No ANN search-policy defaults are altered.

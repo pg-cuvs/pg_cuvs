@@ -113,8 +113,26 @@ Key differences from cagra:
   they reload from `.vectors` on next use.
 - On daemon restart: `startup_load_indexes` detects `.vectors` present without `.cagra`/`.ivfpq`
   and registers the entry as `is_flat=1` (restart-durable).
-- DROP: `cuvs_object_access` matches the flat index OID and calls `free_main_bf_cache` to release
-  the resident BF VRAM before removing artifacts.
+- DROP: `cuvs_object_access` notifies the daemon of the drop of an index whose access method keeps
+  daemon state (`cuvs_daemon_entry_ams`: `cagra`, `ivfpq`, `flat`) when the transaction that drops
+  it commits; `DROP INDEX CONCURRENTLY` commits several times and the notice goes at the commit
+  that deletes the index's `pg_class` row (a drop whose row is still visible at `PRE_COMMIT` is
+  kept past that commit). If DIC fails after its first internal commit, the abort discards the
+  kept drop and the entry and files stay until a later `DROP INDEX`; `cuvs_filtered_knn`,
+  `pg_cuvs_build_hnsw` and a `pg_cuvs_hnsw` `source` refuse an index that is no longer maintained
+  (`cuvs_require_maintained_index`). A DROP inside a transaction that is prepared
+  (`PREPARE TRANSACTION`) is not notified. For legacy indexes `handle_drop` releases the
+  entry and removes files in the daemon's `index_dir` (`--index-dir`) whose names start with
+  `<db>_<index>.`. Page-format CAGRA sends its index directory for targeted cleanup.
+- Release in one place: `entry_release` frees everything an entry owns (the CAGRA graph or the
+  shards with their BF caches, the delta and main BF caches, the IVF-PQ handle, the CPU HNSW
+  structure, the TID array, the reverse TID map). Eviction and DROP call it and then
+  `registry_remove`, which compacts the registry and zeroes the slot that falls off the end. A
+  rebuild that replaces an entry in place (`finish_build_commit`, `build_sharded`,
+  `handle_build_flat`, `handle_build_ivfpq`) first takes the old build off with `entry_detach`,
+  installs the new one, and releases the old unit with `entry_release`, at the same point under the
+  registry lock as before. A rebuild removes the artifacts the other index kinds left for the OID
+  from one table (`remove_other_kind_artifacts`); only DROP removes by prefix.
 
 ### 3.1b GPU-built CPU HNSW (`USING pg_cuvs_hnsw`)
 
@@ -237,22 +255,49 @@ in `pg_stat_gpu_fallback`; daemon replies are recorded in `pg_stat_gpu_search`.
   the daemon builds the upper layers on the host over the copies outside the lock
   (`cuvs_hnsw_upper.c`: no GPU memory, one build at a time, stopped when the client
   goes) and two sealed memfds
-  carry the hnswlib file and the TIDs to the `pg_cuvs_hnsw` source conversion), and
-  HNSW/CAGRA preflight (40/41).
+  carry the hnswlib file and the TIDs to the `pg_cuvs_hnsw` source conversion),
+  HNSW/CAGRA preflight (40/41), and the page-format source exports
+  **EXPORT_PAGE_ADJACENCY/HNSW_SHM/HNSW_UPPER/HNSW_FILE** (76–79: the backend
+  names the published head and passes its slot TIDs as an `SCM_RIGHTS` file;
+  the daemon pins that page graph, exports it outside the registry lock and
+  replies as the matching legacy op; HNSW_FILE sends a CRC-checked copy of the
+  hnswlib file the head's build wrote instead of a new serialization, without
+  counting as GPU work. A graph that recovery restored from an older
+  checkpoint exports its graph rows only, and the backend inserts the
+  remaining slots from the heap).
   See `src/cuvs_ipc.h` for the full list. Synthetic build/extend OOM injection
   dispatch is compiled only with `CUVS_TEST_HOOKS`; use the separate test daemon.
 - **Reply status** (`CUVS_STATUS_*`): OK, ERROR, OOM_FALLBACK, NOT_FOUND, UNAVAILABLE,
   BUILD_FAILED, PERSIST_FAILED, DIM_MISMATCH, METRIC_MISMATCH, STALE, NO_VECTORS,
-  CANCELED, PROTO_MISMATCH, HNSW_RESIDENT_BUDGET_EXCEEDED, and HNSW_UPPER_SKIPPED (no
-  upper layers from EXPORT_HNSW_UPPER: graph degree below 4). Admission replies
-  also carry structured rejection/NOTICE fields. The caller determines the reaction:
+  CANCELED, PROTO_MISMATCH, HNSW_RESIDENT_BUDGET_EXCEEDED, HNSW_UPPER_SKIPPED (no
+  upper layers from EXPORT_HNSW_UPPER: graph degree below 4), and for the page-format
+  source exports PAGE_GRAPH_PARTIAL (32: the head's graph was restored with proxy or
+  placeholder rows, to a backend that does not insert the slots past the graph rows
+  itself), PAGE_HNSW_FILE_ABSENT (29: no build-time hnswlib file, or it no
+  longer matches its recorded identity and CRC-32), PAGE_HNSW_FILE_IO (30: reading
+  that file failed) and PAGE_GRAPH_PLACEHOLDERS (31: recovery rebuilt the head's
+  graph rows with placeholder vectors). Admission replies also carry structured rejection/NOTICE fields. The caller determines the reaction:
   scan-time STALE/OOM/connection failures raise errors, while future plans can
   choose CPU paths. Deploy both binaries together; HNSW op 23 additionally checks
   its own payload v6 and returns a stored build-policy receipt with the ACE or
   NN-descent readback of the route it used.
-- **Interruptibility (Phase 3S):** the backend's reply wait is a `poll()` loop with a wait
+- **Search interruptibility (Phase 3S):** the backend's reply wait is a `poll()` loop with a wait
   callback, so `statement_timeout` / query-cancel break a long GPU search (~sub-second) instead
   of blocking indefinitely. The daemon ignores `SIGPIPE` to survive mid-reply client disconnect.
+- **BUILD replies:** CAGRA (including page format and parallel builds), flat and IVF-PQ
+  keep their 600-second connect and send budgets. The daemon acknowledges the
+  approval-aware command before the backend sends any build payload. If an older
+  daemon explicitly rejects the command as unknown, the backend reconnects with
+  the original BUILD command and uses its original blocking reply wait.
+  Approval-aware BUILD requests wait
+  interruptibly without a fixed build receive deadline. Once the build is ready to publish,
+  the daemon sends an intermediate reply and publishes only after the owner approves on the
+  same socket. The backend takes the final cancel snapshot with cancel, timeout and
+  termination signals masked across its nonblocking approval write. A cancel seen at or
+  before that decision closes the socket and releases the DDL locks. After approval
+  the backend reads the complete
+  terminal result, including any page graph nonce, before servicing further work. An
+  explicit PostgreSQL rollback after approval can leave the published artifacts on disk.
 - **Connect (#224):** each request opens its own connection. A `connect()` that waits for
   room in the daemon's listen backlog waits in 250 ms slices and is retried after a signal
   or an expired slice, within the call's timeout (30 s for SEARCH). The wait callback is
@@ -294,6 +339,14 @@ states (stale / delta / tombstone). All artifacts live under `index_dir` named
 **Startup load** scans `index_dir`, validates `.tids` headers and `.shards` geometry, and loads
 only complete, valid pairs — everything else is skipped (fail-closed). Phase 3D registers
 cold indexes (those with a `.relfilenode` marker but no local `.cagra`) for background GCS warmup.
+
+With native page-format folding enabled, PostgreSQL's WAL-published head
+remains authoritative. The daemon checkpoints folded GPU graphs and can
+restore a matching graph or rebuild from the PostgreSQL heap. During
+shutdown it rejects new recovery GPU claims and drains existing ones,
+including GPU frees delegated to the final holder of a retired graph.
+If recovery still owns GPU resources after a 10-second drain, the daemon
+exits with failure without running normal CUDA resource teardown.
 
 ---
 
