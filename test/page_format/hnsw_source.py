@@ -21,6 +21,15 @@ file     mode hnswlib_file imports the hnswlib file of a base built with
          cuvs.cpu_hnsw_fallback, also after a daemon restart; a folded head
          and a base built without the file refuse it, and REINDEX of an
          existing target rebuilds from the heap
+proxy    the daemon dies before it saves a folded head, and recovery restores
+         the base checkpoint with the folded rows as proxy rows, two of them
+         deleted; nsw, hnswlib, the function and REINDEX of a target import
+         the base's graph rows and insert the folded rows from the heap:
+         every slot but the dead deleted ones is an element, every visible
+         row finds itself, and recall matches the heap
+placeholders
+         recovery finds no checkpoint and rebuilds the graph from the heap
+         with placeholder rows for deleted rows; the conversion refuses it
 """
 
 import argparse
@@ -45,6 +54,8 @@ DB = "postgres"
 SOURCE = "src_cagra"
 EXPORT_OPS = {"nsw": "upper", "hnsw": "upper", "hnswlib": "hnswlib", "hnswlib_file": "hnswlib_file"}
 NO_FILE = "hnswlib_file sidecar has no matching CAGRA generation binding"
+PLACEHOLDERS = "was rebuilt with placeholder rows"
+DELETED = (BASE_ROWS + 7, BASE_ROWS + 77)   # folded rows deleted before recovery
 
 
 def vector_sql(seed):
@@ -438,11 +449,138 @@ def check_file(cluster, binary, logs_label):
           "refused for a folded head", flush=True)
 
 
+def recover_without_checkpoints(cluster, binary, logs_label, keep_base):
+    """Fold, delete two folded rows and kill the daemon before it saves the
+    folded head, then keep the base checkpoint or none. Return the head, the
+    deleted ids, the label for the next daemon and the recovery log line it
+    must write: proxy rows past the base, or a graph rebuilt from the heap,
+    each with placeholders for the deleted rows."""
+    deleted = DELETED
+    with cluster.daemon(binary, f"{logs_label}-build", overlay_host_bytes=4 * 1024**3) as daemon:
+        setup(cluster)
+        base = head(cluster)
+        db, oid = ids(cluster)
+        incarnation = cluster.indexdir / f"{db}_{oid}" / f"{base[0]:016x}"
+        graph = incarnation / f"{base[2]:016x}"
+        # Copy the base checkpoint now: a durable checkpoint of the folded
+        # head lets the daemon reclaim it, as restart_recovery.py's proxy does.
+        if not (graph / "manifest").is_file() or not (graph / "index.cagra").is_file():
+            raise RuntimeError(f"the base build left no checkpoint in {graph}")
+        saved = {name: (graph / name).read_bytes() for name in ("manifest", "index.cagra")}
+        insert_pending(cluster)
+        state = fold_all(cluster)
+        # No VACUUM: the slots keep their TIDs, and recovery finds the rows dead.
+        execute(cluster, "delete-folded", f"DELETE FROM src WHERE id IN {deleted}")
+        daemon.kill()
+        daemon.wait(timeout=15)
+
+    archived = incarnation.parent / "archived-checkpoints"
+    archived.mkdir()
+    for child in incarnation.iterdir():
+        if child.is_dir():
+            child.rename(archived / child.name)
+    if keep_base:
+        graph.mkdir()
+        for name, data in saved.items():
+            (graph / name).write_bytes(data)
+
+    label = f"{logs_label}-restart"
+    mode, graph_rows = ("proxy", BASE_ROWS) if keep_base else ("hydrate", state[3])
+    restored = (f"[page_recovery] db={db} index={oid} nonce={state[2]:016x} mode={mode} "
+                f"graph_rows={graph_rows} slots={state[3]} placeholders=1")
+    return state, deleted, label, restored
+
+
+def convert_proxy(cluster, label, name, mode, state, keep=False, reindex=False):
+    """Convert with the DDL (name), the function (name None) or a REINDEX of
+    the existing target name. The daemon exports the base's graph rows, and
+    PostgreSQL inserts the folded slots."""
+    before = daemon_log(cluster, label)
+    if reindex:
+        output = execute(cluster, f"reindex-{name}",
+                         f"SET client_min_messages = notice; REINDEX INDEX {name};")
+    elif name is None:
+        output = execute(cluster, "function-proxy", f"""
+            SET client_min_messages = notice;
+            SELECT pg_cuvs_build_hnsw('{SOURCE}', '{mode}')::text;
+        """)
+        name = re.findall(r"^pg_cuvs_hnsw_\d+_\d+$", output, re.M)[-1]
+    else:
+        output = execute(cluster, f"create-{name}", f"""
+            SET client_min_messages = notice;
+            CREATE INDEX {name} ON src USING pg_cuvs_hnsw (v vector_l2_ops)
+                WITH (source = {SOURCE}, mode = '{mode}');
+        """)
+    imported = (f"direct import {BASE_ROWS} elements" if mode in ("nsw", "hnsw")
+                else f"imported {BASE_ROWS} elements")
+    inserted = re.search(rf"inserted (\d+) rows from the heap after the {BASE_ROWS} graph rows "
+                         rf"of source CAGRA index \"{SOURCE}\"", output)
+    dead = re.search(r"(\d+) slots point to rows that no transaction can see any longer", output)
+    dead = int(dead.group(1)) if dead else 0
+    if imported not in output or inserted is None or "rebuilt from the heap" in output:
+        raise RuntimeError(f"{name}: the base graph rows were not imported with the folded rows:\n{output}")
+    if int(inserted.group(1)) + dead != FOLD_ROWS or dead > len(DELETED):
+        raise RuntimeError(f"{name}: inserted {inserted.group(1)} and skipped {dead} of {FOLD_ROWS} folded slots")
+    db, oid = ids(cluster)
+    line = (f"[page_hnsw_export] op={EXPORT_OPS[mode]} db={db} index={oid} graph_nonce={state[2]:016x} "
+            f"slots={state[3]} pinned graph_rows={BASE_ROWS}")
+    if daemon_log(cluster, label).count(line) <= before.count(line):
+        raise RuntimeError(f"{name}: the daemon did not export the base's graph rows: missing {line!r}")
+    # Every slot is an element, except deleted rows that no transaction can
+    # see any longer, which a heap build skips too.
+    check_target(cluster, name, state[3] - dead, "true", name)
+    _, self_hits, _ = query(cluster, f"{name}-folded",
+                            f"SELECT * FROM hnsw_quality('{name}', $$id > {BASE_ROWS}$$)").split("|")
+    if float(self_hits) != 1.0:
+        raise RuntimeError(f"{name}: a folded row does not find itself (self={self_hits})")
+    if not keep:
+        execute(cluster, f"drop-{name}", f"DROP INDEX {name}")
+
+
+def check_proxy(cluster, binary, logs_label):
+    state, deleted, label, restored = recover_without_checkpoints(cluster, binary, logs_label, True)
+    with cluster.daemon(binary, label, overlay_host_bytes=4 * 1024**3):
+        wait_for(lambda: restored in daemon_log(cluster, label),
+                 f"the daemon did not restore the base with proxy rows: missing {restored!r}", 150)
+        if head(cluster) != state:
+            raise RuntimeError("recovery changed the published head")
+        if query(cluster, "deleted", f"SELECT count(*) FROM src WHERE id IN {deleted}") != "0":
+            raise RuntimeError("the folded rows were not deleted")
+        convert_proxy(cluster, label, "src_proxy_nsw", "nsw", state)
+        convert_proxy(cluster, label, "src_proxy_hnswlib", "hnswlib", state)
+        convert_proxy(cluster, label, None, "nsw", state)
+        # REINDEX marks the target as being rebuilt while the rows go in.
+        convert_proxy(cluster, label, "src_proxy_kept", "nsw", state, keep=True)
+        convert_proxy(cluster, label, "src_proxy_kept", "nsw", state, reindex=True)
+        # The base's hnswlib file, had the build written one, is not this head's.
+        refuse(cluster, "proxy-file",
+               f"CREATE INDEX src_proxy_file ON src USING pg_cuvs_hnsw (v vector_l2_ops) "
+               f"WITH (source = {SOURCE}, mode = 'hnswlib_file')", NO_FILE)
+    print("PASS page-format HNSW source: a graph restored with proxy rows converts every slot", flush=True)
+
+
+def check_placeholders(cluster, binary, logs_label):
+    state, _, label, restored = recover_without_checkpoints(cluster, binary, logs_label, False)
+    with cluster.daemon(binary, label, overlay_host_bytes=4 * 1024**3):
+        wait_for(lambda: restored in daemon_log(cluster, label),
+                 f"the daemon did not rehydrate with placeholder rows: missing {restored!r}", 150)
+        if head(cluster) != state:
+            raise RuntimeError("recovery changed the published head")
+        message = f'the GPU graph of source CAGRA index "{SOURCE}" {PLACEHOLDERS}'
+        refuse(cluster, "placeholders-create",
+               f"CREATE INDEX src_placeholders ON src USING pg_cuvs_hnsw (v vector_l2_ops) "
+               f"WITH (source = {SOURCE})", message, "REINDEX the source CAGRA index")
+        refuse(cluster, "placeholders-function", f"SELECT pg_cuvs_build_hnsw('{SOURCE}', 'hnswlib')",
+               message, "REINDEX the source CAGRA index")
+    print("PASS page-format HNSW source: a graph rebuilt with placeholder rows is refused", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("pg_bindir", type=Path)
     parser.add_argument("daemon", type=Path)
-    parser.add_argument("--case", choices=("base", "pending", "fold", "dead", "restart", "file"),
+    parser.add_argument("--case", choices=("base", "pending", "fold", "dead", "restart", "file",
+                                           "proxy", "placeholders"),
                         required=True)
     parser.add_argument("--logs", type=Path, required=True)
     args = parser.parse_args()
@@ -457,6 +595,12 @@ def main():
                 return
             if args.case == "file":
                 check_file(cluster, binary, args.case)
+                return
+            if args.case == "proxy":
+                check_proxy(cluster, binary, args.case)
+                return
+            if args.case == "placeholders":
+                check_placeholders(cluster, binary, args.case)
                 return
             with cluster.daemon(binary, args.case, overlay_host_bytes=4 * 1024**3):
                 setup(cluster)

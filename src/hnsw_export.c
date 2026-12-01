@@ -94,6 +94,10 @@
 #include "cuvs_hnsw_scan.h"
 #include "storage/buffile.h"
 #include "storage/fd.h"
+#include "access/htup_details.h" /* MaxHeapTuplesPerPage */
+#include "access/tableam.h"      /* table_index_fetch_tuple (page source rows) */
+#include "executor/executor.h"   /* CreateExecutorState, FormIndexDatum's EState */
+#include "utils/snapmgr.h"       /* InitNonVacuumableSnapshot */
 
 /* GUC declared in pg_cuvs.c — socket path for daemon IPC */
 extern char *cuvs_socket_path;
@@ -1685,7 +1689,8 @@ hnsw_page_export_source(const HnswPageSource *page, HnswFillRes *res,
     out->tids_fd = FileGetRawDesc(file);
     out->dim = page->dim;
     out->metric = page->metric;
-    out->flags = 0;
+    /* hnsw_page_insert_rows inserts the slots past the exported graph rows. */
+    out->flags = CUVS_PAGE_EXPORT_GRAPH_PREFIX;
     return out;
 }
 
@@ -1717,11 +1722,21 @@ hnsw_report_page_export(Oid cagra_oid, int rc)
                  errmsg("pg_cuvs: pg_cuvs_server could not read the hnswlib file of source CAGRA index \"%s\"",
                         name),
                  errhint("Check the daemon log. Mode hnswlib serializes the graph again without that file.")));
+    /* This extension accepts a graph restored without all of its rows, so
+     * only a daemon that predates that refuses it. */
     if (rc == CUVS_STATUS_PAGE_GRAPH_PARTIAL)
         ereport(ERROR,
                 (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                  errmsg("pg_cuvs: the GPU graph of source CAGRA index \"%s\" was restored without all of its rows",
                         name),
+                 errdetail("A pg_cuvs_server older than this extension cannot export such a graph."),
+                 errhint("Restart pg_cuvs_server after installing the extension, REINDEX the source CAGRA index, or build the HNSW index from the heap.")));
+    if (rc == CUVS_STATUS_PAGE_GRAPH_PLACEHOLDERS)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pg_cuvs: the GPU graph of source CAGRA index \"%s\" was rebuilt with placeholder rows",
+                        name),
+                 errdetail("Recovery gave rows it found dead a copy of another row's vector."),
                  errhint("REINDEX the source CAGRA index before converting it, or build the HNSW index from the heap.")));
     ereport(ERROR,
             (errmsg("pg_cuvs: pg_cuvs_server could not export source CAGRA index \"%s\" (status %d)",
@@ -2245,6 +2260,37 @@ hnsw_array_tid_result(const uint64_t *tids, const float *vecs, size_t n, uint32_
     return result;
 }
 
+/*
+ * A page-format export carries graph rows [0, n) of the head with the first n
+ * slot TIDs that PostgreSQL supplied. n is the head's slot count unless the
+ * daemon restored the graph from an older checkpoint. Then
+ * hnsw_page_insert_rows() inserts slots [n, n_slots) from the heap after the
+ * import, and a TID shared by two slots would index one heap row twice: such
+ * a source is rebuilt from the heap, as a legacy source with redundant
+ * entries is. A legacy source (page NULL) keeps its result.
+ */
+static HnswSourceTidResult
+hnsw_page_rows_result(const HnswPageSource *page, const uint64_t *tids, uint64_t n,
+                      HnswSourceTidResult result)
+{
+    HnswTidMember *members;
+
+    if (page == NULL || !page->active)
+        return result;
+    if (n == 0 || n > page->head.n_slots ||
+        memcmp(tids, page->tids, (size_t) n * sizeof(*tids)) != 0)
+        ereport(ERROR,
+                (errmsg("pg_cuvs: pg_cuvs_server exported %llu rows that are not a prefix of the %llu source CAGRA slots",
+                        (unsigned long long) n, (unsigned long long) page->head.n_slots)));
+    if (result != HNSW_SOURCE_TIDS_UNIQUE || n == page->head.n_slots)
+        return result;
+    members = hnsw_duplicate_members(page->tids, (size_t) page->head.n_slots);
+    if (members == NULL)
+        return HNSW_SOURCE_TIDS_UNIQUE;
+    pfree(members);
+    return HNSW_SOURCE_TIDS_REDUNDANT;
+}
+
 static void
 hnsw_pg_check_interrupts(int *links, void *window_buffer)
 {
@@ -2336,7 +2382,7 @@ hnsw_file_tid_result(int graph_fd, int tids_fd, const uint64_t *tids,
 }
 
 static void
-hnsw_check_exported_tids(HnswFillRes *res, int bytes_per_dim)
+hnsw_check_exported_tids(HnswFillRes *res, int bytes_per_dim, const HnswPageSource *page)
 {
     FILE *file = hnsw_open_stream("exported CAGRA TIDs", res->tids_fd);
     CuvsTidsHeader header;
@@ -2348,8 +2394,10 @@ hnsw_check_exported_tids(HnswFillRes *res, int bytes_per_dim)
     fclose(file);
     if (rc != 0)
         ereport(ERROR, (errmsg("pg_cuvs: invalid exported CAGRA TIDs")));
-    res->tid_result = hnsw_file_tid_result(res->shm_fd, res->tids_fd, res->tids,
-                                          &header, bytes_per_dim);
+    res->tid_result = hnsw_page_rows_result(page, res->tids, (uint64_t) header.n_vecs,
+                                            hnsw_file_tid_result(res->shm_fd, res->tids_fd,
+                                                                 res->tids, &header,
+                                                                 bytes_per_dim));
     free(res->tids);
     res->tids = NULL;
 }
@@ -2613,8 +2661,9 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
                     (errmsg("pg_cuvs: failed to read/validate .tids sidecar \"%s\"",
                             tids_path)));
         res->tids = tids;
-        res->tid_result = hnsw_file_tid_result(fileno(hf), fileno(tf), tids,
-                                               &tids_hdr, bytes_per_dim);
+        res->tid_result = hnsw_page_rows_result(page, tids, (uint64_t) tids_hdr.n_vecs,
+                                                hnsw_file_tid_result(fileno(hf), fileno(tf), tids,
+                                                                     &tids_hdr, bytes_per_dim));
     }
     PG_FINALLY();
     {
@@ -4445,7 +4494,7 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
             build.n_vecs  = up_n;
             build.dim     = (uint32_t) up_dim;
             build.metric  = tgt_metric;
-            hnsw_check_exported_tids(res, bytes_per_dim);
+            hnsw_check_exported_tids(res, bytes_per_dim, page);
             if (res->tid_result != HNSW_SOURCE_TIDS_UNIQUE)
                 return;
             target = index_open(hnsw_oid, AccessExclusiveLock);
@@ -4515,7 +4564,8 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Oid hnsw_oid, const char *mode,
     res->adj  = adj;
     res->vecs = vecs;
     res->tids = tids;
-    res->tid_result = hnsw_array_tid_result(tids, vecs, N, (uint32_t) ipc_dim);
+    res->tid_result = hnsw_page_rows_result(page, tids, N,
+                                            hnsw_array_tid_result(tids, vecs, N, (uint32_t) ipc_dim));
     if (res->tid_result != HNSW_SOURCE_TIDS_UNIQUE)
         return;
 
@@ -4954,7 +5004,9 @@ create_empty_hnsw(Relation heap_rel, Relation cagra_rel)
  *
  * Dead slots are refused: an element without a heap TID is not a valid
  * pgvector element (see hnsw_read_tid_window). Pending positions are refused
- * as the legacy .delta is. Both checks precede any daemon request.
+ * as the legacy .delta is. Both checks precede any daemon request. A daemon
+ * that restored the head's graph from an older checkpoint exports fewer rows
+ * than the head has slots; hnsw_page_insert_rows() inserts the others.
  */
 static const char *
 hnsw_page_source_problem(Relation source, HnswPageSource *page, char **hint)
@@ -5026,6 +5078,120 @@ hnsw_page_source_problem(Relation source, HnswPageSource *page, char **hint)
     return NULL;
 }
 #endif
+
+/*
+ * Insert the source slots that the exported graph does not hold, and return
+ * how many were inserted.
+ *
+ * A daemon that restored the source's graph from a checkpoint older than the
+ * published head exports its graph rows, slots [0, exported). It holds slots
+ * [exported, n_slots), folded after that checkpoint, as proxy vectors outside
+ * the graph. These slots enter the target through pgvector's insert, as rows
+ * inserted after a conversion do, with the target's own key over the heap row.
+ *
+ * A slot's TID is the root of a HOT chain whose members share the indexed
+ * value. As an index build does, insert every row that some transaction can
+ * still see, deleted or not yet committed ones included, and skip a row that
+ * no transaction can see any longer: its TOAST chunks may be gone already.
+ * The caller's lock on the heap keeps VACUUM from removing these TIDs. The
+ * insert goes through the access method as an index build writes its own
+ * pages: REINDEX marks the target as being rebuilt, and index_insert() would
+ * refuse it.
+ */
+static size_t
+hnsw_page_insert_rows(Relation heap, Relation target, IndexInfo *info,
+                      const HnswPageSource *page, size_t exported, Relation source)
+{
+    size_t inserted = 0;
+#ifdef CUVS_PAGE_FORMAT
+    Datum values[INDEX_MAX_KEYS];
+    bool isnull[INDEX_MAX_KEYS];
+    BlockNumber heap_blocks;
+    IndexFetchTableData *fetch;
+    TupleTableSlot *slot;
+    EState *estate;
+    ExprContext *econtext;
+    Oid saved_user;
+    int saved_sec, nest_level;
+    size_t dead = 0;
+    SnapshotData visible_to_any = {0};
+
+    if (!page->active || exported >= page->head.n_slots)
+        return 0;
+    /* As index_build does, evaluate the key as the table owner. */
+    GetUserIdAndSecContext(&saved_user, &saved_sec);
+    SetUserIdAndSecContext(heap->rd_rel->relowner, saved_sec | SECURITY_RESTRICTED_OPERATION);
+    nest_level = NewGUCNestLevel();
+#if PG_VERSION_NUM >= 170000
+    RestrictSearchPath();
+#endif
+    InitNonVacuumableSnapshot(visible_to_any, GlobalVisTestFor(heap));
+    estate = CreateExecutorState();
+    econtext = GetPerTupleExprContext(estate);
+    slot = table_slot_create(heap, NULL);
+    econtext->ecxt_scantuple = slot;
+    fetch = table_index_fetch_begin(heap);
+    heap_blocks = RelationGetNumberOfBlocks(heap);
+    for (uint64 i = exported; i < page->head.n_slots; ++i)
+    {
+        ItemPointerData root, member;
+        uint32_t block;
+        uint16_t offset;
+        bool call_again = false;
+
+        CHECK_FOR_INTERRUPTS();
+        cuvs_tid_decode(page->tids[i], &block, &offset);
+        if (block >= heap_blocks || offset == InvalidOffsetNumber || offset > MaxHeapTuplesPerPage)
+            ereport(ERROR,
+                    (errcode(ERRCODE_DATA_CORRUPTED),
+                     errmsg("pg_cuvs: source CAGRA index \"%s\" has slot %llu outside its table",
+                            RelationGetRelationName(source), (unsigned long long) i)));
+        ItemPointerSet(&root, block, offset);
+        member = root;
+        table_index_fetch_reset(fetch);
+        if (!table_index_fetch_tuple(fetch, &member, &visible_to_any, slot, &call_again, NULL))
+        {
+            ++dead;
+            continue;
+        }
+        ResetExprContext(econtext);
+        FormIndexDatum(info, slot, estate, values, isnull);
+        if (isnull[0])
+            continue;
+        /* index_insert() refuses an index that REINDEX is building. */
+        (void) target->rd_indam->aminsert(target, values, isnull, &root, heap, UNIQUE_CHECK_NO,
+                                          false, info);
+        ++inserted;
+    }
+    table_index_fetch_end(fetch);
+    ExecDropSingleTupleTableSlot(slot);
+    FreeExecutorState(estate);
+    /* The prepared expressions lived in the freed executor state. */
+    info->ii_ExpressionsState = NIL;
+    info->ii_PredicateState = NULL;
+#if PG_VERSION_NUM >= 170000
+    if (target->rd_indam->aminsertcleanup)
+        target->rd_indam->aminsertcleanup(target, info);
+#endif
+    AtEOXact_GUC(false, nest_level);
+    SetUserIdAndSecContext(saved_user, saved_sec);
+    ereport(NOTICE,
+            (errmsg("pg_cuvs: inserted %zu rows from the heap after the %zu graph rows of source CAGRA index \"%s\"",
+                    inserted, exported, RelationGetRelationName(source)),
+             dead == 0 ?
+             errdetail("pg_cuvs_server restored that graph from a checkpoint older than the index.") :
+             errdetail("pg_cuvs_server restored that graph from a checkpoint older than the index. "
+                       "%zu slots point to rows that no transaction can see any longer.", dead)));
+#else
+    (void) heap;
+    (void) target;
+    (void) info;
+    (void) page;
+    (void) exported;
+    (void) source;
+#endif
+    return inserted;
+}
 
 /* The exported head is still the published prefix of the source: same
  * incarnation and base, no VACUUM since the check, at least as many slots. */
@@ -5309,8 +5475,17 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
      */
     HnswSourceTidResult tid_result;
 
-    (void) hnsw_fill_source(cagra_oid, hnsw_oid, mode, 0, 0, &tid_result,
-                            page.active ? &page : NULL);
+    size_t exported = hnsw_fill_source(cagra_oid, hnsw_oid, mode, 0, 0, &tid_result,
+                                       page.active ? &page : NULL);
+
+    if (tid_result == HNSW_SOURCE_TIDS_UNIQUE && page.active && exported < page.head.n_slots)
+    {
+        Relation target = index_open(hnsw_oid, AccessExclusiveLock);
+
+        (void) hnsw_page_insert_rows(heap_rel, target, BuildIndexInfo(target), &page, exported,
+                                     cagra_rel);
+        index_close(target, AccessExclusiveLock);
+    }
     hnsw_page_source_recheck(cagra_rel, &page);
     hnsw_page_source_free(&page);
     if (tid_result == HNSW_SOURCE_FILE_ABSENT)
@@ -5895,6 +6070,9 @@ cuvs_hnsw_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
                                              (uint16_t)requested_ef, &tid_result,
                                              page.active ? &page : NULL);
 
+    if (tid_result == HNSW_SOURCE_TIDS_UNIQUE)
+        n_elems_written += hnsw_page_insert_rows(heapRel, indexRel, indexInfo, &page,
+                                                 n_elems_written, cagra_rel);
     hnsw_page_source_recheck(cagra_rel, &page);
     hnsw_page_source_free(&page);
 

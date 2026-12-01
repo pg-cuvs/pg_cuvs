@@ -262,7 +262,9 @@ in `pg_stat_gpu_fallback`; daemon replies are recorded in `pg_stat_gpu_search`.
   the daemon pins that page graph, exports it outside the registry lock and
   replies as the matching legacy op; HNSW_FILE sends a CRC-checked copy of the
   hnswlib file the head's build wrote instead of a new serialization, without
-  counting as GPU work).
+  counting as GPU work. A graph that recovery restored from an older
+  checkpoint exports its graph rows only, and the backend inserts the
+  remaining slots from the heap).
   See `src/cuvs_ipc.h` for the full list. Synthetic build/extend OOM injection
   dispatch is compiled only with `CUVS_TEST_HOOKS`; use the separate test daemon.
 - **Reply status** (`CUVS_STATUS_*`): OK, ERROR, OOM_FALLBACK, NOT_FOUND, UNAVAILABLE,
@@ -270,9 +272,11 @@ in `pg_stat_gpu_fallback`; daemon replies are recorded in `pg_stat_gpu_search`.
   CANCELED, PROTO_MISMATCH, HNSW_RESIDENT_BUDGET_EXCEEDED, HNSW_UPPER_SKIPPED (no
   upper layers from EXPORT_HNSW_UPPER: graph degree below 4), and for the page-format
   source exports PAGE_GRAPH_PARTIAL (32: the head's graph was restored with proxy or
-  placeholder rows), PAGE_HNSW_FILE_ABSENT (29: no build-time hnswlib file, or it no
-  longer matches its recorded identity and CRC-32) and PAGE_HNSW_FILE_IO (30: reading
-  that file failed). Admission replies also carry structured rejection/NOTICE fields. The caller determines the reaction:
+  placeholder rows, to a backend that does not insert the slots past the graph rows
+  itself), PAGE_HNSW_FILE_ABSENT (29: no build-time hnswlib file, or it no
+  longer matches its recorded identity and CRC-32), PAGE_HNSW_FILE_IO (30: reading
+  that file failed) and PAGE_GRAPH_PLACEHOLDERS (31: recovery rebuilt the head's
+  graph rows with placeholder vectors). Admission replies also carry structured rejection/NOTICE fields. The caller determines the reaction:
   scan-time STALE/OOM/connection failures raise errors, while future plans can
   choose CPU paths. Deploy both binaries together; HNSW op 23 additionally checks
   its own payload v6 and returns a stored build-policy receipt with the ACE or

@@ -510,6 +510,9 @@ typedef struct PageCagraGraph
     uint64_t placeholder_boot;
     uint64_t producer_boot; /* physical graph provenance, independent of overlay rollover */
     bool recovery_placeholders;
+    /* Recovery from an older checkpoint put every placeholder in proxy_rows:
+     * the graph rows themselves carry their own vectors. */
+    bool proxy_placeholders_only;
     bool recovery_retire_owner;
     uint32_t recovery_physical_dead;
     CuvsPageRecoveryHead saved_head;
@@ -13947,6 +13950,7 @@ typedef struct PageExport
 {
     CuvsPageSearchRequest request;
     uint64_t *tids;
+    uint64_t rows;      /* graph rows exported: slots [0, rows) */
     PageGraphFoldRef ref;
     CuvsCagraIndex handle;
     int gpu;
@@ -14010,19 +14014,50 @@ page_export_pin(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex)
 {
     uint32_t status = CUVS_STATUS_NOT_FOUND;
     const char *why = "the page graph of this head is not resident";
+    uint64_t rows = 0;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    /* The backend inserts the slots past the graph rows from the heap. */
+    const bool prefix_ok = cmd->n_vecs == CUVS_PAGE_EXPORT_PREFIX_OK;
+#endif
 
     pthread_mutex_lock(&g_index_mutex);
     PageCagraGraph *graph = find_page_graph(cmd, &ex->request);
     if (graph && (graph->dim != cmd->dim || graph->metric != cmd->metric))
         graph = NULL;
+    if (graph)
+        rows = graph->n_slots;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (graph)
+        rows = graph->boundary.graph_rows;
+#endif
     if (!graph)
         status = CUVS_STATUS_NOT_FOUND;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
-    else if (graph->boundary.graph_rows != graph->n_slots || graph->proxy_rows ||
-             graph->placeholder_boot || graph->recovery_placeholders)
+    /* Recovery from an older checkpoint holds slots [graph_rows, n_slots) as
+     * proxy vectors outside the graph. Export the graph rows only to a
+     * backend that inserts the rest from the heap.
+     *
+     * Recovery gives a row it finds dead a copy of one live row's vector.
+     * Exported, such a row keeps that vector if a later PostgreSQL boot finds
+     * it live again, and the copies crowd the target's results around that
+     * vector. Refuse a graph whose own rows carry placeholders; proxy rows,
+     * which the backend reads from the heap instead, may. */
+    else if (!prefix_ok && (graph->boundary.graph_rows != graph->n_slots || graph->proxy_rows ||
+                            graph->placeholder_boot || graph->recovery_placeholders))
     {
         status = CUVS_STATUS_PAGE_GRAPH_PARTIAL;
         why = "the page graph of this head was restored without every slot as a graph row";
+    }
+    else if ((graph->placeholder_boot || graph->recovery_placeholders) &&
+             !graph->proxy_placeholders_only)
+    {
+        status = CUVS_STATUS_PAGE_GRAPH_PLACEHOLDERS;
+        why = "the page graph of this head was rebuilt with placeholder rows";
+    }
+    else if (rows == 0 || rows > graph->n_slots || (rows < graph->n_slots && !graph->proxy_rows))
+    {
+        status = CUVS_STATUS_ERROR;
+        why = "the page graph of this head has an invalid graph row boundary";
     }
 #endif
     else if (cmd->op == CUVS_OP_EXPORT_PAGE_HNSW_FILE &&
@@ -14035,6 +14070,7 @@ page_export_pin(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex)
     else if ((ex->handle = page_graph_fold_pin_locked(graph, &ex->ref)) != NULL)
     {
         ex->gpu = graph->gpu;
+        ex->rows = rows;
         ex->hnsw_file = graph->hnsw_file;
         /* A file copy uses no GPU. Counting it would hold admission, folds
          * and BF allocation on every device for the duration of the copy. */
@@ -14046,10 +14082,10 @@ page_export_pin(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex)
     pthread_mutex_unlock(&g_index_mutex);
     if (status == CUVS_STATUS_OK)
     {
-        LOG_INFO("[page_hnsw_export] op=%s db=%u index=%u graph_nonce=%016llx slots=%llu pinned\n",
+        LOG_INFO("[page_hnsw_export] op=%s db=%u index=%u graph_nonce=%016llx slots=%llu pinned graph_rows=%llu\n",
                  page_export_name(cmd->op), cmd->db_oid, cmd->index_oid,
                  (unsigned long long) ex->request.graph_nonce,
-                 (unsigned long long) ex->request.n_slots);
+                 (unsigned long long) ex->request.n_slots, (unsigned long long) ex->rows);
         return true;
     }
     LOG_INFO("[page_hnsw_export] op=%s db=%u index=%u graph_nonce=%016llx status=%u: %s\n",
@@ -14076,7 +14112,7 @@ page_export_unpin(PageExport *ex)
     ex->handle = NULL;
 }
 
-/* Copy the pinned graph and its vectors. Every slot must be a graph row. */
+/* Copy the pinned graph and its vectors, which must hold ex->rows rows. */
 static bool
 page_export_extract(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex, uint32_t **adj,
                     float **vecs, int *graph_degree)
@@ -14090,7 +14126,7 @@ page_export_extract(int client_fd, const CuvsCmdFrame *cmd, PageExport *ex, uint
     rc = cuvs_cagra_extract_adjacency(ex->handle, adj, vecs, &n_vecs, graph_degree, &vec_dim,
                                       ex->gpu);
     page_export_unpin(ex);
-    if (rc == 0 && n_vecs == ex->request.n_slots && vec_dim == (int) cmd->dim)
+    if (rc == 0 && n_vecs == ex->rows && vec_dim == (int) cmd->dim)
         return true;
     free(*adj);
     free(*vecs);
@@ -14115,7 +14151,7 @@ handle_export_page_adjacency(int client_fd, const CuvsCmdFrame *cmd)
         !page_export_extract(client_fd, cmd, &ex, &adj, &vecs, &graph_degree))
         return;
     export_adjacency_send(client_fd, cmd->db_oid, cmd->index_oid, adj, vecs, ex.tids,
-                          (size_t) ex.request.n_slots, graph_degree, cmd->dim, cmd->metric, 0);
+                          (size_t) ex.rows, graph_degree, cmd->dim, cmd->metric, 0);
 }
 
 static void
@@ -14150,7 +14186,7 @@ handle_export_page_hnsw_shm(int client_fd, const CuvsCmdFrame *cmd)
     hrc = cuvs_hnsw_serialize(ex.handle, path, ex.gpu);
     page_export_unpin(&ex);
     if (hrc == CUVS_HNSW_SERIALIZE_OK)
-        tids_fd = hnsw_export_tids_fd((int64_t) ex.request.n_slots, cmd->dim, cmd->metric, ex.tids);
+        tids_fd = hnsw_export_tids_fd((int64_t) ex.rows, cmd->dim, cmd->metric, ex.tids);
     free(ex.tids);
     export_hnsw_shm_send(client_fd, cmd->db_oid, cmd->index_oid, mfd, hrc, true, tids_fd);
 }
@@ -14277,7 +14313,7 @@ handle_export_page_hnsw_file(int client_fd, const CuvsCmdFrame *cmd)
                         : "cannot copy the build's hnswlib file");
         return;
     }
-    tids_fd = hnsw_export_tids_fd((int64_t) ex.request.n_slots, cmd->dim, cmd->metric, ex.tids);
+    tids_fd = hnsw_export_tids_fd((int64_t) ex.rows, cmd->dim, cmd->metric, ex.tids);
     free(ex.tids);
     export_hnsw_shm_send(client_fd, cmd->db_oid, cmd->index_oid, mfd, CUVS_HNSW_SERIALIZE_OK,
                          true, tids_fd);
@@ -14303,7 +14339,7 @@ handle_export_page_hnsw_upper(int client_fd, const CuvsCmdFrame *cmd)
     if (page_export_pin(client_fd, cmd, &ex) &&
         page_export_extract(client_fd, cmd, &ex, &adj, &vecs, &graph_degree))
         export_hnsw_upper_send(client_fd, cmd->db_oid, cmd->index_oid, adj, vecs, ex.tids,
-                               (size_t) ex.request.n_slots, graph_degree, cmd->dim,
+                               (size_t) ex.rows, graph_degree, cmd->dim,
                                cmd->metric, 0);
     pthread_mutex_unlock(&g_upper_mutex);
 }
@@ -20685,6 +20721,8 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
                     restore ? manifest.placeholder_boot : 0,
                 .recovery_placeholders = request->placeholder_rows > 0 ||
                     (restore && (manifest.flags & CUVS_PAGE_MANIFEST_RECOVERY_PLACEHOLDERS)),
+                .proxy_placeholders_only = proxy && request->placeholder_rows > 0 &&
+                    !(manifest.flags & CUVS_PAGE_MANIFEST_RECOVERY_PLACEHOLDERS),
                 .recovery_physical_dead = authority->physical_dead_slots +
                     (restore ? manifest.physical_dead_slots : 0),
                 .saved_head = request->source, .saved_at_us = admission_mono_us(),

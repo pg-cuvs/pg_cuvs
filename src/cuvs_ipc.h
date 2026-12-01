@@ -199,7 +199,16 @@ int cuvs_ipc_build_hnsw_file_idle(const char *socket_path, int vectors_fd,
  * SCM_RIGHTS descriptor: a CuvsTidsHeader file whose n_vecs == n_slots TIDs are
  * the heap TIDs of slots [0, n_slots), read by PostgreSQL from the TID pages.
  * The daemon pins that registered graph and exports it with those TIDs. A
- * daemon without these opcodes replies "unknown op" (CUVS_STATUS_ERROR). */
+ * daemon without these opcodes replies "unknown op" (CUVS_STATUS_ERROR).
+ *
+ * Recovery from an older checkpoint registers a graph whose rows end at the
+ * checkpoint's slot count L_g < n_slots, with slots [L_g, n_slots) kept as
+ * proxy vectors. cmd->n_vecs == CUVS_PAGE_EXPORT_PREFIX_OK says the backend
+ * inserts such slots from the heap itself: the daemon then exports the graph
+ * rows [0, L_g) with the first L_g TIDs, and the reply's row count tells the
+ * backend L_g. A backend that leaves n_vecs zero expects every slot, and gets
+ * CUVS_STATUS_PAGE_GRAPH_PARTIAL instead. A daemon older than this flag
+ * ignores n_vecs and answers that status for such a graph. */
 #define CUVS_OP_EXPORT_PAGE_ADJACENCY    76
 #define CUVS_OP_EXPORT_PAGE_HNSW_SHM     77
 #define CUVS_OP_EXPORT_PAGE_HNSW_UPPER   78
@@ -207,6 +216,7 @@ int cuvs_ipc_build_hnsw_file_idle(const char *socket_path, int vectors_fd,
  * the head's build serialized (cuvs.cpu_hnsw_fallback) instead of a new one.
  * Only a base head (graph_nonce == base_nonce, folded == 0) has that file. */
 #define CUVS_OP_EXPORT_PAGE_HNSW_FILE    79
+#define CUVS_PAGE_EXPORT_PREFIX_OK        1
 
 #define CUVS_EXTRA_SEARCH_VERSION         1u
 #define CUVS_EXTRA_SEARCH_MAX_K         512u
@@ -694,13 +704,17 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
 #define CUVS_BUILD_APPROVE_BYTE       1u
 
 /* Page-format HNSW export: the registered graph of that head does not hold
- * every slot as a graph row (recovery proxy or placeholder rows). */
+ * every slot as a graph row with its own vector (recovery proxy or
+ * placeholder rows), and the request did not set CUVS_PAGE_EXPORT_PREFIX_OK. */
 #define CUVS_STATUS_PAGE_GRAPH_PARTIAL 32
 /* EXPORT_PAGE_HNSW_FILE: the head has no build-time hnswlib file, or the
  * file no longer matches the identity, size and CRC-32 its build recorded. */
 #define CUVS_STATUS_PAGE_HNSW_FILE_ABSENT 29
 /* EXPORT_PAGE_HNSW_FILE: reading or copying that file failed (see the daemon log). */
 #define CUVS_STATUS_PAGE_HNSW_FILE_IO 30
+/* Page-format HNSW export with CUVS_PAGE_EXPORT_PREFIX_OK: recovery rebuilt
+ * graph rows of that head with placeholder vectors for rows it found dead. */
+#define CUVS_STATUS_PAGE_GRAPH_PLACEHOLDERS 31
 
 /* ----------------------------------------------------------------
  * Command frame (sent over UDS, fixed size)
@@ -831,6 +845,8 @@ static_assert(sizeof(CuvsPageSearchRequest) == 80 &&
               offsetof(CuvsPageSearchRequest, dead_slots) == 64 &&
               offsetof(CuvsPageSearchRequest, reserved) == 76,
               "page search request wire layout");
+static_assert(offsetof(CuvsCmdFrame, n_vecs) == 32,
+              "page HNSW exports carry CUVS_PAGE_EXPORT_PREFIX_OK in n_vecs");
 #else
 _Static_assert(CUVS_PROTO_VERSION == CUVS_ADMISSION_IPC_VERSION,
                "the I3 wire version is the shared admission contract version");
@@ -848,6 +864,9 @@ _Static_assert(sizeof(CuvsPageSearchRequest) == 80 &&
                offsetof(CuvsPageSearchRequest, dead_slots) == 64 &&
                offsetof(CuvsPageSearchRequest, reserved) == 76,
                "page search request wire layout");
+/* A daemon that predates CUVS_PAGE_EXPORT_PREFIX_OK ignores this field. */
+_Static_assert(offsetof(CuvsCmdFrame, n_vecs) == 32,
+               "page HNSW exports carry CUVS_PAGE_EXPORT_PREFIX_OK in n_vecs");
 #endif
 
 /* err_out / notice_out of the last reply header this thread received through
@@ -1464,6 +1483,9 @@ int cuvs_ipc_build_multi(
 /* A page-format source for the three HNSW exports below (NULL: legacy). The
  * caller keeps tids_fd open until the call returns and closes it. */
 #define CUVS_PAGE_EXPORT_HNSW_FILE 1u  /* cuvs_ipc_export_hnsw_shm: send op 79 */
+/* The caller inserts the slots past the exported graph rows from the heap:
+ * send CUVS_PAGE_EXPORT_PREFIX_OK. Check the reply's row count against it. */
+#define CUVS_PAGE_EXPORT_GRAPH_PREFIX 2u
 
 typedef struct CuvsPageExportSource
 {

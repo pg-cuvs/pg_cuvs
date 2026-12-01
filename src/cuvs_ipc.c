@@ -2945,6 +2945,8 @@ send_export_cmd(int sock, CuvsCmdFrame *cmd, uint32_t page_op, const CuvsPageExp
         cmd->op = page_op;
         cmd->dim = page->dim;
         cmd->metric = page->metric;
+        if (page->flags & CUVS_PAGE_EXPORT_GRAPH_PREFIX)
+            cmd->n_vecs = CUVS_PAGE_EXPORT_PREFIX_OK;
     }
     if (send_cmd(sock, cmd) < 0)
         return -1;
