@@ -23,8 +23,8 @@ t|t
 t
 t
 t|t
-ERROR:  pg_cuvs: source CAGRA index "hsc_stale_src" has rows removed by VACUUM
-HINT:  REINDEX the source CAGRA index before converting it, or build the HNSW index from the heap.
+ERROR:  pg_cuvs: source CAGRA index "hsc_stale_src" has pending inserts
+HINT:  Fold them by repeating SELECT pg_cuvs_compact('public.hsc_stale_src') until none remain, REINDEX the source CAGRA index, or build the HNSW index from the heap.
 f
 t
 t

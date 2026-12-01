@@ -314,7 +314,13 @@ def check_dead(cluster, daemon_label):
     execute(cluster, "kept", f"CREATE INDEX src_dead_kept ON src USING pg_cuvs_hnsw (v vector_l2_ops) "
                              f"WITH (source = {SOURCE})")
     execute(cluster, "delete", f"DELETE FROM src WHERE {deleted}")
+    # With native folding, VACUUM compacts a graph that has dead slots. Keep
+    # them, so the source refuses conversion for rows removed by VACUUM.
+    execute(cluster, "no-rebuild", "ALTER SYSTEM SET cuvs.test_page_rebuild = off")
+    execute(cluster, "no-rebuild-reload", "SELECT pg_reload_conf()")
     execute(cluster, "vacuum", "VACUUM (INDEX_CLEANUP ON, TRUNCATE OFF) src")
+    execute(cluster, "rebuild", "ALTER SYSTEM RESET cuvs.test_page_rebuild")
+    execute(cluster, "rebuild-reload", "SELECT pg_reload_conf()")
     state = head(cluster)
     if state[5] != BASE_ROWS // 50:
         raise RuntimeError(f"VACUUM did not mark {BASE_ROWS // 50} dead slots: {state}")

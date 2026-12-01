@@ -250,9 +250,16 @@ FROM hsc_stale t JOIN hsc_old o ON t.ctid = o.old_tid WHERE t.id > 50000;
 SELECT pg_relation_size('hsc_stale_src') > 0 AS page_source \gset
 \if :page_source
 -- VACUUM invalidated the deleted rows' slots before the heap reused them, so
--- the page source has dead slots instead of a stale marker.
+-- the page source has dead slots instead of a stale marker. With native
+-- folding, VACUUM then compacts the graph, so the reused slots are gone and
+-- the source is refused for the rows inserted since, which are pending.
 SELECT pg_temp.no_sidecar('hsc_stale_src', 'stale') AS dead_slots_in_pages;
+SELECT current_setting('cuvs.resident_supply', true) IS NOT NULL AS native_fold \gset
+\if :native_fold
+\set stale_refusal 'pending inserts'
+\else
 \set stale_refusal 'removed by VACUUM'
+\endif
 \else
 SELECT EXISTS (
     SELECT FROM pg_stat_file(format('%s/%s_%s.stale', current_setting('cuvs.index_dir'),
