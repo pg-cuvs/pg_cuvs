@@ -1130,10 +1130,12 @@ page_graph_use_boot_locked(PageCagraGraph *graph, uint64_t boot_id,
     return true;
 }
 
-static void
+/* Returns whether the daemon held a graph of the index. */
+static bool
 drop_page_graphs(uint32_t db_oid, uint32_t index_oid)
 {
     PageCagraGraph **link = &g_page_graphs;
+    bool dropped = false;
 
     prune_page_ancestors_locked(db_oid, index_oid, 0, 0, 0, 0, 0);
     while (*link)
@@ -1141,6 +1143,7 @@ drop_page_graphs(uint32_t db_oid, uint32_t index_oid)
         PageCagraGraph *entry = *link;
         if (entry->db_oid == db_oid && entry->index_oid == index_oid)
         {
+            dropped = true;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
             *link = entry->next;
             --g_n_page_graphs;
@@ -1156,6 +1159,7 @@ drop_page_graphs(uint32_t db_oid, uint32_t index_oid)
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     page_sweep_found_locked(0, db_oid, index_oid, 0);
 #endif
+    return dropped;
 }
 
 static bool
@@ -12853,7 +12857,7 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     page_storage_invalidate(db, idx);
 #endif
-    drop_page_graphs(db, idx);
+    bool page_dropped = drop_page_graphs(db, idx);
 
     /* Free the resident entry (if any) and compact the registry. */
     IndexEntry *e = find_index(db, idx);
@@ -12892,6 +12896,8 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
         registry_remove(e);
         g_cache_drops++;   /* EV-7: DROP cleanup is not a policy eviction */
     }
+    else if (page_dropped)
+        g_cache_drops++;   /* a page-format index counts once, like a legacy entry */
     evict_history_drop(db, idx);   /* C8: history goes with the index */
     cuvs_admit_log_forget(&g_admit_log, db, idx);  /* its rejects stop driving F */
 

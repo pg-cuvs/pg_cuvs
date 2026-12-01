@@ -9513,16 +9513,24 @@ cuvs_relation_is_page_cagra(Relation index)
         cuvs_cagra_has_pages(index);
 }
 
-/* With live_slots, a page index also reports its graph slots minus the
- * metapage's dead slots, or -1 when the metapage cannot be read. */
+/* With meta, a page index also reports its metapage's live slots (graph
+ * slots minus dead slots) and published compaction rebuilds; live_slots is -1
+ * when the metapage cannot be read. */
+typedef struct CuvsPageStatsMeta
+{
+    int64 live_slots;
+    uint64 compact_count;
+    TimestampTz last_compact_time;
+} CuvsPageStatsMeta;
+
 static bool
-cuvs_oid_is_page_cagra(Oid oid, int64 *live_slots)
+cuvs_oid_is_page_cagra(Oid oid, CuvsPageStatsMeta *stats)
 {
     Relation index;
     bool page_format = false;
 
-    if (live_slots)
-        *live_slots = -1;
+    if (stats)
+        *stats = (CuvsPageStatsMeta) {.live_slots = -1};
     if (!ConditionalLockRelationOid(oid, AccessShareLock))
         return false;
     index = try_relation_open(oid, NoLock);
@@ -9531,9 +9539,13 @@ cuvs_oid_is_page_cagra(Oid oid, int64 *live_slots)
         CuvsCagraMeta meta;
 
         page_format = index->rd_rel->relkind == RELKIND_INDEX && cuvs_relation_is_page_cagra(index);
-        if (page_format && live_slots && cuvs_cagra_read_meta(index, &meta) &&
-            meta.dead_slots <= meta.n_slots)
-            *live_slots = (int64) (meta.n_slots - meta.dead_slots);
+        if (page_format && stats && cuvs_cagra_read_meta(index, &meta))
+        {
+            if (meta.dead_slots <= meta.n_slots)
+                stats->live_slots = (int64) (meta.n_slots - meta.dead_slots);
+            stats->compact_count = meta.compact_count;
+            stats->last_compact_time = meta.last_compact_time;
+        }
         relation_close(index, NoLock);
     }
     UnlockRelationOid(oid, AccessShareLock);
@@ -9597,12 +9609,12 @@ pg_cuvs_gpu_search_stats(PG_FUNCTION_ARGS)
         double  avg_us;
 
 #ifdef CUVS_PAGE_FORMAT
-        int64   live_slots;
+        CuvsPageStatsMeta page_meta;
 
         /* A page index shows only the daemon's page row. The daemon can still
          * hold a legacy entry under the same OID (deferred legacy files, a
          * rolled-back REINDEX's old graph), and that row would misreport. */
-        if (cuvs_oid_is_page_cagra((Oid) s->index_oid, &live_slots) != (s->page_format != 0))
+        if (cuvs_oid_is_page_cagra((Oid) s->index_oid, &page_meta) != (s->page_format != 0))
             continue;
 #else
         if (s->page_format)
@@ -9623,8 +9635,8 @@ pg_cuvs_gpu_search_stats(PG_FUNCTION_ARGS)
         values[4] = CStringGetTextDatum(cuvs_metric_name(s->metric));
         values[5] = Int64GetDatum(s->n_vecs);
 #ifdef CUVS_PAGE_FORMAT
-        if (s->page_format && live_slots >= 0)
-            values[5] = Int64GetDatum(live_slots);   /* the daemon counts dead slots too */
+        if (s->page_format && page_meta.live_slots >= 0)
+            values[5] = Int64GetDatum(page_meta.live_slots);   /* the daemon counts dead slots too */
 #endif
         values[6] = Int64GetDatum((int64) s->vram_bytes);
         values[7] = BoolGetDatum(s->resident != 0);
@@ -9715,6 +9727,16 @@ pg_cuvs_gpu_search_stats(PG_FUNCTION_ARGS)
                 time_t_to_timestamptz((pg_time_t) s->last_compact_at));
         else
             nulls[37] = true;
+#ifdef CUVS_PAGE_FORMAT
+        /* A page index counts its compaction rebuilds in the metapage. */
+        if (s->page_format)
+        {
+            values[36] = Int64GetDatum((int64) page_meta.compact_count);
+            nulls[37] = page_meta.last_compact_time == 0;
+            if (!nulls[37])
+                values[37] = TimestampTzGetDatum(page_meta.last_compact_time);
+        }
+#endif
 
         /* #133/ADR-083: 3O->gpu_bf_prefilter retries triggered by a short-fill
          * collapse detection (anti-correlated filter). Lets an operator see

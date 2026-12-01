@@ -98,6 +98,7 @@ typedef struct CuvsCagraMeta
     uint64      pending_origin; /* pending page position of logical position 0 */
     uint64      compact_count;  /* published compaction rebuilds */
     uint64      retire_xid;     /* full XID of the rebuild that last retired a base */
+    TimestampTz last_compact_time; /* publication of the last rebuild; 0 if none */
 } CuvsCagraMeta;
 
 /* The metapage prefix every page-format index has. */
@@ -201,7 +202,6 @@ void cuvs_cagra_report_compact_width(Relation index, bool keep_width, int degree
                                      int intermediate, uint32 width_before, uint32 width_after);
 #endif
 /* Published page-format compaction rebuilds, 0 for an unreadable metapage. */
-uint64 cuvs_cagra_compact_count(Relation index);
 CuvsCagraSlotResult cuvs_cagra_pending_tid(Relation index, const CuvsCagraMeta *meta,
                                          BlockNumber nblocks, BlockNumber block,
                                          uint64 position, ItemPointer tid);

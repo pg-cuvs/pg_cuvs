@@ -791,9 +791,9 @@ horizon of VACUUM for the tables of its database, and `DROP INDEX`, `REINDEX` an
 DDL that needs an `AccessExclusiveLock` on the index wait for it. The
 transaction ID marks the new base's checkpoint as in progress, so checkpoint
 reconciliation cannot remove it before PostgreSQL publishes the base. The
-metapage counts published rebuilds in `compact_count`
-(`cuvs_cagra_compact_count()` in C), which a later change exposes in
-`pg_stat_gpu_search`. The old base's TID extents become free for later
+metapage counts published rebuilds in `compact_count` and records the last
+one's time, which `pg_stat_gpu_search` reports as `compact_count` and
+`last_compact_at`. The old base's TID extents become free for later
 folds and rebuilds of the index once every snapshot taken before the
 rebuild has ended, except those written by `CREATE INDEX`, which `REINDEX`
 reclaims. A rebuild reuses the pending list, so existing pending pages are
@@ -1360,7 +1360,7 @@ graph, and the view leaves out any legacy daemon entry under the same OID. Its s
 latency describe the logical index: they continue when a fold replaces the graph and start again
 after a `REINDEX`, a daemon restart, a recovery rebuild, or an eviction after which the daemon
 loads the graph again. `n_vecs` is the metapage's slot count minus its dead slots, `extend_count` the slots folded since the base graph, and `vram_bytes` the
-graph plus its brute-force copies. `compact_count` and the numeric `delta_*` columns are 0,
+graph plus its brute-force copies. `compact_count` and `last_compact_at` come from the metapage's published compaction rebuilds. The numeric `delta_*` columns are 0,
 `delta_search_mode` is `none`, `stale` is false and `warmup_state` is `hot`. A daemon older than this extension reports no page-format rows.
 
 `prefilter_fallback_count` (ADR-083, #133) counts searches where the 3O CAGRA prefilter
