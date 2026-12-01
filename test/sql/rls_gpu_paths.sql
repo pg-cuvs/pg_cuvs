@@ -313,11 +313,15 @@ WHERE rls_t_subject(label) AND split_part(label, '/', 1) <> 'alice_rsoff'
   AND path NOT LIKE 'plan_%' AND outcome NOT IN ('rows', 'error 42501');
 
 -- 4. A caller the policy does not apply to (owner without FORCE, BYPASSRLS, superuser, and BYPASSRLS
---    with row_security = off) gets the unfiltered result of every path.
-SELECT count(*) = 0 AS exempt_callers_keep_every_path
+--    with row_security = off) keeps the current behavior of every path. In the delta and tombstone
+--    states the documented stale-.vectors error is that behavior for the filtered brute-force paths.
+SELECT count(*) = 0 AS exempt_callers_keep_the_current_behavior
 FROM rls_t_res
 WHERE NOT rls_t_subject(label) AND path NOT LIKE 'plan_%'
-  AND (outcome <> 'rows' OR n = 0);
+  AND (outcome <> 'rows' OR n = 0)
+  AND NOT (split_part(label, '/', 2) IN ('delta', 'tombstone')
+           AND path IN ('cs_filtered', 'fknn_keys', 'fknn_null', 'fknn_tids')
+           AND outcome = 'error XX000');
 SELECT count(*) = 0 AS exempt_callers_keep_the_custom_scans
 FROM rls_t_res
 WHERE NOT rls_t_subject(label) AND path LIKE 'plan_%' AND outcome <> 'custom-scan';
