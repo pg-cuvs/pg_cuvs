@@ -8164,6 +8164,25 @@ cuvs_delta_append(Relation indexRel, uint64_t tid, const float *vec, int dim,
         CloseTransientFile(fd);
         return false;
     }
+    /* VACUUM can replace a compacted delta by rename while this backend was
+     * waiting on the old inode. Never append to that unlinked file. */
+    {
+        struct stat fdst, pathst;
+        if (fstat(fd, &fdst) == 0 && stat(path, &pathst) == 0
+            && (fdst.st_dev != pathst.st_dev || fdst.st_ino != pathst.st_ino))
+        {
+            flock(fd, LOCK_UN);
+            CloseTransientFile(fd);
+            fd = OpenTransientFile(path, O_RDWR | O_CREAT | PG_BINARY);
+            if (fd < 0)
+                return false;
+            if (flock(fd, LOCK_EX) != 0)
+            {
+                CloseTransientFile(fd);
+                return false;
+            }
+        }
+    }
     /* Sibling artifacts (.cagra/.tids) are 0644; the daemon reads .delta too, so
      * match them rather than the 0600 OpenTransientFile default. Access is gated
      * by the index directory's own permissions (0700 in production), and the
@@ -8402,6 +8421,148 @@ cuvs_absorbed_unlink(Oid index_oid)
     snprintf(path, sizeof(path), "%s/%u_%u.absorbed",
              cuvs_resolve_index_dir(index_oid), (uint32_t) MyDatabaseId, (uint32_t) index_oid);
     return unlink(path) == 0 || errno == ENOENT;
+}
+
+/* Remove dead rows from the append-only .delta sidecar. The file is compacted
+ * into a temporary file and atomically renamed: readers see either the whole old
+ * file or the whole new one, and cuvs_delta_append revalidates the inode after
+ * flock so a concurrent insert is never written into the unlinked old file.
+ * Returns true when no delta exists or the compaction succeeds. */
+static bool
+cuvs_delta_vacuum(Oid index_oid,
+                  IndexBulkDeleteCallback callback, void *callback_state)
+{
+    char path[MAXPGPATH], tmpath[MAXPGPATH];
+    int fd = -1, tfd = -1;
+    CuvsDeltaHeader hdr;
+    size_t rec_bytes;
+    char *rec = NULL;
+    unsigned char *dead = NULL;
+    off_t fsize;
+    int64_t live = 0;
+    bool ok = false, any_dead = false;
+
+    cuvs_delta_path(index_oid, path, sizeof(path));
+    snprintf(tmpath, sizeof(tmpath), "%s.vacuum.tmp", path);
+    fd = OpenTransientFile(path, O_RDWR | PG_BINARY);
+    if (fd < 0)
+        return errno == ENOENT;
+    if (flock(fd, LOCK_EX) != 0)
+        goto done;
+    fsize = lseek(fd, 0, SEEK_END);
+    if (fsize == 0)
+    {
+        ok = true;
+        goto done;
+    }
+    if (fsize < (off_t) sizeof(hdr)
+        || cuvs_pread_all(fd, 0, &hdr, sizeof(hdr)) != 0
+        || hdr.magic != CUVS_DELTA_MAGIC || hdr.version != CUVS_DELTA_VERSION
+        || cuvs_delta_validate(&hdr, (int64_t) fsize - (int64_t) sizeof(hdr)) != 0)
+        goto done;
+    {
+        uint32_t base_crc;
+        if (!cuvs_read_tids_crc(index_oid, &base_crc) || base_crc != hdr.base_tids_crc32)
+            goto done;
+    }
+    rec_bytes = cuvs_delta_record_bytes(hdr.dim);
+    if (hdr.n_rows == 0)
+    {
+        ok = true;
+        goto done;
+    }
+
+    dead = (unsigned char *) palloc0(((size_t) hdr.n_rows + 7) / 8);
+    rec = (char *) palloc(rec_bytes);
+    for (int64_t i = 0; i < hdr.n_rows; i++)
+    {
+        uint64_t tid;
+        uint32_t blk;
+        uint16_t off;
+        ItemPointerData iptr;
+
+        if (cuvs_pread_all(fd, (off_t) sizeof(hdr) + (off_t) i * (off_t) rec_bytes,
+                           rec, rec_bytes) != 0)
+            goto done;
+        memcpy(&tid, rec, sizeof(tid));
+        cuvs_tid_decode(tid, &blk, &off);
+        ItemPointerSet(&iptr, blk, off);
+        if (callback(&iptr, callback_state))
+        {
+            dead[i / 8] |= (unsigned char) (1u << (i % 8));
+            any_dead = true;
+        }
+        else
+            live++;
+    }
+    if (!any_dead)
+    {
+        ok = true;
+        goto done;
+    }
+
+    tfd = OpenTransientFile(tmpath, O_RDWR | O_CREAT | O_TRUNC | PG_BINARY);
+    if (tfd < 0)
+        goto done;
+    (void) fchmod(tfd, 0644);
+    hdr.n_rows = live;
+    if (cuvs_pwrite_all(tfd, 0, &hdr, sizeof(hdr)) != 0)
+        goto done;
+    {
+        int64_t out = 0;
+        int64_t old_rows = ((int64_t) fsize - (int64_t) sizeof(hdr)) / (int64_t) rec_bytes;
+
+        for (int64_t i = 0; i < old_rows; i++)
+        {
+            if (dead[i / 8] & (unsigned char) (1u << (i % 8)))
+                continue;
+            if (cuvs_pread_all(fd, (off_t) sizeof(hdr) + (off_t) i * (off_t) rec_bytes,
+                               rec, rec_bytes) != 0)
+                goto done;
+            if (cuvs_pwrite_all(tfd, (off_t) sizeof(hdr) + (off_t) out * (off_t) rec_bytes,
+                                rec, rec_bytes) != 0)
+                goto done;
+            out++;
+        }
+    }
+    if (pg_fsync(tfd) != 0)
+        goto done;
+    CloseTransientFile(tfd);
+    tfd = -1;
+    if (rename(tmpath, path) != 0)
+        goto done;
+    {
+        char dirbuf[MAXPGPATH];
+        char *slash;
+        int dfd;
+        strlcpy(dirbuf, path, sizeof(dirbuf));
+        slash = strrchr(dirbuf, '/');
+        if (slash)
+            *slash = '\0';
+        dfd = open(dirbuf, O_RDONLY);
+        if (dfd >= 0)
+        {
+            (void) fsync(dfd);
+            close(dfd);
+        }
+    }
+    ok = true;
+
+done:
+    if (!ok)
+        unlink(tmpath);
+    if (tfd >= 0)
+        CloseTransientFile(tfd);
+    if (fd >= 0)
+    {
+        flock(fd, LOCK_UN);
+        CloseTransientFile(fd);
+    }
+    if (rec)
+        pfree(rec);
+    if (dead)
+        pfree(dead);
+    return ok;
 }
 
 /* Before VACUUM adds to a .tombstone: drop one a compaction left behind after saving its records away
@@ -8727,6 +8888,13 @@ cuvs_ambulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
         }
         if (f) FreeFile(f);
     }
+
+    /* .delta rows have no graph position, so tombstones cannot distinguish a
+     * dead row in a heap slot from a live row that later reuses that slot.
+     * Remove dead delta rows themselves while VACUUM still knows which TID is
+     * dead. */
+    if (!cuvs_delta_vacuum(index_oid, callback, callback_state))
+        all_ok = false;
 
     if (!all_ok)
         cuvs_mark_index_stale(indexRel);
