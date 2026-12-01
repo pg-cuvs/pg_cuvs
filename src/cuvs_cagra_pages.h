@@ -162,6 +162,9 @@ struct CuvsPageRecoveryHead;
 struct CuvsPageRecoveryHead *cuvs_cagra_read_lineage(Relation index,
     const CuvsCagraMeta *expected, uint32 *count, XLogRecPtr *lsn);
 void cuvs_cagra_run_fold_worker(Relation index);
+#ifdef CUVS_TEST_HOOKS
+extern bool cuvs_test_fold_single_step;
+#endif
 void cuvs_cagra_register_recovery_launcher(void);
 const char *cuvs_cagra_recovery_options(Relation index, int *degree,
                                       int *intermediate, uint32 *algo);

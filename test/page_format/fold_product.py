@@ -28,11 +28,19 @@ PENDING_ROWS = 105
 CACHE_BATCH_ROWS = 16
 CACHE_HOST_BUDGET = 256 << 10
 DAEMON_FOLD_ENV = ("CUVS_PAGE_FOLD_BATCH_ROWS", "CUVS_PAGE_FOLD_PROFILE", "CUVS_FAULT_PAGE_FOLD_ACK_ONCE")
+SUPPLY_BATCH_ROWS = 4096
 
 
-def compact(cluster, db, index, label):
-    cluster.sql(db, label, "-qAt", "-c", f"SELECT pg_cuvs_compact('{index}')")
+def compact(cluster, db, index, label, *, step=True):
+    # A product call folds to completion. These cases observe the state
+    # between steps, so they run one step per call through the test hook.
+    setup = ["-c", "SET cuvs.test_fold_single_step=on"] if step else []
+    cluster.sql(db, label, "-qAt", *setup, "-c", f"SELECT pg_cuvs_compact('{index}')")
     return (cluster.logs / f"{cluster.data.parent.name}-{label}.log").read_text()
+
+
+def has_notice(output):
+    return any(line.startswith("NOTICE:") for line in output.splitlines())
 
 
 def old_snapshot(cluster, db):
@@ -161,10 +169,11 @@ def check(cluster, logs, daemon):
     indexes = ("fold_first_cagra", "fold_second_cagra")
     oids = [int(fold_query(cluster, db, f"{index}-oid", f"SELECT '{index}'::regclass::oid"))
             for index in indexes]
-    idle = compact(cluster, db, indexes[0], "fold-no-work")
-    if "no eligible CAGRA pending rows" not in idle:
-        raise RuntimeError(f"unexpected idle fold response: {idle}")
-    graphless = compact(cluster, db, "fold_empty_cagra", "fold-no-base-graph")
+    idle_meta = fold_raw_page(cluster, db, 0, indexes[0])
+    idle = compact(cluster, db, indexes[0], "fold-no-work", step=False)
+    if has_notice(idle) or fold_raw_page(cluster, db, 0, indexes[0]) != idle_meta:
+        raise RuntimeError(f"an index without pending rows did not fold silently: {idle}")
+    graphless = compact(cluster, db, "fold_empty_cagra", "fold-no-base-graph", step=False)
     if "requires an existing base GPU graph" not in graphless:
         raise RuntimeError(f"unexpected graphless fold response: {graphless}")
     cluster.sql(db, "fold-owner-check", "-U", "fold_nonowner", "-c",
@@ -325,7 +334,7 @@ def check_low_host_budget(cluster):
     """)
     index = "fold_limited_cagra"
     before = fold_raw_page(cluster, db, 0, index)
-    output = compact(cluster, db, index, "fold-low-budget-defer")
+    output = compact(cluster, db, index, "fold-low-budget-defer", step=False)
     if "overlay host budget is full" not in output or fold_raw_page(cluster, db, 0, index) != before:
         raise RuntimeError(f"host-budget refusal changed fold state or was not reported: {output}")
 
@@ -440,7 +449,24 @@ def check_batch_policy(cluster, daemon, log_path, limit):
     if not limit and any(r["index"] == oid and int(r["positions"]) == small
                          for r in read_records([log_path])["page_fold_begin"]):
         raise RuntimeError(f"default policy started folding only {small} pending positions")
-    print(f"PASS native fold batch policy ({limit=}, publications={expected_sizes})")
+
+    # Without the step hook, one call supplies and publishes every pending
+    # row and reports nothing. Here that takes two supply batches, and many
+    # publications under a cap.
+    def complete(label, previous, total):
+        batch_insert(cluster, previous, total)
+        output = compact(cluster, "postgres", BATCH_INDEX, label, step=False)
+        after = batch_meta(cluster)
+        if after[:2] != meta[:2] or after[3:] != (BASE_ROWS + total, total, BASE_ROWS) or has_notice(output):
+            raise RuntimeError(f"{label}: one pg_cuvs_compact call left pending rows: {after}, {output}")
+
+    total = PENDING_ROWS + SUPPLY_BATCH_ROWS + BATCH_ROWS
+    complete("batch-complete", PENDING_ROWS, total)
+    if not limit:
+        # The call's FOLD_NOW supply also folds a backlog below the default
+        # policy's 100-position minimum without its 300 s idle wait.
+        complete("batch-complete-small", total, total + small)
+    print(f"PASS native fold batch policy ({limit=}, publications={expected_sizes}, one call folds a backlog)")
 
 
 def search_fold_batch(cluster, label, count):

@@ -488,6 +488,7 @@ typedef struct PageCagraGraph
     uint64_t reconcile_after_us;
     char storage_root[CUVS_PAGE_INDEX_DIR_SIZE];
     uint64_t fold_pending_since;
+    uint64_t fold_urgent_upto; /* a manual fold asked for this covered prefix */
     uint64_t fold_retry_after;
     uint32_t fold_live_base_slot;
     uint64_t fold_protected_us;
@@ -952,6 +953,7 @@ page_graph_use_boot_locked(PageCagraGraph *graph, uint64_t boot_id,
     if (!graph->producer_boot)
         graph->producer_boot = boot_id;
     graph->fold_pending_since = 0;
+    graph->fold_urgent_upto = 0;
     graph->fold_retry_after = 0;
     graph->fold_live_base_slot = 0;
 #endif
@@ -17300,8 +17302,10 @@ page_fold_pick_locked(int device, uint64_t now, bool ignore_retry, uint64_t regi
         if (!entry->fold_pending_since)
             entry->fold_pending_since = now;
         pending = entry->overlay.covered_upto - entry->folded;
+        /* A manual fold lifts only the default policy's size and idle wait. */
         if (entry->fold_candidate || (!ignore_retry && entry->fold_retry_after > now) ||
             (!g_page_fold_batch_rows && pending < PAGE_FOLD_MIN_POSITIONS &&
+             entry->fold_urgent_upto <= entry->folded &&
              now - entry->fold_pending_since < PAGE_FOLD_IDLE_US))
             continue;
         priority = pending * (1 + (entry->last_search >= recent ? (uint64_t) entry->hits : 0));
@@ -18030,6 +18034,7 @@ page_fold_result_with_history_locked(const CuvsPageFoldResult *result, uint64_t 
         candidate->last_search_mode = parent->last_search_mode;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
         candidate->fold_pending_since = parent->fold_pending_since;
+        candidate->fold_urgent_upto = parent->fold_urgent_upto;
         candidate->saved_head = parent->saved_head;
         candidate->saved_at_us = parent->saved_at_us;
         candidate->reconcile_after_us = parent->reconcile_after_us;
@@ -18405,6 +18410,17 @@ handle_page_history_prune(int fd, const CuvsCmdFrame *cmd)
 }
 #endif
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+/* Caller holds the registry lock. Rows supplied later are not urgent. */
+static void
+page_fold_mark_urgent_locked(PageCagraGraph *owner, const CuvsCmdFrame *cmd)
+{
+    if ((cmd->shard_overfetch & CUVS_PAGE_SUPPLY_FOLD_NOW) &&
+        owner->overlay.covered_upto > owner->fold_urgent_upto)
+        owner->fold_urgent_upto = owner->overlay.covered_upto;
+}
+#endif
+
 static void
 handle_page_supply(int client_fd, const CuvsCmdFrame *cmd)
 {
@@ -18438,7 +18454,10 @@ handle_page_supply(int client_fd, const CuvsCmdFrame *cmd)
     reply.status = cuvs_page_overlay_supply(&owner->overlay, &request, &chunk, &obsolete);
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     if (reply.status == CUVS_STATUS_OK)
+    {
         graph->fold_live_base_slot = request.base.reserved;
+        page_fold_mark_urgent_locked(owner, cmd);
+    }
 #endif
     progress.covered_upto = owner->overlay.covered_upto;
     registered_order = graph->registered_order;
@@ -18459,6 +18478,10 @@ handle_page_supply(int client_fd, const CuvsCmdFrame *cmd)
     if (graph && graph->registered_order == registered_order && owner->overlay.generation == generation)
     {
         reply.status = cuvs_page_overlay_supply(&owner->overlay, &request, &chunk, &obsolete);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (reply.status == CUVS_STATUS_OK)
+            page_fold_mark_urgent_locked(owner, cmd);
+#endif
         progress.covered_upto = owner->overlay.covered_upto;
     }
     else

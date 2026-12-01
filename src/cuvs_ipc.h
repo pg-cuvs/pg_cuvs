@@ -294,6 +294,12 @@ typedef struct CuvsPageProgress
  * route-local flag. Legacy .delta commands retain their existing meaning. */
 #define CUVS_PAGE_OVERLAY_RECOVERY_PLACEHOLDERS 1U
 
+/* SUPPLY_PAGES requests carry this route-local flag in the frame's
+ * shard_overfetch field, which the opcode otherwise leaves unused and older
+ * daemons ignore. It makes the covered pending range eligible for a fold
+ * without the default policy's minimum size or idle wait. */
+#define CUVS_PAGE_SUPPLY_FOLD_NOW 1U
+
 typedef struct CuvsPageOverlayResult
 {
     uint64_t slot;
@@ -334,6 +340,10 @@ int cuvs_ipc_supply_pages(const char *socket_path, uint32_t db_oid, uint32_t ind
     const CuvsPageSupplement *supplement, CuvsPageProgress *progress);
 int cuvs_ipc_query_page_supply(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     const CuvsPageOverlayRequest *request, int dim, uint32_t metric, CuvsPageProgress *progress);
+/* Supply, or query when supplement is NULL, with an optional FOLD_NOW flag. */
+int cuvs_ipc_fold_supply_pages(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, int dim, uint32_t metric,
+    const CuvsPageSupplement *supplement, bool fold_now, CuvsPageProgress *progress);
 
 /* results must hold nq * k entries. Batch rows pad unused positions with
  * CUVS_PAGE_SLOT_INVALID; base graph rows use block=0 (no heap block hint). */

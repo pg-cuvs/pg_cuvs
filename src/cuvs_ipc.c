@@ -1335,10 +1335,10 @@ done:
 static int
 page_overlay_supply(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     const CuvsPageOverlayRequest *request, int dim, uint32_t metric,
-    const CuvsPageSupplement *supplement, CuvsPageProgress *progress)
+    const CuvsPageSupplement *supplement, uint32_t flags, CuvsPageProgress *progress)
 {
     CuvsCmdFrame cmd = {.op = CUVS_OP_SUPPLY_PAGES, .db_oid = db_oid, .index_oid = index_oid,
-        .dim = (uint32_t) dim, .metric = metric};
+        .dim = (uint32_t) dim, .metric = metric, .shard_overfetch = flags};
     CuvsPageOverlayRequest frame = *request;
     int count;
     uint32_t latency_us;
@@ -1360,7 +1360,7 @@ cuvs_ipc_supply_pages(const char *socket_path, uint32_t db_oid, uint32_t index_o
             memset(progress, 0, sizeof(*progress));
         return CUVS_STATUS_ERROR;
     }
-    return page_overlay_supply(socket_path, db_oid, index_oid, request, dim, metric, supplement, progress);
+    return page_overlay_supply(socket_path, db_oid, index_oid, request, dim, metric, supplement, 0, progress);
 }
 
 int
@@ -1369,7 +1369,18 @@ cuvs_ipc_query_page_supply(const char *socket_path, uint32_t db_oid, uint32_t in
 {
     if (request->base.tail != request->from)
         return CUVS_STATUS_ERROR;
-    return page_overlay_supply(socket_path, db_oid, index_oid, request, dim, metric, NULL, progress);
+    return page_overlay_supply(socket_path, db_oid, index_oid, request, dim, metric, NULL, 0, progress);
+}
+
+int
+cuvs_ipc_fold_supply_pages(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageOverlayRequest *request, int dim, uint32_t metric,
+    const CuvsPageSupplement *supplement, bool fold_now, CuvsPageProgress *progress)
+{
+    if (!supplement && request->base.tail != request->from)
+        return CUVS_STATUS_ERROR;
+    return page_overlay_supply(socket_path, db_oid, index_oid, request, dim, metric, supplement,
+                               fold_now ? CUVS_PAGE_SUPPLY_FOLD_NOW : 0, progress);
 }
 
 int

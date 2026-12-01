@@ -1417,6 +1417,12 @@ _PG_init(void)
                              "Pause while the resident cursor holds its snapshot filter lease.",
                              NULL, &cuvs_resident_filter_pause_ms, 0, 0, 20000, PGC_SUSET,
                              GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    DefineCustomBoolVariable("cuvs.test_fold_single_step",
+                             "Run one page-format fold step per pg_cuvs_compact call.",
+                             NULL, &cuvs_test_fold_single_step, false, PGC_SUSET,
+                             GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+#endif
 #endif
 #endif
     /* Phase 3K: register pg_cuvs_hnsw WITH(source, mode, ...) reloptions. */
