@@ -16,6 +16,15 @@ once per quiet interval: at most one sweep per database per started interval
 may start while the iterations run. Run it with a native page-format build
 and the production daemon; a build without the native fold has no sweep and
 also passes.
+
+The quiet interval leaves the first part with no sweep to overlap once the
+database is quiet, so it cannot see a sweep that holds a snapshot, nor a
+daemon that never asks for a sweep. The second part restarts the daemon while
+PostgreSQL keeps running: every index lost its GPU graph, the daemon asks for
+a sweep at once, and the iterations run again while that sweep recovers the
+indexes. It requires that a sweep started during those iterations, that the
+sweeps recovered every index within RECOVERY_LIMIT seconds of the restart,
+and the same VACUUM and search results.
 """
 
 import argparse
@@ -45,6 +54,35 @@ DROP TABLE dr;
 SWEEP_STARTED = 'starting background worker process "pg_cuvs CAGRA recovery"'
 
 QUIET_INTERVAL = 60  # PAGE_SWEEP_QUIET_US in the daemon
+# A new daemon asks for a sweep at once; the slack covers the launcher's pass
+# and the recovery of every index.
+RECOVERY_LIMIT = QUIET_INTERVAL
+RECOVERED = re.compile(r"^(?:\[INFO\] )?\[page_recovery\] db=\d+ index=(\d+) ", re.M)
+
+
+def run_iterations(cluster, work, label, iterations):
+    """Run the iterations; return (elapsed seconds, sweeps started, VACUUMs that
+    left deleted rows, searches short of 5 rows)."""
+    before = cluster.log.read_text().count(SWEEP_STARTED)
+    script = Path(work) / f"{label}.sql"
+    script.write_text("SET cuvs.k = 10;\nSET enable_seqscan = off;\n" + ITERATION * iterations)
+    started = time.monotonic()
+    cluster.sql("sweep", label, "-qAt", "-f", script)
+    elapsed = time.monotonic() - started
+    sweeps = cluster.log.read_text().count(SWEEP_STARTED) - before
+    output = (cluster.logs / f"{cluster.data.parent.name}-{label}.log").read_text()
+    # VERBOSE reports the table and then its TOAST table; count the table.
+    remaining = [int(n) for n in re.findall(
+        r'finished vacuuming "[^"]*\.public\.dr":.*?(\d+) are dead but not yet removable', output, re.S)]
+    live = [int(n) for n in re.findall(r"^live_topk=(\d+)$", output, re.M)]
+    if len(remaining) != iterations or len(live) != iterations:
+        raise RuntimeError(f"{label}: expected {iterations} VACUUM and search results, got "
+                           f"{len(remaining)} and {len(live)}")
+    return elapsed, sweeps, sum(1 for n in remaining if n), sum(1 for n in live if n != 5)
+
+
+def recovered_indexes(log, oids):
+    return len(oids & {int(n) for n in RECOVERED.findall(log.read_text())})
 
 
 def wait_until_quiet(cluster, seconds=5, timeout=60):
@@ -68,6 +106,7 @@ def main():
     parser.add_argument("logs", type=Path)
     parser.add_argument("--indexes", type=int, default=200)
     parser.add_argument("--iterations", type=int, default=100)
+    parser.add_argument("--port", type=int, default=55432)
     args = parser.parse_args()
     args.logs.mkdir(parents=True, exist_ok=True)
     logs = args.logs.resolve()
@@ -75,7 +114,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sweep-vacuum-", dir="/tmp") as work:
         cluster = Cluster(Path(work) / "sweep", bindir, logs)
         with (cluster.data / "postgresql.conf").open("a") as config:
-            config.write("log_min_messages = debug1\n")
+            config.write(f"log_min_messages = debug1\nport = {args.port}\n")
+        cluster.env["PGPORT"] = str(args.port)
         with cluster.daemon(args.daemon.resolve(), "sweep-vacuum"):
             cluster.start()
             try:
@@ -100,37 +140,53 @@ def main():
                 databases = int(fold_query(cluster, "sweep", "databases",
                                            "SELECT count(*) FROM pg_database WHERE datallowconn"))
                 quiet = wait_until_quiet(cluster)
-                before = cluster.log.read_text().count(SWEEP_STARTED)
-                script = Path(work) / "iterations.sql"
-                script.write_text("SET cuvs.k = 10;\nSET enable_seqscan = off;\n" + ITERATION * args.iterations)
-                started = time.monotonic()
-                cluster.sql("sweep", "iterations", "-qAt", "-f", script)
-                elapsed = time.monotonic() - started
-                sweeps = cluster.log.read_text().count(SWEEP_STARTED) - before
-            finally:
+                elapsed, sweeps, held, short = run_iterations(cluster, work, "iterations", args.iterations)
+                oids = {int(n) for n in fold_query(cluster, "sweep", "oids", """
+                    SELECT string_agg(c.oid::text, ' ') FROM pg_class c JOIN pg_am a ON a.oid = c.relam
+                     WHERE a.amname = 'cagra' AND c.relname LIKE 'sw\\_%'
+                """).split()}
+            except BaseException:
                 cluster.stop()
-    output = (logs / "sweep-iterations.log").read_text()
-    # VERBOSE reports the table and then its TOAST table; count the table.
-    remaining = [int(n) for n in re.findall(
-        r'finished vacuuming "[^"]*\.public\.dr":.*?(\d+) are dead but not yet removable', output, re.S)]
-    live = [int(n) for n in re.findall(r"^live_topk=(\d+)$", output, re.M)]
-    if len(remaining) != args.iterations or len(live) != args.iterations:
-        raise RuntimeError(f"expected {args.iterations} VACUUM and search results, got "
-                           f"{len(remaining)} and {len(live)}")
-    held = sum(1 for n in remaining if n)
-    short = sum(1 for n in live if n != 5)
+                raise
+        # The second part: a new daemon while PostgreSQL keeps running.
+        restart_log = logs / "daemon-sweep-vacuum-restart.log"
+        try:
+            with cluster.daemon(args.daemon.resolve(), "sweep-vacuum-restart"):
+                restarted = time.monotonic()
+                elapsed2, sweeps2, held2, short2 = run_iterations(
+                    cluster, work, "iterations-restart", args.iterations)
+                while (recovered_indexes(restart_log, oids) < len(oids) and
+                       time.monotonic() - restarted < RECOVERY_LIMIT):
+                    time.sleep(0.25)
+                latency = time.monotonic() - restarted
+                recovered = recovered_indexes(restart_log, oids)
+        finally:
+            cluster.stop()
     # Each quiet interval the iterations reach may start one sweep in each database.
     allowed = databases * (int(elapsed // QUIET_INTERVAL) + 1) if launcher != "0" else 0
     print(f"recovery launcher running: {launcher}; indexes: {args.indexes}; iterations: {args.iterations}; "
           f"quiet before the iterations: {quiet}; iterations took {elapsed:.1f} s; "
           f"sweeps started during them: {sweeps} (at most {allowed}); "
           f"VACUUMs that left deleted rows: {held}; searches short of 5 rows: {short}", flush=True)
-    if held or short or sweeps > allowed:
-        raise SystemExit(f"FAIL: {held} VACUUMs could not remove the deleted rows, "
-                         f"{short} searches returned fewer than 5 rows, "
-                         f"{sweeps} recovery sweeps started where at most {allowed} may")
-    print(f"PASS: {sweeps} sweeps started (at most {allowed}), every VACUUM removed the deleted rows "
-          f"and every search returned 5 rows", flush=True)
+    print(f"after the daemon restart: iterations took {elapsed2:.1f} s; sweeps started during them: {sweeps2}; "
+          f"indexes recovered: {recovered} of {len(oids)} after {latency:.1f} s (limit {RECOVERY_LIMIT} s); "
+          f"VACUUMs that left deleted rows: {held2}; searches short of 5 rows: {short2}", flush=True)
+    failures = []
+    if held or held2:
+        failures.append(f"{held} + {held2} VACUUMs could not remove the deleted rows")
+    if short or short2:
+        failures.append(f"{short} + {short2} searches returned fewer than 5 rows")
+    if sweeps > allowed:
+        failures.append(f"{sweeps} recovery sweeps started where at most {allowed} may")
+    if launcher != "0" and not sweeps2:
+        failures.append("no sweep started during the iterations after the daemon restart")
+    if launcher != "0" and recovered < len(oids):
+        failures.append(f"{recovered} of {len(oids)} indexes recovered within {RECOVERY_LIMIT} s of the restart")
+    if failures:
+        raise SystemExit("FAIL: " + "; ".join(failures))
+    print(f"PASS: {sweeps} sweeps started (at most {allowed}); after the daemon restart {sweeps2} sweeps "
+          f"overlapped the iterations and recovered {recovered} indexes in {latency:.1f} s; every VACUUM "
+          f"removed the deleted rows and every search returned 5 rows", flush=True)
 
 
 if __name__ == "__main__":
