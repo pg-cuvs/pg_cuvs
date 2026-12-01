@@ -182,8 +182,10 @@ EXTRA_CLEAN += src/.cuvs-fold-mode src/cuvs_cagra_fold_sdk.o src/cuvs_cagra_fold
                src/cuvs_cagra_fold_unavailable.o src/cuvs_cagra_fold_unavailable.bc
 
 PG_CONFIG     ?= pg_config
-PGXS         := $(shell $(PG_CONFIG) --pgxs)
+PGXS         := $(shell $(PG_CONFIG) --pgxs 2>/dev/null)
+ifneq ($(wildcard $(PGXS)),)
 include $(PGXS)
+endif
 
 # PGXS's implicit .c->.o rule does NOT track header dependencies, so a change to
 # a shared header (e.g. a wire struct in cuvs_ipc.h) would otherwise leave stale
