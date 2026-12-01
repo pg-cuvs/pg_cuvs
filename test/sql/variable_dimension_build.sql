@@ -37,7 +37,9 @@ BEGIN
     stmt := format('SELECT id FROM %s ORDER BY v <-> %L::vector LIMIT 40', table_name, query_vector);
     PERFORM set_config('enable_seqscan', 'off', false);
     EXECUTE 'EXPLAIN (FORMAT JSON) ' || stmt INTO plan;
-    IF plan::text LIKE '%Seq Scan%' THEN
+    -- A legacy index without rows is not planned; a page-format index (CUVS_PAGE_FORMAT=1,
+    -- which defines cuvs.page_resident_search) is, and its scan must return nothing.
+    IF plan::text LIKE '%Seq Scan%' OR current_setting('cuvs.page_resident_search', true) IS NOT NULL THEN
         EXECUTE 'SELECT count(*) FROM (' || stmt || ') AS q' INTO hits;
     END IF;
     PERFORM set_config('enable_seqscan', 'on', false);

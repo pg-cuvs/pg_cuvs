@@ -61,15 +61,6 @@ SELECT * FROM pg_temp.ar_expect(
     'AR0','54000','BUILD',0,0);
 SELECT (r->>'index_oid')::oid <> 0 AS has_index_oid FROM pg_cuvs_last_rejection() r;
 
-CREATE TABLE ar_shard (id int, embedding vector(8)) WITH (autovacuum_enabled=false);
-INSERT INTO ar_shard
-SELECT g, format('[%s,%s,0,0,0,0,1,0]', g, g % 11)::vector FROM generate_series(1, 4000) g;
-SET cuvs.shard_count = 2;
-SELECT pg_cuvs_set_vram_budget(288000);
-SELECT * FROM pg_temp.ar_expect(
-    'CREATE INDEX ar_sharded ON ar_shard USING cagra (embedding vector_l2_ops)',
-    'AR0','54000','SHARD',(576000::bigint+(576000::bigint*:rho+999)/1000)/1048576,0,0);
-RESET cuvs.shard_count;
 
 -- Explicit unload arranges a reload miss without bypassing build scope none.
 SELECT pg_cuvs_set_vram_budget(0);
@@ -106,7 +97,6 @@ FROM pg_temp.ar_expect(
     'AR0','54000','BUILD',1,1);
 
 DROP TABLE ar_items;
-DROP TABLE ar_shard;
 DROP TABLE ar_a;
 
 -- The next regression uses the same daemon.

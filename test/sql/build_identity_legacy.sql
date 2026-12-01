@@ -21,6 +21,14 @@
 SET client_min_messages = WARNING;
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_cuvs;
+-- The records are those of legacy cagra and flat builds. A page-format build (CUVS_PAGE_FORMAT=1, which defines
+-- cuvs.page_resident_search) builds cagra indexes in the index pages and refuses pg_cuvs_load on them
+-- ("this operation requires a legacy CAGRA index"), so the test stops here; build_identity_legacy_1.out is that output.
+SELECT current_setting('cuvs.page_resident_search', true) IS NOT NULL AS page_build \gset
+\if :page_build
+\echo page-format build: legacy build records do not apply
+\quit
+\endif
 SET cuvs.index_dir = '/tmp/cuvs_indexes';
 SET cuvs.k = 8;
 CREATE FUNCTION bl_case(t text) RETURNS TABLE (index_used boolean, like_heap boolean, answer text) LANGUAGE plpgsql AS $$

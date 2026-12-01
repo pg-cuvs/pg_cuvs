@@ -8,6 +8,8 @@
 # when s2 only rolled back a REINDEX, so the planner read the record again and took the heap (last_reason not_current) before the
 # daemon was asked; the expected output is that. What must never appear is a row of s2's rolled-back build. The daemon's own check is
 # proven in test/unit/test_build_identity_daemon.c, since this spec does not reach it.
+# A page-format build (CUVS_PAGE_FORMAT=1) keeps the graph in the index's own pages, so s2's rolled-back rebuild leaves the
+# index current: s1 answers like the heap from the index, with no notice (last_reason none). build_identity_cross_1.out is that output.
 
 setup
 {

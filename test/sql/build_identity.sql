@@ -11,6 +11,9 @@
 -- v [201-g,0,0,0], so a build of the other heap names other rows at the same TIDs.
 -- Query [1,0,0,0], k 5. Each case prints whether the index was used (EXPLAIN), the
 -- index path's answer (or the SQLSTATE it raised) and whether it equals the heap's.
+-- A page-format build (CUVS_PAGE_FORMAT=1) keeps the graph in the index's own pages, so a TRUNCATE
+-- or a rolled-back REINDEX changes it with the index: the index stays usable and the functions
+-- answer like the heap. build_identity_1.out is that output.
 
 \set ON_ERROR_STOP on
 SET client_min_messages = WARNING;

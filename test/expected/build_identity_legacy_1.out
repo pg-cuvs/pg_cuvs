@@ -1,0 +1,31 @@
+-- build_identity_legacy.sql — a build record of an earlier version.
+--
+-- Up to 0.9.2 cagra and flat builds wrote "<heap relfilenode> <table oid>\n" as <db>_<idx>.relfilenode. Such a record is accepted
+-- when both still match the table (nothing is written: the daemon accepts the build by the same rule, for the heap relfilenode the
+-- request carries); otherwise the index answers from the heap
+-- until REINDEX. Each case makes the state an earlier version could leave, writes the record in the old format (the fixture is the
+-- format itself, written with COPY ... TO PROGRAM and left 0600 as a backend's umask left it), makes the daemon load the build from
+-- disk again (pg_cuvs_unload), and judges it in a new session. In CI the daemon runs as another uid (nobody), so it reads only what
+-- the backend made readable. Old rows: id g, v [g,0,0,0]; new rows in reverse (id 1000+g, v [201-g,0,0,0]); query [1,0,0,0], k 5.
+--
+--   L0 a build of this version, loaded again from disk: the index answers like the heap (the daemon can read the record)
+--   L1 untouched index                         accepted, the index answers like the heap, the record still has two fields
+--                                              (loaded with the earlier record first: the daemon accepts it for its heap)
+--   L2 committed TRUNCATE, old build left      not accepted (the heap has another relfilenode): the heap answers
+--   L3 rolled-back REINDEX of a refilled table not accepted (the record names the rolled-back heap): the heap answers
+--   L4 rolled-back REINDEX of the same rows    accepted; the daemon's build is of the same rows: the index answers like the heap
+--   L5 emptied in place after the build        cannot be told apart: accepted; only whether the index is used is printed. A
+--                                              KNOWN LIMIT, not a wanted behavior: the expected output fixes today's (the old
+--                                              build answers, as in 0.9.2; docs/reference.md)
+\set ON_ERROR_STOP on
+SET client_min_messages = WARNING;
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_cuvs;
+-- The records are those of legacy cagra and flat builds. A page-format build (CUVS_PAGE_FORMAT=1, which defines
+-- cuvs.page_resident_search) builds cagra indexes in the index pages and refuses pg_cuvs_load on them
+-- ("this operation requires a legacy CAGRA index"), so the test stops here; build_identity_legacy_1.out is that output.
+SELECT current_setting('cuvs.page_resident_search', true) IS NOT NULL AS page_build \gset
+\if :page_build
+\echo page-format build: legacy build records do not apply
+page-format build: legacy build records do not apply
+\quit

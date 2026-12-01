@@ -142,7 +142,19 @@ RESET enable_seqscan;
 
 CREATE TABLE ec_one (id bigint, embedding vector(4));
 INSERT INTO ec_one VALUES (1, '[1,0,0,0]');
-CREATE INDEX ec_one_cagra ON ec_one USING cagra (embedding vector_l2_ops);
+-- CAGRA cannot build a graph of one row: a legacy build fails with BUILD failed.
+-- A page-format build (CUVS_PAGE_FORMAT=1, which defines cuvs.page_resident_search)
+-- builds no graph below two rows and creates the index; the heap answers its scans.
+CREATE FUNCTION pg_temp.ec_one_build() RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN
+    CREATE INDEX ec_one_cagra ON ec_one USING cagra (embedding vector_l2_ops);
+    RETURN current_setting('cuvs.page_resident_search', true) IS NOT NULL;
+EXCEPTION WHEN OTHERS THEN
+    RETURN current_setting('cuvs.page_resident_search', true) IS NULL
+        AND SQLERRM LIKE 'pg_cuvs: BUILD failed%';
+END
+$$;
+SELECT pg_temp.ec_one_build() AS single_row_build_as_expected;
 SET enable_seqscan = off;
 SELECT count(*) AS single_row_rows
 FROM (SELECT id FROM ec_one ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 5) s;
