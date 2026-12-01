@@ -2721,7 +2721,17 @@ remove_other_kind_artifacts(const char *dir, uint32_t db, uint32_t idx, unsigned
                 break;   /* contiguous ids: first miss => no more shards */
         }
     }
-    if (what & ART_CAGRA)  { index_file_path(p, sizeof(p), dir, db, idx); unlink(p); }
+    if (what & ART_CAGRA)
+    {
+        index_file_path(p, sizeof(p), dir, db, idx);
+        unlink(p);
+        pair_file_path(p, sizeof(p), dir, db, idx);
+        unlink(p);
+        snprintf(p, sizeof(p), "%s/%u_%u.xlog", dir, db, idx);
+        unlink(p);
+        snprintf(p, sizeof(p), "%s/%u_%u.absorbed", dir, db, idx);
+        unlink(p);
+    }
     if (what & ART_IVFPQ)  { ivfpq_file_path(p, sizeof(p), dir, db, idx); unlink(p); }
     if (what & ART_HNSW)
     {
@@ -5080,10 +5090,8 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
     }
 
     xlog_file_path(xlog_path, sizeof(xlog_path), io_dir, db_oid, index_oid);
-    xbuf = xlog_slurp(xlog_path, &xlog_len);
-    int xlog_err = xbuf ? 0 : errno;
-    if (!xbuf && xlog_err != ENOENT && !have_graph)
-        xlog_err = ENOENT;  /* no .cagra: an IVF-PQ index, which has no EXTEND and no journal */
+    xbuf = have_graph ? xlog_slurp(xlog_path, &xlog_len) : NULL;
+    int xlog_err = xbuf ? 0 : (have_graph ? errno : ENOENT);
     if (!xbuf && xlog_err != ENOENT)
     {
         /* says nothing about the journal: not loaded now, never as "no journal" */
@@ -12503,15 +12511,7 @@ finish_build_commit(int client_fd, const CuvsCmdFrame *cmd, const char *save_dir
 
     /* BF reads the daemon directory. A different spelling of the same
      * directory still publishes the vectors where BF can find them. */
-    bool vectors_in_daemon_dir = strcmp(save_dir, g_index_dir) == 0;
-    if (!vectors_in_daemon_dir)
-    {
-        struct stat build_dir, daemon_dir;
-        vectors_in_daemon_dir = stat(io_dir, &build_dir) == 0 &&
-                                stat(g_index_dir, &daemon_dir) == 0 &&
-                                build_dir.st_dev == daemon_dir.st_dev &&
-                                build_dir.st_ino == daemon_dir.st_ino;
-    }
+    bool vectors_in_daemon_dir = same_dir(io_dir, g_index_dir);
 
     /* A failed or missing .vectors stage leaves BF unavailable for this
      * newly committed base. The old final name is already absent. */
@@ -16705,8 +16705,8 @@ compact_tombstones_absent(const IndexEntry *e, const char *dir, const char *path
  * 3Q: handle_compact — remove tombstoned vectors via cagra::merge.
  *
  * No extra shm payload; daemon reads .tombstone sidecar from save_dir.
- * After merge: new handle + compacted tids + save_index (a failed save puts the
- * old graph back) + rebuilt rev_tids.
+ * Stage the compacted graph and TIDs before publication. Keep the old
+ * graph if staging fails, or the compacted graph after publishing TIDs.
  * ---------------------------------------------------------------- */
 static void
 handle_compact(int client_fd, const CuvsCmdFrame *cmd)
@@ -16839,22 +16839,33 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
     /* The bounds are positions of the numbering of g_index_dir, where save_index and load_index keep
      * the files and the journal. An index with its own directory is compacted by TID, as before. */
     int by_tid = !same_dir(save_dir, g_index_dir);
-    if (!by_tid && cuvs_tombstone_absorbed(absorbed_read(cmd->db_oid, cmd->index_oid),
-                                           e->xlog_base_crc, e->xlog_rows))
+    /* A save that failed after publishing TIDs left the compacted graph
+     * resident. Retry that graph before looking at bounds for the old one. */
+    if (e->compact_save_pending && !e->compact_tombstones_unapplied)
     {
-        /* an earlier compaction saved these records away and the file stayed behind */
-        bool removed = finish_compact_tombstones(e, save_dir, tombstone_path);
+        bool saved = e->file_current || save_pending_compact(e) == 0;
+        bool removed = saved && finish_compact_tombstones(e, save_dir, tombstone_path);
         pthread_mutex_unlock(&g_index_mutex);
         free(dead_tids);
         if (!removed)
         {
             send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
-                            "cannot remove compacted tombstones");
+                            saved ? "cannot remove compacted tombstones" :
+                                    "save_index failed after compact");
             return;
         }
-        CuvsReplyHeader ok = {0};
-        ok.status = CUVS_STATUS_OK;
-        send_all(client_fd, &ok, sizeof(ok));
+        CuvsReplyHeader ok = {.status = CUVS_STATUS_OK};
+        send_foreground_reply(client_fd, &ok);
+        return;
+    }
+    if (!by_tid && cuvs_tombstone_absorbed(absorbed_read(cmd->db_oid, cmd->index_oid),
+                                           e->xlog_base_crc, e->xlog_rows))
+    {
+        tombstone_drop_absorbed(cmd->db_oid, cmd->index_oid, e->xlog_base_crc, e->xlog_rows);
+        pthread_mutex_unlock(&g_index_mutex);
+        free(dead_tids);
+        CuvsReplyHeader ok = {.status = CUVS_STATUS_OK};
+        send_foreground_reply(client_fd, &ok);
         return;
     }
     if (!by_tid && !cuvs_tombstone_positions_hold(&thdr, e->tids, e->n_vecs))
@@ -16919,15 +16930,6 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
             pthread_mutex_unlock(&g_index_mutex);
             send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
                             "no matching unapplied tombstones; REINDEX required");
-            return;
-        }
-        /* A previous attempt may have published the compacted TIDs before
-         * failing. Retry its resident graph without replaying the merge. */
-        if (e->compact_save_pending && save_pending_compact(e) != 0)
-        {
-            pthread_mutex_unlock(&g_index_mutex);
-            send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
-                            "save_index failed after compact");
             return;
         }
         if (!finish_compact_tombstones(e, save_dir, tombstone_path))

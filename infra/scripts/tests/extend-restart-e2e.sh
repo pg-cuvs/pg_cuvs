@@ -12,8 +12,8 @@
 #   own_dir                 an index with its own index_dir compacts more than once
 #   reindex_old_cagra       a REINDEX that reordered the heap, then the old .cagra is put
 #                           back: the index is marked stale and no answer is wrong (#235)
-#   failed_save_twice       two compactions that cannot save, then rows and a SIGKILL:
-#                           the answers are the heap's
+#   failed_save_twice       failed saves preserve the old graph and block inserts until
+#                           restart, which replays rows acknowledged before VACUUM
 #   compact_left_tombstone  the compaction saved and the daemon ended before it removed
 #                           the tombstone and its .absorbed: a row in the dead row's slot
 #                           is still found
@@ -629,18 +629,33 @@ case_failed_save_twice() {
     local block x
 
     ROWS=2000 make_table
+    q -c "INSERT INTO $T VALUES (100001,'[5001,1,0,0]')"
+    need "the row was not journaled" [ -s "$(journal_of)" ]
     q -c "DELETE FROM $T WHERE id % 20 = 0"
     block="$(file_of cagra).tmp"
     mkdir "$block"          # no save of a compaction can write its file
     vacuum
-    for _ in 1 2; do        # each fails, as wanted here
-        "$BIN/psql" -qAtX -c "SELECT pg_cuvs_compact('${T}_i'::regclass)" > /dev/null 2>&1
+    for _ in 1 2; do
+        if "$BIN/psql" -qAtX -v ON_ERROR_STOP=1 \
+            -c "SELECT pg_cuvs_compact('${T}_i'::regclass)" > "$R/$T.compact" 2>&1; then
+            WRONG=1
+        fi
+        need "unexpected compaction failure" grep -Fq "pg_cuvs_compact: daemon returned status 6" "$R/$T.compact"
     done
     rmdir "$block"
-    q -c "INSERT INTO $T SELECT 100000 + g, ('['||(5000 + g)||',1,0,0]')::vector FROM generate_series(1,100) g"
+    if "$BIN/psql" -qAtX -v ON_ERROR_STOP=1 \
+        -c "INSERT INTO $T VALUES (100002,'[5002,1,0,0]')" > "$R/$T.insert" 2>&1; then
+        WRONG=1
+    else
+        need "unexpected INSERT failure" grep -Fq "CAGRA compaction is pending" "$R/$T.insert"
+    fi
     stop_daemon KILL
     start_daemon
     for x in 20 400 1000 1600; do expect9 "$x"; done
+    expect9 5001
+    compact
+    q -c "INSERT INTO $T VALUES (100002,'[5002,1,0,0]')"
+    expect9 5002
 }
 
 case_compact_left_tombstone() {
