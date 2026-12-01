@@ -44,7 +44,17 @@ typedef struct CuvsFoldWorkerScope
     uint64 index_nonce;
     dsm_handle report;
     bool fold_now;
+    bool rebuild;      /* compaction rebuild instead of a fold step */
+    int race_pauses;   /* test hook: rebuild attempts to pause before publication */
 } CuvsFoldWorkerScope;
+
+/* The report segment. The outcome stays first, where fold steps read it. */
+typedef struct CuvsFoldWorkerShared
+{
+    pg_atomic_uint32 outcome;
+    uint32 width_before;
+    uint32 width_after;
+} CuvsFoldWorkerShared;
 
 typedef enum CuvsFoldWorkerReport
 {
@@ -62,6 +72,9 @@ typedef enum CuvsFoldWorkerReport
     /* The launching backend reports these two. No worker started. */
     FOLD_WORKER_NO_SHM,
     FOLD_WORKER_NO_SLOT,
+    /* Compaction rebuild outcomes. IDLE means nothing to rebuild. */
+    FOLD_WORKER_REBUILT,
+    FOLD_WORKER_REBUILD_NO_VRAM,
 } CuvsFoldWorkerReport;
 
 StaticAssertDecl(sizeof(CuvsFoldWorkerScope) <= BGW_EXTRALEN, "fold worker scope");
@@ -148,6 +161,138 @@ fold_supply_index(Relation index, uint64 system_identifier, uint64 boot_id,
     table_close(heap, AccessShareLock);
     return result;
 }
+
+#ifdef CUVS_TEST_HOOKS
+/* Hold the candidate until a concurrent VACUUM publishes its generation,
+ * so a test can drive the discard path deterministically. */
+static void
+rebuild_test_race(Relation index, const CuvsCagraMeta *parent)
+{
+    CuvsCagraMeta meta;
+
+    elog(LOG, "page-format rebuild paused before publication");
+    for (int i = 0; i < 3000; ++i)
+    {
+        CHECK_FOR_INTERRUPTS();
+        if (cuvs_cagra_read_meta(index, &meta) &&
+            meta.delete_generation != parent->delete_generation)
+            break;
+        pg_usleep(10000L);
+    }
+}
+#endif
+
+/*
+ * Rebuild the current graph from its live slots at the index's width. The
+ * daemon builds from its resident copy of the exact head copied here, and
+ * PG publishes the result as a new base unless VACUUM, a fold or another
+ * rebuild changed the index meanwhile. A changed index is retried once.
+ */
+static CuvsFoldWorkerReport
+rebuild_index(Relation index, uint64 system_identifier, uint64 boot_id, uint64 index_nonce,
+              int race_pauses, CuvsFoldWorkerShared *shared)
+{
+    Oid index_oid = RelationGetRelid(index);
+    int degree, intermediate;
+    bool keep_width;
+    uint64 build_xid;
+
+    (void) race_pauses;
+    if (!RelationNeedsWAL(index))
+        return FOLD_WORKER_UNAVAILABLE;
+    cuvs_cagra_compact_width_params(index, &degree, &intermediate, &keep_width);
+    /* The new base's checkpoint names this transaction as its builder. */
+    build_xid = U64FromFullTransactionId(GetTopFullTransactionId());
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        CuvsCagraMeta meta;
+        uint32 *keep;
+        ItemPointerData *tids;
+        uint64 live;
+        CuvsPageRebuildRequest request;
+        CuvsPageRebuildReply reply = {0};
+        CuvsPageRebuildResult result;
+        CuvsCagraFoldStatus status;
+        XLogRecPtr lsn;
+        int rc;
+
+        status = cuvs_cagra_prepare_rebuild(index, &meta, &keep, &tids, &live);
+        if (status == CUVS_CAGRA_FOLD_DEFERRED)
+            return FOLD_WORKER_DEFERRED;
+        if (status != CUVS_CAGRA_FOLD_PREPARED)
+            return FOLD_WORKER_UNAVAILABLE;
+        if (meta.index_nonce != index_nonce || meta.n_slots < 2 || live < 2)
+        {
+            pfree(keep);
+            pfree(tids);
+            return meta.index_nonce != index_nonce ? FOLD_WORKER_UNAVAILABLE : FOLD_WORKER_IDLE;
+        }
+        request = (CuvsPageRebuildRequest) {
+            .length = sizeof(request), .system_identifier = system_identifier, .boot_id = boot_id,
+            .index_nonce = meta.index_nonce, .base_nonce = meta.base_nonce,
+            .graph_nonce = meta.graph_nonce, .n_slots = meta.n_slots, .folded = meta.folded,
+            .live_slots = live, .build_xid = build_xid,
+        };
+        rc = cuvs_ipc_page_rebuild(cuvs_socket_path, MyDatabaseId, index_oid, meta.dim, meta.metric,
+                                   keep_width ? 0 : (uint32) degree,
+                                   keep_width ? 0 : (uint32) intermediate, &request, keep, &reply);
+        pfree(keep);
+        /* Every exit below with a registered graph reports it, so the daemon
+         * frees an unpublished graph now rather than at eviction. */
+        result = (CuvsPageRebuildResult) {
+            .length = sizeof(result), .system_identifier = system_identifier,
+            .index_nonce = meta.index_nonce, .parent_base_nonce = meta.base_nonce,
+            .graph_nonce = reply.graph_nonce,
+        };
+        if (rc == CUVS_STATUS_OK && reply.graph_nonce && reply.n_slots != live)
+        {
+            (void) cuvs_ipc_page_rebuild_result(cuvs_socket_path, MyDatabaseId, index_oid, &result);
+            rc = CUVS_STATUS_ERROR;
+        }
+        if (rc != CUVS_STATUS_OK)
+        {
+            pfree(tids);
+            return rc == CUVS_STATUS_OOM_FALLBACK ? FOLD_WORKER_REBUILD_NO_VRAM : FOLD_WORKER_UNAVAILABLE;
+        }
+        shared->width_before = reply.width_before;
+        shared->width_after = reply.width_after;
+        if (!reply.graph_nonce)
+        {
+            pfree(tids);
+            return FOLD_WORKER_IDLE;
+        }
+        PG_TRY();
+        {
+#ifdef CUVS_TEST_HOOKS
+            if (attempt < race_pauses)
+                rebuild_test_race(index, &meta);
+#endif
+            status = cuvs_cagra_publish_rebuild(index, &meta, reply.graph_nonce, tids, live, &lsn);
+        }
+        PG_CATCH();
+        {
+            /* An error inside publication precedes its transition record,
+             * which ends with only unlocks and a flush. */
+            (void) cuvs_ipc_page_rebuild_result(cuvs_socket_path, MyDatabaseId, index_oid, &result);
+            PG_RE_THROW();
+        }
+        PG_END_TRY();
+        pfree(tids);
+        if (status == CUVS_CAGRA_FOLD_PUBLISHED)
+            result.transition_lsn = lsn;
+        /* A lost result leaves only VRAM until eviction or the next PG
+         * lifetime's recovery. No PG request names the replaced base. */
+        rc = cuvs_ipc_page_rebuild_result(cuvs_socket_path, MyDatabaseId, index_oid, &result);
+        if (rc != CUVS_STATUS_OK)
+            elog(DEBUG1, "CAGRA rebuild result for index %u not acknowledged: status %d", index_oid, rc);
+        if (status == CUVS_CAGRA_FOLD_PUBLISHED)
+            return FOLD_WORKER_REBUILT;
+        if (status == CUVS_CAGRA_FOLD_DEFERRED)
+            return FOLD_WORKER_DEFERRED;
+        elog(DEBUG1, "CAGRA rebuild candidate for index %u no longer matches the index", index_oid);
+    }
+    return FOLD_WORKER_DISCARDED;
+}
 #endif
 
 /*
@@ -196,7 +341,10 @@ cuvs_cagra_fold_worker_main(Datum arg)
     system_identifier = GetSystemIdentifier();
     int ready_rc;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
-    if (report)
+    /* A rebuild takes no fold event. A pending event stays with the daemon. */
+    if (report && scope.rebuild)
+        ready_rc = CUVS_STATUS_NOT_FOUND;
+    else if (report)
         ready_rc = cuvs_page_resident_search ?
             cuvs_ipc_page_fold_resident_ready(cuvs_socket_path, MyDatabaseId, target,
                                                scope.index_nonce, system_identifier, boot_id,
@@ -258,6 +406,9 @@ cuvs_cagra_fold_worker_main(Datum arg)
                                                                    &transition_xid);
                 }
 #ifdef CUVS_CAGRA_FOLD_ENABLED
+                else if (scope.rebuild)
+                    outcome = rebuild_index(index, system_identifier, boot_id, scope.index_nonce,
+                                            scope.race_pauses, (CuvsFoldWorkerShared *) report);
                 else
                     outcome = fold_supply_index(index, system_identifier, boot_id, scope.index_nonce,
                                                 scope.fold_now);
@@ -819,16 +970,20 @@ cuvs_cagra_register_recovery_launcher(void)
 
 #ifdef CUVS_TEST_HOOKS
 bool cuvs_test_fold_single_step = false;
+bool cuvs_test_page_rebuild = true;
+int cuvs_test_rebuild_race = 0;
 #endif
 
-/* Launch one worker step for this index and return its outcome. */
+/* Launch one worker step for this index and return its outcome. A rebuild
+ * step also returns the graph width before and after. */
 static CuvsFoldWorkerReport
-run_fold_step(Relation index, uint64 index_nonce, bool fold_now)
+run_fold_step(Relation index, uint64 index_nonce, bool fold_now, bool rebuild,
+              uint32 *width_before, uint32 *width_after)
 {
     BackgroundWorker worker = fold_worker_config();
     BackgroundWorkerHandle *handle;
     dsm_segment *segment;
-    pg_atomic_uint32 *report;
+    CuvsFoldWorkerShared *report;
     CuvsFoldWorkerScope scope;
     CuvsFoldWorkerReport outcome;
 
@@ -836,11 +991,17 @@ run_fold_step(Relation index, uint64 index_nonce, bool fold_now)
     if (!segment)
         return FOLD_WORKER_NO_SHM;
     report = dsm_segment_address(segment);
-    pg_atomic_init_u32(report, FOLD_WORKER_FAILED);
+    memset(report, 0, sizeof(*report));
+    pg_atomic_init_u32(&report->outcome, FOLD_WORKER_FAILED);
     scope = (CuvsFoldWorkerScope) {.index_oid = RelationGetRelid(index),
                                  .index_nonce = index_nonce,
                                  .report = dsm_segment_handle(segment),
-                                 .fold_now = fold_now};
+                                 .fold_now = fold_now,
+                                 .rebuild = rebuild};
+#ifdef CUVS_TEST_HOOKS
+    if (rebuild)
+        scope.race_pauses = cuvs_test_rebuild_race;
+#endif
     memcpy(worker.bgw_extra, &scope, sizeof(scope));
     if (!RegisterDynamicBackgroundWorker(&worker, &handle))
     {
@@ -858,7 +1019,11 @@ run_fold_step(Relation index, uint64 index_nonce, bool fold_now)
         PG_RE_THROW();
     }
     PG_END_TRY();
-    outcome = pg_atomic_read_u32(report);
+    outcome = pg_atomic_read_u32(&report->outcome);
+    if (width_before)
+        *width_before = report->width_before;
+    if (width_after)
+        *width_after = report->width_after;
     dsm_detach(segment);
     pfree(handle);
     return outcome;
@@ -910,10 +1075,80 @@ report_fold_step(CuvsFoldWorkerReport outcome, int level)
 }
 
 /*
+ * Rebuild the graph without its dead slots, at the index's graph_degree.
+ * Report it as legacy compaction does: a NOTICE when the width changes, a
+ * WARNING when the reloptions keep it, nothing otherwise. A rebuild that
+ * could not run is reported at level: a NOTICE from pg_cuvs_compact, DEBUG1
+ * from VACUUM, which ignores a failed legacy compaction too.
+ */
+static void
+run_rebuild_step(Relation index, uint64 index_nonce, int level)
+{
+    int degree, intermediate;
+    bool keep_width;
+    uint32 before = 0, after = 0;
+    CuvsFoldWorkerReport outcome;
+    const char *reason = NULL;
+
+#ifdef CUVS_TEST_HOOKS
+    if (!cuvs_test_page_rebuild)
+        return;
+#endif
+    cuvs_cagra_compact_width_params(index, &degree, &intermediate, &keep_width);
+    outcome = run_fold_step(index, index_nonce, false, true, &before, &after);
+    switch (outcome)
+    {
+        case FOLD_WORKER_IDLE:
+            return;
+        case FOLD_WORKER_REBUILT:
+            cuvs_cagra_report_compact_width(index, keep_width, degree, intermediate, before, after);
+            return;
+        case FOLD_WORKER_DEFERRED:
+            reason = "the index is busy";
+            break;
+        case FOLD_WORKER_DISCARDED:
+            reason = "the index changed during the rebuild";
+            break;
+        case FOLD_WORKER_REBUILD_NO_VRAM:
+            reason = "GPU memory is not available";
+            break;
+        case FOLD_WORKER_UNAVAILABLE:
+            reason = "the daemon graph is unavailable";
+            break;
+        case FOLD_WORKER_NO_SHM:
+            reason = "shared memory is busy";
+            break;
+        case FOLD_WORKER_NO_SLOT:
+            reason = "no worker slot is available";
+            break;
+        default:
+            ereport(level == NOTICE ? WARNING : LOG,
+                    (errmsg("CAGRA compaction rebuild of index \"%s\" exited before reporting an outcome",
+                            RelationGetRelationName(index))));
+            return;
+    }
+    ereport(level, (errmsg("CAGRA compaction rebuild of index \"%s\" deferred because %s",
+                            RelationGetRelationName(index), reason),
+                     errhint("Call pg_cuvs_compact again, or let the next VACUUM compact the index.")));
+}
+
+void
+cuvs_cagra_run_rebuild_worker(Relation index)
+{
+    CuvsCagraMeta meta;
+
+    if (!cuvs_socket_path || !cuvs_socket_path[0] || !cuvs_cagra_pg_boot_id() ||
+        RecoveryInProgress() || !RelationNeedsWAL(index) || !cuvs_cagra_read_meta(index, &meta))
+        return;
+    run_rebuild_step(index, meta.index_nonce, DEBUG1);
+}
+
+/*
  * Fold the pending rows present at the start of the call. Each step supplies
  * one batch or publishes one ready candidate. A queued candidate, a deferral
  * or a discarded candidate is polled until a step makes progress again.
- * IDLE means no committed visible prefix remains to supply.
+ * IDLE means no committed visible prefix remains to supply. Once the rows
+ * are folded, the graph is rebuilt without dead slots at the index's width.
  */
 void
 cuvs_cagra_run_fold_worker(Relation index)
@@ -930,7 +1165,7 @@ cuvs_cagra_run_fold_worker(Relation index)
 #ifdef CUVS_TEST_HOOKS
     if (cuvs_test_fold_single_step)
     {
-        report_fold_step(run_fold_step(index, meta.index_nonce, false), NOTICE);
+        report_fold_step(run_fold_step(index, meta.index_nonce, false, false, NULL, NULL), NOTICE);
         return;
     }
 #endif
@@ -944,7 +1179,8 @@ cuvs_cagra_run_fold_worker(Relation index)
     do
     {
         uint64 folded = meta.folded;
-        CuvsFoldWorkerReport outcome = run_fold_step(index, meta.index_nonce, true);
+        CuvsFoldWorkerReport outcome = run_fold_step(index, meta.index_nonce, true, false,
+                                                     NULL, NULL);
 
         report_fold_step(outcome, DEBUG1);
         switch (outcome)
@@ -960,6 +1196,12 @@ cuvs_cagra_run_fold_worker(Relation index)
             case FOLD_WORKER_DEFERRED:
             case FOLD_WORKER_DISCARDED:
                 break;
+            case FOLD_WORKER_IDLE:
+                /* Nothing more can be supplied now. Rows that are not yet
+                 * committed stay pending relative to a rebuilt base. */
+                if (!ack_pending)
+                    run_rebuild_step(index, meta.index_nonce, NOTICE);
+                return;
             default:
                 return;
         }
@@ -987,6 +1229,7 @@ cuvs_cagra_run_fold_worker(Relation index)
         }
         CHECK_FOR_INTERRUPTS();
     } while (meta.folded < target || ack_pending);
+    run_rebuild_step(index, meta.index_nonce, NOTICE);
 }
 #endif
 

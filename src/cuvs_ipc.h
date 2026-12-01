@@ -554,7 +554,58 @@ typedef struct CuvsPageCheckpointRef
     uint32_t reserved;
 } CuvsPageCheckpointRef;
 
+/* Compaction rebuild of a page-format graph. The command frame carries dim,
+ * metric and the graph_degree and intermediate_graph_degree to build at
+ * (zero keeps the resident width). REBUILD sends this frame and then
+ * (n_slots + 31) / 32 keep words, bit i set for each live slot i. An OK
+ * reply carries CuvsPageRebuildReply. A zero graph_nonce means the graph
+ * already has no dead slots and the requested width. Otherwise the daemon
+ * holds the new graph unpublished until REBUILD_RESULT names it. */
+#define CUVS_OP_PAGE_REBUILD        74
+#define CUVS_OP_PAGE_REBUILD_RESULT 75
+
+typedef struct CuvsPageRebuildRequest
+{
+    uint32_t length;
+    uint32_t flags;
+    uint64_t system_identifier;
+    uint64_t boot_id;
+    uint64_t index_nonce;
+    uint64_t base_nonce;
+    uint64_t graph_nonce;
+    uint64_t n_slots;
+    uint64_t folded;
+    uint64_t live_slots;
+    uint64_t build_xid;
+} CuvsPageRebuildRequest;
+
+typedef struct CuvsPageRebuildReply
+{
+    uint64_t graph_nonce;
+    uint64_t n_slots;
+    uint32_t width_before;
+    uint32_t width_after;
+} CuvsPageRebuildReply;
+
+/* A nonzero LSN reports publication: the daemon retires the graphs of the
+ * replaced parent base. Zero discards the unpublished graph. */
+typedef struct CuvsPageRebuildResult
+{
+    uint32_t length;
+    uint32_t reserved;
+    uint64_t system_identifier;
+    uint64_t index_nonce;
+    uint64_t parent_base_nonce;
+    uint64_t graph_nonce;
+    uint64_t transition_lsn;
+} CuvsPageRebuildResult;
+
 #ifdef CUVS_CAGRA_FOLD_ENABLED
+int cuvs_ipc_page_rebuild(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
+    const CuvsPageRebuildRequest *request, const uint32_t *keep, CuvsPageRebuildReply *reply);
+int cuvs_ipc_page_rebuild_result(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageRebuildResult *result);
 int cuvs_ipc_page_recover(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
     uint32_t algo, const char *root, const CuvsPageRecoveryRequest *request,

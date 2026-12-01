@@ -31,6 +31,14 @@ DAEMON_FOLD_ENV = ("CUVS_PAGE_FOLD_BATCH_ROWS", "CUVS_PAGE_FOLD_PROFILE", "CUVS_
 SUPPLY_BATCH_ROWS = 4096
 
 
+def keep_dead_slots(cluster):
+    # These cases inspect dead slots and fold heads, which a compaction
+    # rebuild replaces. compact_rebuild.py covers the rebuild.
+    with (cluster.data / "postgresql.conf").open("a") as config:
+        config.write("cuvs.test_page_rebuild = off\n")
+    return cluster
+
+
 def compact(cluster, db, index, label, *, step=True):
     # A product call folds to completion. These cases observe the state
     # between steps, so they run one step per call through the test hook.
@@ -732,7 +740,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="fold-product-", dir="/tmp") as work:
         if args.case != "existing":
             limit = batch_limits[args.case]
-            cluster = Cluster(Path(work) / args.case, bindir, logs)
+            cluster = keep_dead_slots(Cluster(Path(work) / args.case, bindir, logs))
             for key in DAEMON_FOLD_ENV:
                 cluster.env.pop(key, None)
             cluster.start()
@@ -761,7 +769,7 @@ def main():
                 cluster.stop()
             return
 
-        cluster = Cluster(Path(work) / "native", bindir, logs)
+        cluster = keep_dead_slots(Cluster(Path(work) / "native", bindir, logs))
         for key in DAEMON_FOLD_ENV:
             cluster.env.pop(key, None)
         cluster.env["CUVS_FAULT_PAGE_FOLD_ACK_ONCE"] = "1"
@@ -771,7 +779,7 @@ def main():
                 check(cluster, logs, daemon)
             finally:
                 cluster.stop()
-        limited = Cluster(Path(work) / "limited", bindir, logs)
+        limited = keep_dead_slots(Cluster(Path(work) / "limited", bindir, logs))
         for key in DAEMON_FOLD_ENV:
             limited.env.pop(key, None)
         with limited.daemon(args.daemon.resolve(), "fold-low-budget", overlay_host_bytes=1):

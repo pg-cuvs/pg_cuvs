@@ -743,11 +743,65 @@ index-owner check. Use a writable statement outside a transaction block or
 subtransaction: each step publishes in its own background-worker
 transaction, which the caller cannot roll back. Folding requires an existing
 base GPU graph.
+
+After the pending rows are folded, `pg_cuvs_compact` compacts the page-format
+graph with legacy semantics. When VACUUM has marked graph slots dead, or the
+index's `graph_degree` differs from the graph's width (for example after
+`ALTER INDEX ... SET (graph_degree = ...)`), the daemon rebuilds the graph
+from the live slots of its resident copy at the index's `graph_degree` and
+`intermediate_graph_degree`, with the same builder and fp16 rule as legacy
+compaction. PostgreSQL then writes new TID pages and publishes the rebuilt
+graph as a new base; one WAL record switches the metapage and the fold log
+to it: the slot count becomes the live row count, the dead-slot count
+becomes 0, and rows that arrived during the call stay pending. The messages are the legacy ones: a `NOTICE`
+`pg_cuvs: compaction rebuilt index "..." at graph width N (was M)` when the
+width moved to `graph_degree`, a `WARNING` `... kept graph width N: ...` when
+`intermediate_graph_degree` is below `graph_degree`, and nothing when there is
+nothing to compact or the width is unchanged. The daemon decides that only
+with the index's graph resident; without it, the call reports an unavailable
+graph as below even when there is nothing to compact. A rebuild uses the fold
+admission rule: it never evicts another index, and it needs VRAM for the new
+graph while the old graph stays resident. If VACUUM, a fold or another
+rebuild changes the index while the daemon builds, the result is discarded
+and the rebuild is retried once. In `pg_cuvs_compact`, a `NOTICE` reports a
+rebuild that could not run (busy index, changed index, GPU memory,
+unavailable graph, worker slots); call `pg_cuvs_compact` again or let the next
+VACUUM compact the index. VACUUM logs these at `DEBUG1`, as it ignores a
+failed legacy compaction.
+VACUUM compacts page-format indexes as it does legacy indexes:
+`amvacuumcleanup` rebuilds when the index has dead slots, and `ambulkdelete`
+rebuilds when the graph rows it removed (not pending rows) reach
+`cuvs.compact_delete_ratio` of the graph's slots. VACUUM waits for the
+rebuild as it waits for a legacy compaction. The rebuild worker waits for
+the index's short page locks held by scans, folds and VACUUM instead of
+giving up, and writes the new TID pages without blocking them; only the
+final check and publication exclude them briefly. A graph that recovery
+rebuilt with placeholder rows, or that still has proxy rows, is not compacted
+until a later recovery replaces it. Scans whose snapshot predates the rebuild
+use exact heap results. The rebuild runs in one background-worker
+transaction that holds a transaction ID, a snapshot and a `RowExclusiveLock`
+on the index while the daemon builds, for up to 600 seconds per attempt and
+at most two attempts. Like any long transaction, it holds back the cleanup
+horizon of VACUUM for the tables of its database, and `DROP INDEX`, `REINDEX` and other
+DDL that needs an `AccessExclusiveLock` on the index wait for it. The
+transaction ID marks the new base's checkpoint as in progress, so checkpoint
+reconciliation cannot remove it before PostgreSQL publishes the base. The
+metapage counts published rebuilds in `compact_count`
+(`cuvs_cagra_compact_count()` in C), which a later change exposes in
+`pg_stat_gpu_search`. The old base's TID extents become free for later
+folds and rebuilds of the index once every snapshot taken before the
+rebuild has ended, except those written by `CREATE INDEX`, which `REINDEX`
+reclaims. A rebuild reuses the pending list, so existing pending pages are
+not reclaimed either.
 On a preloaded primary, a background worker recovers WAL-logged page-format
 CAGRA indexes after a daemon or PostgreSQL restart. It checks a saved GPU graph
 against the committed page history and reads any missing rows from PostgreSQL.
 The daemon stores checkpoints and their manifests in the index's storage
 directory, honoring its `index_dir` option.
+A compaction rebuild checkpoints the new base before PostgreSQL publishes it.
+Recovery uses only checkpoints of the base the metapage names; checkpoint
+reconciliation removes those of a replaced base, or of a rebuild that was
+never published, once their builder transaction has ended.
 When a suitable checkpoint is unavailable, the worker can rebuild the GPU
 graph from PostgreSQL. Searches can use exact heap results while the GPU graph
 is unavailable.

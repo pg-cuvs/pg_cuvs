@@ -1974,6 +1974,66 @@ cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t index
                                   list ? entries : NULL, list ? sizeof(*entries) : 0,
                                   CUVS_PAGE_RECOVERY_BATCH, listed, NULL);
 }
+
+/* The rebuild runs on the GPU while this waits, as a legacy COMPACT does. */
+#define PAGE_REBUILD_TIMEOUT_SEC 600
+
+int
+cuvs_ipc_page_rebuild(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                      uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
+                      const CuvsPageRebuildRequest *request, const uint32_t *keep,
+                      CuvsPageRebuildReply *out)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_REBUILD, .db_oid = db_oid, .index_oid = index_oid,
+                       .dim = dim, .metric = metric, .graph_degree = degree,
+                       .intermediate_graph_degree = intermediate};
+    CuvsReplyHeader reply;
+    int canceled, waiting, sock;
+    int status = CUVS_STATUS_ERROR;
+
+    forget_reply();
+    if (!socket_path || !socket_path[0])
+        return CUVS_STATUS_UNAVAILABLE;
+    if (request->length != sizeof(*request) || !request->n_slots || !keep ||
+        request->n_slots > (uint64_t) SIZE_MAX / sizeof(*keep))
+        return CUVS_STATUS_ERROR;
+    sock = uds_connect_wait(socket_path, 1, &canceled);
+    if (sock < 0)
+        return canceled ? CUVS_STATUS_CANCELED : CUVS_STATUS_UNAVAILABLE;
+    if (send_cmd(sock, &cmd) == 0 && send_all(sock, request, sizeof(*request)) == 0 &&
+        send_all(sock, keep, (size_t) ((request->n_slots + 31) / 32) * sizeof(*keep)) == 0)
+    {
+        waiting = recv_all_interruptible_with_deadline(sock, &reply, sizeof(reply),
+                                                       PAGE_REBUILD_TIMEOUT_SEC, true);
+        if (waiting == 0)
+        {
+            remember_reply(&reply);
+            status = (int) reply.status;
+            if (status == CUVS_STATUS_OK)
+            {
+                waiting = recv_all_interruptible_with_deadline(sock, out, sizeof(*out), 5, true);
+                if (waiting != 0)
+                    status = waiting == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
+            }
+        }
+        else
+            status = waiting == 1 ? CUVS_STATUS_CANCELED : CUVS_STATUS_ERROR;
+    }
+    close(sock);
+    return status;
+}
+
+int
+cuvs_ipc_page_rebuild_result(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                             const CuvsPageRebuildResult *result)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_REBUILD_RESULT, .db_oid = db_oid, .index_oid = index_oid};
+
+    forget_reply();
+    if (result->length != sizeof(*result) || !result->graph_nonce)
+        return CUVS_STATUS_ERROR;
+    return page_fold_exchange(socket_path, &cmd, result, sizeof(*result), NULL);
+}
 #endif
 
 /* ----------------------------------------------------------------

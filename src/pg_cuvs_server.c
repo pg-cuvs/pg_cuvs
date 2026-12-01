@@ -9892,9 +9892,11 @@ open_page_incarnation(const char *root, const CuvsCmdFrame *cmd, uint64_t index_
     return open_page_child_dir(dir, name);
 }
 
+/* any_base admits a checkpoint of another base of the same incarnation,
+ * which only reconciliation may list, and then only to remove it. */
 static bool
 read_page_manifest_at(int dir, const CuvsCmdFrame *cmd, const CuvsPageRecoveryRequest *request,
-                      uint64_t nonce, CuvsPageManifest *manifest)
+                      uint64_t nonce, CuvsPageManifest *manifest, bool any_base)
 {
     struct stat st;
     bool valid;
@@ -9927,7 +9929,8 @@ read_page_manifest_at(int dir, const CuvsCmdFrame *cmd, const CuvsPageRecoveryRe
         manifest->graph_degree > 0 && manifest->graph_degree <= 512 &&
         manifest->system_identifier == request->system_identifier &&
         manifest->db_oid == cmd->db_oid && manifest->index_oid == cmd->index_oid &&
-        manifest->index_nonce == request->index_nonce && manifest->base_nonce == request->base_nonce &&
+        manifest->index_nonce == request->index_nonce && manifest->base_nonce &&
+        (any_base || manifest->base_nonce == request->base_nonce) &&
         manifest->dim == cmd->dim && manifest->metric == cmd->metric && manifest->build_xid &&
         manifest->head.graph_nonce == nonce &&
         cuvs_page_recovery_lineage(&manifest->head, &manifest->head);
@@ -9950,7 +9953,7 @@ read_page_manifest(const char *root, const CuvsCmdFrame *cmd,
     dir = open_page_child_dir(dir, name);
     if (dir < 0)
         return false;
-    valid = read_page_manifest_at(dir, cmd, request, head->graph_nonce, manifest) &&
+    valid = read_page_manifest_at(dir, cmd, request, head->graph_nonce, manifest, false) &&
         cuvs_page_manifest_boot_usable(manifest, request->boot_id) &&
         cuvs_page_recovery_head_matches(&manifest->head, head);
     if (valid)
@@ -19260,9 +19263,12 @@ read_page_checkpoint_ref(int dir, const CuvsCmdFrame *cmd,
     int length, fd;
     bool valid;
 
+    /* A checkpoint of a base that a rebuild replaced, or of a rebuild PG
+     * never published, is listed so that PG can classify it as foreign. */
     if (fstat(dir, &dir_stat) != 0 || !S_ISDIR(dir_stat.st_mode) ||
-        dir_stat.st_uid != geteuid() || !read_page_manifest_at(dir, cmd, request, nonce, &manifest) ||
-        manifest.head.n_slots - manifest.head.folded != request->target.n_slots - request->target.folded)
+        dir_stat.st_uid != geteuid() || !read_page_manifest_at(dir, cmd, request, nonce, &manifest, true) ||
+        (manifest.base_nonce == request->base_nonce &&
+         manifest.head.n_slots - manifest.head.folded != request->target.n_slots - request->target.folded))
         return false;
     length = snprintf(expected, sizeof(expected), "%llu\n", (unsigned long long) manifest.build_xid);
     fd = openat(dir, "build.xid", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
@@ -19367,7 +19373,6 @@ page_checkpoint_in_use_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryReq
     for (const PageCagraGraph *entry = g_page_graphs; entry; entry = entry->next)
         if (entry->system_identifier == request->system_identifier && entry->db_oid == cmd->db_oid &&
             entry->index_oid == cmd->index_oid && entry->index_nonce == request->index_nonce &&
-            entry->base_nonce == request->base_nonce &&
             (entry->graph_nonce == nonce || entry->saved_head.graph_nonce == nonce ||
              (entry->fold_candidate && entry->fold_candidate->graph_nonce == nonce)))
             return true;
@@ -19698,13 +19703,14 @@ page_recovery_finish_claim_locked(int device, size_t needed, size_t retained)
     g_page_recovery_active[device] = false;
 }
 
+/* A compaction rebuild replaces the base within an incarnation. A graph of
+ * another base is an older or unpublished base of the same index. */
 static bool
 page_recovery_same_incarnation(const PageCagraGraph *entry, const CuvsCmdFrame *cmd,
                                const CuvsPageRecoveryRequest *request)
 {
     return entry->system_identifier == request->system_identifier && entry->db_oid == cmd->db_oid &&
-        entry->index_oid == cmd->index_oid && entry->index_nonce == request->index_nonce &&
-        entry->base_nonce == request->base_nonce;
+        entry->index_oid == cmd->index_oid && entry->index_nonce == request->index_nonce;
 }
 
 static const PageCagraGraph *
@@ -20267,6 +20273,288 @@ done:
             (void) send_all(client_fd, refs, reply.n_results * sizeof(*refs));
     }
 }
+
+/* Under L0. The graph a rebuild reads must be the exact head PG named,
+ * with every slot a graph row. Recovery placeholders and proxy rows have
+ * no trustworthy vector to keep. */
+static PageCagraGraph *
+page_rebuild_source_locked(const CuvsCmdFrame *cmd, const CuvsPageRebuildRequest *request)
+{
+    CuvsPageSearchRequest head = {
+        .system_identifier = request->system_identifier, .index_nonce = request->index_nonce,
+        .base_nonce = request->base_nonce, .graph_nonce = request->graph_nonce,
+        .n_slots = request->n_slots, .folded = request->folded,
+    };
+    PageCagraGraph *entry = find_page_graph(cmd, &head);
+
+    if (!entry || !entry->handle || entry->fold_retired || entry->dim != cmd->dim ||
+        entry->metric != cmd->metric || entry->proxy_rows || entry->recovery_placeholders ||
+        entry->boundary.graph_rows != entry->n_slots ||
+        (entry->placeholder_boot && entry->placeholder_boot != request->boot_id))
+        return NULL;
+    return entry;
+}
+
+/*
+ * Compaction rebuild of a page-format graph (pg_cuvs_compact, VACUUM). The
+ * kept rows of the resident graph are rebuilt at the requested width, in
+ * slot order, as legacy COMPACT does with cuvs_cagra_compact. Admission is
+ * the fold rule: no eviction, the build reservation covers the new graph
+ * while the source stays resident. The new graph is registered and
+ * checkpointed under its own base nonce before the reply. PG names it only
+ * after publishing the new base, and REBUILD_RESULT retires the old graphs.
+ */
+static void
+handle_page_rebuild(int client_fd, const CuvsCmdFrame *cmd)
+{
+    CuvsPageRebuildRequest request;
+    CuvsPageRebuildReply out = {0};
+    CuvsReplyHeader reply = {.status = CUVS_STATUS_ERROR};
+    CuvsAdmissionFields rejected;
+    PageGraphFoldRef source = {0};
+    PageCagraGraph *entry, *rebuilt = NULL;
+    CuvsCagraIndex handle = NULL;
+    uint32_t *keep = NULL;
+    size_t words, final = 0, needed = 0;
+    uint64_t kept = 0, nonce = 0;
+    uint32_t width = 0, degree;
+    char requested[CUVS_PAGE_INDEX_DIR_SIZE], root[CUVS_PAGE_INDEX_DIR_SIZE];
+    int device = -1, retry = 0;
+    bool reserved = false, persisted = false;
+
+    if (recv_all(client_fd, &request, sizeof(request)) != 0 || request.length != sizeof(request) ||
+        request.flags || !cmd->db_oid || !cmd->index_oid || !cmd->dim || cmd->dim > INT16_MAX ||
+        cmd->metric > CUVS_METRIC_IP || cmd->graph_degree > 512 ||
+        cmd->intermediate_graph_degree > 1024 || !request.system_identifier ||
+        !request.boot_id || !request.index_nonce || !request.base_nonce || !request.graph_nonce ||
+        !request.build_xid || request.n_slots < 2 || request.n_slots > INT32_MAX ||
+        request.live_slots > request.n_slots || request.folded > request.n_slots)
+    {
+        (void) send_all(client_fd, &reply, sizeof(reply));
+        return;
+    }
+    words = (size_t) ((request.n_slots + 31) / 32);
+    keep = malloc(words * sizeof(*keep));
+    if (!keep || recv_all(client_fd, keep, words * sizeof(*keep)) != 0)
+        goto done;
+    if (request.n_slots % 32 && (keep[words - 1] >> (request.n_slots % 32)))
+        goto done;
+    for (size_t i = 0; i < words; ++i)
+        kept += (uint64_t) __builtin_popcount(keep[i]);
+    if (kept != request.live_slots)
+        goto done;
+    (void) pthread_once(&g_page_daemon_once, initialize_page_daemon_id);
+
+    pthread_mutex_lock(&g_index_mutex);
+    entry = page_rebuild_source_locked(cmd, &request);
+    while (entry && g_fold_active[entry->gpu])
+    {
+        if (!page_fold_wait_locked(entry->gpu, client_fd, cmd, "REBUILD"))
+        {
+            pthread_mutex_unlock(&g_index_mutex);
+            goto done;
+        }
+        entry = page_rebuild_source_locked(cmd, &request);
+    }
+    reply.status = CUVS_STATUS_NOT_FOUND;
+    if (!entry)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        goto done;
+    }
+    device = entry->gpu;
+    width = (uint32_t) cuvs_cagra_graph_degree(entry->handle);
+    degree = cmd->graph_degree ? cmd->graph_degree : width;
+    /* cuVS builds a graph narrower than the row count. Such a graph already
+     * has the widest width this row count allows. */
+    if (kept == request.n_slots &&
+        (degree == width || (width < degree && (uint64_t) width + 1 >= kept)))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        out.width_before = out.width_after = width;
+        reply.status = CUVS_STATUS_OK;
+        goto done;
+    }
+    reply.status = CUVS_STATUS_OOM_FALLBACK;
+    if (kept < 2)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        reply.status = CUVS_STATUS_NOT_FOUND;
+        goto done;
+    }
+    final = estimate_vram_bytes((int64_t) kept, (int) cmd->dim, (int) degree);
+    needed = admission_needed_bytes(final);
+    size_t limit = budget_eff_bytes(device);
+    size_t used = total_vram_used(device);
+
+    if ((limit && (used >= limit || needed > limit - used)) || needed > gpu_free_vram_bytes(device) ||
+        g_n_indexes + g_n_page_graphs >= g_max_indexes ||
+        physical_build_check(device, "COMPACT", cmd, &rejected) ||
+        !page_graph_fold_pin_locked(entry, &source))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        LOG_INFO("[page_rebuild] db=%u index=%u gpu=%d deferred needed=%zu used=%zu limit=%zu\n",
+                 cmd->db_oid, cmd->index_oid, device, needed, used, limit);
+        goto done;
+    }
+    reserve_build_vram(needed, device);
+    reserved = true;
+    memcpy(requested, entry->storage_root, sizeof(requested));
+    pthread_mutex_unlock(&g_index_mutex);
+
+    LOG_INFO("[page_rebuild_begin] db=%u index=%u gpu=%d slots=%llu kept=%llu width=%u degree=%u\n",
+             cmd->db_oid, cmd->index_oid, device, (unsigned long long) request.n_slots,
+             (unsigned long long) kept, width, degree);
+    handle = cuvs_cagra_compact(source.entry->handle, keep, (int64_t) request.n_slots, cmd->metric,
+                                (int) cmd->graph_degree, (int) cmd->intermediate_graph_degree,
+                                device, &retry);
+    reply.status = CUVS_STATUS_BUILD_FAILED;
+    CuvsCagraFoldShape shape = {0};
+
+    if (!handle || cuvs_cagra_fold_shape(handle, &shape) != 0 || shape.rows != kept ||
+        shape.dim != cmd->dim)
+        goto done;
+    do {
+        if (shm_key_random((unsigned char *) &nonce, sizeof(nonce)) != 0)
+            goto done;
+    } while (!nonce || nonce == request.graph_nonce || nonce == request.base_nonce);
+
+    /* Like CREATE INDEX, make the new base recoverable before PG can
+     * publish it. A failed save only leaves a later restart to rehydrate. */
+    if (requested[0] && resolve_page_root(requested, root))
+    {
+        PageStorageScope *scope = page_storage_get(cmd->db_oid, cmd->index_oid);
+        CuvsPageManifest manifest = {
+            .system_identifier = request.system_identifier, .index_nonce = request.index_nonce,
+            .base_nonce = nonce, .build_xid = request.build_xid,
+            .head = {.graph_nonce = nonce, .n_slots = kept},
+            .db_oid = cmd->db_oid, .index_oid = cmd->index_oid, .dim = cmd->dim, .metric = cmd->metric,
+        };
+
+        if (scope)
+        {
+            pthread_mutex_lock(&scope->gate);
+            persisted = persist_page_checkpoint(cmd, root, handle, device, &manifest, false) == 0;
+            pthread_mutex_unlock(&scope->gate);
+            page_storage_put(scope);
+        }
+        if (!persisted)
+            LOG_WARN("[page_rebuild] db=%u index=%u could not checkpoint graph %016llx\n",
+                     cmd->db_oid, cmd->index_oid, (unsigned long long) nonce);
+    }
+
+    rebuilt = calloc(1, sizeof(*rebuilt));
+    pthread_mutex_lock(&g_index_mutex);
+    release_build_vram(needed, device);
+    reserved = false;
+    if (!rebuilt || source.entry->fold_retired || g_n_indexes + g_n_page_graphs >= g_max_indexes)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        reply.status = CUVS_STATUS_NOT_FOUND;
+        goto done;
+    }
+    *rebuilt = (PageCagraGraph) {
+        .system_identifier = request.system_identifier,
+        .db_oid = cmd->db_oid, .index_oid = cmd->index_oid,
+        .index_nonce = request.index_nonce, .base_nonce = nonce, .graph_nonce = nonce,
+        .n_slots = kept, .build_xid = request.build_xid,
+        .dim = cmd->dim, .metric = cmd->metric, .gpu = device, .handle = handle,
+        .bytes = estimate_vram_bytes((int64_t) kept, (int) cmd->dim, (int) shape.degree),
+        .boundary = {.graph_rows = kept}, .producer_boot = request.boot_id,
+        .saved_head = {.graph_nonce = persisted ? nonce : 0, .n_slots = persisted ? kept : 0},
+        .saved_at_us = admission_mono_us(), .loaded_at = time(NULL),
+        .registered_order = ++g_page_access, .next = g_page_graphs,
+    };
+    memcpy(rebuilt->storage_root, source.entry->storage_root, sizeof(rebuilt->storage_root));
+    (void) cuvs_page_overlay_start_boot(&rebuilt->overlay, request.boot_id, 0);
+    g_page_graphs = rebuilt;
+    ++g_n_page_graphs;
+    g_page_graph_bytes[device] += rebuilt->bytes;
+    pthread_mutex_unlock(&g_index_mutex);
+    rebuilt = NULL;
+    handle = NULL;
+    out = (CuvsPageRebuildReply) {
+        .graph_nonce = nonce, .n_slots = kept, .width_before = width,
+        .width_after = (uint32_t) shape.degree,
+    };
+    reply.status = CUVS_STATUS_OK;
+    LOG_INFO("[page_rebuild] db=%u index=%u gpu=%d nonce=%016llx parent=%016llx slots=%llu kept=%llu"
+             " width=%u->%llu checkpoint=%d ivfpq_retry=%d\n",
+             cmd->db_oid, cmd->index_oid, device, (unsigned long long) nonce,
+             (unsigned long long) request.graph_nonce, (unsigned long long) request.n_slots,
+             (unsigned long long) kept, width, (unsigned long long) shape.degree, persisted, retry);
+
+done:
+    if (reserved)
+    {
+        pthread_mutex_lock(&g_index_mutex);
+        release_build_vram(needed, device);
+        pthread_mutex_unlock(&g_index_mutex);
+    }
+    if (handle)
+        cuvs_cagra_free(handle, device);
+    free(rebuilt);
+    page_graph_fold_unpin(&source);
+    free(keep);
+    if (send_all(client_fd, &reply, sizeof(reply)) == 0 && reply.status == CUVS_STATUS_OK)
+        (void) send_all(client_fd, &out, sizeof(out));
+    release_retired_page_overlays();
+}
+
+/* PG published the rebuilt base, or discarded it. Old graphs leave through
+ * the retirement path, which releases their BF copies and overlays after
+ * the last pinned search. */
+static void
+handle_page_rebuild_result(int client_fd, const CuvsCmdFrame *cmd)
+{
+    CuvsPageRebuildResult result = {0};
+    CuvsReplyHeader reply = {.status = CUVS_STATUS_ERROR};
+    uint32_t retired = 0;
+
+    if (recv_all(client_fd, &result, sizeof(result)) == 0 && result.length == sizeof(result) &&
+        !result.reserved && cmd->db_oid && cmd->index_oid && result.system_identifier &&
+        result.index_nonce && result.graph_nonce && result.parent_base_nonce &&
+        result.parent_base_nonce != result.graph_nonce)
+    {
+        pthread_mutex_lock(&g_index_mutex);
+        /* After publication no PG request can name the replaced base, even
+         * if the new graph was evicted meanwhile. A delayed result for an
+         * earlier rebuild names only its own parent base. */
+        reply.status = result.transition_lsn ? CUVS_STATUS_OK : CUVS_STATUS_NOT_FOUND;
+        for (PageCagraGraph **link = &g_page_graphs; *link;)
+        {
+            PageCagraGraph *entry = *link;
+            bool lineage = entry->system_identifier == result.system_identifier &&
+                entry->db_oid == cmd->db_oid && entry->index_oid == cmd->index_oid &&
+                entry->index_nonce == result.index_nonce;
+            bool retire = lineage && (result.transition_lsn ?
+                entry->base_nonce == result.parent_base_nonce :
+                entry->base_nonce == result.graph_nonce && entry->graph_nonce == result.graph_nonce);
+
+            if (retire)
+            {
+                *link = entry->next;
+                --g_n_page_graphs;
+                retire_page_graph_locked(entry, true);
+                ++retired;
+                reply.status = CUVS_STATUS_OK;
+            }
+            else
+                link = &entry->next;
+        }
+        if (result.transition_lsn)
+            prune_page_ancestors_locked(cmd->db_oid, cmd->index_oid, result.system_identifier,
+                                        result.index_nonce, result.parent_base_nonce, 0, 0);
+        pthread_mutex_unlock(&g_index_mutex);
+    }
+    (void) send_all(client_fd, &reply, sizeof(reply));
+    release_retired_fold_graphs();
+    release_retired_page_overlays();
+    LOG_INFO("[page_rebuild_%s] db=%u index=%u nonce=%016llx lsn=%llX retired=%u status=%u\n",
+             result.transition_lsn ? "commit" : "discard", cmd->db_oid, cmd->index_oid,
+             (unsigned long long) result.graph_nonce, (unsigned long long) result.transition_lsn,
+             retired, reply.status);
+}
 #endif
 
 static void *
@@ -20452,6 +20740,12 @@ connection_thread(void *arg)
 #ifdef CUVS_CAGRA_FOLD_ENABLED
         case CUVS_OP_PAGE_RECOVERY:
             handle_page_recovery(client_fd, &cmd);
+            break;
+        case CUVS_OP_PAGE_REBUILD:
+            handle_page_rebuild(client_fd, &cmd);
+            break;
+        case CUVS_OP_PAGE_REBUILD_RESULT:
+            handle_page_rebuild_result(client_fd, &cmd);
             break;
 #endif
         case CUVS_OP_FOLD_READY:
