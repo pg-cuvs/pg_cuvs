@@ -1907,6 +1907,8 @@ def run(work, logs, *, u12_only=False):
     source_off = work / "off"
     copy_source(ROOT, source_on)
     build(source_on, 1, logs / "build-on.log")
+    command([sys.executable, "-B", CASES / "socket_owner.py", source_on / "pg_cuvs_server"],
+            logs / "socket-owner.log")
     build(source_on, 1, logs / "install.log", install=stage)
     check_corrupt_vacuum(Cluster(work / "corrupt", bindir, logs), source_on / "pg_cuvs_server")
     check_corrupt_prefix(Cluster(work / "prefix", bindir, logs), source_on / "pg_cuvs_server")
