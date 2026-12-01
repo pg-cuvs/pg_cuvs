@@ -1492,6 +1492,22 @@ test-page-fold-lifetime:
 	    -Wl,--gc-sections -Wl,--wrap=cuvs_cagra_free -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
 	./$@
 
+EXTRA_CLEAN += test-page-sweep
+.PHONY: test-page-sweep
+ifeq ($(shell uname -s),Linux)
+test-unit: test-page-sweep
+endif
+# the daemon's answer to the recovery launcher: a database is quiet only after
+# its own sweep at the current generation and for at most one interval, and
+# evictions, discarded folds, missed checks and scans ask for another.
+test-page-sweep:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_CAGRA_FOLD_ENABLED -ffunction-sections -fdata-sections -I src \
+	    test/unit/test_page_sweep.c src/cuvs_ipc.c src/cuvs_util.c \
+	    src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+	    src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+	    -Wl,--gc-sections -Wl,--wrap=cuvs_cagra_free -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
+	./$@
+
 EXTRA_CLEAN += test-page-recovery-lifetime
 .PHONY: test-page-recovery-lifetime
 ifeq ($(shell uname -s),Linux)

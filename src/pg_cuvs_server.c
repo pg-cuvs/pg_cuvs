@@ -546,6 +546,134 @@ static unsigned g_page_recovery_owners;
 static unsigned g_page_bf_owners;
 static unsigned g_shutdown_commands;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
+/* How long a database stays quiet after a sweep found nothing to do: the
+ * longest a committed index the daemon has no record of waits for a sweep,
+ * and the interval of routine reconciliation sweeps. A lost graph of an
+ * index a sweep could not see asks again after the same wait. A sweep that
+ * sees an index but cannot recover it reports no DONE, so the launcher
+ * sweeps that database again on its next pass. */
+#define PAGE_SWEEP_QUIET_US (UINT64_C(60) * 1000000)
+
+/* Recovery sweeps of one database, under g_index_mutex. A database is quiet
+ * once a sweep checked every CAGRA index it could see and found nothing to
+ * recover. Quiet only postpones the next sweep, for PAGE_SWEEP_QUIET_US: a
+ * sweep cannot see an index whose build has not committed or that CREATE
+ * INDEX CONCURRENTLY has not validated, and such an index may lack its graph
+ * without any later event the daemon observes. A change that can leave a
+ * PostgreSQL head without its resident graph advances the generation and
+ * asks for a sweep at once, and a sweep that started before the change
+ * cannot report the database quiet. An unknown database, a new PostgreSQL
+ * life and a daemon restart start not quiet. */
+typedef struct PageSweepState
+{
+    struct PageSweepState *next;
+    uint64_t system_identifier;
+    uint64_t boot_id;
+    uint64_t generation;
+    uint64_t quiet_until_us;
+    uint64_t absent_at_us;   /* last scan miss that asked for a sweep */
+    uint32_t db_oid;
+    bool quiet;
+} PageSweepState;
+
+/* An index incarnation whose graph left the registry while PostgreSQL may
+ * still need it. A sweep cannot see an index whose build has not committed,
+ * so only a recovery check of that incarnation, or a DROP of the index,
+ * clears the record. A REINDEX keeps the OID, so the nonce tells them apart. */
+typedef struct PageSweepMissing
+{
+    struct PageSweepMissing *next;
+    uint64_t system_identifier;
+    uint64_t index_nonce;
+    uint64_t quiet_until_us;
+    uint32_t db_oid;
+    uint32_t index_oid;
+} PageSweepMissing;
+
+static PageSweepState *g_page_sweeps;
+static PageSweepMissing *g_page_sweep_missing;
+static bool g_page_sweep_untracked; /* a record could not be allocated: never quiet */
+
+static void
+page_sweep_lost_locked(uint64_t system, uint32_t db, uint32_t index, uint64_t nonce)
+{
+    PageSweepMissing *missing;
+
+    for (PageSweepState *state = g_page_sweeps; state; state = state->next)
+        if (state->system_identifier == system && state->db_oid == db)
+        {
+            ++state->generation;
+            state->quiet = false;
+        }
+    for (missing = g_page_sweep_missing; missing; missing = missing->next)
+        if (missing->system_identifier == system && missing->db_oid == db &&
+            missing->index_oid == index && missing->index_nonce == nonce)
+            break;
+    if (!missing && (missing = calloc(1, sizeof(*missing))) != NULL)
+    {
+        missing->system_identifier = system;
+        missing->db_oid = db;
+        missing->index_oid = index;
+        missing->index_nonce = nonce;
+        missing->next = g_page_sweep_missing;
+        g_page_sweep_missing = missing;
+    }
+    if (missing)
+        missing->quiet_until_us = 0;
+    else
+        g_page_sweep_untracked = true;
+}
+
+/* Zero system identifier and nonce match every cluster and incarnation
+ * (DROP carries neither). */
+static void
+page_sweep_found_locked(uint64_t system, uint32_t db, uint32_t index, uint64_t nonce)
+{
+    PageSweepMissing **link = &g_page_sweep_missing;
+
+    while (*link)
+    {
+        PageSweepMissing *missing = *link;
+
+        if ((!system || missing->system_identifier == system) &&
+            missing->db_oid == db && missing->index_oid == index &&
+            (!nonce || missing->index_nonce == nonce))
+        {
+            *link = missing->next;
+            free(missing);
+        }
+        else
+            link = &missing->next;
+    }
+}
+
+static uint64_t admission_mono_us(void);
+
+/* PostgreSQL searched an incarnation the daemon holds no graph of. A sweep
+ * may have settled the database while the index was not visible to it, such
+ * as a build that committed after a daemon restart, so ask for one, at most
+ * once per PAGE_SWEEP_QUIET_US for each database: scans keep missing until a
+ * sweep recovers the graph, and some indexes (unlogged ones) never get one. */
+static void
+page_sweep_absent_locked(uint32_t db, uint32_t index, const CuvsPageSearchRequest *head)
+{
+    uint64_t now = admission_mono_us();
+
+    for (const PageCagraGraph *entry = g_page_graphs; entry; entry = entry->next)
+        if (entry->system_identifier == head->system_identifier && entry->db_oid == db &&
+            entry->index_oid == index && entry->index_nonce == head->index_nonce)
+            return;
+    for (PageSweepState *state = g_page_sweeps; state; state = state->next)
+        if (state->system_identifier == head->system_identifier && state->db_oid == db)
+        {
+            if (state->absent_at_us && now - state->absent_at_us < PAGE_SWEEP_QUIET_US)
+                return;
+            state->absent_at_us = now;
+        }
+    page_sweep_lost_locked(head->system_identifier, db, index, head->index_nonce);
+}
+#endif
+#ifdef CUVS_CAGRA_FOLD_ENABLED
 /* A gate protects one (db, index) namespace. File operations within it
  * always select an exact incarnation. A page DROP covers that namespace. */
 typedef struct PageStorageScope
@@ -783,6 +911,11 @@ discard_page_fold_locked(PageCagraGraph *parent, const char *reason)
         candidate->search_invalidated = true;
         if (candidate->fold_pins == 0)
             defer_fold_graph_dispose(candidate);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        /* PostgreSQL may have committed the discarded head. */
+        page_sweep_lost_locked(parent->system_identifier, parent->db_oid, parent->index_oid,
+                               parent->index_nonce);
+#endif
     }
 }
 
@@ -812,6 +945,9 @@ free_page_graph(PageCagraGraph **link)
 
     *link = entry->next;
     --g_n_page_graphs;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    page_sweep_lost_locked(entry->system_identifier, entry->db_oid, entry->index_oid, entry->index_nonce);
+#endif
     retire_page_graph_locked(entry, false);
 }
 
@@ -1017,6 +1153,9 @@ drop_page_graphs(uint32_t db_oid, uint32_t index_oid)
         else
             link = &entry->next;
     }
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    page_sweep_found_locked(0, db_oid, index_oid, 0);
+#endif
 }
 
 static bool
@@ -10886,6 +11025,10 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
 
         if (page_build->flags & CUVS_PAGE_BUILD_DEFER_LEGACY)
             ++g_page_deferral_epoch;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        page_sweep_lost_locked(page_build->system_identifier, cmd->db_oid, cmd->index_oid,
+                               page_build->index_nonce);
+#endif
         pthread_mutex_unlock(&g_index_mutex);
         munmap(mem, total);
         LOG_WARN("pg_cuvs_server: page-format BUILD %u/%u has no attached dataset; using exact heap search\n",
@@ -10995,6 +11138,11 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
         }
         if (page_status == 0 && (page_build->flags & CUVS_PAGE_BUILD_DEFER_LEGACY))
             ++g_page_deferral_epoch;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (page_status == 0 && entry == NULL)
+            page_sweep_lost_locked(page_build->system_identifier, cmd->db_oid, cmd->index_oid,
+                               page_build->index_nonce);
+#endif
         pthread_mutex_unlock(&g_index_mutex);
         munmap(mem, total);
         if (page_status != 0)
@@ -17655,6 +17803,10 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
     clock_gettime(CLOCK_MONOTONIC, &start);
     pthread_mutex_lock(&g_index_mutex);
     PageCagraGraph *graph = find_page_graph(cmd, &request);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (!graph)
+        page_sweep_absent_locked(cmd->db_oid, cmd->index_oid, &request);
+#endif
     if (!graph || graph->dim != cmd->dim || graph->metric != cmd->metric)
         reply.status = CUVS_STATUS_NOT_FOUND;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -18831,6 +18983,11 @@ handle_page_fold_result(int client_fd, const CuvsCmdFrame *cmd)
                 page_fold_result_locked(&result, received_us);
         else
             reply.status = CUVS_STATUS_NOT_FOUND;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (result.transition_lsn && reply.status != CUVS_STATUS_OK)
+            page_sweep_lost_locked(result.event.system_identifier, result.event.db_oid,
+                                   result.event.index_oid, result.event.index_nonce);
+#endif
         pthread_mutex_unlock(&g_index_mutex);
     }
     (void) send_all(client_fd, &reply, sizeof(reply));
@@ -19219,6 +19376,10 @@ find_resident_search_graph_locked(const CuvsCmdFrame *cmd, const CuvsPageOverlay
                                     request->base.index_nonce, request->base.base_nonce, request->boot_id,
                                     request->base.reserved);
     graph = find_page_overlay_graph(cmd, request, owner, observe);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (!graph)
+        page_sweep_absent_locked(cmd->db_oid, cmd->index_oid, &request->base);
+#endif
     if (cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT && graph &&
         !(*owner)->ancestor_until_xid && (*owner)->overlay.boot_id == request->boot_id)
         defer_page_overlay_release(
@@ -21037,6 +21198,82 @@ done:
 }
 
 static void
+handle_page_sweep(int client_fd, const CuvsCmdFrame *cmd)
+{
+    CuvsPageSweepRequest request;
+    CuvsReplyHeader reply = {.status = CUVS_STATUS_ERROR};
+    PageSweepState *state = NULL;
+    uint64_t now = admission_mono_us();
+
+    if (recv_all(client_fd, &request, sizeof(request)) != 0 || request.length != sizeof(request) ||
+        !cmd->db_oid || !request.system_identifier || !request.boot_id ||
+        (request.operation != CUVS_PAGE_SWEEP_QUERY && request.operation != CUVS_PAGE_SWEEP_DONE))
+    {
+        (void) send_all(client_fd, &reply, sizeof(reply));
+        return;
+    }
+    pthread_mutex_lock(&g_index_mutex);
+    for (state = g_page_sweeps; state; state = state->next)
+        if (state->system_identifier == request.system_identifier && state->db_oid == cmd->db_oid)
+            break;
+    if (request.operation == CUVS_PAGE_SWEEP_QUERY)
+    {
+        bool work;
+
+        if (!state && (state = calloc(1, sizeof(*state))) != NULL)
+        {
+            /* Start from this daemon's random ID, so a worker granted a
+             * generation by an earlier daemon cannot report this one quiet. */
+            (void) pthread_once(&g_page_daemon_once, initialize_page_daemon_id);
+            state->generation = g_page_daemon_id;
+            state->system_identifier = request.system_identifier;
+            state->db_oid = cmd->db_oid;
+            state->next = g_page_sweeps;
+            g_page_sweeps = state;
+        }
+        if (state && state->boot_id != request.boot_id)
+        {
+            state->boot_id = request.boot_id;
+            ++state->generation;
+            state->quiet = false;
+        }
+        /* Routine work on resident graphs (a due reconciliation, a fold
+         * PostgreSQL may have committed, a build no check adopted yet) waits
+         * for the periodic sweep, so graphs whose timers fall apart do not
+         * add sweeps. */
+        work = !state || !state->quiet || now >= state->quiet_until_us || g_page_sweep_untracked;
+        for (const PageSweepMissing *missing = g_page_sweep_missing; missing && !work; missing = missing->next)
+            work = missing->system_identifier == request.system_identifier &&
+                missing->db_oid == cmd->db_oid && now >= missing->quiet_until_us;
+        request.generation = state ? state->generation : 0;
+        reply.status = CUVS_STATUS_OK;
+        reply.n_results = work ? 1 : 0;
+    }
+    else if (state && state->boot_id == request.boot_id && state->generation == request.generation)
+    {
+        /* The sweep checked every index PostgreSQL could see. What it could
+         * not settle (an old incarnation, an index not committed yet, already
+         * dropped or unlogged) waits before it asks for another sweep. */
+        for (PageSweepMissing *missing = g_page_sweep_missing; missing; missing = missing->next)
+            if (missing->system_identifier == request.system_identifier &&
+                missing->db_oid == cmd->db_oid && now >= missing->quiet_until_us)
+                missing->quiet_until_us = now + PAGE_SWEEP_QUIET_US;
+        if (!state->quiet)
+            LOG_INFO("[page_sweep] db=%u quiet generation=%llu mono_us=%llu\n", cmd->db_oid,
+                     (unsigned long long) state->generation, (unsigned long long) now);
+        state->quiet = true;
+        state->quiet_until_us = now + PAGE_SWEEP_QUIET_US;
+        reply.status = CUVS_STATUS_OK;
+    }
+    else
+        reply.status = CUVS_STATUS_NOT_FOUND;
+    pthread_mutex_unlock(&g_index_mutex);
+    if (send_all(client_fd, &reply, sizeof(reply)) == 0 && reply.status == CUVS_STATUS_OK &&
+        request.operation == CUVS_PAGE_SWEEP_QUERY)
+        (void) send_all(client_fd, &request.generation, sizeof(request.generation));
+}
+
+static void
 handle_page_recovery(int client_fd, const CuvsCmdFrame *cmd)
 {
     CuvsPageRecoveryRequest request;
@@ -21073,6 +21310,16 @@ handle_page_recovery(int client_fd, const CuvsCmdFrame *cmd)
             page_storage_observe_locked(scope, &request);
         reply.status = page_recovery_resident_locked(cmd, &request) ?
             CUVS_STATUS_OK : CUVS_STATUS_NOT_FOUND;
+        /* This incarnation is committed and the sweep sees it, so its result
+         * decides. A missing graph counts as lost until a later check finds
+         * it resident: the database may already be quiet, and the recovery
+         * after this check can still fail. */
+        if (reply.status == CUVS_STATUS_OK)
+            page_sweep_found_locked(request.system_identifier, cmd->db_oid, cmd->index_oid,
+                                    request.index_nonce);
+        else
+            page_sweep_lost_locked(request.system_identifier, cmd->db_oid, cmd->index_oid,
+                                   request.index_nonce);
         if (reply.status == CUVS_STATUS_OK)
         {
             PageCagraGraph *entry = page_reconcile_current_locked(cmd, &request);
@@ -21642,6 +21889,9 @@ connection_thread(void *arg)
             break;
         case CUVS_OP_PAGE_REBUILD_RESULT:
             handle_page_rebuild_result(client_fd, &cmd);
+            break;
+        case CUVS_OP_PAGE_SWEEP:
+            handle_page_sweep(client_fd, &cmd);
             break;
 #endif
         case CUVS_OP_FOLD_READY:

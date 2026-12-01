@@ -1902,6 +1902,40 @@ done:
 }
 
 int
+cuvs_ipc_page_sweep(const char *socket_path, uint32_t db_oid, CuvsPageSweepRequest *request,
+                    bool *work)
+{
+    const int timeout_sec = 1;
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_SWEEP, .db_oid = db_oid};
+    CuvsReplyHeader reply;
+    int sock, canceled;
+    int status = CUVS_STATUS_UNAVAILABLE;
+
+    *work = true;
+    if (!socket_path || !socket_path[0])
+        return status;
+    sock = uds_connect_wait(socket_path, timeout_sec, &canceled);
+    if (sock < 0)
+        return canceled ? CUVS_STATUS_CANCELED : status;
+    status = CUVS_STATUS_ERROR;
+    if (send_cmd(sock, &cmd) == 0 && send_all(sock, request, sizeof(*request)) == 0 &&
+        recv_all_interruptible_with_deadline(sock, &reply, sizeof(reply), timeout_sec, true) == 0)
+    {
+        status = (int) reply.status;
+        if (status == CUVS_STATUS_OK && request->operation == CUVS_PAGE_SWEEP_QUERY)
+        {
+            if (recv_all_interruptible_with_deadline(sock, &request->generation,
+                                                     sizeof(request->generation), timeout_sec, true) == 0)
+                *work = reply.n_results != 0;
+            else
+                status = CUVS_STATUS_ERROR;
+        }
+    }
+    close(sock);
+    return status;
+}
+
+int
 cuvs_ipc_page_recover(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
                      uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
                      uint32_t algo, const char *root, const CuvsPageRecoveryRequest *request,

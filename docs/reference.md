@@ -800,6 +800,13 @@ not reclaimed either.
 On a preloaded primary, a background worker recovers WAL-logged page-format
 CAGRA indexes after a daemon or PostgreSQL restart. It checks a saved GPU graph
 against the committed page history and reads any missing rows from PostgreSQL.
+It asks the daemon before it visits a database. A database in which the last
+visit found nothing to recover is visited again after 60 seconds, which also
+runs the routine checkpoint reconciliation, and at once when the daemon has lost
+a graph there, when a recovery check found one missing, or when a scan named an
+index the daemon holds no graph of (at most once a minute for each database). A committed index
+the daemon has no record of, such as one built in a transaction that was still
+open when the daemon restarted, is recovered within those 60 seconds.
 The daemon stores checkpoints and their manifests in the index's storage
 directory, honoring its `index_dir` option.
 A compaction rebuild checkpoints the new base before PostgreSQL publishes it.

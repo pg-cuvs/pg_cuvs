@@ -181,7 +181,7 @@ exists for 0.9.0.
 
 - With experimental page-format CAGRA builds with native folding, the recovery
   worker, which checks each CAGRA index with the daemon and which the launcher
-  starts again in each database as soon as the previous sweep ends, held a
+  started again in each database as soon as the previous sweep ended, held a
   snapshot for the whole check. A VACUUM that overlapped it could not remove rows
   deleted just before, in any table of that database, and a page-format index kept
   such rows as live graph slots, so a scan whose top `cuvs.k` candidates were those
@@ -191,6 +191,24 @@ exists for 0.9.0.
   for a moment, so this happens less often but can still happen. A recovery that
   rebuilds a graph from the heap also holds a transaction ID, which holds back
   VACUUM the same way, until the daemon has installed the graph.
+- With experimental page-format CAGRA builds with native folding, the recovery
+  launcher now asks the daemon before it starts a sweep of a database. A database
+  in which the last sweep found nothing to recover is swept again after 60
+  seconds, instead of as soon as the previous sweep ended, and at once after a
+  daemon or PostgreSQL restart, after the daemon evicts a graph, discards a fold
+  or cannot apply a committed one, and after a recovery check finds a graph
+  missing; a scan that names an index whose graph the daemon lacks asks for a
+  sweep at most once a minute per database. Checkpoint reconciliation, a fold offered to PostgreSQL and a new
+  build's first reconciliation wait for the next sweep, at most 60 seconds. An
+  index that a sweep could not see when the daemon restarted (a build not yet
+  committed, or not yet validated by `CREATE INDEX CONCURRENTLY`) is recovered by
+  the first sweep about 60 seconds after the last one, and answers from the heap
+  until then. A database with nothing to recover is swept, and takes a catalog
+  snapshot, once a minute instead of continuously; a sweep that cannot settle a
+  database (an index it cannot lock or check, a recovery that fails) still sends
+  the launcher back to it on the next pass. With an older daemon, which
+  does not answer the question, the launcher keeps sweeping every database as
+  before.
 - An index scan, `pg_cuvs_batch_search` or `cuvs_filtered_knn` on a `cagra`, `flat` or
   `ivfpq` index could return wrong rows without an error after the index was rebuilt
   under the same OID while the daemon kept another build: after `TRUNCATE` (and after
