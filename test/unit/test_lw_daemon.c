@@ -410,6 +410,10 @@ test_host_headroom_tree(void)
     put(root, "/sys/fs/cgroup/a/b/memory.max", "500000000\n");   /* leaf tighter */
     put(root, "/sys/fs/cgroup/a/b/memory.current", "100000000\n");
     CHECK(headroom_tree(root, UINT64_MAX, err, sizeof(err)) == 200000000ull);
+    /* the page cache and reclaimable slab of the leaf's current are room for the daemon's host guard too */
+    put(root, "/sys/fs/cgroup/a/b/memory.stat", "anon 1000\nactive_file 60000000\ninactive_file 30000000\nslab_reclaimable 10000000\n");
+    CHECK(headroom_tree(root, UINT64_MAX, err, sizeof(err)) == 250000000ull);
+    put(root, "/sys/fs/cgroup/a/b/memory.stat", "anon 1000\n");
     put(root, "/sys/fs/cgroup/a/b/memory.current", "600000000\n");  /* over limit */
     CHECK(headroom_tree(root, UINT64_MAX, err, sizeof(err)) == 0);
     put(root, "/sys/fs/cgroup/a/b/memory.current", "100000000\n");

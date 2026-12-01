@@ -6994,7 +6994,8 @@ lw_pending_release(uint64_t lw_ub, int device_id)
 }
 
 static uint64_t hnsw_host_headroom(uint64_t requested, char *error, size_t error_len);
-/* host_guard = min(MemAvailable/2, each cgroup ancestor's remaining/2); 0 on a
+/* host_guard = min(MemAvailable/2, each cgroup ancestor's remaining/2), where remaining counts the reclaimable page cache
+ * and slab of memory.current as room (cuvs_cgroup_reclaimable_at); 0 on a
  * cgroup v1 memory controller or any read failure (ADR-088 decision 5). */
 static uint64_t
 lw_host_guard_bytes(void)
@@ -17280,92 +17281,18 @@ handle_inject_build_oom(int client_fd, const CuvsCmdFrame *cmd)
  * permanent registry. Holding g_index_mutex during the cuVS call also excludes
  * legacy GPU builders/search work, whose memory is otherwise not a reservation
  * in this admission estimate. Cancel/owner EOF remains observable on its FD. */
-/* Host RAM headroom reader with injectable roots (tests use a fake tree).
- * hnsw_host_headroom() below is the production entry with the real paths. */
-typedef struct HostHeadroomPaths {
-    const char *meminfo;      /* /proc/meminfo */
-    const char *self_cgroup;  /* /proc/self/cgroup */
-    const char *cgroup_root;  /* /sys/fs/cgroup */
-} HostHeadroomPaths;
+/* Host RAM headroom with injectable roots (tests use a fake tree): half of what cuvs_host_memory_remaining_at reads,
+ * at most `requested`; 0 on any failure. hnsw_host_headroom() below is the production entry with the real paths. */
+typedef CuvsHostMemPaths HostHeadroomPaths;
 
 static uint64_t
 host_headroom_at(const HostHeadroomPaths *paths, uint64_t requested,
                  char *error, size_t error_len)
 {
-    FILE *f = fopen(paths->meminfo, "r");
-    char line[4096];
-    unsigned long long available = 0;
-    if (!f) return 0;
-    while (fgets(line, sizeof(line), f))
-        if (sscanf(line, "MemAvailable: %llu kB", &available) == 1) break;
-    fclose(f);
-    if (!available || available > UINT64_MAX / 1024) return 0;
-    uint64_t budget = available * 1024 / 2;
-    if (requested < budget) budget = requested;
-    /* Unified cgroup: include every ancestor, since a parent's remaining
-     * memory limit constrains us even when the leaf says max. */
-    f = fopen(paths->self_cgroup, "r");
-    if (!f) return 0; // an unreadable cgroup limit is not unlimited
-    if (f)
-    {
-        while (fgets(line, sizeof(line), f))
-        {
-            if (strncmp(line, "0::", 3))
-            {
-                // Do not silently ignore a legacy memory-controller limit.
-                // The bounded path currently resolves unified cgroup v2 only.
-                char *first = strchr(line, ':'), *last;
-                if (first && (last = strchr(first + 1, ':')) != NULL)
-                {
-                    *last = '\0';
-                    char *save = NULL;
-                    char *controller = strtok_r(first + 1, ",", &save);
-                    while (controller)
-                    {
-                        if (strcmp(controller, "memory") == 0)
-                        {
-                            snprintf(error, error_len, "HNSW capacity: cgroup v1 memory controller is unsupported; use verified cgroup v2");
-                            fclose(f); return 0;
-                        }
-                        controller = strtok_r(NULL, ",", &save);
-                    }
-                }
-                continue;
-            }
-            char group[4096], path[8192 + 512];
-            snprintf(group, sizeof(group), "%s", line + 3);
-            group[strcspn(group, "\n")] = '\0';
-            if (strstr(group, "..")) { fclose(f); return 0; }
-            for (;;)
-            {
-                unsigned long long limit, current;
-                FILE *m;
-                snprintf(path, sizeof(path), "%s%s/memory.max", paths->cgroup_root, group);
-                m = fopen(path, "r");
-                if (m)
-                {
-                    int numeric = fscanf(m, "%llu", &limit) == 1;
-                    fclose(m);
-                    if (numeric)
-                    {
-                        snprintf(path, sizeof(path), "%s%s/memory.current", paths->cgroup_root, group);
-                        m = fopen(path, "r");
-                        if (!m) { fclose(f); return 0; }
-                        int ok = fscanf(m, "%llu", &current) == 1;
-                        fclose(m);
-                        if (!ok) { fclose(f); return 0; }
-                        uint64_t remaining = current < limit ? (limit - current) / 2 : 0;
-                        if (remaining < budget) budget = remaining;
-                    }
-                }
-                char *slash = strrchr(group, '/');
-                if (!slash) break;
-                *slash = '\0';
-            }
-        }
-        fclose(f);
-    }
-    return budget;
+    uint64_t remaining;
+    if (cuvs_host_memory_remaining_at(paths, &remaining, error, error_len) != 0)
+        return 0;
+    return requested < remaining / 2 ? requested : remaining / 2;
 }
 
 static uint64_t
