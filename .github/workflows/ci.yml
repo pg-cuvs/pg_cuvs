@@ -381,6 +381,16 @@ jobs:
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           make test-k3-digest
 
+      - name: pg_cuvs_hnsw build progress view (live backend, fake daemon)
+        timeout-minutes: 10
+        env:
+          PGDATABASE: postgres
+        shell: bash
+        if: ${{ !cancelled() && steps.shim-setup.outcome == 'success' }}
+        run: |
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          make test-hnsw-progress
+
   page-format:
     name: CAGRA page format (CPU shim)
     needs: scope
