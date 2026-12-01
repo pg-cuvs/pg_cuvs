@@ -25,7 +25,7 @@
 --   rls_s_admin     BYPASSRLS, SELECT on both
 --   rls_s_monitor   member of pg_monitor, no privilege on the tables
 --   rls_s_readall   member of pg_read_all_stats, no privilege on the tables
---   postgres        superuser
+--   rls_s_super     superuser
 --
 -- REQUIRES: pg_cuvs_server running (the CPU shim is enough); cuvs.index_dir writable.
 \set ON_ERROR_STOP on
@@ -40,6 +40,7 @@ DROP ROLE IF EXISTS rls_s_nogrant;
 DROP ROLE IF EXISTS rls_s_admin;
 DROP ROLE IF EXISTS rls_s_monitor;
 DROP ROLE IF EXISTS rls_s_readall;
+DROP ROLE IF EXISTS rls_s_super;
 RESET client_min_messages;
 CREATE ROLE rls_s_owner;
 CREATE ROLE rls_s_fowner;
@@ -49,6 +50,7 @@ CREATE ROLE rls_s_nogrant;
 CREATE ROLE rls_s_admin BYPASSRLS;
 CREATE ROLE rls_s_monitor IN ROLE pg_monitor;
 CREATE ROLE rls_s_readall IN ROLE pg_read_all_stats;
+CREATE ROLE rls_s_super SUPERUSER;
 CREATE TABLE rls_s_pol   (id int, owner_name text, v vector(4));
 CREATE TABLE rls_s_plain (id int, owner_name text, v vector(4));
 INSERT INTO rls_s_pol   SELECT g, CASE WHEN g % 2 = 0 THEN 'rls_s_alice' ELSE 'rls_s_owner' END, ARRAY[g / 100.0, 0, 0, 0]::vector FROM generate_series(1, 200) g;
@@ -147,7 +149,7 @@ BEGIN
   RESET ROLE;
 END $$;
 SELECT rls_s_read(r) FROM unnest(ARRAY['rls_s_owner', 'rls_s_fowner', 'rls_s_alice', 'rls_s_selonly', 'rls_s_nogrant', 'rls_s_admin',
-                                       'rls_s_monitor', 'rls_s_readall', 'postgres']) r;
+                                       'rls_s_monitor', 'rls_s_readall', 'rls_s_super']) r;
  rls_s_read 
 ------------
  
@@ -165,15 +167,6 @@ SELECT rls_s_read(r) FROM unnest(ARRAY['rls_s_owner', 'rls_s_fowner', 'rls_s_ali
 SELECT caller, source, what FROM rls_s_seen ORDER BY caller, source;
     caller     |          source           |        what        
 ---------------+---------------------------+--------------------
- postgres      | cache_stats()             | rows
- postgres      | fallback_stats()          | plain,policy
- postgres      | index_status()            | force,plain,policy
- postgres      | memory_status()           | rows
- postgres      | search_stats()            | force,plain,policy
- postgres      | view pg_stat_gpu_cache    | rows
- postgres      | view pg_stat_gpu_fallback | plain,policy
- postgres      | view pg_stat_gpu_search   | force,plain,policy
- postgres      | view pg_stat_gpu_shards   | readable
  rls_s_admin   | cache_stats()             | none
  rls_s_admin   | fallback_stats()          | plain,policy
  rls_s_admin   | index_status()            | -
@@ -246,6 +239,15 @@ SELECT caller, source, what FROM rls_s_seen ORDER BY caller, source;
  rls_s_selonly | view pg_stat_gpu_fallback | plain
  rls_s_selonly | view pg_stat_gpu_search   | plain
  rls_s_selonly | view pg_stat_gpu_shards   | readable
+ rls_s_super   | cache_stats()             | rows
+ rls_s_super   | fallback_stats()          | plain,policy
+ rls_s_super   | index_status()            | force,plain,policy
+ rls_s_super   | memory_status()           | rows
+ rls_s_super   | search_stats()            | force,plain,policy
+ rls_s_super   | view pg_stat_gpu_cache    | rows
+ rls_s_super   | view pg_stat_gpu_fallback | plain,policy
+ rls_s_super   | view pg_stat_gpu_search   | force,plain,policy
+ rls_s_super   | view pg_stat_gpu_shards   | readable
 (81 rows)
 
 -- A caller the policy applies to sees no counter of the policy table, so it cannot count the searches of a
@@ -291,3 +293,4 @@ DROP ROLE rls_s_nogrant;
 DROP ROLE rls_s_admin;
 DROP ROLE rls_s_monitor;
 DROP ROLE rls_s_readall;
+DROP ROLE rls_s_super;

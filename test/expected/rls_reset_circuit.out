@@ -12,6 +12,7 @@ DROP ROLE IF EXISTS rls_r_nogrant;
 DROP ROLE IF EXISTS rls_r_admin;
 DROP ROLE IF EXISTS rls_r_monitor;
 DROP ROLE IF EXISTS rls_r_readall;
+DROP ROLE IF EXISTS rls_r_super;
 RESET client_min_messages;
 CREATE ROLE rls_r_owner;
 CREATE ROLE rls_r_alice;
@@ -19,6 +20,7 @@ CREATE ROLE rls_r_nogrant;
 CREATE ROLE rls_r_admin BYPASSRLS;
 CREATE ROLE rls_r_monitor IN ROLE pg_monitor;
 CREATE ROLE rls_r_readall IN ROLE pg_read_all_stats;
+CREATE ROLE rls_r_super SUPERUSER;
 CREATE TABLE rls_r_t (id int, v vector(4));
 INSERT INTO rls_r_t SELECT g, ARRAY[g / 100.0, 0, 0, 0]::vector FROM generate_series(1, 200) g;
 CREATE INDEX rls_r_idx ON rls_r_t USING cagra (v vector_l2_ops);
@@ -39,7 +41,7 @@ BEGIN
 END $$;
 SET client_min_messages = warning;
 SELECT rls_r_try(r) FROM unnest(ARRAY['rls_r_owner', 'rls_r_alice', 'rls_r_nogrant', 'rls_r_admin', 'rls_r_monitor',
-                                      'rls_r_readall', 'postgres']) r;
+                                      'rls_r_readall', 'rls_r_super']) r;
  rls_r_try 
 -----------
  
@@ -55,13 +57,13 @@ RESET client_min_messages;
 SELECT caller, outcome FROM rls_r_outcome ORDER BY caller;
     caller     | outcome 
 ---------------+---------
- postgres      | reset
  rls_r_admin   | denied
  rls_r_alice   | denied
  rls_r_monitor | denied
  rls_r_nogrant | denied
  rls_r_owner   | reset
  rls_r_readall | denied
+ rls_r_super   | reset
 (7 rows)
 
 -- An OID that is no index is an error for every caller, a superuser included (as for pg_cuvs_load, pin and
@@ -83,7 +85,7 @@ BEGIN
   RESET ROLE;
 END $$;
 SET client_min_messages = warning;
-SELECT rls_r_try_bad(r) FROM unnest(ARRAY['rls_r_owner', 'rls_r_nogrant', 'postgres']) r;
+SELECT rls_r_try_bad(r) FROM unnest(ARRAY['rls_r_owner', 'rls_r_nogrant', 'rls_r_super']) r;
  rls_r_try_bad 
 ---------------
  
@@ -95,12 +97,12 @@ RESET client_min_messages;
 SELECT caller, target, sqlstate FROM rls_r_bad ORDER BY caller, target;
     caller     |   target    | sqlstate 
 ---------------+-------------+----------
- postgres      | a table     | 42809
- postgres      | no relation | 42P01
  rls_r_nogrant | a table     | 42809
  rls_r_nogrant | no relation | 42P01
  rls_r_owner   | a table     | 42809
  rls_r_owner   | no relation | 42P01
+ rls_r_super   | a table     | 42809
+ rls_r_super   | no relation | 42P01
 (6 rows)
 
 -- ---- cleanup ----
@@ -113,3 +115,4 @@ DROP ROLE rls_r_nogrant;
 DROP ROLE rls_r_admin;
 DROP ROLE rls_r_monitor;
 DROP ROLE rls_r_readall;
+DROP ROLE rls_r_super;

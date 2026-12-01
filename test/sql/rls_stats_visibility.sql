@@ -25,7 +25,7 @@
 --   rls_s_admin     BYPASSRLS, SELECT on both
 --   rls_s_monitor   member of pg_monitor, no privilege on the tables
 --   rls_s_readall   member of pg_read_all_stats, no privilege on the tables
---   postgres        superuser
+--   rls_s_super     superuser
 --
 -- REQUIRES: pg_cuvs_server running (the CPU shim is enough); cuvs.index_dir writable.
 
@@ -42,6 +42,7 @@ DROP ROLE IF EXISTS rls_s_nogrant;
 DROP ROLE IF EXISTS rls_s_admin;
 DROP ROLE IF EXISTS rls_s_monitor;
 DROP ROLE IF EXISTS rls_s_readall;
+DROP ROLE IF EXISTS rls_s_super;
 RESET client_min_messages;
 CREATE ROLE rls_s_owner;
 CREATE ROLE rls_s_fowner;
@@ -51,6 +52,7 @@ CREATE ROLE rls_s_nogrant;
 CREATE ROLE rls_s_admin BYPASSRLS;
 CREATE ROLE rls_s_monitor IN ROLE pg_monitor;
 CREATE ROLE rls_s_readall IN ROLE pg_read_all_stats;
+CREATE ROLE rls_s_super SUPERUSER;
 
 CREATE TABLE rls_s_pol   (id int, owner_name text, v vector(4));
 CREATE TABLE rls_s_plain (id int, owner_name text, v vector(4));
@@ -123,7 +125,7 @@ BEGIN
 END $$;
 
 SELECT rls_s_read(r) FROM unnest(ARRAY['rls_s_owner', 'rls_s_fowner', 'rls_s_alice', 'rls_s_selonly', 'rls_s_nogrant', 'rls_s_admin',
-                                       'rls_s_monitor', 'rls_s_readall', 'postgres']) r;
+                                       'rls_s_monitor', 'rls_s_readall', 'rls_s_super']) r;
 
 -- Who sees which table's statistics.
 SELECT caller, source, what FROM rls_s_seen ORDER BY caller, source;
@@ -153,3 +155,4 @@ DROP ROLE rls_s_nogrant;
 DROP ROLE rls_s_admin;
 DROP ROLE rls_s_monitor;
 DROP ROLE rls_s_readall;
+DROP ROLE rls_s_super;

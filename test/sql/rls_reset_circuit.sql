@@ -12,6 +12,7 @@ DROP ROLE IF EXISTS rls_r_nogrant;
 DROP ROLE IF EXISTS rls_r_admin;
 DROP ROLE IF EXISTS rls_r_monitor;
 DROP ROLE IF EXISTS rls_r_readall;
+DROP ROLE IF EXISTS rls_r_super;
 RESET client_min_messages;
 CREATE ROLE rls_r_owner;
 CREATE ROLE rls_r_alice;
@@ -19,6 +20,7 @@ CREATE ROLE rls_r_nogrant;
 CREATE ROLE rls_r_admin BYPASSRLS;
 CREATE ROLE rls_r_monitor IN ROLE pg_monitor;
 CREATE ROLE rls_r_readall IN ROLE pg_read_all_stats;
+CREATE ROLE rls_r_super SUPERUSER;
 
 CREATE TABLE rls_r_t (id int, v vector(4));
 INSERT INTO rls_r_t SELECT g, ARRAY[g / 100.0, 0, 0, 0]::vector FROM generate_series(1, 200) g;
@@ -42,7 +44,7 @@ END $$;
 
 SET client_min_messages = warning;
 SELECT rls_r_try(r) FROM unnest(ARRAY['rls_r_owner', 'rls_r_alice', 'rls_r_nogrant', 'rls_r_admin', 'rls_r_monitor',
-                                      'rls_r_readall', 'postgres']) r;
+                                      'rls_r_readall', 'rls_r_super']) r;
 RESET client_min_messages;
 SELECT caller, outcome FROM rls_r_outcome ORDER BY caller;
 
@@ -65,7 +67,7 @@ BEGIN
   RESET ROLE;
 END $$;
 SET client_min_messages = warning;
-SELECT rls_r_try_bad(r) FROM unnest(ARRAY['rls_r_owner', 'rls_r_nogrant', 'postgres']) r;
+SELECT rls_r_try_bad(r) FROM unnest(ARRAY['rls_r_owner', 'rls_r_nogrant', 'rls_r_super']) r;
 RESET client_min_messages;
 SELECT caller, target, sqlstate FROM rls_r_bad ORDER BY caller, target;
 
@@ -79,3 +81,4 @@ DROP ROLE rls_r_nogrant;
 DROP ROLE rls_r_admin;
 DROP ROLE rls_r_monitor;
 DROP ROLE rls_r_readall;
+DROP ROLE rls_r_super;
