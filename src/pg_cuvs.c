@@ -152,6 +152,7 @@ bool  cuvs_debug                  = false;
 /* ADR-075 Phase 2: use the measured physical cost formula when the hardware
  * profile is fully probed. Off → legacy heuristic constants (byte-identical). */
 bool  enable_cuvs_phys_cost       = true;
+static bool cuvs_hnsw_build_disk_check = true;  /* post-scan local disk refusal (53100) */
 char *cuvs_socket_path            = NULL;
 char *cuvs_index_dir              = NULL;
 int   cuvs_daemon_uid             = -1;    /* #119: expected owner uid of cuvs.socket_path; -1 = no check */
@@ -1480,6 +1481,18 @@ _PG_init(void)
         "coefficients (ADR-075 Phase 2). Off, or when the profile is missing/partial: "
         "the legacy heuristic constants are used (byte-identical routing).",
         &enable_cuvs_phys_cost,
+        true,
+        PGC_USERSET,
+        0, NULL, NULL, NULL);
+
+    DefineCustomBoolVariable(
+        "cuvs.hnsw_build_disk_check",
+        "Refuse a source-less pg_cuvs_hnsw build whose local disk estimate exceeds the free space.",
+        "On (default): after the heap scan the build fails with SQLSTATE 53100 before any GPU "
+        "work when PostgreSQL's estimated index pages and node-location spill exceed the free "
+        "space of their filesystem. Off: the build proceeds; on a compressing filesystem the "
+        "index can take less space than the estimate, and a real shortfall fails while writing.",
+        &cuvs_hnsw_build_disk_check,
         true,
         PGC_USERSET,
         0, NULL, NULL, NULL);
@@ -3901,7 +3914,7 @@ cuvs_hnsw_disk_plan_check(Relation indexRel, const CuvsHnswPreflightReply *reply
 
     cuvs_hnsw_disk_evaluate(items, &verdict);
     cuvs_hnsw_disk_detail(items, detail, sizeof(detail));
-    if (!verdict.fits)
+    if (cuvs_hnsw_disk_refuses(&verdict, cuvs_hnsw_build_disk_check))
         ereport(ERROR, (errcode(ERRCODE_DISK_FULL),
                         errmsg("pg_cuvs: HNSW build needs %llu MiB of local disk on the filesystem of %s during the %s; %llu MiB are available for that phase",
                                cuvs_hnsw_disk_need_mib(verdict.short_need),
@@ -3909,7 +3922,10 @@ cuvs_hnsw_disk_plan_check(Relation indexRel, const CuvsHnswPreflightReply *reply
                                cuvs_hnsw_disk_phase_name(verdict.short_phase),
                                (unsigned long long)(verdict.short_avail >> 20)),
                         errdetail("%s. Decided %s; no GPU work was started.", detail, when),
-                        errhint("Free space on that filesystem, or move temporary files (temp_tablespaces) or the index (TABLESPACE) to another one.")));
+                        errhint("Free space on that filesystem, or move temporary files (temp_tablespaces) or the index (TABLESPACE) to another one. "
+                                "On a compressing filesystem, where the index takes less space than this estimate, "
+                                "SET cuvs.hnsw_build_disk_check = off builds without this check; "
+                                "if the space really runs out, the build then fails with an out-of-space error while writing.")));
     if (reply->route == CUVS_HNSW_ROUTE_ACE)
         ereport(NOTICE, (errmsg("pg_cuvs: ACE-disk build needs about %llu MiB of additional local disk at its peak%s",
                                 cuvs_hnsw_disk_need_mib(verdict.peak_need),

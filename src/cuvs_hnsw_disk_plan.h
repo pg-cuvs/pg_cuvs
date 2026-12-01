@@ -172,6 +172,14 @@ cuvs_hnsw_disk_evaluate(const CuvsHnswDiskItem items[CUVS_HNSW_DISK_ITEMS],
                                          wal->fs)) > wal->avail;
 }
 
+/* Refuse (SQLSTATE 53100) only while cuvs.hnsw_build_disk_check is on. With
+ * it off the build proceeds and a real shortfall fails while writing. */
+static inline bool
+cuvs_hnsw_disk_refuses(const CuvsHnswDiskVerdict *v, bool check_enabled)
+{
+    return check_enabled && !v->fits;
+}
+
 static inline const char *
 cuvs_hnsw_disk_phase_name(int phase)
 {

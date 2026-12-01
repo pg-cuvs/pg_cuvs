@@ -162,6 +162,27 @@ test_detail_groups_items_by_phase(void)
     printf("PASS detail groups items by phase\n");
 }
 
+/* cuvs.hnsw_build_disk_check: off lets a short plan through, on refuses it,
+ * and a plan that fits is never refused. */
+static void
+test_disk_check_setting_decides_the_refusal(void)
+{
+    CuvsHnswDiskItem items[CUVS_HNSW_DISK_ITEMS] = {{0}};
+    CuvsHnswDiskVerdict v;
+
+    item(items, CUVS_HNSW_DISK_INDEX, 400 * MIB, 5, 100 * MIB, "pg_tblspc/1");
+    cuvs_hnsw_disk_evaluate(items, &v);
+    assert(!v.fits);
+    assert(cuvs_hnsw_disk_refuses(&v, true));
+    assert(!cuvs_hnsw_disk_refuses(&v, false));
+    item(items, CUVS_HNSW_DISK_INDEX, 50 * MIB, 5, 100 * MIB, "pg_tblspc/1");
+    cuvs_hnsw_disk_evaluate(items, &v);
+    assert(v.fits);
+    assert(!cuvs_hnsw_disk_refuses(&v, true));
+    assert(!cuvs_hnsw_disk_refuses(&v, false));
+    printf("PASS disk check setting decides the refusal\n");
+}
+
 int
 main(void)
 {
@@ -172,6 +193,7 @@ main(void)
     test_wal_is_shown_but_not_enforced();
     test_unprobed_filesystems_do_not_refuse();
     test_detail_groups_items_by_phase();
+    test_disk_check_setting_decides_the_refusal();
     printf("hnsw disk plan: ok\n");
     return 0;
 }

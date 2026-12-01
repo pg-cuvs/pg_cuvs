@@ -299,6 +299,7 @@ workspace allocations can still produce a genuine allocation failure.
 | `cuvs.search_width` | int | `0` (SDK default) | 0–INT_MAX | USERSET | CAGRA vertices expanded per iteration. Applies to single, filtered, sharded and batched CAGRA search; ignored by exact BF |
 | `cuvs.cpu_hnsw_fallback` | bool | `off` | — | USERSET | Serve from the `.hnsw` sidecar instead of GPU CAGRA |
 | `cuvs.hnsw_connectivity_check` | bool | `off` | — | USERSET | After a `pg_cuvs_hnsw` build, run the structural connectivity check and record it in `pg_cuvs_hnsw_build_info(index)->'connectivity'` (see § Build connectivity snapshot). Off skips the check, its scratch allocation and its NOTICE and records `disabled`. Read per index build |
+| `cuvs.hnsw_build_disk_check` | bool | `on` | — | USERSET | After the heap scan of a source-less `pg_cuvs_hnsw` build, fail with SQLSTATE 53100 before any GPU work when PostgreSQL's checked disk estimates exceed the free space (see the local disk check in § `pg_cuvs_hnsw`). Off skips only that refusal: the build proceeds, and if the space really runs out it fails with an out-of-space error while writing. On a compressing filesystem (for example ZFS with lz4 or btrfs with compression) the index can take less space than the estimate, which counts full 8 KiB pages against the physical free space |
 | `cuvs.hnsw_exact_scan` | bool | `off` | — | USERSET | When `on`, ordered scans of a `pg_cuvs_hnsw` index compute exact SQL distances over the MVCC-visible heap rows instead of reading the HNSW graph (see § Explicit exact scans for pg_cuvs_hnsw). A scan runs exactly or stops with an error; it never falls back to approximate results. Changing the value invalidates the saved plans and cached expressions of the current backend. Read at scan start and rescan. Does not recover unreachable rows in the default configuration (#203 stays open) |
 | `cuvs.max_stale_fraction` | real | `0.10` | 0.0–1.0 | USERSET | Delete-drift fraction above which a CAGRA index reroutes to CPU; 1.0 disables |
 | `cuvs.max_delta_rows` | int | `10000` | 0–INT_MAX | USERSET | Pending-insert rows merged before CPU reroute; 0 disables delta |
@@ -1142,6 +1143,11 @@ The spill contributes to the check if the configured temporary tablespaces and t
 database default resolve to one filesystem. The page estimate uses the level-0 layout,
 including split pairs. Actual upper levels can require more pages. Insufficient space
 for the checked estimates fails with SQLSTATE 53100 and reports the path and phase.
+The estimate counts full 8 KiB pages against the filesystem's physical free space, so on
+a compressing filesystem (for example ZFS with lz4 or btrfs with compression) a build
+that would fit after compression is refused. `SET cuvs.hnsw_build_disk_check = off`
+skips this refusal; the build then proceeds, and a real shortfall fails with an
+out-of-space error while writing.
 
 An ACE forecast reports the estimated peak additional disk and item breakdown. The
 daemon workdir and surviving graph file are advisory items because the forecast's

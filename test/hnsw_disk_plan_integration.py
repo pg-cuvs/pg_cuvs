@@ -134,8 +134,23 @@ def run(use_daemon, mountpoint, log):
               and daemon_rows(log, offset, 'postscan', 5000), err)
         check('refuse:detail_lists_index_pages', 'index pages ' in err, err)
         check('refuse:hint_identifies_disk_action', 'Free space on that filesystem' in err, err)
+        check('refuse:hint_names_the_disk_check_setting',
+              'SET cuvs.hnsw_build_disk_check = off builds without this check' in err, err)
         check('refuse:no_index_left', r.stdout.strip().splitlines()[-1:] == ['0'], r.stdout)
         check('refuse:no_build_request', build_event not in log.read_text())
+
+        # cuvs.hnsw_build_disk_check = off: the same short plan reaches the build request.
+        # The build itself then fails (no space for the pages, or the CPU shim refuses the GPU build).
+        offset = len(log.read_text())
+        r = sql(use_daemon + 'SET cuvs.hnsw_build_disk_check = off;\n' + small)
+        err = r.stderr
+        check('off:skips_the_refusal', 'HNSW build needs' not in err, err)
+        check('off:sends_the_build_request', build_event in log.read_text()[offset:], err)
+        setup(f'DROP INDEX IF EXISTS {REL}_small;')
+        offset = len(log.read_text())
+        r = sql(use_daemon + 'SET cuvs.hnsw_build_disk_check = on;\n' + small)
+        check('on:refuses_again', 'ERROR:  53100:' in r.stderr and 'HNSW build needs' in r.stderr
+              and build_event not in log.read_text()[offset:], r.stderr)
 
         r = sql(use_daemon + f"CREATE INDEX {REL}_default ON {REL} USING pg_cuvs_hnsw (v vector_l2_ops);\n")
         err = r.stderr

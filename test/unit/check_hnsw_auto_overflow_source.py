@@ -167,6 +167,11 @@ def check(src):
     assert 'ef_construction, 2 * m, cap, true, when, NULL' in b.split('table_index_build_scan(', 1)[0], 'PRESPOOL_ROUTE_ADMISSION'
     assert 'ef_construction, 2 * m, cap, false,' in nonempty, 'POSTSCAN_FORECAST_DEFERS_ROUTE_ADMISSION'
     assert 'announce_after_scan ? when : NULL, &postscan_reply' in b, 'NO_DUPLICATE_TRANSITION'
+    dc = function(code['backend'], 'cuvs_hnsw_disk_plan_check(Relation indexRel')
+    assert re.search(r'if \(cuvs_hnsw_disk_refuses\(&verdict, cuvs_hnsw_build_disk_check\)\)\s*'
+                     r'ereport\(ERROR, \(errcode\(ERRCODE_DISK_FULL\)', dc), 'DISK_CHECK_SETTING'
+    assert re.search(r'"cuvs\.hnsw_build_disk_check",.*?&cuvs_hnsw_build_disk_check,\s*true,\s*PGC_USERSET,',
+                     code['backend'], re.S), 'DISK_CHECK_SETTING_DEFAULT_ON'
     rb = p.split('action == CUVS_HNSW_PRESPOOL_REJECT_BUDGET', 1)[1].split('return action;', 1)[0]
     assert 'cuvs_hnsw_preflight_budget(&reply)' in rb.split('cuvs_hnsw_budget_error(build_algo, &budget);', 1)[0], 'PRESPOOL_STATUS13_BUDGET'
     pd = p.split('cuvs_hnsw_disk_refusal(rc, reply.header.error)', 1)
@@ -205,6 +210,14 @@ MUTANTS = [
     ('disk_check_without_accepted_forecast', 'backend',
      '            if (postscan == CUVS_HNSW_PRESPOOL_PROCEED || postscan == CUVS_HNSW_PRESPOOL_NOTICE_OVERFLOW)',
      '            if (postscan != CUVS_HNSW_PRESPOOL_REJECT)'),
+    ('disk_check_always_skipped', 'backend',
+     '    if (cuvs_hnsw_disk_refuses(&verdict, cuvs_hnsw_build_disk_check))\n        ereport(ERROR',
+     '    if (0 && cuvs_hnsw_disk_refuses(&verdict, cuvs_hnsw_build_disk_check))\n        ereport(ERROR'),
+    ('disk_check_ignores_setting', 'backend',
+     '    if (cuvs_hnsw_disk_refuses(&verdict, cuvs_hnsw_build_disk_check))\n        ereport(ERROR',
+     '    if (cuvs_hnsw_disk_refuses(&verdict, true))\n        ereport(ERROR'),
+    ('disk_check_default_off', 'backend',
+     '        &cuvs_hnsw_build_disk_check,\n        true,', '        &cuvs_hnsw_build_disk_check,\n        false,'),
     ('prespool_route_admission_disabled', 'backend',
      'cap, true, when, NULL', 'cap, false, when, NULL'),
     ('postscan_forecast_rejects_route', 'backend',
