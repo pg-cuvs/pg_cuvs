@@ -362,12 +362,23 @@ rebuild_crash_after_base_sync(void)
     assert(waitpid(child, &status, 0) == child);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_AFTER_GRAPH_SYNC);
 
-    e = reload_from_disk();
-    assert_graph_hit(e, 9, 104);
     assert(tids_body_crc_of(e, &after) == 0 && before == after);
-    refresh_main_bf_cache(e, 0);
-    assert(!e->main_bf_idx);
+    char path[512];
+    vectors_file_path(path, sizeof(path), g_index_dir, db, idx);
+    assert(access(path, F_OK) != 0 && errno == ENOENT);
+
+    /* A crash at this checkpoint leaves the old pair record and the new
+     * graph. Verify both vector retirement and the fail-closed reload. */
+    (void) evict_entry(e, 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, NULL, false);
+    assert(load_index(db, idx, CUVS_RQ_LOAD) != 0 && !find_index(db, idx));
+    stale_file_path(path, sizeof(path), g_index_dir, db, idx);
+    assert(access(path, F_OK) == 0);
     cleanup_interrupted_build();
+
+    assert(build(g_index_dir, replacement_vecs, base_tids) == CUVS_STATUS_OK);
+    e = find_index(db, idx);
+    assert_graph_hit(e, 9, 104);
+    assert_bf_hit(e, 9, 104);
 }
 
 static void
@@ -547,6 +558,9 @@ compact_pending_shutdown(bool published, bool missing_tombstone)
     assert(waitpid(child, &status, 0) == child);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
+    if (!missing_tombstone)
+        assert(access(tombstone, F_OK) == 0); /* Shutdown kept the file. */
+
     /* Drop the parent's in-memory copy without saving to test disk reload. */
     IndexEntry *e = reload_from_disk();
     assert(e->n_vecs == (published ? 4 : 5));
@@ -554,9 +568,8 @@ compact_pending_shutdown(bool published, bool missing_tombstone)
     assert(!e->compact_save_pending);
     if (!missing_tombstone)
     {
-        assert(access(tombstone, F_OK) == 0); /* Shutdown kept the file. */
         if (published)
-            assert(run_compact() == CUVS_STATUS_OK);
+            assert(access(tombstone, F_OK) != 0 && errno == ENOENT);
         else
             assert(unlink(tombstone) == 0);
     }
@@ -749,6 +762,12 @@ main(int argc, char **argv)
     tids_file_path(path, sizeof(path), dir, db, idx);
     assert(unlink(path) == 0);
     vectors_file_path(path, sizeof(path), dir, db, idx);
+    assert(unlink(path) == 0 || errno == ENOENT);
+    pair_file_path(path, sizeof(path), dir, db, idx);
+    assert(unlink(path) == 0);
+    absorbed_file_path(path, sizeof(path), db, idx);
+    assert(unlink(path) == 0 || errno == ENOENT);
+    xlog_file_path(path, sizeof(path), dir, db, idx);
     assert(unlink(path) == 0 || errno == ENOENT);
     assert(unlink(record) == 0);
     assert(rmdir(dir) == 0);
