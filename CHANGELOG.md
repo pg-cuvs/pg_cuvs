@@ -29,6 +29,14 @@ exists for 0.9.0.
   Every measured peak is at most 86.8% of the new value; under the old value 11 of
   the 60 peaks were above it. `test/unit/admission_measured_peaks.inc` holds the
   points and a unit test checks them. Other GPUs and SDK versions were not measured.
+- The default RMM pool quota (`--rmm-pool-max-percent`) is 90% of each GPU's memory
+  instead of 50%, the same as the default logical budget (ADR-091). With both changes,
+  an A100 80GB admits a `graph_degree` 64 CAGRA build of up to about 13.4M rows at
+  768 dimensions by default (calculated; under `managed`, AR7 may refuse earlier on a
+  host with little free RAM). A 10M x 768 build, refused before with SQLSTATE 54000
+  (AR0), now builds. An installed `pg-cuvs-server` unit written by an earlier
+  `infra/brev/bootstrap.sh` passes `--rmm-pool-max-percent 50` and keeps the old quota
+  until the unit is rewritten.
 - A CAGRA `auto` build whose NN-descent footprint (final size, NN-descent scratch and
   the sort workspace) would not fit the largest admission limit of any usable GPU is
   built with IVF-PQ instead, using the parameters cuVS itself falls back to. The

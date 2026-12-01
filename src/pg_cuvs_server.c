@@ -1512,7 +1512,7 @@ static uint32_t g_rmm_pool_mb     = 0;   /* CPU fixture has no GPU allocator */
 #else
 static uint32_t g_rmm_pool_mb     = 512; /* initial reservation per usable GPU */
 #endif
-static uint32_t g_rmm_pool_max_percent = 50;
+static uint32_t g_rmm_pool_max_percent = CUVS_RMM_POOL_MAX_PERCENT_DEFAULT;
 /* C3 coefficient rho. Released default = Q1 rho* (A100-SXM4-80GB, overflow
  * managed), changed only on this line (C6); the only numeric default. */
 #define CUVS_RMM_SCRATCH_PERMILLE_DEFAULT 9593

@@ -429,7 +429,7 @@ daemon-only ones have no session equivalent.
 | `--index-dir DIR` | `cuvs.index_dir` | — | Artifact dir the daemon serves from; must match the backend's `index_dir` or searches fall back to seqscan |
 | `--max-vram-mb N` | — (daemon-only) | 90% of total VRAM | Logical index-residency budget, enforced by self-accounting (ADR-065). Excludes unused pool reservation and temporary workspace; it is separate from the RMM quota |
 | `--rmm-pool-mb N` | `cuvs.rmm_pool_mb` (read-only status) | `512` MiB | Initial RMM pool reservation per allowed GPU, installed before probes/load/warmup. Explicit `0` disables the pool and keeps the legacy allocator. CPU shim builds default to `0`. Init failure aborts startup |
-| `--rmm-pool-max-percent N` | `cuvs.rmm_pool_max_percent` (read-only status) | `50` | Hard upstream quota: total CUDA memory × N%, rounded down to 256 bytes, on each allowed GPU. Range 1–100; initial reservation must fit. Preserves the pool's doubling/backoff growth policy |
+| `--rmm-pool-max-percent N` | `cuvs.rmm_pool_max_percent` (read-only status) | `90` (ADR-091; `50` before) | Hard upstream quota: total CUDA memory × N%, rounded down to 256 bytes, on each allowed GPU. Range 1–100; initial reservation must fit. Preserves the pool's doubling/backoff growth policy |
 | `--rmm-scratch-permille N` | — (daemon-only, `scratch_permille` in `cuvs.rmm_pool_status`) | `9593` (Q1 qualification on one NVIDIA A100-SXM4-80GB host with `--cagra-build-overflow managed`; recalibrate for other GPUs or overflow policies) | CAGRA build scratch coefficient ρ. Admission, reservation and GPU choice use `N = final + min(ceil(final × ρ / 1000), cap)`, where `cap` is the measured per-algorithm cap below (ADR-091); residency accounting keeps `final`. `0` makes `N = final`. Range 0–100000. Restart to change |
 | `--rmm-scratch-cap-permille N` | — (daemon-only, `scratch_cap_permille` in `cuvs.rmm_pool_status`) | `200` (A100 80GB PCIe, cuVS 26.04, 10k–15M rows; ADR-091) | Proportional part of the IVF-PQ cap: `ceil(final × N / 1000)` plus `--rmm-scratch-cap-mb`. Range 0–100000. Restart to change |
 | `--rmm-scratch-cap-mb N` | — (daemon-only, `scratch_cap_mb` in `cuvs.rmm_pool_status`) | `12288` (same measurement) | Fixed part of the IVF-PQ cap, MiB. Range 0–1048576. Restart to change |
@@ -522,7 +522,14 @@ scratch grows per row up to about 250k rows (3.4 GB for 100k × 768; 2.75 GB for
 longer follows `final`, so C3 alone under-reserved small IVF-PQ builds and
 over-reserved every large one. NN-descent scratch grows per row (1,944 bytes per row
 at 768 dimensions under `auto`). Small `auto` and `nn_descent` builds keep C3. ρ = 0
-makes `N = final`.
+makes `N = final`. With the defaults, an A100 80GB (81,155 MiB of CUDA memory)
+admits an IVF-PQ (or resolved `auto`) build with `graph_degree` 64 of up to about
+13.4M rows at 768 dimensions and 7.0M rows at 1536 dimensions; AR8 refuses larger
+ones. Under the default `managed` policy AR7 can refuse earlier, depending on host
+memory: its large_workspace estimate is `4 × n × (ld + intermediate_graph_degree)`
+times the margin for every kNN algorithm, while the IVF-PQ builds measured only
+`n × (5 × intermediate_graph_degree + 4)`. On a host with 117 GB of RAM, `auto` builds
+of 13.5M–15M × 768 were refused by AR7 and a 13M build was admitted and built.
 
 `auto` hands the choice to cuVS, which picks NN-descent whenever NN-descent's first
 buffers allocate, before the rest of its footprint is known. The daemon therefore

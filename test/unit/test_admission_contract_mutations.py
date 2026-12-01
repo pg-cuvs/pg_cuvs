@@ -69,6 +69,8 @@ MUTATIONS = {
         '    if (capped >= legacy)\n        return build_algo;\n', ''),
     'resolve_touches_explicit_algo': (
         'if (build_algo != CUVS_ADMISSION_KNN_AUTO || limit_bytes == 0)', 'if (limit_bytes == 0)'),
+    'pool_default_back_to_50': (
+        '#define CUVS_RMM_POOL_MAX_PERCENT_DEFAULT 90u', '#define CUVS_RMM_POOL_MAX_PERCENT_DEFAULT 50u'),
     'ivf_floor_dropped': (
         '        if (legacy > lo)\n            lo = legacy;\n        return lo < cap_ivf ? lo : cap_ivf;',
         '        return legacy < cap_ivf ? legacy : cap_ivf;'),

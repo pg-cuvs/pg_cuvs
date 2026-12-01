@@ -67,7 +67,7 @@ REINDEX or give the index its own persistent `index_dir`; see the `IDX` comment 
 ### RMM pool and upstream quota
 
 The GPU daemon defaults to an initial 512 MiB pool per allowed GPU, with an
-upstream quota of 50% of total CUDA memory. To override the initial reservation
+upstream quota of 90% of total CUDA memory (50% before ADR-091). To override the initial reservation
 and quota during bootstrap:
 
 ```bash

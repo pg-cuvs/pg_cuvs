@@ -1187,7 +1187,7 @@ export
 # fallback so an existing config file still resolves.
 VM_SSH_HOST ?= $(GCP_VM)
 RMM_POOL_MB ?= 512
-RMM_POOL_MAX_PERCENT ?= 50
+RMM_POOL_MAX_PERCENT ?= 90
 GCP_USER ?= ubuntu
 VM_IP = $(if $(USE_GCP_IP),$(shell gcloud compute instances describe $(GCP_INSTANCE) --zone $(GCP_ZONE) $(if $(GCP_PROJECT),--project $(GCP_PROJECT)) --format='value(networkInterfaces[0].accessConfigs[0].natIP)' 2>/dev/null),)
 VM_HOST = $(if $(VM_IP),$(GCP_USER)@$(VM_IP),$(VM_SSH_HOST))

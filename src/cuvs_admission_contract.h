@@ -219,6 +219,11 @@ cuvs_admission_needed_bytes(uint64_t final_bytes, uint64_t corpus_h2d,
  * defaults keep each measured peak at or below 90% of N. */
 #define CUVS_RMM_SCRATCH_CAP_PERMILLE_DEFAULT 200u
 #define CUVS_RMM_SCRATCH_CAP_MB_DEFAULT 12288u
+/* Default RMM pool quota, percent of total CUDA memory per GPU (ADR-091; was
+ * 50 under ADR-085). 90 equals the default logical budget (0.9 x total), so
+ * one limit governs admission. 50 left the default CAGRA ceiling at the pool,
+ * below a 10M x 768 build (final 33.3 GB, measured peak 41.0 GB). */
+#define CUVS_RMM_POOL_MAX_PERCENT_DEFAULT 90u
 
 static inline uint64_t
 cuvs_admission_nnd_scratch_bytes(int64_t n, int32_t dim)

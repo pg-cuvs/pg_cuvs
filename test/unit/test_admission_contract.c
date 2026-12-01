@@ -456,6 +456,30 @@ test_cap_defaults_cover_measured_peaks(void)
     }
 }
 
+/* Acceptance bar (ADR-091): with every default, one A100 80GB admits a
+ * 10M x 768 gd64 CAGRA build of any kNN algorithm (AR0 against quota and budget, AR8 with its
+ * headroom on an empty pool); the pre-ADR-091 defaults refused it. */
+static void
+test_defaults_admit_10m_on_a100_80gb(void)
+{
+    const uint64_t total = UINT64_C(81155) * 1048576u; /* A100 80GB PCIe, measured */
+    const uint64_t budget = total / 100u * 90u;     /* default logical budget */
+    const uint64_t quota = (total / 100u * CUVS_RMM_POOL_MAX_PERCENT_DEFAULT) & ~UINT64_C(255);
+    const uint64_t quota50 = (total / 100u * 50u) & ~UINT64_C(255);
+    const uint64_t final = cuvs_admission_estimate_final_bytes(10000000, 768, 64);
+
+    /* Every kNN algorithm, auto (the reloption default) included. */
+    for (uint32_t a = 0; a < 3; a++) {
+        const uint64_t need = cap_need(final, 10000000, 768, a, 9593);
+        const uint64_t head = cuvs_admission_build_headroom(need, CUVS_RMM_BUILD_HEADROOM_PERMILLE_DEFAULT);
+        CHECK("10M AR0 quota", need <= quota);
+        CHECK("10M AR0 budget", need <= budget);
+        CHECK("10M AR8 empty pool", !cuvs_admission_pool_refuses(quota, 0, 0, need, head));
+    }
+    CHECK("old defaults refused 10M",
+          cuvs_admission_needed_bytes(final, 0, 9593, 0) > quota50);
+}
+
 int
 main(void)
 {
@@ -473,6 +497,7 @@ main(void)
     test_cagra_build_cap();
     test_resolve_auto_knn();
     test_cap_defaults_cover_measured_peaks();
+    test_defaults_admit_10m_on_a100_80gb();
     if (g_failures) {
         fprintf(stderr, "test_admission_contract: %d failure(s)\n", g_failures);
         return 1;

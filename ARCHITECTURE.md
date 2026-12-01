@@ -358,8 +358,8 @@ number as a complete capacity estimate:
 - The logical index budget defaults to **90% of device VRAM** and can be set with
   `--max-vram-mb`; resident indexes and pending builds contribute to accounting.
 - The RMM pool defaults to an initial **512 MiB per usable GPU**, with a maximum
-  of **50% of device VRAM**. `--rmm-pool-mb=0` disables the pool. Pool quota and
-  logical index budget are distinct controls.
+  of **90% of device VRAM** (ADR-091; 50% before). `--rmm-pool-mb=0` disables the
+  pool. Pool quota and logical index budget are distinct controls.
 - Build admission includes estimated final/scratch needs. The C3 term
   `final + ceil(final × ρ / 1000)` uses ρ (`--rmm-scratch-permille`, default **9593**,
   from the recorded Q1 maximum); ADR-091 bounds it per kNN algorithm with measured
