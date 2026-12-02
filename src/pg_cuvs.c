@@ -5164,7 +5164,9 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
                                 errhint("Create the index on a primary with pg_cuvs in shared_preload_libraries.")));
             if (cuvs_shard_count > 1)
                 ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                                errmsg("the experimental CAGRA page format is not sharded")));
+                                errmsg("the experimental CAGRA page format is not sharded"),
+                                errdetail("cuvs.shard_count is %d.", cuvs_shard_count),
+                                errhint("Build a page-format CAGRA index on one GPU: set cuvs.shard_count to 0 or 1.")));
         }
 #endif
 
@@ -8703,16 +8705,52 @@ done:
  * to one went only to its .delta sidecar, outside the WAL and visibility rules the single-GPU path follows, so it is refused here,
  * before it is written anywhere. Every aminsert of a current build comes here: INSERT, COPY, and an UPDATE that adds an index
  * entry (a non-HOT update, whichever column changed). A HOT update, DELETE, VACUUM and searches do not reach it. */
-static void
-cuvs_refuse_sharded_write(Relation indexRel)
+/* Whether the index's build is sharded: a "<db>_<idx>.shards" manifest in its index_dir (the directory the build-identity check
+ * reads). One stat, no daemon round trip. */
+static bool
+cuvs_index_sharded(Relation indexRel)
 {
     char        path[MAXPGPATH];
     struct stat st;
-    const char *name = RelationGetRelationName(indexRel);
 
     snprintf(path, sizeof(path), "%s/%u_%u.shards",
              cuvs_resolve_index_dir_rel(indexRel), (uint32_t) MyDatabaseId, (uint32_t) RelationGetRelid(indexRel));
-    if (stat(path, &st) != 0)
+    return stat(path, &st) == 0;
+}
+
+/* cuvs_index_sharded for a caller that holds only the index OID (also hnsw_export.c). */
+bool cuvs_index_sharded_oid(Oid index_oid);
+bool
+cuvs_index_sharded_oid(Oid index_oid)
+{
+    Relation r = index_open(index_oid, AccessShareLock);
+    bool     sharded = cuvs_index_sharded(r);
+
+    index_close(r, AccessShareLock);
+    return sharded;
+}
+
+/* A filtered GPU search of a sharded index: the daemon searches each shard without the filter (it refuses the request), so
+ * the caller stops here with the reason and the way to a filtering index instead of a bare "search failed (status 1)". */
+static void
+cuvs_refuse_sharded_filter(Oid index_oid)
+{
+    char *name = get_rel_name(index_oid);
+
+    ereport(ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("pg_cuvs: filtered search is not supported on sharded index \"%s\"", name ? name : "?"),
+             errdetail("Only a single-GPU CAGRA index filters on the GPU; a sharded one searches each shard without the filter."),
+             errhint("To filter on the GPU, rebuild the index as a single-GPU CAGRA index: SET cuvs.shard_count = 1; "
+                     "REINDEX INDEX %s;", name ? quote_identifier(name) : "?")));
+}
+
+static void
+cuvs_refuse_sharded_write(Relation indexRel)
+{
+    const char *name = RelationGetRelationName(indexRel);
+
+    if (!cuvs_index_sharded(indexRel))
         return;
     ereport(ERROR,
             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -9215,6 +9253,19 @@ cuvs_compact_rel(Relation indexRel, Oid index_oid)
     uint32_t width_after = 0;
     int      rc;
 
+    /* The daemon compacts one CAGRA graph; for a sharded index it answered "not loaded", which every caller took as
+     * nothing to do. Say so instead, once per compaction, and leave the tombstones (searches skip them). */
+    if (cuvs_index_sharded(indexRel))
+    {
+        ereport(NOTICE,
+                (errmsg("pg_cuvs: sharded index \"%s\" is not compacted", RelationGetRelationName(indexRel)),
+                 errdetail("Compaction rebuilds one CAGRA graph; a sharded index keeps its deleted rows as "
+                           "tombstones, which searches skip."),
+                 errhint("REINDEX INDEX %s removes the tombstones.",
+                         quote_identifier(RelationGetRelationName(indexRel)))));
+        return CUVS_STATUS_OK;
+    }
+
     if (indexRel->rd_indam->amoptions == cuvs_cagra_amoptions)
         cuvs_cagra_reloption_build_params(indexRel, &graph_degree,
                                           &intermediate_graph_degree, &build_algo);
@@ -9365,8 +9416,9 @@ cuvs_ambulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
             if (xlog_tids)
                 pfree(xlog_tids);
 
-            /* 3Q: advisory auto-compact when dead ratio >= threshold. */
-            if (all_ok && cuvs_compact_delete_ratio > 0 &&
+            /* 3Q: advisory auto-compact when dead ratio >= threshold. A sharded index is not compacted; amvacuumcleanup
+             * says so once per VACUUM. */
+            if (all_ok && cuvs_compact_delete_ratio > 0 && !cuvs_index_sharded(indexRel) &&
                 n_total_vecs > 0 && cuvs_socket_path && cuvs_socket_path[0] != '\0' &&
                 (double) stats->tuples_removed / (double) n_total_vecs
                     >= cuvs_compact_delete_ratio)
@@ -12599,6 +12651,9 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
             {
                 if (!cuvs_build_current_oid(index_oid))   /* no exact path here */
                     cuvs_report_not_current(index_oid);
+                /* A caller a policy applies to answers from the table above (answer_from_table). */
+                if (cuvs_index_sharded_oid((Oid) index_oid))
+                    cuvs_refuse_sharded_filter((Oid) index_oid);
                 cuvs_identity_oid(index_oid);
                 rc = cuvs_ipc_search_filtered(
                     cuvs_socket_path,
@@ -13050,6 +13105,8 @@ cuvs_cs_build(CuvsFilteredScanState *state, EState *estate)
     {
         if (!cuvs_build_current_oid(state->index_oid))   /* no exact path here */
             cuvs_report_not_current(state->index_oid);
+        if (cuvs_index_sharded_oid(state->index_oid))
+            cuvs_refuse_sharded_filter(state->index_oid);
         cuvs_identity_oid(state->index_oid);
         rc = cuvs_ipc_search_filtered(
             cuvs_socket_path,
@@ -14185,6 +14242,25 @@ cuvs_more_build(CuvsMoreState *state)
         !ScanDirectionIsForward(estate->es_direction) ||
         cuvs_breaker_state(oid) == CUVS_CIRCUIT_OPEN)
         return "ineligible";
+    if (cuvs_index_sharded(index))
+    {
+        /* Once per backend: the setting is on and a sharded index answers without it. */
+        static bool noticed = false;
+
+        if (!noticed)
+        {
+            noticed = true;
+            ereport(NOTICE,
+                    (errmsg("pg_cuvs: cuvs.search_more is not used for sharded index \"%s\"",
+                            RelationGetRelationName(index)),
+                     errdetail("The additional candidate search runs on an unsharded CAGRA index only; this backend "
+                               "does not repeat this notice."),
+                     errhint("For the additional search, rebuild the index as a single-GPU CAGRA index: "
+                             "SET cuvs.shard_count = 1; REINDEX INDEX %s;",
+                             quote_identifier(RelationGetRelationName(index)))));
+        }
+        return "sharded";
+    }
     if (!cuvs_more_clean_source(index, &dir_dev, &dir_ino))
         return "dirty_source";
 

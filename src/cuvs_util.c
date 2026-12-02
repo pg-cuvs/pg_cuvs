@@ -2253,6 +2253,11 @@ cuvs_admission_cands(CuvsStrBuf *b, const CuvsAdmissionFields *f,
     " CPU replan until REINDEX)"
 #define CUVS_ADM_SHARD_HINT \
     " Or make room for one shard, or raise cuvs.shard_count to make the shards smaller."
+/* A sharded index is placed again on every load, over the daemon's allowed GPUs. */
+#define CUVS_ADM_SHARD_LOAD_HINT \
+    " The shards of a sharded index are placed on the GPUs in the daemon's --gpu-devices when it is " \
+    "loaded: start the daemon with more GPUs, or REINDEX with a larger cuvs.shard_count to make each " \
+    "shard smaller."
 #define CUVS_ADM_UNPIN_CLAUSE \
     " (if the index itself is pinned, release it first with pg_cuvs_unpin(index))"
 
@@ -2351,7 +2356,10 @@ cuvs_admission_format(const CuvsAdmissionFields *f, CuvsAdmissionObject obj,
          : "this CAGRA build";
 
     /* errmsg */
-    if (load)
+    if (load && (f->present & CUVS_ADM_F_I))
+        cuvs_sb_add(&m, "pg_cuvs: GPU memory is unavailable to load shard %u of index \"%s\"",
+                    f->i, load_index_name ? load_index_name : "?");
+    else if (load)
         cuvs_sb_add(&m, "pg_cuvs: GPU memory is unavailable to load index \"%s\"",
                     load_index_name ? load_index_name : "?");
     else switch (f->reason)
@@ -2523,9 +2531,12 @@ cuvs_admission_format(const CuvsAdmissionFields *f, CuvsAdmissionObject obj,
         case CUVS_ADMISSION_AR0:
             if (load)
             {
-                cuvs_sb_add(&h, "The index is larger than the GPU memory limit of every "
+                cuvs_sb_add(&h, "The %s is larger than the GPU memory limit of every "
                                 "GPU, so it cannot be loaded. An operator can raise "
-                                "--max-vram-mb or --rmm-pool-max-percent.");
+                                "--max-vram-mb or --rmm-pool-max-percent.",
+                            (f->present & CUVS_ADM_F_I) ? "shard" : "index");
+                if (f->present & CUVS_ADM_F_I)
+                    cuvs_sb_add(&h, CUVS_ADM_SHARD_LOAD_HINT);
                 break;
             }
             cuvs_sb_add(&h, "For a large table use pg_cuvs_hnsw with build_algo='auto' "
@@ -2575,6 +2586,8 @@ cuvs_admission_format(const CuvsAdmissionFields *f, CuvsAdmissionObject obj,
                                 "--build-evict-scope idle:<minutes> or lru.");
             if (obj == CUVS_ADMISSION_OBJ_SHARD)
                 cuvs_sb_add(&h, CUVS_ADM_SHARD_HINT);
+            else if (load && (f->present & CUVS_ADM_F_I))
+                cuvs_sb_add(&h, CUVS_ADM_SHARD_LOAD_HINT);
             /* (3): only on the daemon's r=1 and never with zero candidates. */
             if (!load && unload && (f->present & CUVS_ADM_F_R) && f->r == 1)
                 cuvs_sb_add(&h, "\nOr wait: background reclaim will free space for a build "

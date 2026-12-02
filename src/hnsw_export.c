@@ -116,6 +116,25 @@ extern void cuvs_require_maintained_index(Relation index_rel, bool require_valid
 /* (pg_cuvs.c): the build identity of the source cagra index. */
 extern bool cuvs_build_current_oid(Oid index_oid);
 extern bool cuvs_build_current_strict_oid(Oid index_oid);   /* exports need the table's relfilenode too */
+extern bool cuvs_index_sharded_oid(Oid index_oid);
+
+/* pg_cuvs_hnsw builds from the graph of one CAGRA index; a sharded index has one graph per shard and the daemon
+ * refuses to export it (status 3, reported as a bare "export failed"). Stop before the export with the reason. */
+static void
+hnsw_refuse_sharded_source(Oid cagra_oid)
+{
+    char *name;
+
+    if (!cuvs_index_sharded_oid(cagra_oid))
+        return;
+    name = get_rel_name(cagra_oid);
+    ereport(ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("pg_cuvs_hnsw: source index \"%s\" is sharded", name ? name : "?"),
+             errdetail("A pg_cuvs_hnsw index is built from the graph of one CAGRA index; a sharded index has one graph per shard."),
+             errhint("Use a single-GPU CAGRA index as the source: SET cuvs.shard_count = 1; REINDEX INDEX %s;",
+                     name ? quote_identifier(name) : "?")));
+}
 extern void cuvs_identity_oid(Oid index_oid);
 extern void cuvs_report_not_current(Oid index_oid) pg_attribute_noreturn();
 
@@ -3282,6 +3301,7 @@ fill_hnsw_from_hnswlib(Oid cagra_oid, Oid hnsw_oid, bool use_shm,
      * come through here. */
     if (!cuvs_build_current_strict_oid(cagra_oid))
         cuvs_report_not_current(cagra_oid);
+    hnsw_refuse_sharded_source(cagra_oid);
 
     memset((void *) &res, 0, sizeof(res));
     res.shm_fd = -1;            /* #165: 0 is stdin — never a valid sentinel */
@@ -4986,6 +5006,7 @@ fill_hnsw_from_cagra_ipc(Oid cagra_oid, Oid hnsw_oid, const char *mode,
      * come through here. */
     if (!cuvs_build_current_strict_oid(cagra_oid))
         cuvs_report_not_current(cagra_oid);
+    hnsw_refuse_sharded_source(cagra_oid);
 
     memset((void *) &res, 0, sizeof(res));
     res.shm_fd = -1;            /* #165: 0 is stdin — never a valid sentinel */
@@ -5463,6 +5484,8 @@ hnsw_cagra_source_problem(Relation source, Relation heap, HnswPageSource *page, 
      * or emptied one, which names other rows): its build record names the index's current relfilenode. */
     if (!cuvs_build_current_strict_oid(RelationGetRelid(source)))
         return "has no GPU build for its current contents";
+    if (cuvs_index_sharded_oid(RelationGetRelid(source)))
+        return "is sharded (one graph per shard)";
 
     if (!hnsw_pending_file_empty(stem, "delta"))
         return "has pending inserts or an unreadable delta file";
@@ -5598,7 +5621,10 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
     cuvs_require_maintained_index(cagra_rel, true, "pg_cuvs_build_hnsw");
     HnswPageSource page;
     char *hint;
-    const char *problem = hnsw_cagra_source_problem(cagra_rel, heap_rel, &page, &hint);
+    const char *problem;
+
+    hnsw_refuse_sharded_source(RelationGetRelid(cagra_rel));   /* 0A000 with its own hint, before the generic 55000 */
+    problem = hnsw_cagra_source_problem(cagra_rel, heap_rel, &page, &hint);
     if (problem != NULL)
         hnsw_report_source_problem(cagra_rel, problem, hint);
     dim = (int) TupleDescAttr(RelationGetDescr(cagra_rel), 0)->atttypmod;
@@ -6185,7 +6211,11 @@ cuvs_hnsw_ambuild_impl(Relation heapRel, Relation indexRel, IndexInfo *indexInfo
     int source_m = cuvs_hnsw_m_is_explicit(self_oid) ? (int) requested_m : 0;
     HnswPageSource page;
     char *hint;
-    const char *problem = hnsw_cagra_source_problem(cagra_rel, heapRel, &page, &hint);
+    const char *problem;
+
+    if (!rebuilding)   /* a rebuild of an existing HNSW index falls back to the heap below, with the reason */
+        hnsw_refuse_sharded_source(RelationGetRelid(cagra_rel));
+    problem = hnsw_cagra_source_problem(cagra_rel, heapRel, &page, &hint);
     bool predicate_matches = equal(RelationGetIndexPredicate(cagra_rel),
                                   RelationGetIndexPredicate(indexRel));
     bool key_matches = predicate_matches && hnsw_source_key_matches(cagra_rel, indexRel);

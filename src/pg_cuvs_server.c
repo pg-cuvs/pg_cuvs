@@ -4902,6 +4902,9 @@ load_index_sharded(uint32_t db_oid, uint32_t index_oid,
                 admission_fill(&t_reload_rej, CUVS_ADMISSION_AR0, needed, -1);
             if (alt < 0 || ensure_vram(needed, alt, rq, &t_reload_rej, &al) != 0)
             {
+                /* No allowed GPU holds this shard: the backend names it in the load error. */
+                t_reload_rej.i = recs[i].shard_id;
+                t_reload_rej.present |= CUVS_ADM_F_I;
                 log_admit(&al, t_reload_rej.reason);
                 rc_fail = -2;
                 ok = 0;

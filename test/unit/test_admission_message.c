@@ -337,6 +337,18 @@ test_reload_variants(void)
                                               "budget when the pool is disabled)") == 0);
     LACKS("load AR0 no build advice", o.hint, "pg_cuvs_hnsw");
     HAS("load AR0 hint", o.hint, "--max-vram-mb");
+    LACKS("load AR0 unsharded no shard", o.msg, "shard");
+    LACKS("load AR0 unsharded no placement hint", o.hint, "--gpu-devices");
+    /* A shard of a sharded index that no allowed GPU holds at load: the message names the shard, the hint the placement. */
+    f.present |= CUVS_ADM_F_I;
+    f.i = 3;
+    o = format(&f, CUVS_ADMISSION_OBJ_LOAD, 0, "public.items_idx");
+    CHECK("load shard AR0 53200", o.sqlstate && strcmp(o.sqlstate, "53200") == 0);
+    CHECK("load shard msg", strcmp(o.msg, "pg_cuvs: GPU memory is unavailable to load shard 3 of index "
+                                          "\"public.items_idx\"") == 0);
+    HAS("load shard AR0 hint", o.hint, "The shard is larger than the GPU memory limit of every GPU");
+    HAS("load shard placement hint", o.hint, "placed on the GPUs in the daemon's --gpu-devices when it is loaded");
+    HAS("load shard shard_count hint", o.hint, "larger cuvs.shard_count");
     f = base(CUVS_ADMISSION_AR1);
     f.present = CUVS_ADM_F_N | CUVS_ADM_F_F | CUVS_ADM_F_Q | CUVS_ADM_F_P;
     o = format(&f, CUVS_ADMISSION_OBJ_LOAD, 0, "public.items_idx");
@@ -348,6 +360,12 @@ test_reload_variants(void)
     o = format(&f, CUVS_ADMISSION_OBJ_LOAD, 0, "public.items_idx");
     HAS("load AR4 soft", o.detail, "even with protection time ignored (soft eviction)");
     LACKS("load AR4 no running", o.hint, "a CREATE INDEX may be running");
+    LACKS("load AR4 unsharded no placement hint", o.hint, "--gpu-devices");
+    f.present |= CUVS_ADM_F_I;
+    f.i = 1;
+    o = format(&f, CUVS_ADMISSION_OBJ_LOAD, 0, "public.items_idx");
+    HAS("load shard AR4 msg", o.msg, "to load shard 1 of index");
+    HAS("load shard AR4 placement hint", o.hint, "--gpu-devices");
 }
 
 static void
