@@ -1,6 +1,7 @@
 #include "postgres.h"
 
 #include "cuvs_cagra_pending_search.h"
+#include "cuvs_util.h"
 
 #ifdef CUVS_PAGE_FORMAT
 #include "access/tableam.h"
@@ -57,7 +58,8 @@ copy_visible_vector(TupleTableSlot *slot, AttrNumber attribute, uint32 dim, floa
 static bool
 copy_supplement(Relation index, Relation heap, Snapshot snapshot,
                 const CuvsCagraMeta *meta, BlockNumber blocks, uint64 from,
-                uint64 upto, CuvsPageSupplement *supplement, bool shared, bool resident)
+                uint64 upto, CuvsPageSupplement *supplement, bool shared, bool resident,
+                uint64 *visible_tids)
 {
     bool expression = (meta->flags & CUVS_CAGRA_PENDING_VECTOR) != 0;
     AttrNumber attribute = index->rd_index->indkey.values[0];
@@ -138,6 +140,9 @@ copy_supplement(Relation index, Relation heap, Snapshot snapshot,
             }
             marks[i] = (CuvsPagePosition) {.block = items[i].block,
                                          .state = CUVS_PAGE_POSITION_VECTOR};
+            if (visible_tids)
+                visible_tids[packed] = cuvs_tid_encode(ItemPointerGetBlockNumber(&slot->tts_tid),
+                                                      ItemPointerGetOffsetNumber(&slot->tts_tid));
             ++packed;
         }
         table_index_fetch_end(fetch);
@@ -160,7 +165,19 @@ cuvs_cagra_local_supplement(Relation index, Relation heap, Snapshot snapshot,
                             const CuvsCagraMeta *meta, BlockNumber blocks,
                             uint64 from, uint64 upto, CuvsPageSupplement *supplement)
 {
-    return copy_supplement(index, heap, snapshot, meta, blocks, from, upto, supplement, false, false);
+    return copy_supplement(index, heap, snapshot, meta, blocks, from, upto, supplement, false, false, NULL);
+}
+
+/* The entries came through the index predicate at write time. Return the
+ * snapshot-visible CTID next to each packed vector for a query-local filter. */
+bool
+cuvs_cagra_filtered_supplement(Relation index, Relation heap, Snapshot snapshot,
+                               const CuvsCagraMeta *meta, BlockNumber blocks,
+                               uint64 from, uint64 upto, CuvsPageSupplement *supplement,
+                               uint64 *visible_tids)
+{
+    return copy_supplement(index, heap, snapshot, meta, blocks, from, upto,
+                           supplement, false, false, visible_tids);
 }
 
 bool
@@ -173,7 +190,7 @@ cuvs_cagra_resident_supplement(Relation index, Relation heap, Snapshot snapshot,
     CuvsCagraMeta source = *meta;
 
     source.folded = Min(from, meta->folded);
-    return copy_supplement(index, heap, snapshot, &source, blocks, from, upto, supplement, false, true);
+    return copy_supplement(index, heap, snapshot, &source, blocks, from, upto, supplement, false, true, NULL);
 }
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -337,7 +354,7 @@ cuvs_cagra_fold_supplement(Relation index, Relation heap, Snapshot snapshot,
                            const CuvsCagraMeta *meta, BlockNumber blocks,
                            uint64 from, uint64 upto, CuvsPageSupplement *supplement)
 {
-    return copy_supplement(index, heap, snapshot, meta, blocks, from, upto, supplement, true, false);
+    return copy_supplement(index, heap, snapshot, meta, blocks, from, upto, supplement, true, false, NULL);
 }
 #endif
 

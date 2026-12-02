@@ -9,6 +9,10 @@
 bool cuvs_cagra_local_supplement(Relation index, Relation heap, Snapshot snapshot,
                                  const CuvsCagraMeta *meta, BlockNumber blocks,
                                  uint64 from, uint64 upto, CuvsPageSupplement *supplement);
+bool cuvs_cagra_filtered_supplement(Relation index, Relation heap, Snapshot snapshot,
+                                    const CuvsCagraMeta *meta, BlockNumber blocks,
+                                    uint64 from, uint64 upto, CuvsPageSupplement *supplement,
+                                    uint64 *visible_tids);
 bool cuvs_cagra_resident_supplement(Relation index, Relation heap, Snapshot snapshot,
                                     const CuvsCagraMeta *meta, BlockNumber blocks, uint64 from,
                                     uint64 upto, CuvsPageSupplement *supplement);

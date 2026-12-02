@@ -5800,19 +5800,29 @@ page_tid_cmp(const void *a, const void *b)
 static int
 cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries,
                      int nq, int k, uint64 *filter, uint32 nfilter,
-                     uint64 *tids, float *dists)
+                     uint64 *tids, float *dists, bool filter_implies_predicate)
 {
     Relation index = index_open(index_oid, AccessShareLock);
     Oid heap_oid = IndexGetRelation(index_oid, false);
     Relation heap = table_open(heap_oid, AccessShareLock);
     AttrNumber attno = index->rd_index->indkey.values[0];
+
+    /* A CustomScan that proved the predicate supplies CTIDs from its own
+     * quals on a plain column. Function calls still use stored index code
+     * only where the caller is allowed to evaluate it. */
+    Assert(!filter_implies_predicate || (attno > 0 && filter));
+    if (!filter_implies_predicate && cuvs_rls_index_has_user_code(index) &&
+        (check_enable_rls(heap_oid, InvalidOid, true) == RLS_ENABLED ||
+         GetUserId() != heap->rd_rel->relowner))
+        cuvs_rls_refuse_user_code(index);
+
     char *name = RelationGetRelationName(heap);
     char *qualified = quote_qualified_identifier(
         get_namespace_name(RelationGetNamespace(heap)), name);
     List *context = deparse_context_for(name, heap_oid);
     const char *expr = attno > 0 ? quote_identifier(get_attname(heap_oid, attno, false)) :
         deparse_expression(linitial(RelationGetIndexExpressions(index)), context, false, false);
-    List *predicate = RelationGetIndexPredicate(index);
+    List *predicate = filter_implies_predicate ? NIL : RelationGetIndexPredicate(index);
     char *sql = psprintf("SELECT ctid, (%s) FROM ONLY %s AS %s%s%s",
                         expr, qualified, quote_identifier(name),
                         predicate == NIL ? "" : " WHERE ",
@@ -5824,14 +5834,6 @@ cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries
     Portal cursor;
     int first_count;
     bool descending = metric == CUVS_METRIC_IP;
-
-    /* Never evaluate the table owner's index expression or predicate with a
-     * non-owner caller's rights (or under RLS) in a call that names no
-     * expression of its own (pg_cuvs_batch_search, cuvs_filtered_knn). */
-    if (cuvs_rls_index_has_user_code(index) &&
-        (check_enable_rls(heap_oid, InvalidOid, true) == RLS_ENABLED ||
-         GetUserId() != heap->rd_rel->relowner))
-        cuvs_rls_refuse_user_code(index);
 
     cuvs_cagra_check_query_dim(index, dim);
     memset(tids, 0, (size_t) nq * k * sizeof(*tids));
@@ -6561,6 +6563,85 @@ page_resolve_filtered(Relation index, Relation heap, Snapshot snapshot,
 }
 
 static bool
+page_sql_index_visible(Relation index, Snapshot snapshot);
+
+static bool
+page_index_is_partial(Relation index)
+{
+    return !heap_attisnull(index->rd_indextuple, Anum_pg_index_indpred, NULL);
+}
+
+/* Add the exact scores of snapshot-visible pending entries. The partial
+ * index's own entries supply predicate membership. The query's CTIDs can
+ * narrow that membership, without evaluating index code for a SQL caller. */
+static bool
+page_merge_partial_pending(Relation index, Relation heap, Snapshot snapshot,
+                           const CuvsCagraMeta *meta, BlockNumber blocks,
+                           uint64 tail, const float *queries, int nq, int k,
+                           const uint64 *visible, int nvisible,
+                           uint64 *tids, float *dists, int *counts)
+{
+    uint64 *pending = palloc(CUVS_PAGE_BATCH_MAX * sizeof(*pending));
+    bool descending = meta->metric == CUVS_METRIC_IP;
+    bool ok = true;
+    CuvsCagraMeta current;
+
+    for (uint64 from = meta->folded; ok && from < tail;)
+    {
+        uint64 end = from + Min(tail - from, (uint64) CUVS_PAGE_BATCH_MAX);
+        CuvsPageSupplement supplement = {0};
+
+        ok = cuvs_cagra_filtered_supplement(index, heap, snapshot, meta, blocks,
+                                            from, end, &supplement, pending);
+        if (!ok)
+            break;
+        for (uint32 i = 0; i < supplement.vector_rows; ++i)
+        {
+            uint64 tid = pending[i];
+            const float *vector = supplement.vectors + (size_t) i * meta->dim;
+
+            CHECK_FOR_INTERRUPTS();
+            if (visible && !bsearch(&tid, visible, nvisible, sizeof(tid), page_tid_cmp))
+                continue;
+            for (int q = 0; q < nq; ++q)
+            {
+                uint64 *row_tids = tids + (size_t) q * k;
+                float *row_dists = dists + (size_t) q * k;
+                float distance = cuvs_cpu_distance(meta->metric, queries + (size_t) q * meta->dim,
+                                                   vector, meta->dim);
+                int at = counts[q];
+
+                if (!isfinite(distance))
+                    continue;
+                if (at == k)
+                {
+                    if (descending ? distance <= row_dists[k - 1] : distance >= row_dists[k - 1])
+                        continue;
+                    --at;
+                }
+                while (at > 0 && (descending ? distance > row_dists[at - 1] : distance < row_dists[at - 1]))
+                {
+                    row_tids[at] = row_tids[at - 1];
+                    row_dists[at] = row_dists[at - 1];
+                    --at;
+                }
+                row_tids[at] = tid;
+                row_dists[at] = distance;
+                counts[q] = Min(counts[q] + 1, k);
+            }
+        }
+        cuvs_cagra_free_supplement(&supplement);
+        from = end;
+    }
+    pfree(pending);
+
+    /* A concurrent fold or rebuild can move the boundary we just used. */
+    return ok && cuvs_cagra_read_meta(index, &current) &&
+        current.index_nonce == meta->index_nonce && current.base_nonce == meta->base_nonce &&
+        current.graph_nonce == meta->graph_nonce && current.folded == meta->folded;
+}
+
+static bool
 page_search_filtered(Oid oid, Relation heap, Snapshot snapshot, const float *query,
                      int dim, int k, const uint64 *visible, int nvisible, uint32 strategy,
                      uint64 *tids, float *dists, int *nresults, uint32 *latency)
@@ -6572,20 +6653,27 @@ page_search_filtered(Oid oid, Relation heap, Snapshot snapshot, const float *que
     uint64 *roots;
     uint32 *excluded;
     uint32 words;
+    uint64 tail;
     int nroots, search_k, rc, count;
     bool ok = false;
+    bool partial;
 
     if (check_enable_rls(RelationGetRelid(heap), InvalidOid, true) == RLS_ENABLED ||
         RelationGetForm(heap)->relam != HEAP_TABLE_AM_OID)
         return false;
     index = index_open(oid, AccessShareLock);
+    partial = page_index_is_partial(index);
     if (!page_search_request(index, heap, snapshot, dim, false, &meta, &blocks, &request) ||
-        request.tail != request.folded)
+        (partial && !page_sql_index_visible(index, snapshot)) ||
+        (request.tail != request.folded &&
+         (!partial || request.tail - request.folded > CUVS_PAGE_OVERLAY_MAX)))
     {
         index_close(index, AccessShareLock);
         return false;
     }
 
+    tail = request.tail;
+    request.tail = request.folded;  /* This IPC searches the folded slots. */
     search_k = k + (int) Min(meta.dead_slots, (uint64) k);
     roots = page_filter_roots(heap, visible, nvisible, &nroots);
     words = (meta.n_slots + 31) / 32;
@@ -6606,6 +6694,9 @@ page_search_filtered(Oid oid, Relation heap, Snapshot snapshot, const float *que
                                        count, k, visible, nvisible, tids, dists, nresults);
         pfree(results);
     }
+    if (ok && tail != request.folded)
+        ok = page_merge_partial_pending(index, heap, snapshot, &meta, blocks, tail, query,
+                                        1, k, visible, nvisible, tids, dists, nresults);
     pfree(excluded);
     pfree(roots);
     index_close(index, AccessShareLock);
@@ -6685,7 +6776,7 @@ page_resolve_sql_rows(Relation index, Relation heap, Snapshot snapshot,
                       const CuvsCagraMeta *meta, BlockNumber blocks,
                       const CuvsResult *results, int nq, int stride, int k,
                       const uint64 *visible, int nvisible,
-                      uint64 *tids, float *dists)
+                      uint64 *tids, float *dists, int *counts)
 {
     size_t count = (size_t) nq * stride;
     PageVisibleTid *mapping = palloc(count * sizeof(*mapping));
@@ -6749,10 +6840,12 @@ page_resolve_sql_rows(Relation index, Relation heap, Snapshot snapshot,
             dists[output] = item->distance;
             ++emitted;
         }
+        if (counts)
+            counts[q] = emitted;
         complete = complete && emitted == k;
     }
     pfree(mapping);
-    return complete;
+    return counts != NULL || complete;
 }
 
 static bool
@@ -6795,6 +6888,8 @@ page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int d
     uint32 *excluded = NULL;
     uint32 words = 0;
     CuvsResult *results = NULL;
+    int *pending_counts = NULL;
+    uint64 tail;
     uint32 latency;
     int search_k, count, rc;
     bool ok = false;
@@ -6806,9 +6901,14 @@ page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int d
         check_enable_rls(heap_oid, InvalidOid, true) == RLS_ENABLED ||
         !page_search_request(index, heap, snapshot, dim, false, &meta, &blocks, &request) ||
         !page_sql_index_visible(index, snapshot) ||
-        request.tail != request.folded)
+        (request.tail != request.folded &&
+         (!page_index_is_partial(index) || request.tail - request.folded > CUVS_PAGE_OVERLAY_MAX)))
         goto done;
 
+    tail = request.tail;
+    request.tail = request.folded;
+    if (tail != request.folded)
+        pending_counts = palloc(nq * sizeof(*pending_counts));
     if (visible)
     {
         int nroots;
@@ -6835,9 +6935,18 @@ page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int d
     if (rc == CUVS_STATUS_OK && (nq == 1 || count == nq * search_k))
         ok = page_resolve_sql_rows(index, heap, snapshot, &meta, blocks, results,
                                    nq, nq == 1 ? count : search_k, k, visible, nvisible,
-                                   tids, dists);
+                                   tids, dists, pending_counts);
+    if (ok && pending_counts)
+    {
+        ok = page_merge_partial_pending(index, heap, snapshot, &meta, blocks, tail, queries,
+                                        nq, k, visible, nvisible, tids, dists, pending_counts);
+        for (int q = 0; ok && q < nq; ++q)
+            ok = pending_counts[q] == k;
+    }
 
 done:
+    if (pending_counts)
+        pfree(pending_counts);
     if (results)
         pfree(results);
     if (excluded)
@@ -10589,7 +10698,7 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
                  * answer such an index. */
                 if (!page_search_sql(index_oid, table_oid, qbuf, Q, dim, k, cuvs_search_mode,
                                      NULL, 0, CUVS_PAGE_FILTER_BF, tids, dists))
-                    cuvs_cagra_sql_exact(index_oid, metric, dim, qbuf, Q, k, NULL, 0, tids, dists);
+                    cuvs_cagra_sql_exact(index_oid, metric, dim, qbuf, Q, k, NULL, 0, tids, dists, false);
                 Kout = k;
                 rc = CUVS_STATUS_OK;
             }
@@ -12421,7 +12530,7 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
                 n_results = k;
             else
                 n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1, k,
-                                                 filter_arr, n_filter, tids_out, dists_out);
+                                                 filter_arr, n_filter, tids_out, dists_out, false);
             rc = CUVS_STATUS_OK;
         }
         else
@@ -12873,7 +12982,7 @@ cuvs_cs_build(CuvsFilteredScanState *state, EState *estate)
         {
             PushActiveSnapshot(snapshot);
             state->n_results = cuvs_cagra_sql_exact(state->index_oid, state->metric,
-                dim, qvec->x, 1, k, tids, ntids, state->result_tids, state->result_dists);
+                dim, qvec->x, 1, k, tids, ntids, state->result_tids, state->result_dists, true);
             PopActiveSnapshot();
         }
         state->last_latency_us = latency;
@@ -13171,7 +13280,8 @@ cuvs_dwedge_add_path(PlannerInfo *root, RelOptInfo *rel,
 #ifdef CUVS_PAGE_FORMAT
             if (!usable)
                 usable = !cuvs_rls_plan_protected(rte) &&
-                    RelationGetIndexPredicate(index) == NIL;
+                    (ioi->indpred == NIL ||
+                     predicate_implied_by(ioi->indpred, rel->baserestrictinfo, false));
 #endif
             index_close(index, NoLock);
             if (usable)
