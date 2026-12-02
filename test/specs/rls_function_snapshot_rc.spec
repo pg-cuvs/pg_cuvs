@@ -16,6 +16,10 @@
 #   iso_x   k = 13 with one row inserted after the build, so the daemon's brute-force data is incomplete and
 #           the exact pass reads the table through PostgreSQL
 # For the snapshot of the call (before the DELETE) the answer holds row 20; a later statement does not.
+#
+# The callers search in brute-force mode. A full-length CAGRA candidate list is still approximate, so an
+# approximate false positive among alice's rows could finish the candidate rounds before the exact pass;
+# this spec tests snapshot visibility, not approximate recall.
 
 setup
 {
@@ -60,7 +64,7 @@ teardown
 }
 
 session s1
-setup     { SET ROLE iso_rc_alice; }
+setup     { SET ROLE iso_rc_alice; SET cuvs.search_mode = 'brute_force'; }
 step s1_a { SELECT array_agg(t.id ORDER BY t.id) AS ids FROM pg_cuvs_batch_search('iso_a'::regclass, ARRAY['[0,0,0,0]'::vector], 8) b JOIN iso_a t ON t.ctid = b.ctid; }
 step s1_c { SELECT array_agg(t.id ORDER BY t.id) AS ids FROM pg_cuvs_batch_search('iso_c'::regclass, ARRAY['[0,0,0,0]'::vector], 13) b JOIN iso_c t ON t.ctid = b.ctid; }
 step s1_x { SELECT array_agg(t.id ORDER BY t.id) AS ids FROM pg_cuvs_batch_search('iso_x'::regclass, ARRAY['[0,0,0,0]'::vector], 13) b JOIN iso_x t ON t.ctid = b.ctid; }
@@ -77,7 +81,7 @@ step s2_del_x    { DELETE FROM iso_x WHERE id = 20; }
 step s2_unlock_x { SELECT pg_advisory_unlock(4243); }
 
 session s3
-setup     { SET ROLE iso_rc_alice; }
+setup     { SET ROLE iso_rc_alice; SET cuvs.search_mode = 'brute_force'; }
 step s3_a { SELECT array_agg(t.id ORDER BY t.id) AS ids FROM pg_cuvs_batch_search('iso_a'::regclass, ARRAY['[0,0,0,0]'::vector], 8) b JOIN iso_a t ON t.ctid = b.ctid; }
 step s3_c { SELECT array_agg(t.id ORDER BY t.id) AS ids FROM pg_cuvs_batch_search('iso_c'::regclass, ARRAY['[0,0,0,0]'::vector], 13) b JOIN iso_c t ON t.ctid = b.ctid; }
 step s3_x { SELECT array_agg(t.id ORDER BY t.id) AS ids FROM pg_cuvs_batch_search('iso_x'::regclass, ARRAY['[0,0,0,0]'::vector], 13) b JOIN iso_x t ON t.ctid = b.ctid; }

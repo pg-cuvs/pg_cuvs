@@ -10,7 +10,8 @@
 #
 # alice owns the even ids. The 4 nearest alice rows to the probe are 30, 32, 28, 34; after 28 and 30 are
 # deleted they are 32, 34, 26, 36. The probe is not midway between two rows (0.03 is, between 24 and 36): a
-# GPU computes the distance in single precision, and a tie in exact arithmetic is decided by its rounding.
+# GPU computes the distance in single precision, and a tie in exact arithmetic is decided by its rounding. The
+# callers search in brute-force mode: this spec tests snapshot visibility, not approximate CAGRA recall.
 
 setup
 {
@@ -38,7 +39,7 @@ teardown
 }
 
 session s1
-setup     { BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL ROLE iso_rls_alice; }
+setup     { BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL ROLE iso_rls_alice; SET LOCAL cuvs.search_mode = 'brute_force'; }
 step s1_snap  { SELECT t.id FROM pg_cuvs_batch_search('iso_r'::regclass, ARRAY['[0.0301,0,0,0]'::vector], 4) b
                 JOIN iso_r t ON t.ctid = b.ctid ORDER BY t.id; }
 step s1_again { SELECT t.id FROM pg_cuvs_batch_search('iso_r'::regclass, ARRAY['[0.0301,0,0,0]'::vector], 4) b
@@ -50,7 +51,7 @@ step s2_del { DELETE FROM iso_r WHERE id IN (28, 30); }
 step s2_vac { VACUUM iso_r; }
 
 session s3
-setup     { SET ROLE iso_rls_alice; }
+setup     { SET ROLE iso_rls_alice; SET cuvs.search_mode = 'brute_force'; }
 step s3_read { SELECT t.id FROM pg_cuvs_batch_search('iso_r'::regclass, ARRAY['[0.0301,0,0,0]'::vector], 4) b
                JOIN iso_r t ON t.ctid = b.ctid ORDER BY t.id; }
 
