@@ -120,7 +120,7 @@ def abandon(cluster, fifo, daemon_log, label, width, setup, give_up):
     print(f"PASS {label}: the abandoned graph was freed", flush=True)
 
 
-def check(cluster, binary, fifo, case):
+def check(cluster, binary, fifo, case, user_pin=False):
     log = cluster.logs / "daemon-abandon.log"
     with cluster.daemon(binary, "abandon", overlay_host_bytes=1 << 30, rebuild_register_fifo=fifo):
         execute(cluster, "setup", f"""
@@ -132,6 +132,9 @@ def check(cluster, binary, fifo, case):
             CREATE INDEX {INDEX} ON {TABLE} USING cagra (v vector_l2_ops)
                 WITH (graph_degree = 32, intermediate_graph_degree = 64);
         """)
+        if user_pin:
+            if fold_query(cluster, DB, "initial-pin", f"SELECT pg_cuvs_pin('{INDEX}')") != "pinned":
+                raise RuntimeError("could not pin the rebuild source")
 
         def cancel():
             pid = worker_pid(cluster, "cancel-worker-pid")
@@ -168,6 +171,14 @@ def check(cluster, binary, fifo, case):
         got = fold_query(cluster, DB, "index", f"SET enable_seqscan=off; {knn}")
         if got != heap:
             raise RuntimeError(f"publish: index {got}, heap {heap}")
+        if user_pin:
+            if fold_query(cluster, DB, "pinned-after", f"""
+                SELECT count(*) FROM pg_cuvs_index_status()
+                WHERE index_oid='{INDEX}'::regclass AND state='resident' AND pinned
+            """) != "1":
+                raise RuntimeError("published rebuild lost the source pin")
+            if fold_query(cluster, DB, "unpin-after", f"SELECT pg_cuvs_unpin('{INDEX}')") != "unpinned":
+                raise RuntimeError("could not clear the pin from the rebuilt page graph")
         print("PASS a released rebuild still publishes and matches the heap", flush=True)
 
 
@@ -178,6 +189,7 @@ def main():
     parser.add_argument("logs", type=Path)
     parser.add_argument("--case", choices=("all", "cancelled", "timed-out"), default="all",
                         help="run one abandon case only (default: both, then a published rebuild)")
+    parser.add_argument("--pin", action="store_true", help="require the pin to survive publication")
     args = parser.parse_args()
     args.logs.mkdir(parents=True, exist_ok=True)
     bindir = subprocess.check_output([args.pg_config, "--bindir"], text=True).strip()
@@ -187,7 +199,7 @@ def main():
         cluster = Cluster(Path(work) / "abandon", bindir, args.logs.resolve())
         cluster.start()
         try:
-            check(cluster, args.daemon.resolve(), fifo, args.case)
+            check(cluster, args.daemon.resolve(), fifo, args.case, args.pin)
         finally:
             cluster.stop()
     print("PASS rebuild abandon")
