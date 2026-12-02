@@ -23933,10 +23933,10 @@ connection_thread(void *arg)
         case CUVS_OP_SEARCH_BF_TRANSIENT:
             handle_search_bf_transient(client_fd, &cmd);
             break;
-        case CUVS_OP_UNLOAD:
         case CUVS_OP_PAGE_MANUAL:
             handle_page_manual(client_fd, &cmd);
             break;
+        case CUVS_OP_UNLOAD:
         case CUVS_OP_UNLOAD_PAGE_LEGACY:
         case CUVS_OP_LOAD:
         case CUVS_OP_PIN:
