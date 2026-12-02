@@ -653,6 +653,7 @@ typedef struct PageCagraGraph
     PageCagraRetiredBoot *retired_boots;
     uint32_t fold_pins;
     bool user_pinned;
+    uint64_t rebuild_parent_base_nonce; /* nonzero until the rebuild is acknowledged */
     bool fold_retired;
     bool search_invalidated;
     uint32_t ancestor_until_xid;
@@ -1385,9 +1386,31 @@ page_evicted_before(const PageCagraGraph *candidate, const PageCagraGraph *previ
 }
 
 static bool
+page_rebuild_child_of(const PageCagraGraph *child, const PageCagraGraph *parent)
+{
+    return child->rebuild_parent_base_nonce &&
+        child->rebuild_parent_base_nonce == parent->base_nonce &&
+        child->system_identifier == parent->system_identifier &&
+        child->db_oid == parent->db_oid && child->index_oid == parent->index_oid &&
+        child->index_nonce == parent->index_nonce && child->gpu == parent->gpu;
+}
+
+static PageCagraGraph *
+page_rebuild_parent_locked(const PageCagraGraph *child)
+{
+    if (child->rebuild_parent_base_nonce)
+        for (PageCagraGraph *page = g_page_graphs; page; page = page->next)
+            if (page_rebuild_child_of(child, page))
+                return page;
+    return NULL;
+}
+
+static bool
 page_graph_reclaimable(const PageCagraGraph *entry)
 {
-    return !entry->user_pinned && !entry->fold_pins && !entry->fold_candidate;
+    const PageCagraGraph *parent = page_rebuild_parent_locked(entry);
+    return !entry->user_pinned && !(parent && parent->user_pinned) &&
+        !entry->fold_pins && !entry->fold_candidate;
 }
 
 static bool
@@ -18205,6 +18228,13 @@ page_pin_charge(const PageCagraGraph *page)
         if (candidate > bytes)
             bytes = candidate;
     }
+    for (const PageCagraGraph *child = g_page_graphs; child; child = child->next)
+        if (page_rebuild_child_of(child, page))
+        {
+            size_t candidate = page_pin_bytes(child);
+            if (candidate > bytes)
+                bytes = candidate;
+        }
     return bytes;
 }
 
@@ -18254,6 +18284,12 @@ handle_page_manual(int client_fd, const CuvsCmdFrame *cmd)
     }
     pthread_mutex_lock(&g_index_mutex);
     PageCagraGraph *graph = find_page_graph(cmd, &request);
+    if (graph)
+    {
+        PageCagraGraph *parent = page_rebuild_parent_locked(graph);
+        if (parent)
+            graph = parent;
+    }
     if (cmd->k == CUVS_OP_UNPIN)
     {
         if (graph)
@@ -23382,6 +23418,17 @@ handle_page_rebuild(int client_fd, const CuvsCmdFrame *cmd)
         reply.status = CUVS_STATUS_NOT_FOUND;
         goto done;
     }
+    final = estimate_vram_bytes((int64_t) kept, (int) cmd->dim, (int) shape.degree);
+    if (source.entry->user_pinned)
+    {
+        size_t charge = page_pin_charge(source.entry);
+        if (final > charge && !pin_budget_allows_locked(device, final - charge))
+        {
+            pthread_mutex_unlock(&g_index_mutex);
+            reply.status = CUVS_STATUS_OOM_FALLBACK;
+            goto done;
+        }
+    }
     /* Checked under g_index_mutex: the worker closes its socket before it
      * returns, so a result it sends later finds this graph registered. */
     if (page_rebuild_requester_gone(client_fd))
@@ -23398,7 +23445,7 @@ handle_page_rebuild(int client_fd, const CuvsCmdFrame *cmd)
         .index_nonce = request.index_nonce, .base_nonce = nonce, .graph_nonce = nonce,
         .n_slots = kept, .build_xid = request.build_xid,
         .dim = cmd->dim, .metric = cmd->metric, .gpu = device, .handle = handle,
-        .bytes = estimate_vram_bytes((int64_t) kept, (int) cmd->dim, (int) shape.degree),
+        .bytes = final, .rebuild_parent_base_nonce = request.base_nonce,
         .boundary = {.graph_rows = kept}, .producer_boot = request.boot_id,
         .saved_head = {.graph_nonce = persisted ? nonce : 0, .n_slots = persisted ? kept : 0},
         .saved_at_us = admission_mono_us(), .loaded_at = time(NULL),
@@ -23461,6 +23508,18 @@ handle_page_rebuild_result(int client_fd, const CuvsCmdFrame *cmd)
         result.parent_base_nonce != result.graph_nonce)
     {
         pthread_mutex_lock(&g_index_mutex);
+        PageCagraGraph *replacement = NULL;
+        if (result.transition_lsn)
+            for (PageCagraGraph *entry = g_page_graphs; entry; entry = entry->next)
+                if (entry->system_identifier == result.system_identifier &&
+                    entry->db_oid == cmd->db_oid && entry->index_oid == cmd->index_oid &&
+                    entry->index_nonce == result.index_nonce &&
+                    entry->base_nonce == result.graph_nonce && entry->graph_nonce == result.graph_nonce &&
+                    entry->rebuild_parent_base_nonce == result.parent_base_nonce)
+                {
+                    replacement = entry;
+                    break;
+                }
         /* After publication no PG request can name the replaced base, even
          * if the new graph was evicted meanwhile. A delayed result for an
          * earlier rebuild names only its own parent base. */
@@ -23477,6 +23536,8 @@ handle_page_rebuild_result(int client_fd, const CuvsCmdFrame *cmd)
 
             if (retire)
             {
+                if (replacement && entry->user_pinned)
+                    replacement->user_pinned = true;
                 *link = entry->next;
                 --g_n_page_graphs;
                 retire_page_graph_locked(entry, true);
@@ -23486,6 +23547,8 @@ handle_page_rebuild_result(int client_fd, const CuvsCmdFrame *cmd)
             else
                 link = &entry->next;
         }
+        if (replacement)
+            replacement->rebuild_parent_base_nonce = 0;
         if (result.transition_lsn)
             prune_page_ancestors_locked(cmd->db_oid, cmd->index_oid, result.system_identifier,
                                         result.index_nonce, result.parent_base_nonce, 0, 0);
