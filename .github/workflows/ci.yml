@@ -242,7 +242,9 @@ jobs:
           echo "cuvs.index_dir = '/tmp/cuvs_indexes'" | sudo tee -a "$PGCONF"
           # Page-format BUILD accepts only a root owned by the daemon user, which
           # runs as the runner below. Mode 0777 keeps legacy writes by postgres.
-          mkdir -p /tmp/cuvs_indexes && chmod 0777 /tmp/cuvs_indexes
+          # build_identity also exercises a per-index root.
+          mkdir -p /tmp/cuvs_indexes /tmp/cuvs_bi4
+          chmod 0777 /tmp/cuvs_indexes /tmp/cuvs_bi4
           sudo pg_ctlcluster 16 main start
           sudo -u postgres createuser -s "$USER" || true
           # ASAN: report to the daemon log; detect_leaks off (daemon holds memory
@@ -304,7 +306,9 @@ jobs:
                  echo "===== fault daemon log ====="; cat /tmp/pg_cuvs_fault_daemon.log 2>/dev/null; false; }
           echo "--- ccache stats: fault daemon ---"; ccache -s
 
-      - name: MAX_INDEXES soft-LRU evict/reload (tiny-cap shim daemon)
+      # Page eviction and manual LOAD have their own page-format checks.
+      - name: Legacy MAX_INDEXES soft-LRU evict/reload (tiny-cap shim daemon)
+        if: matrix.make_flags == 'CUVS_PAGE_FORMAT=0'
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           # Dedicated --max-indexes 4 shim daemon: build 10 tenant indexes (> cap),
@@ -313,7 +317,9 @@ jobs:
           # #45's soft-LRU churn deterministically. Installed server = shim (no CUDA).
           bash infra/scripts/tests/max-indexes-scale.sh
 
-      - name: CAGRA graph too wide for the search (shim daemon acting as a wide graph)
+      # Page builds check the persisted width in cagra_graph_degree.
+      - name: Legacy CAGRA width errors (shim daemon acting as a wide graph)
+        if: matrix.make_flags == 'CUVS_PAGE_FORMAT=0'
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           # Dedicated shim daemon with CUVS_SHIM_GRAPH_DEGREE=256 and CUVS_SHIM_SM_COUNT=1: exact CPU fallback,
@@ -358,7 +364,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: shim-regression-diffs
+          name: shim-regression-diffs${{ matrix.make_flags && '-page-off' || '' }}
           path: |
             test/regression.diffs
             test/*.diffs

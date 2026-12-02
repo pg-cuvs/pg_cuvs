@@ -69,7 +69,7 @@ def copy_source(original, target):
 
 
 class Cluster:
-    def __init__(self, directory, bindir, logs):
+    def __init__(self, directory, bindir, logs, *, resident_search=None):
         directory.mkdir()
         self.data = directory / "data"
         self.logs = logs
@@ -97,6 +97,8 @@ autovacuum = off
 bgwriter_lru_maxpages = 0
 checkpoint_timeout = '30min'
 """)
+            if resident_search is not None:
+                config.write(f"cuvs.page_resident_search = {'on' if resident_search else 'off'}\n")
 
     def run(self, program, args, label, **kwargs):
         command([program, *args], self.logs / f"{self.data.parent.name}-{label}.log",
@@ -1939,7 +1941,8 @@ def run(work, logs, *, u12_only=False):
         copy_source(Path(historical_source), source_historical)
         build(source_historical, 0, logs / "build-historical.log")
 
-    cluster = Cluster(work / "main", bindir, logs)
+    # These fixtures track the base-slot and request-local overlay routes.
+    cluster = Cluster(work / "main", bindir, logs, resident_search=False)
     daemon_alias = cluster.data.parent / "daemon-root"
     daemon_alias.symlink_to(cluster.indexdir, target_is_directory=True)
     cluster.daemon_root = str(daemon_alias)
@@ -1989,10 +1992,10 @@ def run(work, logs, *, u12_only=False):
     check_page_bf_shutdown(Cluster(work / "bf-shutdown", bindir, logs), source_on / "pg_cuvs_server")
     check_page_bf_shutdown(Cluster(work / "bf-shutdown-timeout", bindir, logs),
                            source_on / "pg_cuvs_server", expect_timeout=True)
-    check_overlay_budget(Cluster(work / "budget", bindir, logs), source_on)
-    check_sql_overlay_budget(Cluster(work / "sql-budget", bindir, logs), source_on)
+    check_overlay_budget(Cluster(work / "budget", bindir, logs, resident_search=False), source_on)
+    check_sql_overlay_budget(Cluster(work / "sql-budget", bindir, logs, resident_search=False), source_on)
     check_admission_fallback(Cluster(work / "admission-fallback", bindir, logs), source_on)
-    check_fold_worker_wire(Cluster(work / "fold-worker", bindir, logs), source_on)
+    check_fold_worker_wire(Cluster(work / "fold-worker", bindir, logs, resident_search=False), source_on)
     check_fold_worker_ddl(Cluster(work / "fold-worker-ddl", bindir, logs))
 
     if source_historical and "CUVS_OP_BUILD_PAGES" in (source_historical / "src/cuvs_ipc.h").read_text():
@@ -2019,7 +2022,7 @@ def run(work, logs, *, u12_only=False):
     else:
         print("Old daemon check skipped: set PAGE_TEST_HISTORICAL_SOURCE or PAGE_TEST_LEGACY_SOURCE", flush=True)
 
-    dead = Cluster(work / "dead", bindir, logs)
+    dead = Cluster(work / "dead", bindir, logs, resident_search=False)
     with dead.daemon(source_on / "pg_cuvs_server", "seeded-filter", seed_bf=True):
         dead.start()
         try:
@@ -2126,7 +2129,7 @@ def run_slots_only(work, logs):
     copy_source(ROOT, source)
     build(source, 1, logs / "build-on.log")
     build(source, 1, logs / "install.log", install=stage)
-    cluster = Cluster(work / "main", bindir, logs)
+    cluster = Cluster(work / "main", bindir, logs, resident_search=False)
     with cluster.daemon(source / "pg_cuvs_server", "on", overlay_host_bytes=4 * 1024**3):
         cluster.start()
         try:
@@ -2142,9 +2145,9 @@ def run_slots_only(work, logs):
             check_slot_extent_snapshot(cluster)
         finally:
             cluster.stop()
-    check_overlay_budget(Cluster(work / "budget", bindir, logs), source)
-    check_sql_overlay_budget(Cluster(work / "sql-budget", bindir, logs), source)
-    check_fold_worker_wire(Cluster(work / "fold-worker", bindir, logs), source)
+    check_overlay_budget(Cluster(work / "budget", bindir, logs, resident_search=False), source)
+    check_sql_overlay_budget(Cluster(work / "sql-budget", bindir, logs, resident_search=False), source)
+    check_fold_worker_wire(Cluster(work / "fold-worker", bindir, logs, resident_search=False), source)
     check_fold_worker_ddl(Cluster(work / "fold-worker-ddl", bindir, logs))
     print("Overlay IPC slots: PASS", flush=True)
 

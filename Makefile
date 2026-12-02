@@ -1252,7 +1252,7 @@ installcheck-search-fail-%: $(SERVER_BIN)
 	psql -X -q -d postgres -c "DROP DATABASE IF EXISTS regression_search_fail" -c "CREATE DATABASE regression_search_fail" \
 		-c "ALTER DATABASE regression_search_fail SET cuvs.socket_path = '$$SF_SOCK'" \
 		-c "ALTER DATABASE regression_search_fail SET cuvs.index_dir = '$$SF_IDX'"; \
-	$(pg_regress_installcheck) $(REGRESS_OPTS) --use-existing --dbname=regression_search_fail search_fail_$*
+	$(pg_regress_installcheck) $(REGRESS_OPTS) --use-existing --dbname=regression_search_fail $(if $(filter 1,$(CUVS_PAGE_FORMAT)),search_fail_page,search_fail_$*)
 
 .PHONY: installcheck-isolation installcheck-tier1 installcheck-fault installcheck-shortlist installcheck-search-fail
 

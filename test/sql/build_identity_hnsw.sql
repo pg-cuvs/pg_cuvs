@@ -5,10 +5,8 @@
 -- with only h on the table and asserts that the plan uses h and that h answers like the heap.
 --   (a) TRUNCATE of a table with a cagra index c and a pg_cuvs_hnsw index h (source c): h is rebuilt empty; after new rows and
 --       REINDEX of both, h answers like the heap. Does not tell trees apart: the same with and without the fix (a regression check).
---   (b) a rolled-back REINDEX of c on a refilled table, then CREATE INDEX h (source c): c's daemon build is the rolled-back one, so
---       the explicit conversion fails with 55000; after REINDEX of c it succeeds and h answers like the heap. Without the fix h is
---       built from the rolled-back source build and answers differently from the heap (seen once the helpers set every scan
---       setting, below).
+--   (b) a rolled-back REINDEX of c on a refilled table, then CREATE INDEX h (source c). A legacy source fails with 55000
+--       until REINDEX repairs it. A page source retains the committed graph and answers like the heap directly.
 --   (c) c dropped and created again after h (c's OID is now larger than h's), rows deleted, VACUUM FULL: the table's indexes are
 --       rebuilt in OID order, h before c, while c still names the old heap; h is built from the table with pgvector (NOTICE)
 --       and answers like the heap.
@@ -71,11 +69,23 @@ TRUNCATE bh2;
 INSERT INTO bh2 SELECT 1000+g, ARRAY[201-g,0,0,0]::real[]::vector FROM generate_series(1,200) g;
 REINDEX INDEX bh2_c;
 ROLLBACK;
-\set ON_ERROR_STOP off
-CREATE INDEX bh2_h ON bh2 USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = 'bh2_c');
-\set ON_ERROR_STOP on
-REINDEX INDEX bh2_c;
-CREATE INDEX bh2_h ON bh2 USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = 'bh2_c');
+-- Page storage keeps the committed graph after rollback. The legacy sidecar
+-- needs REINDEX before it is a valid HNSW source again.
+DO $$
+BEGIN
+    IF pg_relation_size('bh2_c') = 0 THEN
+        BEGIN
+            CREATE INDEX bh2_h ON bh2 USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = 'bh2_c');
+            RAISE EXCEPTION 'legacy conversion accepted the rolled-back source';
+        EXCEPTION WHEN object_not_in_prerequisite_state THEN
+            IF SQLERRM NOT LIKE '%does not match the current heap generation%' THEN
+                RAISE;
+            END IF;
+        END;
+        REINDEX INDEX bh2_c;
+    END IF;
+    CREATE INDEX bh2_h ON bh2 USING pg_cuvs_hnsw (v vector_l2_ops) WITH (source = 'bh2_c');
+END $$;
 DROP INDEX bh2_c;
 SELECT bh_uses('bh2', 'bh2_h') AS h_used, bh_answer('bh2', true) = bh_answer('bh2', false) AS h_like_heap;
 DROP TABLE bh2;
