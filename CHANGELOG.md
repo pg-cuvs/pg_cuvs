@@ -43,6 +43,16 @@ exists for 0.9.0.
   Every measured peak is at most 86.8% of the new value; under the old value 11 of
   the 60 peaks were above it. `test/unit/admission_measured_peaks.inc` holds the
   points and a unit test checks them. Other GPUs and SDK versions were not measured.
+- A sharded CAGRA build no longer writes the `.vectors` copy of the whole corpus.
+  Each `.sNNN.cagra` shard file already holds its rows (`cagra::serialize` with the
+  dataset), and `cuvs.search_mode = 'brute_force'` on a sharded index now builds each
+  shard's brute-force index from the rows of its own file (`cuvs_cagra_file_rows`
+  checks the file's header bytes against the cuVS layout first). The copy was the
+  size of the corpus on disk and an estimated 150 s of a 590 s 30M x 768 build with 8
+  shards on an 8x A100 host (2026-12-01). A sharded index built before keeps its
+  `.vectors` and is served from it; REINDEX removes it. A shard file the daemon
+  cannot read rows from leaves brute force unavailable (`NO_VECTORS`), as a missing
+  `.vectors` did.
 - The default RMM pool quota (`--rmm-pool-max-percent`) is 90% of each GPU's memory
   instead of 50%, the same as the default logical budget (ADR-091). With both changes,
   an A100 80GB admits a `graph_degree` 64 CAGRA build of up to about 13.4M rows at

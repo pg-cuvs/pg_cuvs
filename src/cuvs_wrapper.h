@@ -563,6 +563,15 @@ typedef struct CuvsCagraFileLayout {
 int cuvs_cagra_file_layout(int64_t n_rows, int dim, int graph_degree, uint32_t metric,
                            CuvsCagraFileLayout *out);
 
+/* Where the file at `path`, written by cagra::serialize(include_dataset=true) for an index of n_rows
+ * x dim float32 rows (cuvs_cagra_serialize, as every shard is), keeps those rows: *rows_off is the
+ * first byte of n_rows x dim unpadded floats. The graph degree is the one the file size leaves room
+ * for, and the file's head and middle bytes must equal those of that layout. Host only, no GPU.
+ * Returns 0, 1 when the file is not in that layout (a cuVS format change, another file), or -1 on an
+ * I/O error or a bad argument. */
+int cuvs_cagra_file_rows(const char *path, int64_t n_rows, int dim, uint32_t metric,
+                         uint64_t *rows_off);
+
 /* After the build: check the index really has the shape `layout` was computed
  * for (size, dim, graph_degree, metric, a strided float32 dataset of n_rows x
  * dim with that stride, no source_indices), write the head, the graph body

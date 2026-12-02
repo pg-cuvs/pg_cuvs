@@ -69,7 +69,7 @@ backend (cuvs_ambuild)                         daemon (handle_build)
                                                 fsync(index_dir)
                                                 [sharded: per-shard .sNNN.cagra +
                                                  .shards manifest written LAST = commit]
-                                                [optional .vectors sidecar]
+                                                [optional .vectors sidecar; unsharded only]
                                                 register in VRAM registry
                                                 [async: GCS upload thread]
   reply OK / BUILD_FAILED / PERSIST_FAILED ◀──  reply
@@ -330,7 +330,7 @@ states (stale / delta / tombstone). All artifacts live under `index_dir` named
 |--------|-------|-----------|-------|
 | `.cagra` | CAGRA graph (cuVS binary) | build, eviction | the resident index |
 | `.tids` | versioned header (`TIDS` magic, version, n_vecs, dim, metric, body CRC32) + `uint64_t[]` TID map | build | validated on every load; headerless files are rejected (REINDEX) |
-| `.vectors` | full corpus `float32[n][dim]` (+ `VECS` header) | build (optional for `cagra`; **required** for `flat`) | required by `flat` AM, brute-force mode, and stream-BF; `flat` indexes reload from this file on daemon restart |
+| `.vectors` | full corpus `float32[n][dim]` (+ `VECS` header) | build (optional for unsharded `cagra`; **required** for `flat`; never for a sharded build, whose `.sNNN.cagra` files hold the rows) | required by `flat` AM, brute-force mode, and stream-BF; `flat` indexes reload from this file on daemon restart; a sharded index an earlier daemon built keeps its copy and is served from it until rebuilt |
 | `.delta` | pending inserts: `DELT` header + `(tid, vec[dim])` rows | `aminsert` (append) | lazily loaded into a GPU BF delta cache; generation tied to `.tids` CRC; cleared by REINDEX |
 | `.tombstone` | deleted TIDs: `TOMB` header + `(tid, xid and bound)` records | `ambulkdelete` (append) | snapshot-aware filter at search; removed by the compaction after its save (one left behind that the `.absorbed` names as absorbed is dropped at the next load, VACUUM or compaction); cleared by REINDEX |
 | `.absorbed` | `ABSB` record with the checksum of the `.tids` a compaction is saving | daemon compaction, before its save (tmp, fsync, rename) | a tombstone is absorbed when this names the `.tids` on disk and no journal row continues it; removed after the tombstone by the compaction, by whoever drops such a tombstone, by VACUUM when no tombstone is there, and by a build and DROP; unreadable ⇒ no mark |
@@ -338,7 +338,7 @@ states (stale / delta / tombstone). All artifacts live under `index_dir` named
 | `.pair` | `PAIR` record naming the `.tids` (row count, checksum) and the `.cagra` (size, mtime, inode) that belong together | daemon save and unsharded `cagra` build, after both renames | a `cagra` index whose files do not match it is not loaded and is marked stale; absent ⇒ loaded unchecked (older versions); removed by DROP |
 | `.stale` | empty marker | `aminsert`/`ambulkdelete` fallback | read by the planner cost hook; cleared by REINDEX |
 | `.shards` | shard manifest (`SHRS` header + per-shard records) | sharded build | written **last** = commit marker; absent ⇒ fail-closed |
-| `.sNNN.cagra` | one CAGRA artifact per shard | sharded build | loaded together with the manifest |
+| `.sNNN.cagra` | one CAGRA artifact per shard, with its rows | sharded build | loaded together with the manifest; brute-force mode reads each shard's rows from it |
 | `.relfilenode` | heap relfilenode identity | build | GCS warmup heap-compat gate |
 | `.hnsw` | serialized hnswlib CPU sidecar | optional CAGRA export | searched by the daemon when `cuvs.cpu_hnsw_fallback=on`; distinct from PostgreSQL index pages |
 | `.ivfpq` | compressed IVF-PQ index | IVF-PQ build/eviction | used with its `.tids`; incremental INSERT is not supported |
