@@ -1389,6 +1389,37 @@ evict_page_graph(int gpu)
     return true;
 }
 
+/* pg_cuvs_unload of a page-format index: release its graphs from memory
+ * like an eviction does. The saved checkpoint stays, so the next search
+ * reloads through page recovery. Returns how many graphs were released and
+ * sets *busy when a graph is pinned by a fold and stays resident. */
+static int
+unload_page_graphs_locked(uint32_t db_oid, uint32_t index_oid, bool *busy)
+{
+    PageCagraGraph **link = &g_page_graphs;
+    int released = 0;
+
+    *busy = false;
+    while (*link)
+    {
+        PageCagraGraph *entry = *link;
+
+        if (entry->db_oid != db_oid || entry->index_oid != index_oid)
+            link = &entry->next;
+        else if (!page_graph_reclaimable(entry))
+        {
+            *busy = true;
+            link = &entry->next;
+        }
+        else
+        {
+            free_page_graph(link);
+            ++released;
+        }
+    }
+    return released;
+}
+
 static bool
 page_graph_matches(const PageCagraGraph *entry, const CuvsCmdFrame *cmd,
                    const CuvsPageSearchRequest *request)
@@ -18093,10 +18124,19 @@ handle_manual(int client_fd, const CuvsCmdFrame *cmd)
         case CUVS_OP_UNLOAD:
         case CUVS_OP_UNLOAD_PAGE_LEGACY:
         {
+            bool page_busy = false;
+            int page_released = cmd->op == CUVS_OP_UNLOAD_PAGE_LEGACY ?
+                unload_page_graphs_locked(db, idx, &page_busy) : 0;
+
             if (!e)
             {
                 pthread_mutex_unlock(&g_index_mutex);
-                reply_msg(client_fd, CUVS_STATUS_OK, "not resident");
+                if (page_busy)
+                    reply_msg(client_fd, CUVS_STATUS_ERROR,
+                              "in use: retry after current queries finish");
+                else
+                    reply_msg(client_fd, CUVS_STATUS_OK, "%s",
+                              page_released ? "unloaded" : "not resident");
                 return;
             }
             if (e->pinned)
@@ -22280,12 +22320,24 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
     device = page_recovery_device_locked(needed);
     if (device < 0 || !page_recovery_has_slot_locked(cmd, request))
     {
+        {
+            /* Searches answer from the heap meanwhile; say why, once a
+             * minute per index rather than on every recovery sweep.
+             * g_index_mutex guards the remembered index. */
+            static uint32_t last_db, last_index;
+            static time_t last_at;
+            time_t now = time(NULL);
+
+            if (last_db != cmd->db_oid || last_index != cmd->index_oid || now - last_at >= 60)
+            {
+                LOG_INFO("[page_recovery_defer] db=%u index=%u no_capacity=1 needed=%zu\n",
+                         cmd->db_oid, cmd->index_oid, needed);
+                last_db = cmd->db_oid;
+                last_index = cmd->index_oid;
+                last_at = now;
+            }
+        }
         pthread_mutex_unlock(&g_index_mutex);
-#ifdef CUVS_TEST_HOOKS
-        if (cuvs_fault("CUVS_TEST_PAGE_CHECKPOINT_PIN_FIFO"))
-            LOG_INFO("[page_recovery_defer] db=%u index=%u no_capacity=1 needed=%zu\n",
-                     cmd->db_oid, cmd->index_oid, needed);
-#endif
         status = CUVS_STATUS_OOM_FALLBACK;
         goto done;
     }

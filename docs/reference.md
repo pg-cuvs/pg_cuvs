@@ -1561,7 +1561,11 @@ reports the precision of one of them.
 `index_oid, fallback_count, last_reason, last_fallback_at`
 
 The only place plan-time CPU routing is visible. `last_reason` ∈ `disabled / circuit_breaker /
-stale / delete_drift / daemon_down / no_artifact / not_current / delta_unusable / tombstone_unusable`. Watch the
+stale / delete_drift / daemon_down / no_artifact / not_current / delta_unusable / tombstone_unusable /
+page_overlay_host_budget / page_not_loaded`. `page_not_loaded` is recorded at execution, when the daemon holds no
+graph of a page-format index (after `pg_cuvs_unload`, an eviction, or a restart, until the recovery sweep loads
+it again; the daemon logs `[page_recovery_defer]` while memory admission keeps it out) and the scan answers exactly
+from the heap. Watch the
 trend against `pg_stat_gpu_search.search_count` to catch queries silently dropping to CPU. Counts
 are a relative pressure signal (the cost hook can run more than once per query), not exact query
 counts.

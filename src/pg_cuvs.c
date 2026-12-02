@@ -1083,7 +1083,8 @@ typedef enum CuvsFbReason
     CUVS_FB_DELTA,           /* .delta corrupt / over cap / gen mismatch */
     CUVS_FB_TOMBSTONE,       /* .tombstone corrupt / over cap / gen mismatch */
     CUVS_FB_PAGE_HOST_BUDGET, /* page-overlay daemon host budget exhausted */
-    CUVS_FB_NOT_CURRENT      /* the build is not for the index's current relfilenode (or has no record) */
+    CUVS_FB_NOT_CURRENT,     /* the build is not for the index's current relfilenode (or has no record) */
+    CUVS_FB_PAGE_NOT_LOADED  /* the daemon holds no graph of the page-format index (unloaded, evicted, or not yet recovered) */
 } CuvsFbReason;
 
 #define CUVS_FB_SLOTS 128    /* > MAX_INDEXES(64); lazy slots, never freed on DROP */
@@ -1145,6 +1146,7 @@ cuvs_fb_reason_name(int r)
         case CUVS_FB_TOMBSTONE:   return "tombstone_unusable";
         case CUVS_FB_PAGE_HOST_BUDGET: return "page_overlay_host_budget";
         case CUVS_FB_NOT_CURRENT: return "not_current";
+        case CUVS_FB_PAGE_NOT_LOADED: return "page_not_loaded";
         default:                  return "none";
     }
 }
@@ -7477,6 +7479,8 @@ page_start_resident(IndexScanDesc scan, CuvsScanState *ss, const CuvsCagraMeta *
         cuvs_cagra_free_supplement(&supplement);
         if (rc == CUVS_STATUS_CANCELED)
             CHECK_FOR_INTERRUPTS();
+        if (rc == CUVS_STATUS_NOT_FOUND)
+            cuvs_fb_record(oid, CUVS_FB_PAGE_NOT_LOADED);
         if (rc == CUVS_STATUS_OK)
         {
             PG_TRY();
@@ -7578,6 +7582,8 @@ page_start_search(IndexScanDesc scan, CuvsScanState *ss)
                                    cuvs_itopk_size, cuvs_search_width, cuvs_cpu_hnsw_fallback,
                                    cuvs_search_mode, cuvs_bf_precision, NULL, 0,
                                    ss->page_results, &ss->n_results, &latency);
+        if (rc == CUVS_STATUS_NOT_FOUND)
+            cuvs_fb_record(RelationGetRelid(index), CUVS_FB_PAGE_NOT_LOADED);
 #ifdef CUVS_CAGRA_FOLD_ENABLED
         if (rc == CUVS_STATUS_PAGE_NEED)
         {
@@ -7630,6 +7636,8 @@ page_start_search(IndexScanDesc scan, CuvsScanState *ss)
         }
         else if (rc == CUVS_STATUS_PAGE_OVERLAY_HOST_FULL)
             cuvs_fb_record(RelationGetRelid(index), CUVS_FB_PAGE_HOST_BUDGET);
+        else if (rc == CUVS_STATUS_NOT_FOUND)
+            cuvs_fb_record(RelationGetRelid(index), CUVS_FB_PAGE_NOT_LOADED);
         pfree(results);
     }
     if (rc == CUVS_STATUS_CANCELED)
