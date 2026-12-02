@@ -126,6 +126,7 @@ static const uint32_t legacy_ops[BUILD_COUNT] = {
     CUVS_OP_BUILD_IVFPQ, CUVS_OP_BUILD_PAGES
 };
 static const uint64_t page_nonce = 12345;
+static const uint32_t page_degree = 199;
 static const char build_notice[] = "mock build notice";
 
 #define REPLY_DELAY_MS 600        /* longer than the injected 100 ms timeout */
@@ -301,6 +302,8 @@ mock_daemon(void *arg)
         mock->approved = 1;
     }
 
+    if (mock->op == BUILD_PAGES && mock->mode != LEGACY)
+        reply.delta_merged = page_degree;
     bool delayed_nonce = mock->mode == LATE_CANCEL && mock->op == BUILD_PAGES;
     if ((mock->mode == LATE_CANCEL && !delayed_nonce) || mock->mode == APPROVED_ERROR)
     {
@@ -329,7 +332,7 @@ done:
 }
 
 static int
-call_op(enum BuildOp op, const char *path, uint64_t *nonce_out)
+call_op(enum BuildOp op, const char *path, uint64_t *nonce_out, uint32_t *degree_out)
 {
     CuvsBuildCorpus corpus = {.kind = CORPUS_SHM, .fd = -1, .shm_name = "/pgcuvs-mock"};
     CuvsPartialDesc partial = {.shm_name = "/pgcuvs-mock-p0", .n_vecs = 2};
@@ -345,7 +348,7 @@ call_op(enum BuildOp op, const char *path, uint64_t *nonce_out)
         case BUILD_PAGES:
             return cuvs_ipc_build(path, 1, 2, &corpus, NULL, NULL, 2, 2, 0, "/tmp",
                                   3, 4, 1, 0, 0, 0, 0,
-                                  op == BUILD_PAGES ? &page : NULL, nonce_out, NULL);
+                                  op == BUILD_PAGES ? &page : NULL, nonce_out, NULL, degree_out);
         case BUILD_FLAT:
             return cuvs_ipc_build_flat(path, 1, 2, &corpus, NULL, NULL, 2, 2, 0, "/tmp", 3, 4);
         case BUILD_MULTI:
@@ -365,6 +368,7 @@ run_case(enum BuildOp op, const char *path, enum ReplyMode mode)
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     pthread_t thread;
     uint64_t nonce = 0;
+    uint32_t degree = UINT32_MAX;
     long start, elapsed;
     int rc;
 
@@ -391,7 +395,7 @@ run_case(enum BuildOp op, const char *path, enum ReplyMode mode)
     shortened_receive = 0;
     send_timeout_sec = -1;
     start = mono_ms();
-    rc = call_op(op, path, &nonce);
+    rc = call_op(op, path, &nonce, &degree);
     elapsed = mono_ms() - start;
     pthread_join(thread, NULL);
     close(mock.listener);
@@ -404,6 +408,9 @@ run_case(enum BuildOp op, const char *path, enum ReplyMode mode)
         mode == APPROVED_ERROR || mode == SIGNAL_AT_APPROVAL || mode == NONCANCEL_TIMER;
     check(op_names[op], "approval byte", mock.approved, expect_approval);
     check(op_names[op], "terminal callback count", terminal_cb_calls, expect_approval);
+    if (op == BUILD_PAGES)
+        check(op_names[op], "page degree from terminal reply", degree,
+              rc == CUVS_STATUS_OK && mode != LEGACY ? page_degree : 0);
     switch (mode)
     {
         case LATE_OK:

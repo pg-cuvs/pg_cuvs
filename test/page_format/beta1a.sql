@@ -9,13 +9,18 @@ CREATE INDEX page_search_idx ON page_search USING cagra (v vector_l2_ops);
 
 SET enable_seqscan=off;
 SET cuvs.k=100;
+-- Plan first so the scan-only I/O count excludes the planner's width lookup.
+PREPARE page_search_limit AS
+SELECT array_agg(id) FROM
+    (SELECT id FROM page_search ORDER BY v <-> '[1,1,1,1,1,1,1,1]' LIMIT 10) s;
+EXPLAIN (COSTS OFF) EXECUTE page_search_limit;
+SELECT pg_stat_force_next_flush();
 SELECT pg_stat_reset_single_table_counters('page_search_idx'::regclass);
 DO $$
 DECLARE
     answer int[];
 BEGIN
-    SELECT array_agg(id) INTO answer FROM
-        (SELECT id FROM page_search ORDER BY v <-> '[1,1,1,1,1,1,1,1]' LIMIT 10) s;
+    EXECUTE 'EXECUTE page_search_limit' INTO answer;
     IF answer IS DISTINCT FROM ARRAY[1,2,3,4,5,6,7,8,9,10] THEN
         RAISE EXCEPTION 'unexpected slot search answer: %',answer;
     END IF;

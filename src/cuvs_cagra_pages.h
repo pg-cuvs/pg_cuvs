@@ -99,6 +99,7 @@ typedef struct CuvsCagraMeta
     uint64      compact_count;  /* published compaction rebuilds */
     uint64      retire_xid;     /* full XID of the rebuild that last retired a base */
     TimestampTz last_compact_time; /* publication of the last rebuild; 0 if none */
+    uint32      graph_degree; /* actual width of the published graph; 0 if unknown */
 } CuvsCagraMeta;
 
 /* The metapage prefix every page-format index has. */
@@ -192,7 +193,7 @@ CuvsCagraFoldStatus cuvs_cagra_prepare_rebuild(Relation index, CuvsCagraMeta *me
  * slots, in slot order. PUBLISHED returns a flushed LSN. DISCARD means the
  * index changed since the snapshot. Nothing is published unless PUBLISHED. */
 CuvsCagraFoldStatus cuvs_cagra_publish_rebuild(Relation index, const CuvsCagraMeta *parent,
-                        uint64 graph_nonce, const ItemPointerData *live_tids, uint64 live,
+                        uint64 graph_nonce, uint32 graph_degree, const ItemPointerData *live_tids, uint64 live,
                         XLogRecPtr *commit_lsn);
 /* Launch the rebuild step from VACUUM. Silent unless a rebuild ran or failed. */
 void cuvs_cagra_run_rebuild_worker(Relation index);
@@ -231,7 +232,7 @@ bool cuvs_cagra_snapshot_filter(Relation index, Relation heap, Snapshot snapshot
                                 uint32 *excluded, uint64 *visible,
                                 bool (*visit)(void *), void *visit_arg);
 void cuvs_cagra_init_pages(Relation index, ForkNumber fork, uint64 index_nonce,
-                          uint64 graph_nonce, int dim, uint32 metric,
+                          uint64 graph_nonce, int dim, uint32 metric, uint32 graph_degree,
                           const uint64 *tids, int64 n, bool pending_vectors);
 bool cuvs_cagra_can_store_pending_vector(int dim);
 void cuvs_cagra_append_pending(Relation index, ItemPointer tid, int dim,

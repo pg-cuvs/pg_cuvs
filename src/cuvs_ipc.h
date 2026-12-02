@@ -884,8 +884,8 @@ typedef struct CuvsReplyHeader {
     uint32_t status;        /* CUVS_STATUS_* */
     uint32_t n_results;
     uint32_t latency_us;
-    uint32_t delta_merged;  /* 1 if the daemon already merged the .delta into results
-                             * (Phase 3B); backend then skips its CPU merge */
+    uint32_t delta_merged;  /* Search-specific flags. BUILD_PAGES success returns
+                             * the built graph degree here; zero means unknown. */
     char     error[128];
     /* 5 (I3): admission rejection payload (grammar in cuvs_admission_contract.h,
      * "" when the reply is not an admission rejection) and up to three NOTICE/DETAIL
@@ -1481,7 +1481,7 @@ int cuvs_ipc_build(
     uint32_t       build_algo                /* 3R; CUVS_CAGRA_BUILD_* (0=AUTO) */
 ,
     const CuvsPageBuildRequest *page_build,
-    uint64_t *graph_nonce_out, bool *page_pin_out);
+    uint64_t *graph_nonce_out, bool *page_pin_out, uint32_t *page_degree_out);
 
 /*
  * cuvs_ipc_build_flat — ADR-073: send a BUILD_FLAT command to the daemon.

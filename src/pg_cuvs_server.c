@@ -12353,6 +12353,7 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
     int build_att = !new_handle && !build_oom &&
         (force_no_dataset || cuvs_last_build_attach_failed());
     uint64_t page_graph_nonce = 0;
+    uint32_t page_graph_degree = page_build && new_handle ? cuvs_cagra_graph_degree(new_handle) : 0;
     CuvsHnswIndex page_cpu_hnsw = NULL;
     PageHnswFile page_hnsw_file = {{0}};
     bool page_denied = page_build && (new_handle || build_att) &&
@@ -12540,6 +12541,7 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
             LOG_WARN("pg_cuvs_server: page-format graph %u/%u persisted without a resident entry\n",
                      cmd->db_oid, cmd->index_oid);
         reply.status = CUVS_STATUS_OK;
+        reply.delta_merged = page_graph_degree;
         send_page_build_reply(client_fd, &reply, page_graph_nonce);
         return;
     }
