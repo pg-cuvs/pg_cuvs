@@ -10,13 +10,11 @@
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "utils/snapmgr.h"
-#ifdef CUVS_CAGRA_FOLD_ENABLED
 #include "access/htup_details.h"
 #include "catalog/index.h"
 #include "executor/executor.h"
 #include "utils/guc.h"
 #include "utils/memutils.h"
-#endif
 
 static bool
 copy_vector_datum(Datum datum, bool isnull, uint32 dim, float *out)
@@ -193,7 +191,6 @@ cuvs_cagra_resident_supplement(Relation index, Relation heap, Snapshot snapshot,
     return copy_supplement(index, heap, snapshot, &source, blocks, from, upto, supplement, false, true, NULL);
 }
 
-#ifdef CUVS_CAGRA_FOLD_ENABLED
 static CuvsCagraSlotResult
 recovery_vector(Relation index, const CuvsCagraMeta *meta, BlockNumber blocks,
                 uint64 slot_number, IndexFetchTableData *fetch, TupleTableSlot *slot,
@@ -349,6 +346,7 @@ done:
     return ok;
 }
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
 bool
 cuvs_cagra_fold_supplement(Relation index, Relation heap, Snapshot snapshot,
                            const CuvsCagraMeta *meta, BlockNumber blocks,

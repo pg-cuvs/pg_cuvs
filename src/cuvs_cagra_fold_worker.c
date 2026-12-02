@@ -24,11 +24,11 @@
 #include "storage/lmgr.h"
 #include "tcop/tcopprot.h"
 #include "utils/snapmgr.h"
-#ifdef CUVS_CAGRA_FOLD_ENABLED
 #include "cuvs_page_recovery.h"
+#include <unistd.h>
+#ifdef CUVS_CAGRA_FOLD_ENABLED
 #include "storage/ipc.h"
 #include "storage/procarray.h"
-#include <unistd.h>
 #include "utils/memutils.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
@@ -482,10 +482,6 @@ fold_worker_config(void)
 }
 #endif
 
-#ifdef CUVS_CAGRA_FOLD_ENABLED
-PGDLLEXPORT void cuvs_cagra_recovery_launcher_main(Datum arg);
-PGDLLEXPORT void cuvs_cagra_recovery_worker_main(Datum arg);
-
 static bool
 recovery_head_matches(Relation index, const CuvsCagraMeta *expected)
 {
@@ -640,7 +636,7 @@ authorize_index_recovery(Relation index, const CuvsCagraMeta *meta,
  * Returns true when the index needs nothing: the sweep cannot recover it,
  * or the daemon holds its head. */
 static bool
-recover_index(Relation index)
+recover_index(Relation index, bool *loaded)
 {
     CuvsCagraMeta meta;
     CuvsPageRecoveryRequest request = {
@@ -657,9 +653,11 @@ recover_index(Relation index)
     Relation heap = NULL;
     bool rehydrate = false, reconcile_due = false;
 
+    if (loaded)
+        *loaded = false;
     if (!RelationNeedsWAL(index) || !cuvs_cagra_has_pages(index) ||
         !cuvs_cagra_read_meta(index, &meta) || !meta.graph_nonce || meta.n_slots < 2)
-        return true;
+        return loaded == NULL;
     request.index_nonce = meta.index_nonce;
     request.base_nonce = meta.base_nonce;
     request.target = (CuvsPageRecoveryHead) {
@@ -675,6 +673,11 @@ recover_index(Relation index)
     lineage = cuvs_cagra_read_lineage(index, &meta, &remaining, &lsn);
     if (!lineage)
         return false;
+#ifndef CUVS_CAGRA_FOLD_ENABLED
+    /* A fold-off build authorizes the same committed base, but hydrates it
+     * from PostgreSQL rather than reading a native-fold checkpoint. */
+    remaining = 0;
+#endif
     XLogFlush(lsn);
     /* A previous PG life may hold the only copy that fits the VRAM budget.
      * Confirm its retirement before staging a replacement or selecting a file. */
@@ -770,9 +773,24 @@ recover_index(Relation index)
     if (corpus >= 0)
         FileClose(corpus);
     pfree(lineage);
+    if (loaded && status == CUVS_STATUS_OK)
+    {
+        *loaded = true;
+        return true;
+    }
     /* The next sweep confirms what this attempt registered. */
     return false;
 }
+
+bool
+cuvs_cagra_load_committed(Relation index, bool *loaded)
+{
+    return recover_index(index, loaded);
+}
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+PGDLLEXPORT void cuvs_cagra_recovery_launcher_main(Datum arg);
+PGDLLEXPORT void cuvs_cagra_recovery_worker_main(Datum arg);
 
 /* The launcher's answer for one database, passed in bgw_extra. */
 typedef struct RecoverySweepGrant
@@ -858,7 +876,7 @@ cuvs_cagra_recovery_worker_main(Datum arg)
                 InvalidateCatalogSnapshot();
                 if (index && index->rd_rel->relkind == RELKIND_INDEX && index->rd_rel->relam == am &&
                     index->rd_index->indisvalid && index->rd_index->indisready &&
-                    index->rd_index->indislive && !recover_index(index))
+                    index->rd_index->indislive && !recover_index(index, NULL))
                     settled = false;
                 if (index)
                     relation_close(index, NoLock);

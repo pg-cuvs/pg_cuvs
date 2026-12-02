@@ -775,6 +775,25 @@ test_callers(void)
 
 }
 
+static int
+page_pin_phase(uint32_t phase)
+{
+    int sockets[2];
+    CuvsPageReclaimRequest request = {.system_identifier = 1, .index_nonce = 2};
+    CuvsCmdFrame cmd = {.k = phase, .db_oid = 3, .index_oid = 4};
+    CuvsReplyHeader reply = {.status = CUVS_STATUS_ERROR};
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0)
+        return CUVS_STATUS_ERROR;
+    if (send_all(sockets[0], &request, sizeof(request)) == 0)
+    {
+        handle_page_pin_publication(sockets[1], &cmd);
+        CHECK(recv_all(sockets[0], &reply, sizeof(reply)) == 0);
+    }
+    close(sockets[0]);
+    close(sockets[1]);
+    return (int) reply.status;
+}
+
 int
 main(void)
 {
@@ -789,6 +808,62 @@ main(void)
     test_host_guard_production();
     test_host_headroom_tree();
     test_page_overlay_default_tree();
+    {
+        /* Each kind fits by itself, but page and legacy pins share EV-6. */
+        IndexEntry legacy = {.valid = 1, .pinned = 1, .vram_bytes = 250};
+        PageCagraGraph page = {.user_pinned = true, .bytes = 300};
+        IndexEntry *saved_indexes = g_indexes;
+        PageCagraGraph *saved_pages = g_page_graphs;
+        int saved_count = g_n_indexes;
+        size_t saved_budget = g_max_vram_per_gpu[0], saved_quota = g_rmm_pool_limits[0];
+        size_t saved_other_budget = g_max_vram_per_gpu[1], saved_other_quota = g_rmm_pool_limits[1];
+        unsigned saved_pin_pct = g_reclaim.pin_max_pct;
+        g_indexes = &legacy;
+        g_n_indexes = 1;
+        g_page_graphs = &page;
+        g_max_vram_per_gpu[0] = 1000;
+        g_rmm_pool_limits[0] = 0;
+        g_reclaim.pin_max_pct = 60;
+        CHECK(pin_budget_allows_locked(0, 50));
+        CHECK(!pin_budget_allows_locked(0, 51));
+        PageCagraGraph candidate = {.bytes = 348};
+        page.fold_candidate = &candidate;
+        CHECK(pin_budget_allows_locked(0, 2));
+        CHECK(!pin_budget_allows_locked(0, 3));
+        page.fold_candidate = NULL;
+        page.system_identifier = 1; page.db_oid = 3; page.index_oid = 4; page.index_nonce = 1;
+        PageCagraGraph replacement = {.system_identifier = 1, .db_oid = 3, .index_oid = 4,
+                                      .index_nonce = 2, .gpu = 1, .bytes = 361};
+        page.next = &replacement;
+        g_max_vram_per_gpu[1] = 600;
+        g_rmm_pool_limits[1] = 0;
+        CHECK(page_pin_phase(CUVS_PAGE_PIN_PREPARE) == CUVS_STATUS_OOM_FALLBACK);
+        CHECK(page.user_pinned && !replacement.pin_previous_index_nonce);
+        replacement.bytes = 300;
+        CHECK(page_pin_phase(CUVS_PAGE_PIN_PREPARE) == CUVS_STATUS_OK);
+        CHECK(page.user_pinned && !replacement.user_pinned && !page_graph_reclaimable(&replacement));
+        CHECK(pin_budget_allows_locked(1, 60) && !pin_budget_allows_locked(1, 61));
+        CHECK(page_pin_phase(CUVS_PAGE_PIN_ABORT) == CUVS_STATUS_OK);
+        CHECK(page.user_pinned && !replacement.user_pinned && page_graph_reclaimable(&replacement));
+        /* A discarded compaction candidate can leave a second, unpinned
+         * graph of the old incarnation in front of its pinned head. */
+        PageCagraGraph stale = page;
+        stale.user_pinned = false;
+        stale.next = &page;
+        g_page_graphs = &stale;
+        CHECK(page_pin_phase(CUVS_PAGE_PIN_PREPARE) == CUVS_STATUS_OK);
+        CHECK(!page_graph_reclaimable(&replacement));
+        CHECK(page_pin_phase(CUVS_PAGE_PIN_COMMIT) == CUVS_STATUS_OK);
+        CHECK(!page.user_pinned && replacement.user_pinned && !replacement.pin_previous_index_nonce);
+        g_indexes = saved_indexes;
+        g_n_indexes = saved_count;
+        g_page_graphs = saved_pages;
+        g_max_vram_per_gpu[0] = saved_budget;
+        g_rmm_pool_limits[0] = saved_quota;
+        g_max_vram_per_gpu[1] = saved_other_budget;
+        g_rmm_pool_limits[1] = saved_other_quota;
+        g_reclaim.pin_max_pct = saved_pin_pct;
+    }
     test_callers();
     if (failures)
     {

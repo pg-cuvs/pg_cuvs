@@ -639,6 +639,8 @@ typedef struct CuvsPageRebuildResult
 /* After a page-format rebuild that built no graph commits: the daemon frees the graphs it holds for the index under any other
  * index nonce (memory only; the files and the empty-build marker stay). An older daemon answers it as an unknown op. */
 #define CUVS_OP_RECLAIM_PAGE_GRAPHS 81
+#define CUVS_OP_PAGE_MANUAL 82
+#define CUVS_OP_PAGE_PIN_PUBLICATION 83
 
 typedef struct CuvsPageReclaimRequest
 {
@@ -648,6 +650,15 @@ typedef struct CuvsPageReclaimRequest
 
 int cuvs_ipc_reclaim_page_graphs(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     const CuvsPageReclaimRequest *request);
+
+enum CuvsPagePinPublication
+{
+    CUVS_PAGE_PIN_PREPARE = 1,
+    CUVS_PAGE_PIN_COMMIT,
+    CUVS_PAGE_PIN_ABORT
+};
+int cuvs_ipc_page_pin_publication(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    uint32_t phase, const CuvsPageReclaimRequest *request);
 
 enum CuvsPageSweepOperation
 {
@@ -676,6 +687,8 @@ int cuvs_ipc_page_rebuild_result(const char *socket_path, uint32_t db_oid, uint3
  * older daemon's unknown op, leaves *work true. */
 int cuvs_ipc_page_sweep(const char *socket_path, uint32_t db_oid,
     CuvsPageSweepRequest *request, bool *work);
+#endif
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
 int cuvs_ipc_page_recover(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
     uint32_t algo, const char *root, const CuvsPageRecoveryRequest *request,
@@ -1466,7 +1479,7 @@ int cuvs_ipc_build(
     uint32_t       build_algo                /* 3R; CUVS_CAGRA_BUILD_* (0=AUTO) */
 ,
     const CuvsPageBuildRequest *page_build,
-    uint64_t *graph_nonce_out);
+    uint64_t *graph_nonce_out, bool *page_pin_out);
 
 /*
  * cuvs_ipc_build_flat — ADR-073: send a BUILD_FLAT command to the daemon.
@@ -1891,3 +1904,6 @@ int cuvs_ipc_reclaim_set(const char *socket_path, const char *name,
 /* Text op: on OK *text is malloc'd (NUL-terminated, caller frees). */
 int cuvs_ipc_text(const char *socket_path, uint32_t op, char **text,
                   size_t *len);
+int cuvs_ipc_page_manual(const char *socket_path, uint32_t op, uint32_t db_oid,
+                         uint32_t index_oid, const CuvsPageSearchRequest *request,
+                         char *msg, size_t msglen);

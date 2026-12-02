@@ -751,7 +751,7 @@ def fold(cluster, trace, daemon, phase):
                "repopulated suffix changed daemon or PostgreSQL identity")
 
 
-def held_fold(cluster, trace):
+def held_fold(cluster, trace, user_pin=False):
     """Keep the graph used by an idle RR reader through two acknowledged folds."""
     log = cluster.logs / "daemon-resident.log"
 
@@ -766,6 +766,9 @@ def held_fold(cluster, trace):
           session(cluster, "held-fold-reader") as reader):
         writer.sql("SET cuvs.test_page_rebuild=off")
         index_oid = int(writer.sql(f"SELECT '{INDEX}'::regclass::oid"))
+        if user_pin:
+            expect(writer.sql(f"SELECT pg_cuvs_pin('{INDEX}')") == "pinned",
+                   "could not pin the base graph")
         base = state(writer)
         snapshot = begin(reader)
         require(int(reader.sql(f"SELECT count(*) FROM {TABLE}")) == BASE_ROWS,
@@ -782,6 +785,13 @@ def held_fold(cluster, trace):
                     f"wrong fold {ordinal}: {published}")
             ack = rf"\[page_fold_commit\].*\bindex={index_oid}\b.*\bgraph_nonce={published['graph_nonce']}\b"
             poll_for(lambda: re.search(ack, log.read_text()), f"fold {ordinal} lacked daemon ACK")
+            if user_pin:
+                expect(writer.sql(f"""
+                    SELECT count(*) FROM pg_cuvs_index_status()
+                    WHERE index_oid = {index_oid} AND state = 'resident' AND pinned
+                """) == "1", f"fold {ordinal} did not preserve a single page pin")
+                expect(writer.sql(f"SELECT pg_cuvs_pin('{INDEX}')") == "already pinned",
+                       f"fold {ordinal} did not transfer the pin to the published head")
             emit(gate="held-fold-ack", ordinal=ordinal, physical=published, snapshot=snapshot)
             check_heap_visibility(reader, row_id, False)
             head = published
@@ -796,6 +806,13 @@ def held_fold(cluster, trace):
         finally:
             fallback_stats(reader, "after-held-query")
         reader.sql("ROLLBACK")
+        if user_pin:
+            expect(writer.sql(f"SELECT pg_cuvs_unpin('{INDEX}')") == "unpinned",
+                   "could not clear the inherited pin")
+
+
+def pinned_fold(cluster, trace):
+    held_fold(cluster, trace, user_pin=True)
 
 
 def resident_batch(cluster, trace):
@@ -856,6 +873,7 @@ CASES = {
     "mixed-fold-ready": mixed_fold_ready,
     "short-fold-ack": short_fold_ack,
     "held-fold": held_fold,
+    "pinned-fold": pinned_fold,
     "rank-red": rank_red,
     "cold-boundary": cold_boundary,
     "covered-boundary": covered_boundary,
@@ -887,9 +905,9 @@ def main():
         name, value = setting.split("=")
         settings[name] = value
 
-    if args.case in ("batch", "held-fold"):
+    if args.case in ("batch", "held-fold", "pinned-fold"):
         settings["cuvs.page_resident_search"] = "on"
-    if args.case == "held-fold":
+    if args.case in ("held-fold", "pinned-fold"):
         settings["cuvs.resident_supply"] = "off"
     trace = args.trace or args.case not in ("rank-red", "cold-boundary")
     logs = args.logs.resolve()
@@ -901,7 +919,7 @@ def main():
             with (cluster.data / "postgresql.conf").open("a") as config:
                 for name, value in settings.items():
                     config.write(f"{name} = '{value}'\n")
-            if args.case == "held-fold":
+            if args.case in ("held-fold", "pinned-fold"):
                 cluster.env["CUVS_PAGE_FOLD_BATCH_ROWS"] = "128"
             gate_dir = None
             phase = FOLD_PHASES.get(args.case)

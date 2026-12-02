@@ -2037,6 +2037,21 @@ def run(work, logs, *, u12_only=False):
 
     check_deferral(Cluster(work / "g13", bindir, logs), source_on / "pg_cuvs_server",
                    lib, enabled, disabled)
+    for case in ("load", "pin", "uncommitted", "reindex"):
+        manual = Cluster(work / f"manual-{case}", bindir, logs)
+        with manual.daemon(source_on / "pg_cuvs_server", f"manual-{case}",
+                           max_indexes=1 if case == "pin" else None):
+            manual.start()
+            try:
+                if case == "reindex":
+                    manual.file("postgres", "manual_page_reindex")
+                else:
+                    manual.sql("postgres", "manual-page-cache", "-v", f"pin={int(case == 'pin')}",
+                               "-v", f"uncommitted={int(case == 'uncommitted')}",
+                               "-f", CASES / "manual_page_cache.sql")
+            finally:
+                manual.stop()
+    print("Page manual cache: fold-off load, pin pressure and REINDEX: PASS", flush=True)
     check_failed_persist(Cluster(work / "failed", bindir, logs), source_on / "pg_cuvs_server")
     check_missing_dataset(Cluster(work / "missing", bindir, logs), source_on / "pg_cuvs_server")
     check_page_eviction(Cluster(work / "eviction", bindir, logs), source_on / "pg_cuvs_server",

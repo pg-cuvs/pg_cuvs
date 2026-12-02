@@ -166,10 +166,13 @@ CuvsCagraFoldStatus cuvs_cagra_prepare_fold(Relation index,
  * caller may send FOLD_COMMITTED after this result. */
 CuvsCagraFoldStatus cuvs_cagra_publish_fold(Relation index,
                         const CuvsCagraFoldCandidate *candidate, XLogRecPtr *commit_lsn);
-#ifdef CUVS_CAGRA_FOLD_ENABLED
 struct CuvsPageRecoveryHead;
 struct CuvsPageRecoveryHead *cuvs_cagra_read_lineage(Relation index,
     const CuvsCagraMeta *expected, uint32 *count, XLogRecPtr *lsn);
+bool cuvs_cagra_load_committed(Relation index, bool *loaded);
+const char *cuvs_cagra_recovery_options(Relation index, int *degree,
+                                      int *intermediate, uint32 *algo);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
 void cuvs_cagra_run_fold_worker(Relation index);
 #ifdef CUVS_TEST_HOOKS
 extern bool cuvs_test_fold_single_step;
@@ -178,8 +181,6 @@ extern int cuvs_test_rebuild_race;
 extern int cuvs_test_page_rebuild_timeout_s;
 #endif
 void cuvs_cagra_register_recovery_launcher(void);
-const char *cuvs_cagra_recovery_options(Relation index, int *degree,
-                                      int *intermediate, uint32 *algo);
 
 /* Compaction rebuild: copy the live slots of the current graph under a
  * shared FCL. On PREPARED, live_tids holds *live TIDs in slot order and keep

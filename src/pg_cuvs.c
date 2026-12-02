@@ -604,6 +604,8 @@ typedef struct CuvsPendingDrop
     char             index_dir[CUVS_PAGE_INDEX_DIR_SIZE + 1];
     uint64           reclaim_nonce;   /* a page-format rebuild without a graph: the commit asks the daemon to free the graphs
                                        * of any other index nonce (CUVS_OP_RECLAIM_PAGE_GRAPHS); 0 otherwise */
+    uint64           pin_publish_nonce;
+    bool             pin_publish_prepared;
 #endif
     bool             row_left;   /* the index's pg_class row was still there at PRE_COMMIT (an internal commit of DROP INDEX CONCURRENTLY) */
     bool             empty_rebuild;   /* queued by a rebuild with no rows (to reclaim the old build), not by DROP; a later build
@@ -615,6 +617,7 @@ static void cuvs_empty_rebuild(Relation indexRel);   /* defined after cuvs_mark_
 static void cuvs_empty_rebuild_cancel(Oid oid);
 #ifdef CUVS_PAGE_FORMAT
 static void cuvs_page_empty_rebuild(Relation indexRel);
+static void cuvs_page_queue_pin_publication(Relation indexRel);
 #endif
 
 /* the access methods whose indexes have a daemon entry (a GPU handle or cache) and files in index_dir, as one table. The DROP
@@ -685,6 +688,17 @@ cuvs_object_access(ObjectAccessType access, Oid classId, Oid objectId,
     }
 }
 
+#ifdef CUVS_PAGE_FORMAT
+static int
+cuvs_page_pin_publication(const CuvsPendingDrop *pending, uint32 phase)
+{
+    CuvsPageReclaimRequest request = {
+        .system_identifier = GetSystemIdentifier(), .index_nonce = pending->pin_publish_nonce,
+    };
+    return cuvs_ipc_page_pin_publication(cuvs_socket_path, MyDatabaseId, pending->oid, phase, &request);
+}
+#endif
+
 static void
 cuvs_xact_callback(XactEvent event, void *arg)
 {
@@ -703,6 +717,30 @@ cuvs_xact_callback(XactEvent event, void *arg)
         foreach(lc, cuvs_pending_drops)
         {
             CuvsPendingDrop *pd = (CuvsPendingDrop *) lfirst(lc);
+#ifdef CUVS_PAGE_FORMAT
+            if (pd->pin_publish_nonce)
+            {
+                Relation index = try_relation_open(pd->oid, NoLock);
+                CuvsCagraMeta meta;
+                bool current = index && cuvs_cagra_has_pages(index) &&
+                    cuvs_cagra_read_meta(index, &meta) && meta.index_nonce == pd->pin_publish_nonce;
+                if (index)
+                    relation_close(index, NoLock);
+
+                /* Only the final incarnation of an index in this transaction
+                 * can inherit the old pin. Others can remain ordinary cache. */
+                if (current)
+                {
+                    pd->pin_publish_prepared = true;
+                    if (cuvs_page_pin_publication(pd, CUVS_PAGE_PIN_PREPARE) != CUVS_STATUS_OK)
+                        ereport(ERROR,
+                                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                 errmsg("could not preserve the page-format index pin for REINDEX"),
+                                 errhint("Retry once the new graph fits the pin budget, or unpin the old graph before rebuilding.")));
+                }
+                continue;
+            }
+#endif
             /* A rebuild with no rows keeps its index in the catalog and reclaims the old build at this commit. */
             pd->row_left = !pd->empty_rebuild &&
                 SearchSysCacheExists1(RELOID, ObjectIdGetDatum(pd->oid));
@@ -728,6 +766,14 @@ cuvs_xact_callback(XactEvent event, void *arg)
                 continue;
             }
 #ifdef CUVS_PAGE_FORMAT
+            if (pd->pin_publish_nonce)
+            {
+                if (pd->pin_publish_prepared)
+                    (void) cuvs_page_pin_publication(pd, CUVS_PAGE_PIN_COMMIT);
+                cuvs_pending_drops = foreach_delete_current(cuvs_pending_drops, lc);
+                pfree(pd);
+                continue;
+            }
             if (pd->reclaim_nonce)
             {
                 CuvsPageReclaimRequest reclaim = {
@@ -772,6 +818,15 @@ cuvs_xact_callback(XactEvent event, void *arg)
     /* Clear on ABORT or PREPARE (COMMIT returned above with only the drops it keeps). */
     if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
     {
+#ifdef CUVS_PAGE_FORMAT
+        ListCell *lc;
+        foreach(lc, cuvs_pending_drops)
+        {
+            CuvsPendingDrop *pd = (CuvsPendingDrop *) lfirst(lc);
+            if (pd->pin_publish_prepared)
+                (void) cuvs_page_pin_publication(pd, CUVS_PAGE_PIN_ABORT);
+        }
+#endif
         list_free_deep(cuvs_pending_drops);   /* frees the CuvsPendingDrop structs too */
         cuvs_pending_drops = NIL;
     }
@@ -2269,7 +2324,7 @@ cuvs_resolve_build_params_rel(Relation indexRel, int *graph_degree,
                         *intermediate_graph_degree, *graph_degree)));
 }
 
-#ifdef CUVS_CAGRA_FOLD_ENABLED
+#ifdef CUVS_PAGE_FORMAT
 const char *
 cuvs_cagra_recovery_options(Relation index, int *degree, int *intermediate, uint32 *algo)
 {
@@ -5007,6 +5062,7 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
     int    rc = CUVS_STATUS_OK;
     CuvsPageBuildRequest page_request = {0};
     uint64_t graph_nonce = 0;
+    bool page_pin = false;
 
     memset(&bs, 0, sizeof(bs));
 #ifdef CUVS_PAGE_FORMAT
@@ -5210,7 +5266,7 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
                 (uint32_t) graph_degree,
                 (uint32_t) intermediate_graph_degree,
                 build_algo,
-                page_format ? &page_request : NULL, &graph_nonce);
+                page_format ? &page_request : NULL, &graph_nonce, &page_pin);
 
 #ifdef CUVS_PAGE_FORMAT
             if (page_format)
@@ -5281,6 +5337,8 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
             cuvs_cagra_init_pages(indexRel, MAIN_FORKNUM, page_request.index_nonce,
                                   graph_nonce, bs.dim > 0 ? bs.dim : Max(typmod, 0),
                                   bs.metric, bs.tids, bs.n_vecs, pending_vectors);
+            if (page_pin && indexRel->rd_createSubid == InvalidSubTransactionId)
+                cuvs_page_queue_pin_publication(indexRel);
         }
 #endif
     }
@@ -8559,6 +8617,22 @@ cuvs_empty_rebuild(Relation indexRel)
 }
 
 #ifdef CUVS_PAGE_FORMAT
+static void
+cuvs_page_queue_pin_publication(Relation indexRel)
+{
+    CuvsCagraMeta meta;
+    if (!cuvs_cagra_read_meta(indexRel, &meta) || !meta.index_nonce)
+        return;
+
+    MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+    CuvsPendingDrop *pending = palloc0(sizeof(*pending));
+    pending->oid = RelationGetRelid(indexRel);
+    pending->subid = GetCurrentSubTransactionId();
+    pending->pin_publish_nonce = meta.index_nonce;
+    cuvs_pending_drops = lappend(cuvs_pending_drops, pending);
+    MemoryContextSwitchTo(old);
+}
+
 /* A page-format build with fewer than two rows builds no graph (the daemon records an empty build), and the graphs the daemon
  * holds for the index under its earlier nonce can no longer answer. Unlike the legacy reclaim this frees memory only: the index's
  * files and its empty-build marker stay. A rollback gives the old nonce back with its graphs untouched; a later build with rows in
@@ -11951,14 +12025,53 @@ cuvs_manual_rel(FunctionCallInfo fcinfo, uint32 op)
     Relation target = index_open(relid, NoLock);
     if (cuvs_relation_is_page_cagra(target))
     {
-        if (op != CUVS_OP_UNLOAD && op != CUVS_OP_UNPIN)
-            cuvs_require_legacy_operation(target);
+        bool loaded = false;
+
         if (target->rd_createSubid != InvalidSubTransactionId ||
             target->rd_newRelfilelocatorSubid != InvalidSubTransactionId)
             ereport(ERROR,
                     (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-                     errmsg("cannot unload or unpin the legacy graph before the page-format build commits"),
+                     errmsg("cannot manage the graph before the page-format build commits"),
                      errhint("Run the operation after committing the index build.")));
+        if (op == CUVS_OP_LOAD || op == CUVS_OP_PIN)
+        {
+            if (RecoveryInProgress() || !target->rd_index->indisvalid ||
+                !target->rd_index->indisready || !target->rd_index->indislive)
+                ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                errmsg("cannot load a page-format index during recovery or before it is usable")));
+            if (!cuvs_cagra_load_committed(target, &loaded))
+            {
+                CHECK_FOR_INTERRUPTS();
+                ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                errmsg("could not load the committed page-format graph")));
+            }
+            if (op == CUVS_OP_LOAD)
+            {
+                index_close(target, AccessShareLock);
+                PG_RETURN_TEXT_P(cstring_to_text(loaded ? "loaded" : "already resident"));
+            }
+        }
+        if (op == CUVS_OP_PIN || op == CUVS_OP_UNPIN)
+        {
+            CuvsCagraMeta meta;
+
+            if (!cuvs_cagra_read_meta(target, &meta))
+                ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                errmsg("could not read the page-format graph identity")));
+            CuvsPageSearchRequest request = {
+                .length = sizeof(request), .system_identifier = GetSystemIdentifier(),
+                .index_nonce = meta.index_nonce, .base_nonce = meta.base_nonce,
+                .graph_nonce = meta.graph_nonce, .n_slots = meta.n_slots, .folded = meta.folded,
+            };
+            rc = cuvs_ipc_page_manual(cuvs_socket_path, op, MyDatabaseId, relid,
+                                      &request, msg, sizeof(msg));
+            index_close(target, AccessShareLock);
+            if (rc == CUVS_STATUS_OK && loaded && strcmp(msg, "pinned") == 0)
+                PG_RETURN_TEXT_P(cstring_to_text("loaded and pinned"));
+            return cuvs_manual_result(rc, msg);
+        }
+        if (op != CUVS_OP_UNLOAD && op != CUVS_OP_UNPIN)
+            cuvs_require_legacy_operation(target);
         if (op == CUVS_OP_UNLOAD)
             op = CUVS_OP_UNLOAD_PAGE_LEGACY;
     }
@@ -11984,6 +12097,18 @@ cuvs_manual_oid(FunctionCallInfo fcinfo, uint32 op, const char *fn)
     int  rc;
 
     cuvs_require_superuser(fn);
+#ifdef CUVS_PAGE_FORMAT
+    if (op == CUVS_OP_UNPIN)
+    {
+        CuvsPageSearchRequest request = {
+            .length = sizeof(request), .system_identifier = GetSystemIdentifier(),
+        };
+        rc = cuvs_ipc_page_manual(cuvs_socket_path, op, PG_GETARG_OID(0), PG_GETARG_OID(1),
+                                  &request, msg, sizeof(msg));
+        if (rc != CUVS_STATUS_NOT_FOUND)
+            return cuvs_manual_result(rc, msg);
+    }
+#endif
     rc = cuvs_ipc_manual(cuvs_socket_path, op, (uint32_t) PG_GETARG_OID(0),
                          (uint32_t) PG_GETARG_OID(1), msg, sizeof(msg));
     return cuvs_manual_result(rc, msg);
