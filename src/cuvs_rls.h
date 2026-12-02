@@ -51,5 +51,6 @@ extern void cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t 
 /* Does the key of the index run a function, an expression or a predicate? cuvs_rls_foreach_vector reads the column of a plain column index and
  * ends the call with an error (0A000) for any other, since it names no expression of its own. */
 extern bool cuvs_rls_index_has_user_code(Relation index);
+extern void cuvs_rls_refuse_user_code(Relation index);
 
 #endif

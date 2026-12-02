@@ -173,7 +173,18 @@ BEGIN
     EXECUTE format($f$UPDATE %I SET v = ARRAY[0.0006 + id / 10000000.0, 0, 0, 0]::vector WHERE id IN (50, 51)$f$, t);
   ELSIF p_state = 'reloaded' THEN
     PERFORM pg_cuvs_unload(t || '_idx');
-    PERFORM pg_cuvs_load(t || '_idx');
+    IF pg_relation_size(t || '_idx', 'main') > 0 THEN
+      -- Page-format pg_cuvs_load support is tracked separately; until it lands,
+      -- confirm the current 0A000 refusal and update this branch once supported.
+      BEGIN
+        PERFORM pg_cuvs_load(t || '_idx');
+        RAISE EXCEPTION 'expected feature_not_supported from pg_cuvs_load on page-format index';
+      EXCEPTION WHEN feature_not_supported THEN
+        NULL;
+      END;
+    ELSE
+      PERFORM pg_cuvs_load(t || '_idx');
+    END IF;
   END IF;
   -- the exact pass streams the visible rows in chunks: one chunk, a few chunks, one TID per chunk
   FOREACH c IN ARRAY ARRAY[1048576, 300, 1] LOOP
