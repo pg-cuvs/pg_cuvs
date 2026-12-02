@@ -1602,7 +1602,8 @@ int
 cuvs_ipc_search_pages(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     const CuvsPageSearchRequest *request, const float *queries, int nq, int dim, int k,
     uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
-    uint32_t search_mode, uint32_t bf_precision, const uint32_t *excluded, uint32_t words,
+    uint32_t search_mode, uint32_t bf_precision, uint32_t bf_batch_wait_us,
+    const uint32_t *excluded, uint32_t words,
     CuvsResult *results, int *count, uint32_t *latency_us)
 {
     char key[64] = "", filter_key[64] = "";
@@ -1618,7 +1619,8 @@ cuvs_ipc_search_pages(const char *socket_path, uint32_t db_oid, uint32_t index_o
         .index_oid = index_oid, .dim = (uint32_t) dim, .k = (uint32_t) k,
         .metric = metric, .itopk_size = itopk_size, .search_width = search_width,
         .n_vecs = nq, .n_filter_tids = words, .search_mode = search_mode,
-        .bf_precision = bf_precision, .use_cpu_hnsw = use_cpu_hnsw};
+        .bf_precision = bf_precision, .use_cpu_hnsw = use_cpu_hnsw,
+        .bf_batch_wait_us = bf_batch_wait_us};
 
     *count = 0;
     *latency_us = 0;

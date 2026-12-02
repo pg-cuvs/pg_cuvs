@@ -645,6 +645,7 @@ typedef struct PageCagraGraph
     SearchStats stats;
     time_t last_search_at;
     uint32_t last_requested_k, last_returned_k, last_search_mode;
+    uint64_t bf_batch_count;   /* coalesced brute-force dispatches (bf_batch_wait_us) */
     CuvsPageOverlay overlay;
     PageCagraRetiredBoot *retired_boots;
     uint32_t fold_pins;
@@ -13811,6 +13812,7 @@ handle_stats(int client_fd, const CuvsCmdFrame *cmd)
         s->gpu_device_id    = (uint32_t)page->gpu;
         s->shard_count      = 1;
         s->search_mode      = page->last_search_mode;
+        s->bf_batch_count   = page->bf_batch_count;
         s->n_extended       = (int64_t)page->folded;   /* slots folded since the base graph */
         s->page_format      = 1;
     }
@@ -18974,6 +18976,164 @@ page_graph_search(PageCagraGraph *graph, const CuvsCmdFrame *cmd, const float *q
                                    graph->gpu, cmd->itopk_size, cmd->search_width);
 }
 
+/* Brute-force micro-batching for page graphs, the page twin of the legacy
+ * batch worker (bf_batch_run_group). A single base-only brute_force search
+ * with bf_batch_wait_us > 0 joins the open group of its graph, precision and
+ * k, or opens one and waits out the window. The opener then runs every member
+ * in one cuvs_bf_search_batch dispatch under g_index_mutex, after finding the
+ * graph again: the group key is only compared, never dereferenced unlocked.
+ * As in the legacy path a group of one is still a batched dispatch. */
+#define PAGE_BF_BATCH_MAX 64
+
+typedef struct PageBfBatchMember
+{
+    const float *query;
+    CuvsSearchResult *out;   /* k rows */
+    int status;
+    bool done;
+} PageBfBatchMember;
+
+typedef struct PageBfBatch
+{
+    struct PageBfBatch *next;
+    const PageCagraGraph *graph;
+    uint32_t precision;
+    int k;
+    uint64_t deadline;
+    unsigned count;
+    PageBfBatchMember *members[PAGE_BF_BATCH_MAX];
+} PageBfBatch;
+
+static pthread_mutex_t g_page_bf_batch_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_page_bf_batch_done = PTHREAD_COND_INITIALIZER;
+static PageBfBatch *g_page_bf_batches;
+
+/* Caller holds no lock. Returns a CUVS_STATUS_* and fills raw[k]. */
+static int
+page_bf_batch_dispatch(PageBfBatch *batch, const CuvsCmdFrame *cmd,
+                       const CuvsPageSearchRequest *request)
+{
+    const int k = batch->k;
+    float *queries = NULL;
+    CuvsSearchResult *raw = NULL;
+    PageCagraGraph *graph;
+    struct timespec start, finish;
+    int status = CUVS_STATUS_OK;
+
+    pthread_mutex_lock(&g_index_mutex);
+    graph = find_page_graph(cmd, request);
+    if (!graph || graph != batch->graph || !graph->bf[batch->precision] || g_shutdown)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        return CUVS_STATUS_NOT_FOUND;   /* the backend answers from the heap */
+    }
+    queries = malloc((size_t) batch->count * graph->dim * sizeof(*queries));
+    raw = malloc((size_t) batch->count * k * sizeof(*raw));
+    if (!queries || !raw)
+        status = CUVS_STATUS_OOM_FALLBACK;
+    else
+    {
+        for (unsigned i = 0; i < batch->count; i++)
+            memcpy(queries + (size_t) i * graph->dim, batch->members[i]->query,
+                   graph->dim * sizeof(*queries));
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        if (cuvs_bf_search_batch(graph->bf[batch->precision], queries, (int) batch->count,
+                                 graph->dim, k, raw, graph->gpu) != 0)
+            status = CUVS_STATUS_OOM_FALLBACK;
+        clock_gettime(CLOCK_MONOTONIC, &finish);
+    }
+    if (status == CUVS_STATUS_OK)
+    {
+        uint32_t latency = (uint32_t) ((finish.tv_sec - start.tv_sec) * 1000000 +
+                                       (finish.tv_nsec - start.tv_nsec) / 1000);
+        PageCagraGraph *owner;
+
+        graph->last_use = ++g_page_access;
+        graph->last_search = time(NULL);
+        for (unsigned i = 0; i < batch->count; i++)
+        {
+            memcpy(batch->members[i]->out, raw + (size_t) i * k, (size_t) k * sizeof(*raw));
+            if (graph->hits < UINT32_MAX)
+                ++graph->hits;
+            record_page_search_stat(graph, cmd, CUVS_STATUS_OK, latency, (uint32_t) k, NULL);
+        }
+        /* One dispatch served the group: count it once, on the graph that
+         * record_page_search_stat reports for the lineage. */
+        owner = NULL;
+        for (PageCagraGraph *entry = g_page_graphs; entry && !owner; entry = entry->next)
+            if (entry == graph || entry->fold_candidate == graph)
+                owner = entry;
+        (owner ? owner : graph)->bf_batch_count++;
+    }
+    else
+        record_page_search_stat(graph, cmd, status, 0, 0, "page brute-force batch failed on the GPU");
+    pthread_mutex_unlock(&g_index_mutex);
+    free(queries);
+    free(raw);
+    return status;
+}
+
+/* Returns -1 when the request was not batched (the caller searches alone). */
+static int
+page_bf_batch_search(const PageCagraGraph *graph, const CuvsCmdFrame *cmd,
+                     const CuvsPageSearchRequest *request, const float *query, int k,
+                     CuvsSearchResult *raw)
+{
+    PageBfBatchMember member = {.query = query, .out = raw};
+    PageBfBatch leader;
+    uint64_t now;
+    int status;
+
+    pthread_mutex_lock(&g_page_bf_batch_mutex);
+    now = admission_mono_us();
+    for (PageBfBatch *batch = g_page_bf_batches; batch; batch = batch->next)
+        if (batch->graph == graph && batch->precision == cmd->bf_precision && batch->k == k &&
+            now < batch->deadline && batch->count < PAGE_BF_BATCH_MAX)
+        {
+            batch->members[batch->count++] = &member;
+            while (!member.done)
+                pthread_cond_wait(&g_page_bf_batch_done, &g_page_bf_batch_mutex);
+            pthread_mutex_unlock(&g_page_bf_batch_mutex);
+            return member.status;
+        }
+    if (g_shutdown)
+    {
+        pthread_mutex_unlock(&g_page_bf_batch_mutex);
+        return -1;
+    }
+    leader = (PageBfBatch) {.next = g_page_bf_batches, .graph = graph,
+        .precision = cmd->bf_precision, .k = k, .deadline = now + cmd->bf_batch_wait_us,
+        .count = 1, .members = {&member}};
+    g_page_bf_batches = &leader;
+    pthread_mutex_unlock(&g_page_bf_batch_mutex);
+
+    while (!g_shutdown && (now = admission_mono_us()) < leader.deadline)
+    {
+        const struct timespec delay = {.tv_nsec = (long) (leader.deadline - now) * 1000};
+
+        nanosleep(&delay, NULL);
+    }
+    /* Close the group before dispatching so no member joins after it. */
+    pthread_mutex_lock(&g_page_bf_batch_mutex);
+    PageBfBatch **link = &g_page_bf_batches;
+    while (*link != &leader)
+        link = &(*link)->next;
+    *link = leader.next;
+    pthread_mutex_unlock(&g_page_bf_batch_mutex);
+
+    status = page_bf_batch_dispatch(&leader, cmd, request);
+
+    pthread_mutex_lock(&g_page_bf_batch_mutex);
+    for (unsigned i = 0; i < leader.count; i++)
+    {
+        leader.members[i]->status = status;
+        leader.members[i]->done = true;
+    }
+    pthread_cond_broadcast(&g_page_bf_batch_done);
+    pthread_mutex_unlock(&g_page_bf_batch_mutex);
+    return status;
+}
+
 /* Base-only serving. Slot ranges are independent from the legacy registry. */
 static void
 handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
@@ -19056,6 +19216,41 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
         reply.status = CUVS_STATUS_NO_VECTORS;
         record_page_search_stat(graph, cmd, reply.status, 0, 0,
                                 "page brute-force vectors are not resident");
+    }
+    else if (!filtered && !batch && cmd->search_mode == 1 && cmd->bf_batch_wait_us > 0)
+    {
+        /* Micro-batched brute force: wait for the group without the lock. */
+        const PageCagraGraph *key = graph;
+        uint64_t n_slots = graph->n_slots;
+        int k = (int) (n_slots < cmd->k ? n_slots : cmd->k);
+
+        pthread_mutex_unlock(&g_index_mutex);
+        reply.status = (uint32_t) page_bf_batch_search(key, cmd, &request, vectors, k, raw);
+        if (reply.status == (uint32_t) -1)
+        {
+            /* Not batched: search alone, as without a window. */
+            pthread_mutex_lock(&g_index_mutex);
+            graph = find_page_graph(cmd, &request);
+            if (!graph || !graph->bf[cmd->bf_precision])
+                reply.status = CUVS_STATUS_NOT_FOUND;
+            else
+            {
+                reply.status = page_graph_search(graph, cmd, vectors, 1, k, NULL, raw) == 0 ?
+                    CUVS_STATUS_OK : CUVS_STATUS_OOM_FALLBACK;
+                record_page_search_stat(graph, cmd, reply.status, 0, (uint32_t) k,
+                                        reply.status == CUVS_STATUS_OK ? NULL :
+                                        "page search failed on the GPU");
+            }
+            pthread_mutex_unlock(&g_index_mutex);
+        }
+        if (reply.status == CUVS_STATUS_OK)
+            for (int i = 0; i < k; ++i)
+                if (raw[i].item_id >= 0 && (uint64_t) raw[i].item_id < n_slots)
+                {
+                    results[reply.n_results].tid = (uint64_t) raw[i].item_id;
+                    results[reply.n_results++].distance = raw[i].distance;
+                }
+        pthread_mutex_lock(&g_index_mutex);   /* the common exit below unlocks */
     }
     else
     {
@@ -20086,6 +20281,7 @@ page_fold_result_with_history_locked(const CuvsPageFoldResult *result, uint64_t 
         candidate->last_requested_k = parent->last_requested_k;
         candidate->last_returned_k = parent->last_returned_k;
         candidate->last_search_mode = parent->last_search_mode;
+        candidate->bf_batch_count = parent->bf_batch_count;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
         candidate->fold_pending_since = parent->fold_pending_since;
         candidate->fold_urgent_upto = parent->fold_urgent_upto;

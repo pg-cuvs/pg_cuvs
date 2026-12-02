@@ -555,7 +555,7 @@ int main(int argc, char **argv)
             queries[q][d] = check_sample ? sample_value : (float) (q + 1);
     int status = cuvs_ipc_search_pages(argv[1], strtoul(argv[2], NULL, 10),
         strtoul(argv[3], NULL, 10), &request, &queries[0][0], NQ, DIM, K,
-        CUVS_METRIC_L2, check_sample ? 512 : 64, 1, 0, 0, 0, NULL, 0, answers, &count, &latency);
+        CUVS_METRIC_L2, check_sample ? 512 : 64, 1, 0, 0, 0, 0, NULL, 0, answers, &count, &latency);
     printf("status=%d count=%d\n", status, count);
     if (strcmp(argv[9], "retired") == 0)
         return status == CUVS_STATUS_NOT_FOUND ? 0 : 1;

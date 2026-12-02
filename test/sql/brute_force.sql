@@ -59,6 +59,23 @@ CREATE TEMP TABLE gt_l2 AS
     FROM bf_test ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]' LIMIT 10;
 RESET enable_cuvs;
 
+-- A page-format index builds its GPU brute-force copy after the first
+-- brute_force search misses it; that search is answered exactly from the heap.
+-- Search until the copy serves, so the checks below see a GPU brute-force search.
+-- A legacy index has its copy already and leaves the loop after one search.
+SET cuvs.search_mode = 'brute_force'; SET enable_seqscan = off;
+DO $$
+BEGIN
+    FOR i IN 1..100 LOOP
+        PERFORM id FROM bf_test
+        ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]' LIMIT 10;
+        EXIT WHEN (SELECT search_mode FROM pg_stat_gpu_search
+                   WHERE index_name = 'bf_l2') = 'brute_force';
+        PERFORM pg_sleep(0.1);
+    END LOOP;
+END $$;
+RESET cuvs.search_mode; RESET enable_seqscan;
+
 SET cuvs.search_mode = 'brute_force'; SET enable_seqscan = off;
 CREATE TEMP TABLE bf_l2_r AS
     SELECT round((embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]')::numeric, 4) AS d

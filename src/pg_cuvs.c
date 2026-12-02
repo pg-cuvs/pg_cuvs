@@ -6576,7 +6576,7 @@ page_search_filtered(Oid oid, Relation heap, Snapshot snapshot, const float *que
         rc = cuvs_ipc_search_pages(cuvs_socket_path, MyDatabaseId, oid, &request, query,
                                    1, dim, search_k, meta.metric, cuvs_itopk_size,
                                    cuvs_search_width, cuvs_cpu_hnsw_fallback, 1,
-                                   cuvs_bf_precision, excluded, words, results, &count, latency);
+                                   cuvs_bf_precision, 0, excluded, words, results, &count, latency);
         if (rc == CUVS_STATUS_CANCELED)
             CHECK_FOR_INTERRUPTS();
         if (rc == CUVS_STATUS_OK)
@@ -6806,7 +6806,7 @@ page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int d
     rc = cuvs_ipc_search_pages(cuvs_socket_path, MyDatabaseId, index_oid, &request, queries,
                               nq, dim, search_k, meta.metric, cuvs_itopk_size, cuvs_search_width,
                               cuvs_cpu_hnsw_fallback && meta.metric != CUVS_METRIC_IP,
-                              search_mode, cuvs_bf_precision,
+                              search_mode, cuvs_bf_precision, 0,
                               excluded, words, results, &count, &latency);
     if (rc == CUVS_STATUS_CANCELED)
         CHECK_FOR_INTERRUPTS();
@@ -7580,7 +7580,8 @@ page_start_search(IndexScanDesc scan, CuvsScanState *ss)
         rc = cuvs_ipc_search_pages(cuvs_socket_path, MyDatabaseId, RelationGetRelid(index),
                                    &request, query->x, 1, query->dim, k, meta.metric,
                                    cuvs_itopk_size, cuvs_search_width, cuvs_cpu_hnsw_fallback,
-                                   cuvs_search_mode, cuvs_bf_precision, NULL, 0,
+                                   cuvs_search_mode, cuvs_bf_precision,
+                                   (uint32_t) cuvs_bf_batch_wait_us, NULL, 0,
                                    ss->page_results, &ss->n_results, &latency);
         if (rc == CUVS_STATUS_NOT_FOUND)
             cuvs_fb_record(RelationGetRelid(index), CUVS_FB_PAGE_NOT_LOADED);

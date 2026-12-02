@@ -44,7 +44,7 @@ try_search(const char *socket, uint32_t db, uint32_t idx,
     int count;
     uint32_t sample;
     int status = cuvs_ipc_search_pages(socket, db, idx, request, query, 1, 8, 10,
-        CUVS_METRIC_L2, 0, 0, 0, 0, 0, NULL, 0, rows, &count, &sample);
+        CUVS_METRIC_L2, 0, 0, 0, 0, 0, 0, NULL, 0, rows, &count, &sample);
 
     if (status != expected || (expected == CUVS_STATUS_OK && (count != 10 || rows[0].tid != 0)))
     {
@@ -267,7 +267,7 @@ check_merge_ip(const char *socket, uint32_t db, uint32_t index, CuvsPageSearchRe
     uint32_t latency;
     int count = 0;
     int status = cuvs_ipc_search_pages(socket, db, index, &base, query, 1, 8, 4,
-        CUVS_METRIC_IP, 0, 0, 1, 0, 0, NULL, 0, old, &count, &latency);
+        CUVS_METRIC_IP, 0, 0, 1, 0, 0, 0, NULL, 0, old, &count, &latency);
     if (status != CUVS_STATUS_OK || count != 4 || old[0].tid != 0 ||
         fabsf(old[0].distance - (1.0f - 7.2f)) > 0.001f)
     {
@@ -514,7 +514,7 @@ main(int argc, char **argv)
     int count;
     uint32_t latency;
     int status = cuvs_ipc_search_pages(argv[1], db, idx, &request, &queries[0][0],
-        2, 8, 3, CUVS_METRIC_L2, 0, 0, 0, 0, 0, NULL, 0, batch, &count, &latency);
+        2, 8, 3, CUVS_METRIC_L2, 0, 0, 0, 0, 0, 0, NULL, 0, batch, &count, &latency);
 
     if (status != CUVS_STATUS_OK || count != 6 || batch[0].tid != 0 || batch[3].tid != 1)
     {
