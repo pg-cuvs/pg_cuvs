@@ -245,8 +245,8 @@ cuvs_rls_index_has_user_code(Relation index)
 /* The expressions and the predicate of an index are the table owner's functions. A call that does not carry them in a query of its own does not
  * evaluate them, with the rights of the caller or any other: the vectors the index stores answer (cuvs_rls_exact_from_daemon), and where they
  * cannot, the call ends here with an error that says so. */
-static void
-rls_refuse_user_code(Relation index)
+void
+cuvs_rls_refuse_user_code(Relation index)
 {
     ereport(ERROR,
             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -281,7 +281,7 @@ cuvs_rls_foreach_vector(Oid heap_oid, Oid index_oid, const uint64_t *keys, int64
 
     /* an expression or a predicate would be the owner's function: not evaluated for this call (see rls_refuse_user_code) */
     if (cuvs_rls_index_has_user_code(index))
-        rls_refuse_user_code(index);
+        cuvs_rls_refuse_user_code(index);
     ii = BuildIndexInfo(index);
     if (SPI_connect() != SPI_OK_CONNECT)
         elog(ERROR, "cuvs_rls: SPI_connect failed");

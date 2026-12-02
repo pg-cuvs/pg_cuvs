@@ -5816,6 +5816,14 @@ cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries
     int first_count;
     bool descending = metric == CUVS_METRIC_IP;
 
+    /* Never evaluate the table owner's index expression or predicate with a
+     * non-owner caller's rights (or under RLS) in a call that names no
+     * expression of its own (pg_cuvs_batch_search, cuvs_filtered_knn). */
+    if (cuvs_rls_index_has_user_code(index) &&
+        (check_enable_rls(heap_oid, InvalidOid, true) == RLS_ENABLED ||
+         GetUserId() != heap->rd_rel->relowner))
+        cuvs_rls_refuse_user_code(index);
+
     cuvs_cagra_check_query_dim(index, dim);
     memset(tids, 0, (size_t) nq * k * sizeof(*tids));
     if (filter)
@@ -6558,7 +6566,7 @@ page_search_filtered(Oid oid, Relation heap, Snapshot snapshot, const float *que
     int nroots, search_k, rc, count;
     bool ok = false;
 
-    if (check_enable_rls(RelationGetRelid(heap), InvalidOid, true) != RLS_NONE ||
+    if (check_enable_rls(RelationGetRelid(heap), InvalidOid, true) == RLS_ENABLED ||
         RelationGetForm(heap)->relam != HEAP_TABLE_AM_OID)
         return false;
     index = index_open(oid, AccessShareLock);
@@ -6786,8 +6794,7 @@ page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int d
      * including rows outside the shortlist and future inserts. */
     if (IsolationIsSerializable() ||
         nq > 1024 || RelationGetForm(heap)->relam != HEAP_TABLE_AM_OID ||
-        check_enable_rls(heap_oid, InvalidOid, true) != RLS_NONE ||
-        index->rd_index->indkey.values[0] <= 0 || RelationGetIndexPredicate(index) != NIL ||
+        check_enable_rls(heap_oid, InvalidOid, true) == RLS_ENABLED ||
         !page_search_request(index, heap, snapshot, dim, false, &meta, &blocks, &request) ||
         !page_sql_index_visible(index, snapshot) ||
         request.tail != request.folded)
@@ -13122,8 +13129,7 @@ cuvs_dwedge_add_path(PlannerInfo *root, RelOptInfo *rel,
             usable = !cuvs_cagra_has_pages(index);
 #ifdef CUVS_PAGE_FORMAT
             if (!usable)
-                usable = !root->parse->hasRowSecurity && rte->securityQuals == NIL &&
-                    check_enable_rls(rte->relid, InvalidOid, true) == RLS_NONE &&
+                usable = !cuvs_rls_plan_protected(rte) &&
                     RelationGetIndexPredicate(index) == NIL;
 #endif
             index_close(index, NoLock);
