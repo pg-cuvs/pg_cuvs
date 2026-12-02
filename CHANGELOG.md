@@ -374,6 +374,15 @@ build with `CUVS_PAGE_FORMAT=1`.
   eight bytes per step, and the daemon verifies a `.vectors` body with several threads
   when it loads one for the brute-force cache. The CRC values and the file formats are
   unchanged.
+- A cagra index whose `graph_degree` is above 224 is built at the requested width instead
+  of refused or narrowed. The build warns that 224 is the largest graph width a CAGRA index
+  scan can search on the GPU: that search keeps 32 + graph_degree candidates in a buffer of
+  256 when it runs the multi-CTA kernel. A search of such a graph that would run that kernel
+  (an index scan; a sharded or small batch; a batch whose itopk is above 512) is searched
+  exactly on the CPU instead of refused. Large unsharded batches that cuVS can search with the
+  single-CTA kernel, and `cuvs.search_mode = 'brute_force'`, still use the GPU. Rebuilds and
+  restores follow the same rule: the requested width is preserved. Use
+  `ALTER INDEX ... SET (graph_degree = 224)` and `REINDEX` when GPU index scans are wanted.
 - A pg_cuvs built without `CUVS_SDK_SOURCE_INCLUDE` no longer refuses ACE
   (`build_algo='ace'`, and `auto` when it spills to ACE). It hands the requested
   partition count to the patched cuVS SDK and records it in the HNSW receipt as
@@ -648,6 +657,13 @@ build with `CUVS_PAGE_FORMAT=1`.
   before.
 - A CAGRA rebuild removes the old `.hnsw` and its source binding. If the rebuild does not
   request `cuvs.cpu_hnsw_fallback`, no graph remains for `mode='hnswlib_file'` to import.
+- The CAGRA search of an index whose graph is wider than 224, where it would run the
+  multi-CTA kernel (an index scan; `pg_cuvs_batch_search` of fewer queries than twice the
+  GPU's SMs, of a sharded index, or with an itopk above 512; a coalesced group smaller
+  than twice the SMs), now answers exactly on the CPU instead of failing with
+  `GPU VRAM exhausted` or `batch search failed (status 2)`. The daemon reports the kernel
+  boundary with the new IPC status 15, and the backend records the CPU fallback as
+  `pg_stat_gpu_fallback.last_reason = graph_degree`.
 - Documentation: the README batch example, `docs/reference.md` and ADR-040 said that
   joining the results of `pg_cuvs_batch_search` and `cuvs_filtered_knn` on `ctid` gives
   the visible rows. That join silently drops HOT-updated rows, because the functions

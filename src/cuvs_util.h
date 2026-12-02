@@ -852,6 +852,24 @@ cuvs_cagra_itopk_size(uint32_t configured, uint32_t k)
     return ((n + 31) / 32) * 32;
 }
 
+/* A CAGRA search runs the multi-CTA kernel unless itopk_size <= 512 and it has at least twice as many queries as the
+ * GPU has SMs (cuVS search_plan.cuh, search_algo::AUTO); an index scan is one query. That kernel keeps 32 + graph_degree
+ * candidates, rounded up to a multiple of 32, in a buffer of 256 (search_multi_cta.cuh: "Result buffer size cannot
+ * exceed 256"), so it cannot search a graph wider than 224. Checked on the pinned SDK: a degree of 224 searches one
+ * query, and 225 and 256 do not but search a batch of 216 queries on an A100 (108 SMs); wider degrees are judged by the
+ * same rule, not measured. sm_count <= 0 (not known): a single query is multi-CTA on any GPU, a batch is left to cuVS
+ * rather than refused by a guess (review R1 L6, L8). */
+#define CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE 224
+static inline int
+cuvs_cagra_degree_searchable(int64_t graph_degree, uint32_t itopk_size, uint32_t n_queries, int sm_count)
+{
+    if (graph_degree <= CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE)
+        return 1;
+    if (itopk_size > 512 || n_queries < 2)
+        return 0;
+    return sm_count <= 0 || (uint64_t) n_queries >= 2u * (uint64_t) sm_count;
+}
+
 /* ----------------------------------------------------------------
  * Phase 3L-9 / #160: micro-batch grouping (pure, daemon + test).
  *

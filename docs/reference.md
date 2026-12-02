@@ -185,14 +185,14 @@ The planner decides between a GPU index (`cagra`/`flat`) and a CPU seqscan by **
 
 Before either regime, plan-time gates cost an index at 1e15, above PostgreSQL's `disable_cost`, so
 the planner uses another index on the column or Seq Scan even under `enable_seqscan = off`. A
-legacy `cagra` or `flat` index has nine: `enable_cuvs = off`, an open circuit breaker, the
+legacy `cagra` or `flat` index has ten: `enable_cuvs = off`, a graph wider than the multi-CTA kernel
+unless `cuvs.search_mode = 'brute_force'`, an open circuit breaker, the
 `.stale` sidecar, delete drift, a missing daemon socket, a missing `.tids` artifact, a build
 record that is not for the index's current relfilenode, and an unusable `.delta` or
 `.tombstone`. `pg_stat_gpu_fallback` (§6) records which one closed. An
-experimental page-format `cagra` index (`CUVS_PAGE_FORMAT=1`) has two, `enable_cuvs = off` and a
-missing daemon socket, because with either one its scan reads every heap row for an exact
-answer. The other seven read sidecar files, the build record or circuit breaker state that
-page-format scans do not use. With the gates open, a page-format index is costed by the same
+experimental page-format `cagra` index (`CUVS_PAGE_FORMAT=1`) has three: `enable_cuvs = off`,
+the wide-graph gate, and a missing daemon socket. The other eight read sidecar files, the
+build record or circuit breaker state that page-format scans do not use. With the gates open, a page-format index is costed by the same
 regimes as a legacy one.
 
 Inspect the active profile with `pg_cuvs_hw_profile()` (§5): `source = measured` confirms the
@@ -744,7 +744,7 @@ cagra/ivfpq") rather than silently failing.
 
 | Reloption | Type | Default | Range / values | Notes |
 |-----------|------|---------|----------------|-------|
-| `graph_degree` | int | `64` | 8–512 | CAGRA output graph degree. Compaction rebuilds the graph at this degree |
+| `graph_degree` | int | `64` | 8–512 | CAGRA output graph degree. A build above 224 raises a WARNING and keeps the requested width; it is not narrowed or refused. 224 is the largest width a CAGRA index scan can search on the GPU because the multi-CTA kernel keeps 32 + graph_degree candidates in a buffer of 256. The planner reads the persisted graph width (falling back to the reloption when it cannot read it): a wider graph is searched exactly on the CPU, not refused. An index scan, a sharded or small batch, and a batch whose itopk is above 512 use the CPU; a large unsharded batch that cuVS can search with the single-CTA kernel, and `cuvs.search_mode = 'brute_force'`, still use the GPU. `cuvs_filtered_knn` searches by brute force and is not affected. Rebuilds and restores preserve the requested width and warn the same way. CPU exact search latency is the heap scan cost of the table, not the graph size: measured warm on one CPU container, `LIMIT 10` took 11 ms over 100,000 x 96 and 284 ms over 1,000,000 x 96. Use `ALTER INDEX ... SET (graph_degree = 224)` and `REINDEX` when GPU index scans are wanted. Compaction rebuilds the graph at this degree |
 | `intermediate_graph_degree` | int | `128` | 8–1024 | Must be ≥ `graph_degree` (fail-closed) |
 | `build_algo` | enum | `auto` | `auto`, `ivf_pq`, `nn_descent` | CAGRA build algorithm. The IVF-PQ kNN search (`ivf_pq`, or `auto` when cuVS picks IVF-PQ) uses fp32 LUT, internal and coarse distances when 4 x max\|x\|^2 of the corpus (max\|x\|^2 for inner product and cosine) reaches 65504, the fp16 maximum; otherwise cuVS's fp16 defaults stay. The daemon logs `[cuvs_cagra_build_multi] knn precision` with the bound and the choice. Compaction (`pg_cuvs_compact`, VACUUM) rebuilds the kept rows with cuVS's `auto` choice under the same rule, whatever this option is, and logs `[cuvs_cagra_compact] knn precision`; `REINDEX` rebuilds with this option |
 | `index_dir` | string | (uses `cuvs.index_dir`) | path | Per-index artifact directory (ADR-045); self-describes in `reloptions` so no-GUC sessions still find it |

@@ -64,7 +64,7 @@ GUC 34개(`cuvs.*` 33 + `enable_cuvs`) · 인덱스 reloption 11개 · 데몬 CL
 | reloption | AM | 타입 | 기본값 | 문서? |
 |-----------|----|------|--------|-------|
 | `index_dir` | cagra | string | "" | O (ADR-045/best-practices) |
-| `graph_degree` | cagra | int | 64 (8–512) | △ (test/profiling만) |
+| `graph_degree` | cagra | int | 64 (8–512; a graph wider than 224 warns and is searched on the CPU) | △ (test/profiling만) |
 | `intermediate_graph_degree` | cagra | int | 128 (8–1024) | X |
 | `build_algo` | cagra | string | auto (auto/ivf_pq/nn_descent) | X (design만) |
 | `n_lists` | ivfpq | int | 1024 (1–65536) | X (design만) |

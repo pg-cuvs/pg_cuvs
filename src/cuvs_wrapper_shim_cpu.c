@@ -33,6 +33,7 @@
 
 #include "cuvs_wrapper.h"
 #include "cuvs_ipc.h"   /* CUVS_METRIC_* */
+#include "cuvs_util.h"  /* cuvs_cagra_itopk_size, cuvs_cagra_degree_searchable */
 
 /* ---- host index ---------------------------------------------------------- */
 typedef struct ShimIndex {
@@ -341,7 +342,11 @@ cuvs_cagra_build(const float *vecs, int64_t n_vecs, int dim, uint32_t metric,
   { const char *d = getenv("CUVS_SHIM_BUILD_DELAY_MS");
     if (d && atol(d) > 0) usleep((useconds_t)(atol(d) * 1000)); }
   ShimIndex *ix = shim_new(vecs, n_vecs, dim, metric);
-  if (ix) ix->degree = graph_degree > 0 ? graph_degree : 64;
+  if (ix) {
+    int degree = graph_degree > 0 ? graph_degree : 64;
+    if (n_vecs > 1 && degree > n_vecs - 1) degree = (int) n_vecs - 1;   /* cuVS builds a graph at most rows-1 wide */
+    ix->degree = degree;
+  }
   return (CuvsCagraIndex) ix; }
 
 CuvsCagraIndex
@@ -357,6 +362,7 @@ cuvs_cagra_build_multi(const float **vecs, const int64_t *n_each, int n_parts,
     ShimIndex *ix = shim_new(NULL, total, dim, metric);
     if (!ix) return NULL;
     ix->degree = graph_degree > 0 ? graph_degree : 64;
+    if (total > 1 && ix->degree > total - 1) ix->degree = (int) total - 1;
     int64_t off = 0;
     for (int p = 0; p < n_parts; p++) {
         size_t rows;
@@ -460,7 +466,9 @@ cuvs_cagra_search(CuvsCagraIndex index, const float *query_vec, int dim,
                   int top_k, CuvsSearchResult *results, int device_id,
                   uint32_t itopk_size, uint32_t search_width)
 {
-    (void)itopk_size; (void)search_width;
+    (void)search_width;
+    if (cuvs_cagra_unsearchable_degree(index, 1, top_k, itopk_size, device_id))
+        return CUVS_SEARCH_FAILED_GRAPH_DEGREE;   /* as the GPU wrapper: the graph is too wide for this search */
     int fault = shim_search_fault();
     if (fault) return fault;
     if (shim_cagra_too_many(index, top_k)) {
@@ -517,7 +525,9 @@ cuvs_cagra_search_filtered(CuvsCagraIndex index, const float *query_vec, int dim
                            int64_t bitset_bits, CuvsSearchResult *results,
                            int device_id, uint32_t itopk_size, uint32_t search_width)
 {
-    (void)itopk_size; (void)search_width;
+    (void)search_width;
+    if (cuvs_cagra_unsearchable_degree(index, 1, top_k, itopk_size, device_id))
+        return CUVS_SEARCH_FAILED_GRAPH_DEGREE;
     if (shim_cagra_too_many(index, top_k)) return 1;
     return cuvs_bf_search_filtered((CuvsBfIndex)index, query_vec, dim, top_k,
                                   bitset_words, bitset_bits, results, device_id);
@@ -555,7 +565,9 @@ int cuvs_cagra_search_batch(CuvsCagraIndex index, const float *queries,
     int rc;
     const char *cap = getenv("CUVS_SHIM_CAGRA_RETURN_AT_MOST");
 
-    (void)device_id; (void)itopk_size; (void)search_width;
+    (void)search_width;
+    if (cuvs_cagra_unsearchable_degree(index, (uint32_t) n_queries, top_k, itopk_size, device_id))
+        return CUVS_SEARCH_FAILED_GRAPH_DEGREE;
     if (shim_cagra_too_many(index, top_k)) return 1;   /* as the real CAGRA search: it cannot return more */
     rc = shim_search_batch((ShimIndex *)index, queries, n_queries, dim, top_k, results);
     /* Test double: an approximate graph search may return fewer results than asked although the index holds more
@@ -617,6 +629,7 @@ cuvs_cagra_compact(CuvsCagraIndex index, const uint32_t *keep_bits_words,
     int64_t kept = 0;
     for (int64_t i = 0; i < n_total && i < ix->n; i++)
         if (keep_bits_words[i >> 5] & (1u << (i & 31))) kept++;
+    if (kept > 1 && out->degree > kept - 1) out->degree = (int) kept - 1;
     out->vecs = (kept > 0) ? (float *) malloc((size_t)kept * ix->dim * sizeof(float)) : NULL;
     int64_t w = 0;
     for (int64_t i = 0; i < n_total && i < ix->n; i++)
@@ -781,6 +794,21 @@ int cuvs_detect_gpus(CuvsGpuDeviceInfo *out, int max_devices)
 }
 
 int    cuvs_gpu_available(void) { return 1; }
+/* Test seam: the shim has no graph, so it has no width. CUVS_SHIM_GRAPH_DEGREE=N makes every CAGRA index of this
+ * daemon act as a graph N wide, and CUVS_SHIM_SM_COUNT=M as a GPU of M SMs, so the refusal of a graph too wide for the
+ * multi-CTA kernel runs through the daemon and the backend under the CPU shim (review R1 M5). Unset: 0 and 0 (no graph,
+ * no SM count) as before. */
+static int shim_env_int(const char *name) { const char *v = getenv(name); return v ? atoi(v) : 0; }
+int    cuvs_gpu_sm_count(int device_id) { (void)device_id; return shim_env_int("CUVS_SHIM_SM_COUNT"); }
+int    cuvs_cagra_unsearchable_degree(CuvsCagraIndex index, uint32_t n_queries, int top_k, uint32_t itopk_size,
+                                      int device_id)
+{
+    int degree = shim_env_int("CUVS_SHIM_GRAPH_DEGREE");
+    if (!index || n_queries == 0 || top_k <= 0 || degree <= CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE)
+        return 0;
+    return cuvs_cagra_degree_searchable(degree, cuvs_cagra_itopk_size(itopk_size, (uint32_t) top_k), n_queries,
+                                        cuvs_gpu_sm_count(device_id)) ? 0 : degree;
+}
 
 /* ADR-075: no real hardware to probe under the CPU shim — leave every output
  * untouched and probe_status clear so the caller keeps its compiled DEFAULTs. */

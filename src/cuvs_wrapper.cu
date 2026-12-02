@@ -814,6 +814,40 @@ cuvs_gpu_available(void)
     return (err == cudaSuccess && device_count > 0) ? 1 : 0;
 }
 
+extern "C" int
+cuvs_gpu_sm_count(int device_id)
+{
+    static std::atomic<int> cached[CUVS_MAX_GPUS];
+    if (device_id < 0 || device_id >= CUVS_MAX_GPUS)
+        return 0;
+    int n = cached[device_id].load(std::memory_order_relaxed);
+    if (n > 0)
+        return n;
+    if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, device_id) != cudaSuccess || n <= 0) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    cached[device_id].store(n, std::memory_order_relaxed);
+    return n;
+}
+
+extern "C" int
+cuvs_cagra_unsearchable_degree(CuvsCagraIndex index, uint32_t n_queries, int top_k, uint32_t itopk_size,
+                               int device_id)
+{
+    if (!index || n_queries == 0 || top_k <= 0)
+        return 0;
+    CuvsCagraIndexImpl *impl = static_cast<CuvsCagraIndexImpl *>(index);
+    int64_t degree = (int64_t) impl->idx.graph_degree();
+    if (degree <= CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE)
+        return 0;
+    int64_t bk = std::min<int64_t>(top_k, (int64_t) impl->idx.size());
+    if (bk <= 0)
+        return 0;   /* the search returns padding without reaching cuVS */
+    uint32_t itopk = cuvs_cagra_itopk_size(itopk_size, (uint32_t) bk);
+    return cuvs_cagra_degree_searchable(degree, itopk, n_queries, cuvs_gpu_sm_count(device_id)) ? 0 : (int) degree;
+}
+
 /* ----------------------------------------------------------------
  * ADR-075 Phase 1: physical hardware-constant probe (cost-model v2).
  * Best-effort; each field written + bit set only on success.
@@ -1783,6 +1817,9 @@ cuvs_cagra_search_filtered(
         return 0;
     }
 
+    if (cuvs_cagra_unsearchable_degree(index, 1, bk, itopk_size, device_id))
+        return CUVS_SEARCH_FAILED_GRAPH_DEGREE;   /* the graph is too wide for the multi-CTA kernel: refuse before the GPU */
+
     PooledRes _pr(device_id);
     try {
         raft::device_resources &res = _pr.get();
@@ -2070,6 +2107,9 @@ cuvs_cagra_search(
         return 0;
     }
 
+    if (cuvs_cagra_unsearchable_degree(index, 1, bk, itopk_size, device_id))
+        return CUVS_SEARCH_FAILED_GRAPH_DEGREE;   /* the graph is too wide for the multi-CTA kernel: refuse before the GPU */
+
     PooledRes _pr(device_id);
     try {
         raft::device_resources &res = _pr.get();
@@ -2349,6 +2389,9 @@ cuvs_cagra_search_batch(
             pad_results(results + (size_t)q * top_k, 0, top_k, impl->metric);
         return 0;
     }
+
+    if (cuvs_cagra_unsearchable_degree(index, (uint32_t) n_queries, bk, itopk_size, device_id))
+        return CUVS_SEARCH_FAILED_GRAPH_DEGREE;   /* the graph is too wide for the multi-CTA kernel: refuse before the GPU */
 
     PooledRes _pr(device_id);
     try {

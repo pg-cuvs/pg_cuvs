@@ -8395,6 +8395,40 @@ delta_finish_unlocked(DeltaTail *tail, const float *query,
 /* ----------------------------------------------------------------
  * Handle SEARCH command
  * ---------------------------------------------------------------- */
+/* The graph_degree of the first CAGRA graph of e (the index, or a shard of a sharded one) that a CAGRA search of
+ * n_queries queries for k rows cannot use (cuvs_cagra_unsearchable_degree), or 0. A sharded search, fanout and batch
+ * alike, searches each shard one query at a time. */
+static int
+cagra_unsearchable_degree(const IndexEntry *e, uint32_t n_queries, int k, uint32_t itopk_size)
+{
+    if (e->shard_count >= 2)
+    {
+        for (int s = 0; s < e->shard_count; s++)
+        {
+            const ShardEntry *se = &e->shards[s];
+            int d = se->handle ? cuvs_cagra_unsearchable_degree(se->handle, 1, k, itopk_size, (int) se->gpu_device_id) : 0;
+            if (d)
+                return d;
+        }
+        return 0;
+    }
+    return e->handle ? cuvs_cagra_unsearchable_degree(e->handle, n_queries, k, itopk_size, (int) e->gpu_device_id) : 0;
+}
+
+/* Reply GRAPH_DEGREE (the backend names the limit and the REINDEX) and release g_index_mutex, which the caller holds. */
+static void
+send_graph_degree_refusal(int client_fd, IndexEntry *e, int degree)
+{
+    CuvsReplyHeader hdr = {0};
+    hdr.status = CUVS_STATUS_GRAPH_DEGREE;
+    snprintf(hdr.error, sizeof(hdr.error), "graph_degree %d is above %d, which this CAGRA search cannot use; REINDEX",
+             degree, CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE);
+    LOG_WARN("[search] index %u/%u: %s\n", e->db_oid, e->index_oid, hdr.error);
+    record_search_stat(e, CUVS_STATUS_GRAPH_DEGREE, 0, hdr.error);
+    pthread_mutex_unlock(&g_index_mutex);
+    send_all(client_fd, &hdr, sizeof(hdr));
+}
+
 static void
 handle_search(int client_fd, const CuvsCmdFrame *cmd)
 {
@@ -9115,6 +9149,17 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             return;
         }
 
+        if (!use_bf)
+        {
+            int wide = cagra_unsearchable_degree(e, 1, eff_k, cmd->itopk_size);
+            if (wide)
+            {
+                munmap(query, vec_bytes);
+                send_graph_degree_refusal(client_fd, e, wide);
+                return;
+            }
+        }
+
         /* Phase 3L: brute_force over a sharded index — ensure every shard has a
          * resident BF index over its range. Fail closed (NO_VECTORS) if the
          * global .vectors sidecar is missing/stale, exactly like the unsharded
@@ -9565,6 +9610,18 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         pthread_mutex_unlock(&g_index_mutex);
         send_delta_prepare_error(client_fd, delta_status);
         return;
+        }
+
+    /* The immediate path is a CAGRA search of this one query. A coalesced search (above) is judged by the worker for
+     * the size of its group: a group of twice the GPU's SMs or more is answered by the single-CTA kernel (review R1 M1). */
+    {
+        int wide = cagra_unsearchable_degree(e, 1, k, cmd->itopk_size);
+        if (wide)
+        {
+            munmap(query, vec_bytes);
+            send_graph_degree_refusal(client_fd, e, wide);
+            return;
+        }
     }
 
     CuvsSearchResult *raw = malloc(k * sizeof(CuvsSearchResult));
@@ -9607,12 +9664,23 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         free(raw);
         CuvsReplyHeader hdr = {0};
         /* ret==2 is the wrapper's own dim-mismatch guard (defense in depth in
-         * case the pre-check above is ever bypassed). An out-of-memory failure
-         * maps to OOM_FALLBACK, any other to GPU_SEARCH_FAILED with its reason;
-         * the backend's breaker sends new plans to CPU after either. */
-        char where[40];
-        snprintf(where, sizeof where, "CAGRA search on GPU %d", e->gpu_device_id);
-        search_failure_reply(&hdr, ret, where, cuvs_last_search_error());
+         * case the pre-check above is ever bypassed); CUVS_SEARCH_FAILED_GRAPH_DEGREE
+         * its graph-width refusal.
+         * An out-of-memory failure maps to OOM_FALLBACK, any other to
+         * GPU_SEARCH_FAILED with its reason; the backend's breaker sends new
+         * plans to CPU after either. */
+        if (ret == CUVS_SEARCH_FAILED_GRAPH_DEGREE)
+        {
+            hdr.status = CUVS_STATUS_GRAPH_DEGREE;
+            strncpy(hdr.error, "the graph is too wide for this CAGRA search; REINDEX",
+                    sizeof(hdr.error) - 1);
+        }
+        else
+        {
+            char where[40];
+            snprintf(where, sizeof where, "CAGRA search on GPU %d", e->gpu_device_id);
+            search_failure_reply(&hdr, ret, where, cuvs_last_search_error());
+        }
         record_search_stat(e, hdr.status, 0, hdr.error);
         pthread_mutex_unlock(&g_index_mutex);
         send_all(client_fd, &hdr, sizeof(hdr));
@@ -9796,6 +9864,15 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
         send_error_code(client_fd, CUVS_STATUS_ERROR, "empty batch or empty index");
         return;
     }
+    if (!use_bf)
+    {
+        int wide = cagra_unsearchable_degree(e, Q, k, cmd->itopk_size);
+        if (wide)
+        {
+            send_graph_degree_refusal(client_fd, e, wide);
+            return;
+        }
+    }
 
     /* --- Map the request shm: [Q][dim][Q*dim f32]. --- */
     size_t qhdr_bytes = 2 * sizeof(uint32_t);
@@ -9861,6 +9938,7 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
         return;
     }
     int ok = 1;
+    int too_wide = 0;   /* a CAGRA search answered CUVS_SEARCH_FAILED_GRAPH_DEGREE (graph too wide): the reply is GRAPH_DEGREE, review R1 L2 */
 
     if (e->shard_count < 2)
     {
@@ -9877,7 +9955,10 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
                 : cuvs_cagra_search_batch(e->handle, queries, (int) Q, dim, K, raw,
                                            e->gpu_device_id, cmd->itopk_size, cmd->search_width);
             if (ret != 0)
+            {
                 ok = 0;
+                too_wide = !use_bf && ret == CUVS_SEARCH_FAILED_GRAPH_DEGREE;
+            }
             else
                 for (size_t i = 0; i < (size_t) Q * (size_t) K; i++)
                 {
@@ -9916,7 +9997,7 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
                         ? cuvs_bf_search(sh->bf_idx, query, dim, sk, sraw, sh->gpu_device_id)
                         : cuvs_cagra_search(sh->handle, query, dim, sk, sraw,
                                              sh->gpu_device_id, cmd->itopk_size, cmd->search_width);
-                    if (ret != 0) { ok = 0; break; }
+                    if (ret != 0) { ok = 0; too_wide = !use_bf && ret == CUVS_SEARCH_FAILED_GRAPH_DEGREE; break; }
                     for (int j = 0; j < sk; j++)
                     {
                         int64_t id = sraw[j].item_id;
@@ -9953,10 +10034,11 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
     {
         free(out);
         CuvsReplyHeader hdr = {0};
-        hdr.status = CUVS_STATUS_OOM_FALLBACK;
-        strncpy(hdr.error, "batch search failed on the GPU; retry on CPU",
+        hdr.status = too_wide ? CUVS_STATUS_GRAPH_DEGREE : CUVS_STATUS_OOM_FALLBACK;
+        strncpy(hdr.error, too_wide ? "the graph is too wide for this CAGRA search; REINDEX"
+                                    : "batch search failed on the GPU; retry on CPU",
                 sizeof(hdr.error) - 1);
-        record_search_stat(e, CUVS_STATUS_OOM_FALLBACK, 0, hdr.error);
+        record_search_stat(e, hdr.status, 0, hdr.error);
         pthread_mutex_unlock(&g_index_mutex);
         send_all(client_fd, &hdr, sizeof(hdr));
         return;
@@ -23933,10 +24015,13 @@ cagra_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
 
     if (ret != 0)
     {
-        record_search_stat(e, CUVS_STATUS_OOM_FALLBACK, 0, NULL);
+        /* CUVS_SEARCH_FAILED_GRAPH_DEGREE: the graph is too wide for this group's search (fewer queries than twice the SMs): the same refusal as an
+         * immediate search (review R1 M1); anything else is a GPU failure */
+        int st = ret == CUVS_SEARCH_FAILED_GRAPH_DEGREE ? CUVS_STATUS_GRAPH_DEGREE : CUVS_STATUS_OOM_FALLBACK;
+        record_search_stat(e, st, 0, NULL);
         pthread_mutex_unlock(&g_index_mutex);
         free(queries); free(raw);
-        for (int i = 0; i < Q; i++) { batch[idx[i]]->status = CUVS_STATUS_OOM_FALLBACK; batch[idx[i]]->n_out = 0; }
+        for (int i = 0; i < Q; i++) { batch[idx[i]]->status = st; batch[idx[i]]->n_out = 0; }
         return;
     }
 

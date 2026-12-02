@@ -260,6 +260,9 @@ CuvsCagraIndex cuvs_cagra_build_multi(
  * the daemon from the brute-force data instead. */
 #define CUVS_CAGRA_MAX_K 1024
 
+/* Returns 0 on success, 2 on dim mismatch, CUVS_SEARCH_FAILED_OOM on GPU OOM,
+ * CUVS_SEARCH_FAILED_GRAPH_DEGREE when the graph is too wide for the search
+ * (cuvs_cagra_unsearchable_degree), 1 on failure. */
 int cuvs_cagra_search(
     CuvsCagraIndex   index,
     const float     *query_vec,
@@ -306,7 +309,9 @@ CuvsCagraScoreStatus cuvs_cagra_score_range(CuvsCagraIndex index, const float *q
  *               EXCLUDE that item from search; bit=0 means include.
  * bitset_bits  : total bit count = n_vecs.
  *
- * Returns 0 on success, 2 on dim mismatch, 1 on failure. NULL bitset_words is
+ * Returns 0 on success, 2 on dim mismatch, CUVS_SEARCH_FAILED_OOM on GPU OOM,
+ * CUVS_SEARCH_FAILED_GRAPH_DEGREE when the graph is too wide for the
+ * search (cuvs_cagra_unsearchable_degree), 1 on failure. NULL bitset_words is
  * a failure (1), as in cuvs_bf_search_filtered.
  * Approximate (graph-based); faster than BF prefilter at large N.
  */
@@ -403,7 +408,9 @@ void           cuvs_ivfpq_free(CuvsIvfPqIndex index, int device_id);
  * search accept a Q×dim query matrix, so the whole batch is one kernel launch.
  * A top_k larger than the corpus is clamped and each query's tail padded per
  * the TAIL CONTRACT above.
- * Both return 0 on success, 2 on dim mismatch, 1 on other failure.
+ * Both return 0 on success, 2 on dim mismatch, CUVS_SEARCH_FAILED_OOM on GPU OOM,
+ * 1 on other failure; the CAGRA one also CUVS_SEARCH_FAILED_GRAPH_DEGREE when the
+ * graph is too wide for the batch (cuvs_cagra_unsearchable_degree).
  */
 int cuvs_cagra_search_batch(
     CuvsCagraIndex   index,
@@ -584,6 +591,15 @@ size_t cuvs_vram_free_bytes(void);
 /* GPU availability check -- returns 1 if any CUDA device is accessible. */
 int cuvs_gpu_available(void);
 
+/* The number of SMs of a device (cached), or 0 when it cannot be read. The CPU shim has none. */
+int cuvs_gpu_sm_count(int device_id);
+
+/* The graph_degree of a CAGRA index when a search of n_queries queries for top_k rows (itopk_size as passed to the
+ * search) would run the multi-CTA kernel, which cannot search that graph (cuvs_cagra_degree_searchable), else 0. The
+ * CAGRA searches below refuse such a search with CUVS_SEARCH_FAILED_GRAPH_DEGREE before they reach the GPU. The CPU shim has no graph: 0. */
+int cuvs_cagra_unsearchable_degree(CuvsCagraIndex index, uint32_t n_queries, int top_k, uint32_t itopk_size,
+                                   int device_id);
+
 /* Warm-up a specific GPU device: trigger one-time context/RMM/cuBLAS init. */
 void cuvs_warmup_device(int device_id);
 
@@ -611,6 +627,7 @@ int cuvs_last_build_was_oom(void);
  * the most recent failed search on the calling thread ("" when none), for example
  * "cudaErrorInvalidValue:invalid argument at search_multi_cta.cuh:241". */
 #define CUVS_SEARCH_FAILED_OOM 3
+#define CUVS_SEARCH_FAILED_GRAPH_DEGREE 4
 const char *cuvs_last_search_error(void);
 /* Pool-upstream growth request matched to the final build exception, not the caller's logical bytes.
  * Per request thread; read and clear. No captured request (including synthetic

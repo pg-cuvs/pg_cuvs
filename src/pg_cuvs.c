@@ -1084,7 +1084,8 @@ typedef enum CuvsFbReason
     CUVS_FB_TOMBSTONE,       /* .tombstone corrupt / over cap / gen mismatch */
     CUVS_FB_PAGE_HOST_BUDGET, /* page-overlay daemon host budget exhausted */
     CUVS_FB_NOT_CURRENT,     /* the build is not for the index's current relfilenode (or has no record) */
-    CUVS_FB_PAGE_NOT_LOADED  /* the daemon holds no graph of the page-format index (unloaded, evicted, or not yet recovered) */
+    CUVS_FB_PAGE_NOT_LOADED, /* the daemon holds no graph of the page-format index (unloaded, evicted, or not yet recovered) */
+    CUVS_FB_GRAPH_DEGREE     /* graph_degree above the GPU-searchable multi-CTA width */
 } CuvsFbReason;
 
 #define CUVS_FB_SLOTS 128    /* > MAX_INDEXES(64); lazy slots, never freed on DROP */
@@ -1147,6 +1148,7 @@ cuvs_fb_reason_name(int r)
         case CUVS_FB_PAGE_HOST_BUDGET: return "page_overlay_host_budget";
         case CUVS_FB_NOT_CURRENT: return "not_current";
         case CUVS_FB_PAGE_NOT_LOADED: return "page_not_loaded";
+        case CUVS_FB_GRAPH_DEGREE: return "graph_degree";
         default:                  return "none";
     }
 }
@@ -2310,6 +2312,22 @@ cuvs_require_maintained_index(Relation index_rel, bool require_valid, const char
                  errhint("Rebuild it with REINDEX INDEX, or drop it.")));
 }
 
+/* graph_degree above the multi-CTA search limit is built at the requested width (user decision):
+ * the build warns; searches that cannot use the graph on the GPU are reported through GRAPH_DEGREE
+ * and answered exactly on the CPU. */
+static void
+cuvs_warn_wide_graph_degree(int graph_degree)
+{
+    if (graph_degree <= CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE)
+        return;
+    ereport(WARNING,
+            (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+             errmsg("pg_cuvs: graph_degree %d is above %d, the largest a CAGRA index scan can search on the GPU",
+                    graph_degree, CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE),
+             errdetail("The index is built at the requested width. A CAGRA search that would run the multi-CTA kernel uses the CPU instead."),
+             errhint("Use graph_degree = %d or less for GPU index scans.", CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE)));
+}
+
 /* #162: minimal read-only accessor so hnsw_export.c's pre-GPU dim-ceiling
  * check can read an existing cagra index's graph_degree without depending
  * on the CuvsCagraOptions layout, which stays local to this file (unlike
@@ -2353,6 +2371,153 @@ cuvs_resolve_index_dir(Oid index_oid)
         index_close(rel, NoLock);
     }
     return have_reldir ? buf : get_index_dir();
+}
+
+/* cuVS writes every scalar of the CAGRA serialization header as a tiny NumPy
+ * scalar blob (raft::serialize_scalar): magic, version, uint16 header length,
+ * a padded Python-dict header, then the payload. Read one 32-bit scalar and
+ * advance *off; reject anything malformed rather than guessing a width. */
+static uint32
+cuvs_le32(const unsigned char *p)
+{
+    return (uint32) p[0] | ((uint32) p[1] << 8) | ((uint32) p[2] << 16) | ((uint32) p[3] << 24);
+}
+
+static int
+cuvs_npy_scalar_u32(int fd, uint64 *off, const char *descr, uint32 *out)
+{
+    static const unsigned char magic[6] = {0x93, 'N', 'U', 'M', 'P', 'Y'};
+    unsigned char fixed[10];
+    unsigned char hbuf[1024];
+    unsigned char payload[4];
+    unsigned int hlen;
+    uint64 base = *off;
+
+    if (pread(fd, fixed, sizeof(fixed), (off_t) base) != (ssize_t) sizeof(fixed) ||
+        memcmp(fixed, magic, sizeof(magic)) != 0 || fixed[6] != 1)
+        return 0;
+    hlen = (unsigned int) fixed[8] | ((unsigned int) fixed[9] << 8);
+    if (hlen == 0 || hlen >= sizeof(hbuf) ||
+        pread(fd, hbuf, hlen, (off_t) (base + sizeof(fixed))) != (ssize_t) hlen)
+        return 0;
+    hbuf[hlen] = '\0';
+    if (strstr((char *) hbuf, "'descr': '") == NULL ||
+        strstr((char *) hbuf, descr) == NULL ||
+        strstr((char *) hbuf, "'shape': ()") == NULL)
+        return 0;
+    base += sizeof(fixed) + hlen;
+    if (pread(fd, payload, sizeof(payload), (off_t) base) != (ssize_t) sizeof(payload))
+        return 0;
+    *out = cuvs_le32(payload);
+    *off = base + sizeof(payload);
+    return 1;
+}
+
+static int
+cuvs_cagra_degree_file(const char *path)
+{
+    unsigned char hdr[20];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t got;
+
+    if (fd < 0)
+        return 0;
+    got = pread(fd, hdr, sizeof(hdr), 0);
+    if (got == (ssize_t) sizeof(hdr) && cuvs_le32(hdr) == 0x53484d31u)
+    {
+        /* Tier1 CPU shim (SHM1): magic/metric/dim u32, n u64 (20-byte header), rows, then the
+         * effective degree as a trailer. The shim is the daemon-side test
+         * double; recognizing it keeps Tier1 semantics aligned with cuVS. */
+        uint32 dim = cuvs_le32(hdr + 8);
+        uint64 n = (uint64) cuvs_le32(hdr + 12) | ((uint64) cuvs_le32(hdr + 16) << 32);
+        uint64 off;
+        unsigned char db[4];
+        uint32 degree;
+        if (dim == 0 || n > UINT32_MAX || dim > 65535)
+        {
+            close(fd);
+            return 0;
+        }
+        off = 20u + n * (uint64) dim * sizeof(float);
+        if (off > UINT64_MAX - sizeof(db) || pread(fd, db, sizeof(db), (off_t) off) != (ssize_t) sizeof(db))
+        {
+            close(fd);
+            return 0;
+        }
+        close(fd);
+        degree = cuvs_le32(db);
+        return degree >= 1 && degree <= 1024 ? (int) degree : 0;
+    }
+
+    /* cuVS v5: the four-byte float dtype string, then NPY scalar blobs for
+     * int32 version, uint32 rows, uint32 dim and uint32 graph_degree. */
+    if (got >= 4 && hdr[0] == '<' && hdr[1] == 'f' && hdr[2] == '4' && hdr[3] == '\0')
+    {
+        uint64 off = 4;
+        uint32 version, rows, dim, degree;
+        if (cuvs_npy_scalar_u32(fd, &off, "'<i4'", &version) &&
+            cuvs_npy_scalar_u32(fd, &off, "'<u4'", &rows) &&
+            cuvs_npy_scalar_u32(fd, &off, "'<u4'", &dim) &&
+            cuvs_npy_scalar_u32(fd, &off, "'<u4'", &degree) &&
+            version == 5 && rows > 0 && dim > 0)
+        {
+            close(fd);
+            return degree >= 1 && degree <= 1024 ? (int) degree : 0;
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+/* Actual width of the persisted graph, not merely the current reloption. This
+ * keeps an ALTER INDEX that has not been rebuilt, and a small table whose cuVS
+ * graph was narrowed to rows-1, on the GPU path when the graph itself is
+ * searchable. For a sharded index every shard is searched as one query, so use
+ * the widest shard. Returns 0 when no readable current format is found; the
+ * caller then falls back to the reloption. Pure local file reads, no IPC/CUDA. */
+static int
+cuvs_cagra_artifact_graph_degree(Oid index_oid)
+{
+    char dir[MAXPGPATH];
+    char path[MAXPGPATH];
+    char prefix[64];
+    DIR *d;
+    struct dirent *de;
+    int degree = 0;
+
+    strlcpy(dir, cuvs_resolve_index_dir(index_oid), sizeof(dir));
+    snprintf(path, sizeof(path), "%s/%u_%u.cagra", dir,
+             (uint32_t) MyDatabaseId, (uint32_t) index_oid);
+    degree = cuvs_cagra_degree_file(path);
+    if (degree > 0)
+        return degree;
+
+    snprintf(prefix, sizeof(prefix), "%u_%u.s", (uint32_t) MyDatabaseId, (uint32_t) index_oid);
+    d = opendir(dir);
+    if (d == NULL)
+        return 0;
+    while ((de = readdir(d)) != NULL)
+    {
+        size_t plen = strlen(prefix);
+        size_t nlen = strlen(de->d_name);
+        const char *digits;
+        int one;
+
+        if (nlen != plen + 3 + strlen(".cagra") ||
+            strncmp(de->d_name, prefix, plen) != 0 ||
+            strcmp(de->d_name + nlen - strlen(".cagra"), ".cagra") != 0)
+            continue;
+        digits = de->d_name + plen;
+        if (!isdigit((unsigned char) digits[0]) || !isdigit((unsigned char) digits[1]) ||
+            !isdigit((unsigned char) digits[2]))
+            continue;
+        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        one = cuvs_cagra_degree_file(path);
+        if (one > degree)
+            degree = one;
+    }
+    closedir(d);
+    return degree;
 }
 
 /* Plan-time stale check. The daemon writes a "<db>_<idx>.stale" sidecar when a
@@ -3437,6 +3602,7 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
     bool   gpu_off;
     bool   page_format = false;
     bool   page_protected = false;
+    bool   wide_graph_degree = false;
 
     (void) root;
     (void) loop_count;
@@ -3463,7 +3629,14 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 
         if (index != NULL)
         {
+            int artifact_degree;
+            int graph_degree;
+
             page_format = cuvs_cagra_has_pages(index);
+            artifact_degree = cuvs_cagra_artifact_graph_degree(index_oid);
+            graph_degree = artifact_degree > 0 ? artifact_degree
+                           : cuvs_cagra_reloption_graph_degree(index);
+            wide_graph_degree = graph_degree > CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE;
 #ifndef CUVS_PAGE_FORMAT
             if (page_format)
                 cuvs_cagra_require_legacy(index);
@@ -3483,7 +3656,7 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
                              InvalidOid, true) != RLS_NONE;
 #endif
 
-    /* Nine gates turn the GPU path off — all local file/state reads, no IPC.
+    /* Ten gates turn the GPU path off — all local file/state reads, no IPC.
      * Cost is set to 1e15 (> PG disable_cost 1e10) so the gated index loses
      * even when enable_seqscan = off, preventing empty-result or ERROR paths.
      *  1. enable_cuvs GUC
@@ -3495,6 +3668,7 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
      *  7. build record not for the index's current relfilenode (not_current)
      *  8. delta unusable (.delta corrupt / generation mismatch / over cap)
      *  9. tombstone unusable (.tombstone corrupt / over cap / gen mismatch)
+     * 10. graph wider than the multi-CTA kernel (unless brute_force is selected)
      * A page-format index takes gates 1 and 5 only. With either one closed its
      * scan runs the exact heap search over every row (page_search_request,
      * daemon IPC), so it loses to another index on the column or to Seq Scan
@@ -3510,6 +3684,8 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
         int fb_reason = CUVS_FB_NONE;
         if (!enable_cuvs)
             fb_reason = CUVS_FB_DISABLED;
+        else if (cuvs_search_mode != 1 && wide_graph_degree)
+            fb_reason = CUVS_FB_GRAPH_DEGREE;
         else if (page_format)
         {
             if (!cuvs_daemon_socket_ready())
@@ -5400,6 +5576,7 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
             bool page_format;
 
             cuvs_resolve_build_params_rel(indexRel, &gd, &igd, &algo);
+            cuvs_warn_wide_graph_degree(gd);
             page_format = cuvs_build_cagra_from_heap_impl(heapRel, indexRel, indexInfo,
                 RelationGetRelid(indexRel), cuvs_shard_count, cuvs_cpu_hnsw_fallback,
                 gd, igd, algo, &n_vecs, &reltuples, true);
@@ -5431,6 +5608,7 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
         int      gd, igd;
         uint32_t algo;
         cuvs_resolve_build_params_rel(indexRel, &gd, &igd, &algo);  /* validates igd >= gd */
+        cuvs_warn_wide_graph_degree(gd);
         cuvs_build_cagra_from_heap(heapRel, indexRel, indexInfo,
                                    (uint32_t) RelationGetRelid(indexRel),
                                    (uint32_t) cuvs_shard_count,
@@ -5787,7 +5965,6 @@ cuvs_cpu_distance(uint32_t metric, const float *q, const float *v, int dim)
 }
 
 
-#ifdef CUVS_PAGE_FORMAT
 static int
 page_tid_cmp(const void *a, const void *b)
 {
@@ -5836,8 +6013,23 @@ cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries
     Portal cursor;
     int first_count;
     bool descending = metric == CUVS_METRIC_IP;
+    int expected_dim = TupleDescAttr(RelationGetDescr(index), 0)->atttypmod;
 
-    cuvs_cagra_check_query_dim(index, dim);
+#ifdef CUVS_PAGE_FORMAT
+    if (cuvs_cagra_has_pages(index))
+        cuvs_cagra_check_query_dim(index, dim);
+    else
+#endif
+    {
+        if (expected_dim <= 0)
+        {
+            CuvsTidsHeader hdr;
+            if (cuvs_read_tids_header(index_oid, cuvs_resolve_index_dir_rel(index), &hdr))
+                expected_dim = (int) hdr.dim;
+        }
+        if (expected_dim > 0 && dim != expected_dim)
+            cuvs_require_vector_dimension(index, heap, NULL, expected_dim, dim);
+    }
     memset(tids, 0, (size_t) nq * k * sizeof(*tids));
     if (filter)
         qsort(filter, nfilter, sizeof(*filter), page_tid_cmp);
@@ -5877,8 +6069,9 @@ cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries
             if (isnull)
                 continue;
             vec = DatumGetPgVector(value);
-            /* dim is the index's: cuvs_cagra_check_query_dim checked it above. */
-            cuvs_cagra_check_dim(index, dim, vec->dim);
+            /* dim is the index's: the query width was checked above. */
+            if (dim != (int) vec->dim)
+                cuvs_require_vector_dimension(index, heap, NULL, dim, (int) vec->dim);
             for (int q = 0; q < nq; ++q)
             {
                 float dist = cuvs_cpu_distance(metric, queries + (size_t) q * dim, vec->x, dim);
@@ -5917,7 +6110,6 @@ cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries
     index_close(index, AccessShareLock);
     return first_count;
 }
-#endif
 
 /* qsort_arg comparator: order candidates nearest-first. arg = &metric. */
 static int
@@ -6353,6 +6545,27 @@ cuvs_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
  * DUP-SIBLING(gettuple): flat_gettuple is a duplicate (ADR-073). Change both
  * together; see the duplicate-pair inventory in ADR-073.
  * ---------------------------------------------------------------- */
+/* GRAPH_DEGREE: the index was built (by an earlier version, which did not refuse it) with a graph wider than the CAGRA
+ * search it was asked for can use (cuvs_cagra_degree_searchable). Not a GPU failure: a REINDEX at a smaller
+ * graph_degree fixes it, and brute force does not read the graph. */
+static void
+cuvs_report_graph_degree(Oid index_oid)
+{
+    /* schema-qualified: the hint's ALTER and REINDEX must not reach a same-named index on search_path (review R1 L1) */
+    const char *name = get_rel_name(index_oid);
+    const char *nsp  = name ? get_namespace_name(get_rel_namespace(index_oid)) : NULL;
+    const char *q    = name ? quote_qualified_identifier(nsp, name) : "<index>";
+    ereport(ERROR,
+            (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+             errmsg("pg_cuvs: index %s was built with a graph_degree above %d, which this CAGRA search cannot use",
+                    q, CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE),
+             errdetail("A CAGRA search of fewer queries than twice the GPU's SMs (an index scan is one; a sharded index "
+                       "searches each query on its own), or with an itopk above 512 (cuvs.itopk_size, raised to k), "
+                       "keeps 32 + graph_degree candidates in a buffer of 256."),
+             errhint("ALTER INDEX %s SET (graph_degree = %d) and REINDEX INDEX %s. Until then "
+                     "cuvs.search_mode = 'brute_force' answers it.", q, CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE, q)));
+}
+
 /* A STALE reply is not end-of-scan: callers must never accept empty success. */
 static void
 cuvs_report_stale(Oid index_oid)
@@ -8010,6 +8223,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
 
         uint32_t latency_us = 0;
         int      delta_merged = 0;
+        bool     exact_cpu = false;
         int rc;
         cuvs_identity_oid(index_oid);
         rc = cuvs_ipc_search(
@@ -8039,6 +8253,20 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
         {
             CHECK_FOR_INTERRUPTS();   /* normally longjmps out here */
             return false;             /* fallback if the interrupt was cleared */
+        }
+
+        /* A graph wider than the multi-CTA kernel cannot be searched as this
+         * one-query scan. Answer the scan exactly from the heap on the CPU
+         * instead of making the user retry after breaker errors. The exact
+         * scan sees the caller's snapshot and the index predicate, so it must
+         * not be merged with the daemon's delta/tombstone sidecars below. */
+        if (rc == CUVS_STATUS_GRAPH_DEGREE)
+        {
+            ss->n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1, k,
+                                                 NULL, 0, ss->tids, ss->distances, false);
+            exact_cpu = true;
+            rc = CUVS_STATUS_OK;
+            cuvs_fb_record(index_oid, CUVS_FB_GRAPH_DEGREE);
         }
 
         if (rc != CUVS_STATUS_OK)
@@ -8077,6 +8305,9 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
                              errmsg("pg_cuvs: cagra index was built with a different "
                                     "distance metric than this query's operator class"),
                              errhint("REINDEX the index to rebuild it with the current metric.")));
+                    break;
+                case CUVS_STATUS_GRAPH_DEGREE:
+                    cuvs_report_graph_degree(index_oid);
                     break;
                 case CUVS_STATUS_DIM_MISMATCH:
                     /* User error: query/index dimension differ. Fail loudly
@@ -8180,7 +8411,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
 
         /* Phase 3A-3 tri-mode delta search: auto=GPU-then-CPU, cpu=always CPU,
          * gpu=GPU-only (no CPU fallback). */
-        if (cuvs_max_delta_rows > 0)
+        if (!exact_cpu && cuvs_max_delta_rows > 0)
         {
             int do_cpu = (cuvs_delta_search_mode == 1)
                       || (cuvs_delta_search_mode == 0 && !delta_merged);
@@ -8189,7 +8420,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
         }
 
         /* Phase 3A-4: filter dead TIDs via tombstones (snapshot-aware). */
-        if (cuvs_max_delta_rows > 0)
+        if (!exact_cpu && cuvs_max_delta_rows > 0)
             cuvs_apply_tombstones(ss, index_oid);
 
         /* Record per-search stats for pg_cuvs_last_search_* and EXPLAIN. */
@@ -10800,6 +11031,14 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
                     (uint32_t) cuvs_shard_overfetch, cuvs_parallel_fanout ? 1 : 0,
                     (uint32_t) cuvs_search_mode, (uint32_t) cuvs_bf_precision,
                     tids, dists, &Kout, &latency_us);
+                if (rc == CUVS_STATUS_GRAPH_DEGREE)
+                {
+                    cuvs_cagra_sql_exact(index_oid, metric, dim, qbuf, Q, k, NULL, 0,
+                                         tids, dists, false);
+                    Kout = (uint32_t) k;
+                    rc = CUVS_STATUS_OK;
+                    cuvs_fb_record(index_oid, CUVS_FB_GRAPH_DEGREE);
+                }
             }
 
             if (rc != CUVS_STATUS_OK)
@@ -10832,6 +11071,9 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
                                  errmsg("pg_cuvs_batch_search: index built with a different metric "
                                         "than this query's operator class"),
                                  errhint("REINDEX the index.")));
+                        break;
+                    case CUVS_STATUS_GRAPH_DEGREE:
+                        cuvs_report_graph_degree(index_oid);
                         break;
                     case CUVS_STATUS_STALE:
                         cuvs_report_stale(index_oid);

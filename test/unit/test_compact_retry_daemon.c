@@ -39,7 +39,7 @@ CuvsCagraIndex fixture_compact(CuvsCagraIndex ix,const uint32_t *bits,
     ++merge_calls;
     assert(n == expected_n && bits[0] == expected_keep);
     /* #261: the merge gets the graph degrees the COMPACT frame carried. */
-    assert(gd==3 && igd==5);
+    assert(gd==2 && igd==5);
     *retry=retry_dtype;
     if (merge_fails) return NULL;
     return cuvs_cagra_compact(ix,bits,n,metric,gd,igd,dev,NULL);
@@ -68,8 +68,8 @@ static void run_case(int dtype,int fail_merge,int fail_persist)
     float vecs[]={1,0,2,0,3,0,4,0};
     e->valid=1;e->db_oid=1;e->index_oid=2;e->index_rfn=9002;e->heap_rfn=16384;   /* the build identity (index and heap) */
     e->dim=2;e->n_vecs=4;
-    e->graph_degree=2;e->metric=CUVS_METRIC_L2;
-    e->handle=cuvs_cagra_build(vecs,4,2,CUVS_METRIC_L2,2,3,CUVS_CAGRA_BUILD_AUTO,0,0,NULL);
+    e->graph_degree=1;e->metric=CUVS_METRIC_L2;
+    e->handle=cuvs_cagra_build(vecs,4,2,CUVS_METRIC_L2,1,3,CUVS_CAGRA_BUILD_AUTO,0,0,NULL);
     assert(e->handle);e->tids=malloc(4*sizeof(uint64_t));
     for(int i=0;i<4;++i)e->tids[i]=101+i;
     persist_fails=0;assert(save_index(e)==0);
@@ -88,7 +88,7 @@ static void run_case(int dtype,int fail_merge,int fail_persist)
     int sv[2];assert(socketpair(AF_UNIX,SOCK_STREAM,0,sv)==0);
     char dirbuf[256]={0};snprintf(dirbuf,sizeof(dirbuf),"%s",dir);
     assert(cuvs_fd_send(sv[0],-1,dirbuf,sizeof(dirbuf))==0);
-    CuvsCmdFrame cmd={.op=CUVS_OP_COMPACT,.db_oid=1,.index_oid=2,.graph_degree=3,
+    CuvsCmdFrame cmd={.op=CUVS_OP_COMPACT,.db_oid=1,.index_oid=2,.graph_degree=2,
                       .intermediate_graph_degree=5,.index_relfilenode=9002,.heap_relfilenode=16384};
     handle_compact(sv[1],&cmd);
     CuvsReplyHeader hdr;assert(recv_all(sv[0],&hdr,sizeof(hdr))==0);
@@ -140,7 +140,7 @@ static void run_case(int dtype,int fail_merge,int fail_persist)
         printf("OBSERVATION persist failure after retry: notice_empty=%d old_handle_retained=%d tombstone_retained=1\n",!hdr.notice_out[0],e->handle==old_handle);
     } else {
         assert(hdr.status==CUVS_STATUS_OK && e->n_vecs==3 && e->compact_count==1 && e->file_current);
-        assert(e->graph_degree==3);
+        assert(e->graph_degree==2);
         assert(e->tids[0]==101 && e->tids[1]==103 && e->tids[2]==104);
         assert(access(tomb,F_OK)!=0);
     }

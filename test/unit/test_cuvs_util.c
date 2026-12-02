@@ -1927,6 +1927,36 @@ test_build_cap_cgroup(void)
 }
 #undef CAP
 
+/* A CAGRA search runs the multi-CTA kernel unless itopk_size <= 512 and there are at least twice as many queries as
+ * SMs (cuVS search_plan.cuh); that kernel keeps 32 + graph_degree candidates, rounded up to 32, in a buffer of 256. */
+static void
+test_cagra_graph_degree_policy(void)
+{
+    const int sm = 108;   /* A100 */
+    ASSERT(CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE == 224, "graph degree: 32 + 224 fills the 256 buffer");
+    ASSERT(cuvs_cagra_degree_searchable(224, 64, 1, sm), "graph degree: 224, one query");
+    ASSERT(!cuvs_cagra_degree_searchable(225, 64, 1, sm), "graph degree: 225, one query (multi-CTA)");
+    ASSERT(!cuvs_cagra_degree_searchable(512, 64, 1, sm), "graph degree: 512, one query");
+    ASSERT(!cuvs_cagra_degree_searchable(256, 64, 215, sm), "graph degree: 256, 215 queries (multi-CTA)");
+    ASSERT(cuvs_cagra_degree_searchable(256, 64, 216, sm), "graph degree: 256, 216 queries (single-CTA)");
+    ASSERT(cuvs_cagra_degree_searchable(512, 512, 216, sm), "graph degree: 512, itopk 512, 216 queries (single-CTA)");
+    ASSERT(!cuvs_cagra_degree_searchable(256, 544, 216, sm), "graph degree: 256, itopk 544 (multi-CTA)");
+    ASSERT(cuvs_cagra_degree_searchable(64, 4096, 1, sm), "graph degree: 64 is searchable by any search");
+    /* the SM count not known: one query is multi-CTA on any GPU, a batch is left to cuVS (no refusal by a guess) */
+    ASSERT(!cuvs_cagra_degree_searchable(256, 64, 1, 0), "graph degree: no SM count, one query is still multi-CTA");
+    ASSERT(cuvs_cagra_degree_searchable(256, 64, 1u << 20, 0), "graph degree: no SM count, a batch is not refused by a guess");
+    ASSERT(!cuvs_cagra_degree_searchable(256, 544, 1u << 20, 0), "graph degree: no SM count, itopk 544 is multi-CTA");
+    ASSERT(strcmp(cuvs_status_str(CUVS_STATUS_GRAPH_DEGREE), "graph_degree") == 0, "status_str GRAPH_DEGREE");
+    cuvs_circuit_reset_all();
+    cuvs_circuit_record_status(77, 1, CUVS_STATUS_GRAPH_DEGREE);
+    /* Counted, as main counted the cuVS exception it replaces: new plans of this index go to the CPU. A wide graph does
+     * not narrow by waiting, so the breaker is permanent (no TTL probe that would fail again). */
+    ASSERT(cuvs_circuit_is_open(77) == 1, "GRAPH_DEGREE opens the breaker, so new plans use the CPU");
+    ASSERT(cuvs_circuit_reason_is_transient(CUVS_STATUS_GRAPH_DEGREE, CUVS_ADMISSION_NONE) == 0,
+           "GRAPH_DEGREE is permanent: waiting does not narrow the graph");
+    cuvs_circuit_reset_all();
+}
+
 int
 main(void)
 {
@@ -1972,6 +2002,7 @@ main(void)
     test_first_unique_tids();
     test_lat_histogram();
     test_metric_from_opclass();
+    test_cagra_graph_degree_policy();
     test_filter_refusal();
 #ifdef CUVS_TEST_HOOKS
     test_fault_hook();
