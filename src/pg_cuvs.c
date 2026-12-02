@@ -604,6 +604,8 @@ typedef struct CuvsPendingDrop
     char             index_dir[CUVS_PAGE_INDEX_DIR_SIZE + 1];
     uint64           reclaim_nonce;   /* a page-format rebuild without a graph: the commit asks the daemon to free the graphs
                                        * of any other index nonce (CUVS_OP_RECLAIM_PAGE_GRAPHS); 0 otherwise */
+    uint64           pin_publish_nonce;
+    bool             pin_publish_prepared;
 #endif
     bool             row_left;   /* the index's pg_class row was still there at PRE_COMMIT (an internal commit of DROP INDEX CONCURRENTLY) */
     bool             empty_rebuild;   /* queued by a rebuild with no rows (to reclaim the old build), not by DROP; a later build
@@ -615,6 +617,7 @@ static void cuvs_empty_rebuild(Relation indexRel);   /* defined after cuvs_mark_
 static void cuvs_empty_rebuild_cancel(Oid oid);
 #ifdef CUVS_PAGE_FORMAT
 static void cuvs_page_empty_rebuild(Relation indexRel);
+static void cuvs_page_queue_pin_publication(Relation indexRel);
 #endif
 
 /* the access methods whose indexes have a daemon entry (a GPU handle or cache) and files in index_dir, as one table. The DROP
@@ -685,6 +688,17 @@ cuvs_object_access(ObjectAccessType access, Oid classId, Oid objectId,
     }
 }
 
+#ifdef CUVS_PAGE_FORMAT
+static int
+cuvs_page_pin_publication(const CuvsPendingDrop *pending, uint32 phase)
+{
+    CuvsPageReclaimRequest request = {
+        .system_identifier = GetSystemIdentifier(), .index_nonce = pending->pin_publish_nonce,
+    };
+    return cuvs_ipc_page_pin_publication(cuvs_socket_path, MyDatabaseId, pending->oid, phase, &request);
+}
+#endif
+
 static void
 cuvs_xact_callback(XactEvent event, void *arg)
 {
@@ -703,6 +717,30 @@ cuvs_xact_callback(XactEvent event, void *arg)
         foreach(lc, cuvs_pending_drops)
         {
             CuvsPendingDrop *pd = (CuvsPendingDrop *) lfirst(lc);
+#ifdef CUVS_PAGE_FORMAT
+            if (pd->pin_publish_nonce)
+            {
+                Relation index = try_relation_open(pd->oid, NoLock);
+                CuvsCagraMeta meta;
+                bool current = index && cuvs_cagra_has_pages(index) &&
+                    cuvs_cagra_read_meta(index, &meta) && meta.index_nonce == pd->pin_publish_nonce;
+                if (index)
+                    relation_close(index, NoLock);
+
+                /* Only the final incarnation of an index in this transaction
+                 * can inherit the old pin. Others can remain ordinary cache. */
+                if (current)
+                {
+                    pd->pin_publish_prepared = true;
+                    if (cuvs_page_pin_publication(pd, CUVS_PAGE_PIN_PREPARE) != CUVS_STATUS_OK)
+                        ereport(ERROR,
+                                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                 errmsg("could not preserve the page-format index pin for REINDEX"),
+                                 errhint("Retry once the new graph fits the pin budget, or unpin the old graph before rebuilding.")));
+                }
+                continue;
+            }
+#endif
             /* A rebuild with no rows keeps its index in the catalog and reclaims the old build at this commit. */
             pd->row_left = !pd->empty_rebuild &&
                 SearchSysCacheExists1(RELOID, ObjectIdGetDatum(pd->oid));
@@ -728,6 +766,14 @@ cuvs_xact_callback(XactEvent event, void *arg)
                 continue;
             }
 #ifdef CUVS_PAGE_FORMAT
+            if (pd->pin_publish_nonce)
+            {
+                if (pd->pin_publish_prepared)
+                    (void) cuvs_page_pin_publication(pd, CUVS_PAGE_PIN_COMMIT);
+                cuvs_pending_drops = foreach_delete_current(cuvs_pending_drops, lc);
+                pfree(pd);
+                continue;
+            }
             if (pd->reclaim_nonce)
             {
                 CuvsPageReclaimRequest reclaim = {
@@ -772,6 +818,15 @@ cuvs_xact_callback(XactEvent event, void *arg)
     /* Clear on ABORT or PREPARE (COMMIT returned above with only the drops it keeps). */
     if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
     {
+#ifdef CUVS_PAGE_FORMAT
+        ListCell *lc;
+        foreach(lc, cuvs_pending_drops)
+        {
+            CuvsPendingDrop *pd = (CuvsPendingDrop *) lfirst(lc);
+            if (pd->pin_publish_prepared)
+                (void) cuvs_page_pin_publication(pd, CUVS_PAGE_PIN_ABORT);
+        }
+#endif
         list_free_deep(cuvs_pending_drops);   /* frees the CuvsPendingDrop structs too */
         cuvs_pending_drops = NIL;
     }
@@ -5406,7 +5461,11 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
             if (page_format && n_vecs < 2)
                 cuvs_page_empty_rebuild(indexRel);
             else if (page_format)
+            {
                 cuvs_empty_rebuild_cancel(RelationGetRelid(indexRel));
+                if (indexRel->rd_createSubid == InvalidSubTransactionId)
+                    cuvs_page_queue_pin_publication(indexRel);
+            }
             else if (n_vecs == 0)
             {
                 /* legacy format, nothing built: as below */
@@ -8557,6 +8616,22 @@ cuvs_empty_rebuild(Relation indexRel)
 }
 
 #ifdef CUVS_PAGE_FORMAT
+static void
+cuvs_page_queue_pin_publication(Relation indexRel)
+{
+    CuvsCagraMeta meta;
+    if (!cuvs_cagra_read_meta(indexRel, &meta) || !meta.index_nonce)
+        return;
+
+    MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+    CuvsPendingDrop *pending = palloc0(sizeof(*pending));
+    pending->oid = RelationGetRelid(indexRel);
+    pending->subid = GetCurrentSubTransactionId();
+    pending->pin_publish_nonce = meta.index_nonce;
+    cuvs_pending_drops = lappend(cuvs_pending_drops, pending);
+    MemoryContextSwitchTo(old);
+}
+
 /* A page-format build with fewer than two rows builds no graph (the daemon records an empty build), and the graphs the daemon
  * holds for the index under its earlier nonce can no longer answer. Unlike the legacy reclaim this frees memory only: the index's
  * files and its empty-build marker stay. A rollback gives the old nonce back with its graphs untouched; a later build with rows in

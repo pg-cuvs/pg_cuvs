@@ -2732,24 +2732,39 @@ ipc_drop(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     return rc;
 }
 
-int
-cuvs_ipc_reclaim_page_graphs(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
-                             const CuvsPageReclaimRequest *request)
+static int
+page_reclaim_exchange(const char *socket_path, CuvsCmdFrame *cmd,
+                      const CuvsPageReclaimRequest *request)
 {
-    CuvsCmdFrame cmd = {.op = CUVS_OP_RECLAIM_PAGE_GRAPHS, .db_oid = db_oid, .index_oid = index_oid};
     CuvsReplyHeader hdr;
     int rc = CUVS_STATUS_ERROR;
     int sock = uds_connect_ex(socket_path, 2);
 
     if (sock < 0)
         return CUVS_STATUS_UNAVAILABLE;
-    if (send_cmd(sock, &cmd) == 0 && send_all(sock, request, sizeof(*request)) == 0 &&
+    if (send_cmd(sock, cmd) == 0 && send_all(sock, request, sizeof(*request)) == 0 &&
         recv_reply(sock, &hdr) == 0)
         rc = (int) hdr.status;
     close(sock);
     return rc;
 }
 
+int
+cuvs_ipc_reclaim_page_graphs(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                             const CuvsPageReclaimRequest *request)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_RECLAIM_PAGE_GRAPHS, .db_oid = db_oid, .index_oid = index_oid};
+    return page_reclaim_exchange(socket_path, &cmd, request);
+}
+
+int
+cuvs_ipc_page_pin_publication(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+                              uint32_t phase, const CuvsPageReclaimRequest *request)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_PIN_PUBLICATION, .db_oid = db_oid, .index_oid = index_oid,
+                       .k = phase};
+    return page_reclaim_exchange(socket_path, &cmd, request);
+}
 int
 cuvs_ipc_drop(const char *socket_path, uint32_t db_oid, uint32_t index_oid)
 {

@@ -654,6 +654,7 @@ typedef struct PageCagraGraph
     uint32_t fold_pins;
     bool user_pinned;
     uint64_t rebuild_parent_base_nonce; /* nonzero until the rebuild is acknowledged */
+    uint64_t pin_previous_index_nonce;  /* same-OID REINDEX awaiting commit */
     bool fold_retired;
     bool search_invalidated;
     uint32_t ancestor_until_xid;
@@ -700,7 +701,7 @@ static PageCagraGraph *g_page_ancestors;
 static int g_n_page_graphs;
 
 static size_t page_pin_bytes(const PageCagraGraph *page);
-static size_t page_pin_charge(const PageCagraGraph *page);
+static size_t page_pin_charge_on(const PageCagraGraph *page, int dev);
 static bool pin_budget_allows_locked(int dev, size_t extra);
 
 /* Under g_index_mutex. A feature without producers leaves its counter at zero. */
@@ -1208,7 +1209,7 @@ page_graph_register_fold_locked(const PageGraphFoldRef *source,
 
     if (parent->user_pinned)
     {
-        size_t charge = page_pin_charge(parent);
+        size_t charge = page_pin_charge_on(parent, parent->gpu);
         if (bytes > charge && !pin_budget_allows_locked(parent->gpu, bytes - charge))
             return false;
     }
@@ -1386,21 +1387,22 @@ page_evicted_before(const PageCagraGraph *candidate, const PageCagraGraph *previ
 }
 
 static bool
-page_rebuild_child_of(const PageCagraGraph *child, const PageCagraGraph *parent)
+page_pin_child_of(const PageCagraGraph *child, const PageCagraGraph *parent)
 {
-    return child->rebuild_parent_base_nonce &&
-        child->rebuild_parent_base_nonce == parent->base_nonce &&
-        child->system_identifier == parent->system_identifier &&
+    return child->system_identifier == parent->system_identifier &&
         child->db_oid == parent->db_oid && child->index_oid == parent->index_oid &&
-        child->index_nonce == parent->index_nonce && child->gpu == parent->gpu;
+        ((child->rebuild_parent_base_nonce &&
+          child->rebuild_parent_base_nonce == parent->base_nonce &&
+          child->index_nonce == parent->index_nonce && child->gpu == parent->gpu) ||
+         (child->pin_previous_index_nonce && child->pin_previous_index_nonce == parent->index_nonce));
 }
 
 static PageCagraGraph *
-page_rebuild_parent_locked(const PageCagraGraph *child)
+page_pin_parent_locked(const PageCagraGraph *child)
 {
-    if (child->rebuild_parent_base_nonce)
+    if (child->rebuild_parent_base_nonce || child->pin_previous_index_nonce)
         for (PageCagraGraph *page = g_page_graphs; page; page = page->next)
-            if (page_rebuild_child_of(child, page))
+            if (page_pin_child_of(child, page))
                 return page;
     return NULL;
 }
@@ -1408,7 +1410,7 @@ page_rebuild_parent_locked(const PageCagraGraph *child)
 static bool
 page_graph_reclaimable(const PageCagraGraph *entry)
 {
-    const PageCagraGraph *parent = page_rebuild_parent_locked(entry);
+    const PageCagraGraph *parent = page_pin_parent_locked(entry);
     return !entry->user_pinned && !(parent && parent->user_pinned) &&
         !entry->fold_pins && !entry->fold_candidate;
 }
@@ -18219,17 +18221,17 @@ page_pin_bytes(const PageCagraGraph *page)
 
 /* Reserve any growth of an offered generation before PostgreSQL commits it. */
 static size_t
-page_pin_charge(const PageCagraGraph *page)
+page_pin_charge_on(const PageCagraGraph *page, int dev)
 {
-    size_t bytes = page_pin_bytes(page);
-    if (page->fold_candidate)
+    size_t bytes = page->gpu == dev ? page_pin_bytes(page) : 0;
+    if (page->fold_candidate && page->fold_candidate->gpu == dev)
     {
         size_t candidate = page_pin_bytes(page->fold_candidate);
         if (candidate > bytes)
             bytes = candidate;
     }
     for (const PageCagraGraph *child = g_page_graphs; child; child = child->next)
-        if (page_rebuild_child_of(child, page))
+        if (child->gpu == dev && page_pin_child_of(child, page))
         {
             size_t candidate = page_pin_bytes(child);
             if (candidate > bytes)
@@ -18258,14 +18260,79 @@ pin_budget_allows_locked(int dev, size_t extra)
             limit -= bytes;
         }
     for (const PageCagraGraph *page = g_page_graphs; page; page = page->next)
-        if (page->gpu == dev && page->user_pinned)
+        if (page->user_pinned)
         {
-            size_t bytes = page_pin_charge(page);
+            size_t bytes = page_pin_charge_on(page, dev);
             if (bytes > limit)
                 return false;
             limit -= bytes;
         }
     return true;
+}
+
+static void
+finish_page_pin_publication_locked(PageCagraGraph *graph)
+{
+    if (graph->pin_previous_index_nonce)
+    {
+        PageCagraGraph *previous = page_pin_parent_locked(graph);
+        if (previous && previous->user_pinned)
+        {
+            graph->user_pinned = true;
+            previous->user_pinned = false;
+        }
+        graph->pin_previous_index_nonce = 0;
+    }
+}
+
+static void
+handle_page_pin_publication(int client_fd, const CuvsCmdFrame *cmd)
+{
+    CuvsPageReclaimRequest request;
+    PageCagraGraph *replacement = NULL, *previous = NULL;
+    CuvsReplyHeader reply = {.status = CUVS_STATUS_ERROR};
+
+    if (recv_all(client_fd, &request, sizeof(request)) != 0 ||
+        !request.system_identifier || !request.index_nonce ||
+        cmd->k < CUVS_PAGE_PIN_PREPARE || cmd->k > CUVS_PAGE_PIN_ABORT)
+    {
+        (void) send_all(client_fd, &reply, sizeof(reply));
+        return;
+    }
+    pthread_mutex_lock(&g_index_mutex);
+    for (PageCagraGraph *page = g_page_graphs; page; page = page->next)
+        if (page->system_identifier == request.system_identifier &&
+            page->db_oid == cmd->db_oid && page->index_oid == cmd->index_oid)
+        {
+            if (page->index_nonce == request.index_nonce &&
+                (!replacement || page->registered_order > replacement->registered_order))
+                replacement = page;
+            else if (page->index_nonce != request.index_nonce && page->user_pinned)
+                previous = page;
+        }
+
+    reply.status = CUVS_STATUS_OK;
+    if (cmd->k == CUVS_PAGE_PIN_PREPARE && previous)
+    {
+        if (!replacement)
+            reply.status = CUVS_STATUS_NOT_FOUND;
+        else
+        {
+            int dev = replacement->gpu;
+            size_t charge = page_pin_charge_on(previous, dev);
+            size_t bytes = page_pin_bytes(replacement);
+            if (bytes > charge && !pin_budget_allows_locked(dev, bytes - charge))
+                reply.status = CUVS_STATUS_OOM_FALLBACK;
+            else
+                replacement->pin_previous_index_nonce = previous->index_nonce;
+        }
+    }
+    else if (cmd->k == CUVS_PAGE_PIN_COMMIT && replacement)
+        finish_page_pin_publication_locked(replacement);
+    else if (cmd->k == CUVS_PAGE_PIN_ABORT && replacement)
+        replacement->pin_previous_index_nonce = 0;
+    pthread_mutex_unlock(&g_index_mutex);
+    (void) send_all(client_fd, &reply, sizeof(reply));
 }
 
 static void
@@ -18307,7 +18374,10 @@ handle_page_manual(int client_fd, const CuvsCmdFrame *cmd)
     PageCagraGraph *graph = find_page_graph(cmd, &request);
     if (graph)
     {
-        PageCagraGraph *parent = page_rebuild_parent_locked(graph);
+        /* The backend checked that this exact incarnation has committed.
+         * This also completes publication if the commit reply was lost. */
+        finish_page_pin_publication_locked(graph);
+        PageCagraGraph *parent = page_pin_parent_locked(graph);
         if (parent)
             graph = parent;
     }
@@ -18323,7 +18393,7 @@ handle_page_manual(int client_fd, const CuvsCmdFrame *cmd)
         status = CUVS_STATUS_NOT_FOUND;
     else if (graph->user_pinned)
         message = "already pinned";
-    else if (!pin_budget_allows_locked(graph->gpu, page_pin_charge(graph)))
+    else if (!pin_budget_allows_locked(graph->gpu, page_pin_charge_on(graph, graph->gpu)))
     {
         status = CUVS_STATUS_ERROR;
         message = "pin limit: page graph would exceed --pin-max-pct";
@@ -19155,11 +19225,11 @@ page_bf_complete(PageBfBuild *build, bool replied)
     bool publish = bf && !graph->fold_retired && !g_shutdown;
     if (publish)
     {
-        const PageCagraGraph *parent = page_rebuild_parent_locked(graph);
+        const PageCagraGraph *parent = page_pin_parent_locked(graph);
         const PageCagraGraph *owner = parent ? parent : graph;
         if (owner->user_pinned)
         {
-            size_t charge = page_pin_charge(owner);
+            size_t charge = page_pin_charge_on(owner, graph->gpu);
             size_t with_bf = page_pin_bytes(graph) + build->resident_bytes;
             publish = with_bf <= charge || pin_budget_allows_locked(graph->gpu, with_bf - charge);
         }
@@ -23450,7 +23520,7 @@ handle_page_rebuild(int client_fd, const CuvsCmdFrame *cmd)
     final = estimate_vram_bytes((int64_t) kept, (int) cmd->dim, (int) shape.degree);
     if (source.entry->user_pinned)
     {
-        size_t charge = page_pin_charge(source.entry);
+        size_t charge = page_pin_charge_on(source.entry, device);
         if (final > charge && !pin_budget_allows_locked(device, final - charge))
         {
             pthread_mutex_unlock(&g_index_mutex);
@@ -23935,6 +24005,9 @@ connection_thread(void *arg)
             break;
         case CUVS_OP_PAGE_MANUAL:
             handle_page_manual(client_fd, &cmd);
+            break;
+        case CUVS_OP_PAGE_PIN_PUBLICATION:
+            handle_page_pin_publication(client_fd, &cmd);
             break;
         case CUVS_OP_UNLOAD:
         case CUVS_OP_UNLOAD_PAGE_LEGACY:

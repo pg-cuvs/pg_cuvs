@@ -640,6 +640,7 @@ typedef struct CuvsPageRebuildResult
  * index nonce (memory only; the files and the empty-build marker stay). An older daemon answers it as an unknown op. */
 #define CUVS_OP_RECLAIM_PAGE_GRAPHS 81
 #define CUVS_OP_PAGE_MANUAL 82
+#define CUVS_OP_PAGE_PIN_PUBLICATION 83
 
 typedef struct CuvsPageReclaimRequest
 {
@@ -649,6 +650,15 @@ typedef struct CuvsPageReclaimRequest
 
 int cuvs_ipc_reclaim_page_graphs(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     const CuvsPageReclaimRequest *request);
+
+enum CuvsPagePinPublication
+{
+    CUVS_PAGE_PIN_PREPARE = 1,
+    CUVS_PAGE_PIN_COMMIT,
+    CUVS_PAGE_PIN_ABORT
+};
+int cuvs_ipc_page_pin_publication(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    uint32_t phase, const CuvsPageReclaimRequest *request);
 
 enum CuvsPageSweepOperation
 {
