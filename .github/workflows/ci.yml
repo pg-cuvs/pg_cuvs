@@ -299,6 +299,13 @@ jobs:
           # #45's soft-LRU churn deterministically. Installed server = shim (no CUDA).
           bash infra/scripts/tests/max-indexes-scale.sh
 
+      - name: CAGRA graph too wide for the search (shim daemon acting as a wide graph)
+        run: |
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          # Dedicated shim daemon with CUVS_SHIM_GRAPH_DEGREE=256 and CUVS_SHIM_SM_COUNT=1: exact CPU fallback,
+          # batches and coalesced searches through the daemon and the backend.
+          bash infra/scripts/tests/graph-degree-shim.sh
+
       - name: Concurrent RMM pending-quota admission (CPU)
         run: make PGCUVS_CPU_SHIM=1 test-rmm-pending
 

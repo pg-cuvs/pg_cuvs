@@ -741,6 +741,7 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
 #define CUVS_STATUS_HNSW_RESIDENT_BUDGET_EXCEEDED 13 /* AUTO/explicit IVF estimate only; not tiny/ACE/OOM */
 #define CUVS_STATUS_NOT_CURRENT    14  /* the build is not the one for the index the request names (its
                                      * relfilenode, or for an export the table's); not the writes-since-build STALE */
+#define CUVS_STATUS_GRAPH_DEGREE  15   /* the CAGRA graph is too wide for the search kernel this search runs → CPU search */
 #define CUVS_STATUS_HNSW_UPPER_SKIPPED 16 /* EXPORT_HNSW_UPPER built no upper layers (the
                                            * graph degree is below 4, so M < 2); the backend
                                            * keeps its own level assignment */

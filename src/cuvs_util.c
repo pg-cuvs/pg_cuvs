@@ -356,6 +356,7 @@ cuvs_status_str(int status)
         case CUVS_STATUS_NOT_CURRENT:    return "not_current";
         case CUVS_STATUS_SEARCH_RETRY:   return "search_retry";
         case CUVS_STATUS_PROTO_MISMATCH: return "proto_mismatch";
+        case CUVS_STATUS_GRAPH_DEGREE:   return "graph_degree";
         default:                       return "unknown";
     }
 }
@@ -1537,7 +1538,8 @@ find_or_create_breaker(uint32_t index_oid)
 
 /* Statuses that never touch the breaker: success, the caller's own cancel,
  * user/config errors (DIM/METRIC), and states already gated at plan time
- * (STALE, NO_VECTORS), or a concurrent change that can be retried. */
+ * (STALE, NO_VECTORS), or a concurrent change that can be retried. GRAPH_DEGREE counts
+ * (permanent: the graph does not narrow by waiting), so new plans of that index go to the CPU. */
 static int
 circuit_status_is_counted(int status)
 {
