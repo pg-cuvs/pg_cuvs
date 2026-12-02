@@ -24666,17 +24666,23 @@ main(int argc, char **argv)
             if (lw_flag < 0)
                 return 1;   /* I4 knobs: out-of-range value refuses startup */
         }
-        else if (strcmp(argv[i], "--gpu-devices") == 0 && i+1 < argc)
+        else if (strcmp(argv[i], "--gpu-devices") == 0)
         {
-            char buf[256];
-            strncpy(buf, argv[++i], sizeof(buf) - 1);
-            buf[sizeof(buf) - 1] = '\0';
-            char *tok = strtok(buf, ",");
-            while (tok && g_n_allowed_gpus < CUVS_MAX_GPUS)
+            /* Strict: atoi() used to read "0-7" as GPU 0 and let "-1" through, and a
+             * repeated id was dropped silently. The last --gpu-devices applies. */
+            char err[192];
+            int  n = -1;
+
+            if (i + 1 < argc)
+                n = cuvs_parse_gpu_devices(argv[++i], g_allowed_gpus, CUVS_MAX_GPUS, err, sizeof err);
+            else
+                snprintf(err, sizeof err, "a comma-separated list of device ids is required");
+            if (n < 0)
             {
-                g_allowed_gpus[g_n_allowed_gpus++] = atoi(tok);
-                tok = strtok(NULL, ",");
+                LOG_ERROR("pg_cuvs_server: --gpu-devices: %s\n", err);
+                return 1;
             }
+            g_n_allowed_gpus = n;
         }
     }
 
@@ -24762,7 +24768,8 @@ main(int argc, char **argv)
         LOG_ERROR("pg_cuvs_server: no CUDA GPUs detected\n");
         return 1;
     }
-    /* Validate and deduplicate --gpu-devices against detected GPUs */
+    /* --gpu-devices was parsed strictly (cuvs_parse_gpu_devices: decimal ids, each
+     * once); here each id must exist on this host. */
     for (int i = 0; i < g_n_allowed_gpus; i++)
     {
         if (g_allowed_gpus[i] >= g_n_gpus)
@@ -24770,16 +24777,6 @@ main(int argc, char **argv)
             LOG_ERROR("pg_cuvs_server: --gpu-devices references GPU %d but only %d detected\n",
                       g_allowed_gpus[i], g_n_gpus);
             return 1;
-        }
-        for (int j = i + 1; j < g_n_allowed_gpus; j++)
-        {
-            if (g_allowed_gpus[i] == g_allowed_gpus[j])
-            {
-                for (int k = j; k < g_n_allowed_gpus - 1; k++)
-                    g_allowed_gpus[k] = g_allowed_gpus[k + 1];
-                g_n_allowed_gpus--;
-                j--;
-            }
         }
     }
 

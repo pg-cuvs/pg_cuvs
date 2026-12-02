@@ -221,6 +221,60 @@ cuvs_parse_scratch_cap_mb(const char *value, uint32_t *mb_out)
     return 0;
 }
 
+int
+cuvs_parse_gpu_devices(const char *value, int *ids, int max_ids, char *err, size_t errlen)
+{
+    const char *p = value;
+    int         n = 0;
+
+    if (!value || !value[0])
+    {
+        snprintf(err, errlen, "the device list is empty");
+        return -1;
+    }
+    for (;;)
+    {
+        size_t        len = strcspn(p, ",");
+        char          tok[8];
+        unsigned long id;
+
+        if (len == 0 || len >= sizeof(tok) || strspn(p, "0123456789") < len)
+        {
+            snprintf(err, errlen, "\"%.*s\" is not a device id; give decimal ids separated by commas, e.g. 0,1,2,3",
+                     (int) (len < 32 ? len : 32), p);
+            return -1;
+        }
+        memcpy(tok, p, len);
+        tok[len] = '\0';
+        id = strtoul(tok, NULL, 10);
+        if (id >= CUVS_MAX_GPUS)
+        {
+            snprintf(err, errlen, "device id %lu is above the largest supported id %d", id, CUVS_MAX_GPUS - 1);
+            return -1;
+        }
+        for (int i = 0; i < n; i++)
+            if (ids[i] == (int) id)
+            {
+                snprintf(err, errlen, "device %lu is listed more than once", id);
+                return -1;
+            }
+        if (n >= max_ids)
+        {
+            snprintf(err, errlen, "more than %d devices are listed", max_ids);
+            return -1;
+        }
+        ids[n++] = (int) id;
+        p += len;
+        if (*p == '\0')
+            return n;
+        if (*++p == '\0')
+        {
+            snprintf(err, errlen, "the device list ends with a comma");
+            return -1;
+        }
+    }
+}
+
 size_t
 cuvs_rmm_pool_max_bytes(size_t total_bytes, uint32_t percent)
 {

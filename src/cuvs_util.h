@@ -33,6 +33,11 @@ int cuvs_parse_scratch_permille(const char *value, uint32_t *permille_out);
 /* --rmm-scratch-cap-mb: decimal 0..CUVS_ADMISSION_SCRATCH_CAP_MB_MAX (ADR-091).
  * Returns 0, or -1 leaving *mb_out untouched. */
 int cuvs_parse_scratch_cap_mb(const char *value, uint32_t *mb_out);
+/* --gpu-devices: comma-separated decimal CUDA device ids, each below CUVS_MAX_GPUS
+ * and listed once, at most max_ids of them. Returns the number of ids written to
+ * ids[], or -1 with the reason in err (ids[] then undefined). Whether each id exists
+ * on this host is checked later, after GPU detection. */
+int cuvs_parse_gpu_devices(const char *value, int *ids, int max_ids, char *err, size_t errlen);
 
 /* Pool quota is aligned to RMM's 256-byte allocation boundary. A zero quota
  * in the headroom helper means the legacy, unpooled path. */

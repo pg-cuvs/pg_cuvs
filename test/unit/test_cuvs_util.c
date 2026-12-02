@@ -935,6 +935,43 @@ test_cagra_search_params(void)
     ASSERT(gid[4] == gid[5], "BF grouping is unchanged");
 }
 
+/* --gpu-devices: strict list (atoi() used to read "0-7" as 0 and pass "-1"). */
+static void
+test_gpu_devices_parse(void)
+{
+    int  ids[CUVS_MAX_GPUS];
+    char err[192];
+    struct { const char *v; const char *why; } bad[] = {
+        {"", "empty"}, {"0-7", "is not a device id"}, {"-1", "is not a device id"},
+        {"abc", "is not a device id"}, {",0", "is not a device id"}, {"0,,1", "is not a device id"},
+        {" 0", "is not a device id"}, {"0 ", "is not a device id"}, {"+1", "is not a device id"},
+        {"0,", "ends with a comma"}, {"0,0", "listed more than once"}, {"1,2,1", "listed more than once"},
+        {"16", "above the largest supported id 15"}, {"99999999", "is not a device id"},
+    };
+
+    ASSERT(cuvs_parse_gpu_devices("0", ids, CUVS_MAX_GPUS, err, sizeof err) == 1 && ids[0] == 0,
+           "--gpu-devices 0");
+    ASSERT(cuvs_parse_gpu_devices("3,0,7", ids, CUVS_MAX_GPUS, err, sizeof err) == 3 &&
+           ids[0] == 3 && ids[1] == 0 && ids[2] == 7, "--gpu-devices keeps the given order");
+    ASSERT(cuvs_parse_gpu_devices("15", ids, CUVS_MAX_GPUS, err, sizeof err) == 1 && ids[0] == 15,
+           "--gpu-devices largest id");
+    ASSERT(cuvs_parse_gpu_devices("0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15", ids, CUVS_MAX_GPUS, err,
+                                  sizeof err) == CUVS_MAX_GPUS && ids[15] == 15,
+           "--gpu-devices sixteen ids");
+    ASSERT(cuvs_parse_gpu_devices("0,1,2", ids, 2, err, sizeof err) == -1 &&
+           strstr(err, "more than 2 devices") != NULL, "--gpu-devices more ids than max_ids");
+    ASSERT(cuvs_parse_gpu_devices(NULL, ids, CUVS_MAX_GPUS, err, sizeof err) == -1 &&
+           strstr(err, "empty") != NULL, "--gpu-devices NULL");
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+    {
+        err[0] = '\0';
+        int n = cuvs_parse_gpu_devices(bad[i].v, ids, CUVS_MAX_GPUS, err, sizeof err);
+        if (n != -1 || strstr(err, bad[i].why) == NULL)
+            fprintf(stderr, "  --gpu-devices \"%s\": n=%d err=\"%s\" (want \"%s\")\n", bad[i].v, n, err, bad[i].why);
+        ASSERT(n == -1 && strstr(err, bad[i].why) != NULL, "--gpu-devices refuses a malformed list");
+    }
+}
+
 /* The daemon reports why a GPU search failed in a 128-byte field: the reason of a RAFT CUDA error must survive.
  * The input is the message seen on the 8x A100 host (2026-12-01, cuVS 26.04). */
 static void
@@ -1920,6 +1957,7 @@ main(void)
     test_vectors_rejections();
     test_cagra_search_params();
     test_rmm_pool_size();
+    test_gpu_devices_parse();
     test_condense_search_error();
     test_bf_batch_group();
     test_shards_roundtrip();
