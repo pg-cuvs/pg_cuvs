@@ -1197,7 +1197,42 @@ installcheck-shortlist: $(SERVER_BIN)
 		-c "ALTER DATABASE regression_shortlist SET cuvs.index_dir = '$$SHORTLIST_IDX'"; \
 	$(pg_regress_installcheck) $(REGRESS_OPTS) --use-existing --dbname=regression_shortlist $(REGRESS_SHORTLIST)
 
-.PHONY: installcheck-isolation installcheck-tier1 installcheck-fault installcheck-shortlist
+# ---- GPU search failures (CPU shim) ----------------------------------------
+# The daemon replied OOM_FALLBACK to every failed GPU search, so a CUDA kernel error was reported as "GPU VRAM
+# exhausted" (53200). search_fail_error expects 38000 naming the search and its reason; search_fail_oom expects
+# 53200 for a real out-of-memory. Each runs against its own shim daemon whose every CAGRA and brute-force search
+# fails that way (CUVS_SHIM_SEARCH_FAIL), set up like installcheck-shortlist.
+installcheck-search-fail: installcheck-search-fail-error installcheck-search-fail-oom
+
+installcheck-search-fail-%: $(SERVER_BIN)
+	set -e; \
+	SF_WORK=$$(mktemp -d /tmp/cuvs_search_fail.XXXXXX); \
+	SF_SOCK=$$SF_WORK/sock; SF_IDX=$$SF_WORK/indexes; SF_LOG=$$SF_WORK/daemon.log; \
+	mkdir $$SF_IDX; chmod 0777 $$SF_WORK $$SF_IDX; \
+	echo "[search-fail] starting the shim daemon with CUVS_SHIM_SEARCH_FAIL=$* on $$SF_SOCK"; \
+	CUVS_SHIM_SEARCH_FAIL=$* ./$(SERVER_BIN) --socket $$SF_SOCK --index-dir $$SF_IDX --max-vram-mb 20480 \
+		>$$SF_LOG 2>&1 & \
+	DAEMON_PID=$$!; \
+	trap 'rc=$$?; echo "[search-fail] cleanup"; \
+	      if [ $$rc -ne 0 ]; then echo "[search-fail] daemon log (tail):"; tail -n 40 $$SF_LOG; fi; \
+	      kill $$DAEMON_PID 2>/dev/null || true; wait $$DAEMON_PID 2>/dev/null || true; \
+	      psql -X -q -d postgres -c "DROP DATABASE IF EXISTS regression_search_fail" >/dev/null 2>&1 || true; \
+	      [ -n "$$SF_WORK" ] && rm -rf "$$SF_WORK"' EXIT; \
+	for i in $$(seq 1 60); do \
+		[ -S $$SF_SOCK ] && break; \
+		if ! kill -0 $$DAEMON_PID 2>/dev/null; then \
+			echo "[search-fail] daemon died during startup"; cat $$SF_LOG; exit 1; \
+		fi; \
+		sleep 0.5; \
+	done; \
+	test -S $$SF_SOCK || { echo "[search-fail] daemon socket never appeared"; cat $$SF_LOG; exit 1; }; \
+	chmod 666 $$SF_SOCK; \
+	psql -X -q -d postgres -c "DROP DATABASE IF EXISTS regression_search_fail" -c "CREATE DATABASE regression_search_fail" \
+		-c "ALTER DATABASE regression_search_fail SET cuvs.socket_path = '$$SF_SOCK'" \
+		-c "ALTER DATABASE regression_search_fail SET cuvs.index_dir = '$$SF_IDX'"; \
+	$(pg_regress_installcheck) $(REGRESS_OPTS) --use-existing --dbname=regression_search_fail search_fail_$*
+
+.PHONY: installcheck-isolation installcheck-tier1 installcheck-fault installcheck-shortlist installcheck-search-fail
 
 # ---- Benchmark harness (Phase 1.5 #5) ----------------------------------
 # Parameterized large-dataset benchmark. Runs the bash harness; N/DIM/K/M

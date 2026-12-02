@@ -217,6 +217,14 @@ decoder.
 
 An `OOM_FALLBACK` returned during an already planned CAGRA or flat scan raises SQLSTATE `53200` for that statement; it does not replay the statement on CPU. A later attempt can choose a CPU plan after the breaker opens, subject to the planner gate and threshold.
 
+A GPU search that fails for a reason other than GPU memory (for example a CUDA kernel launch error in one shard)
+returns `GPU_SEARCH_FAILED` instead and raises SQLSTATE `38000`: `pg_cuvs: GPU search failed, not for lack of GPU
+memory`, with a DETAIL naming the search and its reason, e.g. `pg_cuvs_server: CAGRA search on shard 2 of 4 (GPU 2,
+1 failed): cudaErrorInvalidValue:invalid argument at search_multi_cta.cuh:241`. Freeing GPU memory, REINDEX or a lower
+`cuvs.k` does not help; the daemon log has the full error. The breaker counts it as it counts `OOM_FALLBACK`. Before
+this status every failed CAGRA, brute-force or shard search was reported as `53200` "GPU VRAM exhausted". The batch,
+filtered and page-format search paths still report their failures as before.
+
 ---
 
 ## 3. GUC reference

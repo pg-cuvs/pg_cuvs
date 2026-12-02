@@ -415,6 +415,15 @@ static int recv_all_interruptible(int fd, void *buf, size_t len, int timeout_sec
 
 static __thread char g_last_err_out[CUVS_ADMISSION_ERR_OUT_BYTES];
 static __thread char g_last_notice_out[CUVS_NOTICE_OUT_BYTES];
+static __thread char g_last_error[sizeof(((CuvsReplyHeader *) 0)->error)];
+
+/* hdr.error of the last reply on this thread, e.g. which GPU search failed and why
+ * (CUVS_STATUS_GPU_SEARCH_FAILED). */
+const char *
+cuvs_ipc_last_error(void)
+{
+    return g_last_error;
+}
 
 const char *
 cuvs_ipc_last_err_out(void)
@@ -433,6 +442,7 @@ forget_reply(void)
 {
     g_last_err_out[0] = '\0';
     g_last_notice_out[0] = '\0';
+    g_last_error[0] = '\0';
 }
 
 /* Copy the I3 fields; a daemon that fills a field to the brim without a NUL
@@ -444,6 +454,8 @@ remember_reply(const CuvsReplyHeader *hdr)
     g_last_err_out[sizeof(g_last_err_out) - 1] = '\0';
     memcpy(g_last_notice_out, hdr->notice_out, sizeof(g_last_notice_out));
     g_last_notice_out[sizeof(g_last_notice_out) - 1] = '\0';
+    memcpy(g_last_error, hdr->error, sizeof(g_last_error));
+    g_last_error[sizeof(g_last_error) - 1] = '\0';
 }
 
 static int

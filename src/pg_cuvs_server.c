@@ -7716,6 +7716,23 @@ physical_build_check(int dev, const char *op, const CuvsCmdFrame *cmd,
  * dispatch across devices is safe, and two shards on the same device serialize
  * correctly on that device's pool mutex. `cudaSetDevice` is per-thread, set
  * inside cuvs_cagra_search via PooledRes, so each worker binds its own device. */
+/* A failed cuvs_cagra_search / cuvs_bf_search as a reply: 2 = dimension mismatch, CUVS_SEARCH_FAILED_OOM = out of
+ * GPU memory (OOM_FALLBACK, "GPU VRAM exhausted" in SQL), anything else = GPU_SEARCH_FAILED with the wrapper's
+ * reason, so a CUDA kernel error is not reported as a memory shortage. */
+static void
+search_failure_reply(CuvsReplyHeader *hdr, int ret, const char *where, const char *why)
+{
+    if (ret == 2)
+    {
+        hdr->status = CUVS_STATUS_DIM_MISMATCH;
+        snprintf(hdr->error, sizeof hdr->error, "query dim != index dim");
+        return;
+    }
+    hdr->status = ret == CUVS_SEARCH_FAILED_OOM ? CUVS_STATUS_OOM_FALLBACK : CUVS_STATUS_GPU_SEARCH_FAILED;
+    snprintf(hdr->error, sizeof hdr->error, "%s: %s", where,
+             why && why[0] ? why : ret == CUVS_SEARCH_FAILED_OOM ? "out of GPU memory" : "failed");
+}
+
 typedef struct ShardSearchArg {
     CuvsCagraIndex    handle;
     CuvsBfIndex       bf_idx;      /* Phase 3L: per-shard BF index (used when use_bf) */
@@ -7731,6 +7748,7 @@ typedef struct ShardSearchArg {
     CuvsSearchResult *out;         /* caller-allocated [sk]; NULL when sk==0 */
     int               rc;          /* 0 = OK (also for skipped sk==0 shards) */
     int               threaded;    /* 1 if dispatched on its own pthread */
+    char              why[160];    /* cuvs_last_search_error() of this shard's thread when rc != 0 */
 } ShardSearchArg;
 
 static void *
@@ -7743,6 +7761,8 @@ shard_search_worker(void *p)
     else
         a->rc = cuvs_cagra_search(a->handle, a->query, a->dim, a->sk, a->out,
                                   (int) a->gpu_device_id, a->itopk_size, a->search_width);
+    if (a->rc != 0)
+        snprintf(a->why, sizeof a->why, "%s", cuvs_last_search_error());
     return NULL;
 }
 
@@ -8914,10 +8934,9 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             free(raw); free(results);
             munmap(query, vec_bytes);
             CuvsReplyHeader hdr = {0};
-            hdr.status = (ret == 2) ? CUVS_STATUS_DIM_MISMATCH : CUVS_STATUS_OOM_FALLBACK;
-            strncpy(hdr.error,
-                    (ret == 2) ? "query dim != index dim" : "brute_force search failed",
-                    sizeof(hdr.error) - 1);
+            char where[48];
+            snprintf(where, sizeof where, "brute_force search on GPU %d", delta_gpu_of(e));
+            search_failure_reply(&hdr, ret, where, cuvs_last_search_error());
             record_search_stat(e, hdr.status, 0, hdr.error);
             pthread_mutex_unlock(&g_index_mutex);
             send_all(client_fd, &hdr, sizeof(hdr));
@@ -9239,14 +9258,20 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
 
         /* Record per-shard outcomes; any shard failure fails the whole query
          * closed (CPU fallback), never a partial ANN result. */
-        int shard_err = 0;
+        int shard_err = 0, n_failed = 0, first_failed = -1, first_non_oom = -1;
         for (int s = 0; s < sc; s++)
         {
             if (args[s].rc != 0)
             {
                 e->shards[s].error_count++;
-                e->shards[s].last_status = CUVS_STATUS_OOM_FALLBACK;
+                e->shards[s].last_status = args[s].rc == CUVS_SEARCH_FAILED_OOM
+                    ? CUVS_STATUS_OOM_FALLBACK : CUVS_STATUS_GPU_SEARCH_FAILED;
                 shard_err = 1;
+                n_failed++;
+                if (first_failed < 0)
+                    first_failed = s;
+                if (first_non_oom < 0 && args[s].rc != CUVS_SEARCH_FAILED_OOM)
+                    first_non_oom = s;
             }
             else if (args[s].sk > 0)
             {
@@ -9257,14 +9282,20 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
 
         if (shard_err)
         {
+            /* A non-memory failure on any shard is reported as such, naming the
+             * first one; only when every failing shard ran out of memory is the
+             * reply OOM_FALLBACK. Built before args is freed. */
+            int  fs = first_non_oom >= 0 ? first_non_oom : first_failed;
+            char where[64];
+            snprintf(where, sizeof where, "%s search on shard %d of %d (GPU %u, %d failed)",
+                     args[fs].use_bf ? "brute_force" : "CAGRA", fs, sc,
+                     args[fs].gpu_device_id, n_failed);
+            CuvsReplyHeader hdr = {0};
+            search_failure_reply(&hdr, args[fs].rc, where, args[fs].why);
             for (int s = 0; s < sc; s++) free(args[s].out);
             free(args); free(threads);
             munmap(query, vec_bytes);
-            CuvsReplyHeader hdr = {0};
-            hdr.status = CUVS_STATUS_OOM_FALLBACK;
-            strncpy(hdr.error, "sharded search failed on a shard; CPU fallback",
-                    sizeof(hdr.error) - 1);
-            record_search_stat(e, CUVS_STATUS_OOM_FALLBACK, 0, hdr.error);
+            record_search_stat(e, hdr.status, 0, hdr.error);
             pthread_mutex_unlock(&g_index_mutex);
             send_all(client_fd, &hdr, sizeof(hdr));
             return;
@@ -9573,12 +9604,12 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         free(raw);
         CuvsReplyHeader hdr = {0};
         /* ret==2 is the wrapper's own dim-mismatch guard (defense in depth in
-         * case the pre-check above is ever bypassed). Everything else maps to
-         * OOM_FALLBACK so the backend retries on CPU. */
-        hdr.status = (ret == 2) ? CUVS_STATUS_DIM_MISMATCH : CUVS_STATUS_OOM_FALLBACK;
-        strncpy(hdr.error,
-                (ret == 2) ? "query dim != index dim" : "CAGRA search failed",
-                sizeof(hdr.error) - 1);
+         * case the pre-check above is ever bypassed). An out-of-memory failure
+         * maps to OOM_FALLBACK, any other to GPU_SEARCH_FAILED with its reason;
+         * the backend's breaker sends new plans to CPU after either. */
+        char where[40];
+        snprintf(where, sizeof where, "CAGRA search on GPU %d", e->gpu_device_id);
+        search_failure_reply(&hdr, ret, where, cuvs_last_search_error());
         record_search_stat(e, hdr.status, 0, hdr.error);
         pthread_mutex_unlock(&g_index_mutex);
         send_all(client_fd, &hdr, sizeof(hdr));

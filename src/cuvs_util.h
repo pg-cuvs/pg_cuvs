@@ -23,6 +23,10 @@ extern "C" {
 #endif
 int cuvs_parse_rmm_pool_mb(const char *value, uint32_t *mb_out);
 int cuvs_parse_rmm_pool_percent(const char *value, uint32_t *percent_out);
+/* Shorten a RAFT CUDA error ("CUDA error encountered at: file=<path> line=N: call=..., Reason=<code>:<text>\n...")
+ * to "<code>:<text> at <file basename>:N", so the reason of a failed GPU search fits the daemon's 128-byte
+ * reply field; any other text is copied as is (truncated to outlen). */
+void cuvs_condense_search_error(const char *what, char *out, size_t outlen);
 /* --rmm-scratch-permille: decimal 0..CUVS_ADMISSION_RHO_PERMILLE_MAX (C3 rho).
  * Returns 0, or -1 leaving *permille_out untouched. */
 int cuvs_parse_scratch_permille(const char *value, uint32_t *permille_out);

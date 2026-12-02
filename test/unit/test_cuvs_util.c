@@ -135,6 +135,8 @@ test_status_str(void)
     ASSERT(strcmp(cuvs_status_str(CUVS_STATUS_ERROR), "error") == 0, "status error");
     ASSERT(strcmp(cuvs_status_str(CUVS_STATUS_OOM_FALLBACK), "oom_fallback") == 0,
            "status oom_fallback");
+    ASSERT(strcmp(cuvs_status_str(CUVS_STATUS_GPU_SEARCH_FAILED), "gpu_search_failed") == 0,
+           "status gpu_search_failed");
     ASSERT(strcmp(cuvs_status_str(CUVS_STATUS_NOT_FOUND), "not_found") == 0,
            "status not_found");
     ASSERT(strcmp(cuvs_status_str(CUVS_STATUS_UNAVAILABLE), "unavailable") == 0,
@@ -400,6 +402,9 @@ test_circuit_reason_classification(void)
     ASSERT(cuvs_circuit_reason_is_transient(CUVS_STATUS_ERROR, CUVS_ADMISSION_ATT) == 1, "class: ATT transient");
     ASSERT(cuvs_circuit_reason_is_transient(CUVS_STATUS_OOM_FALLBACK, CUVS_ADMISSION_NONE) == 1,
            "class: OOM_FALLBACK without reason transient");
+    /* Was reported as OOM_FALLBACK until it had its own status: the breaker keeps treating it so. */
+    ASSERT(cuvs_circuit_reason_is_transient(CUVS_STATUS_GPU_SEARCH_FAILED, CUVS_ADMISSION_NONE) == 1,
+           "class: GPU_SEARCH_FAILED transient like OOM_FALLBACK");
 
     /* Permanent. */
     ASSERT(cuvs_circuit_reason_is_transient(CUVS_STATUS_ERROR, CUVS_ADMISSION_AR0) == 0, "class: AR0 permanent");
@@ -928,6 +933,28 @@ test_cagra_search_params(void)
     ASSERT(gid[0] != gid[2], "different search widths never coalesce");
     ASSERT(gid[0] == gid[3], "identical CAGRA tuning coalesces");
     ASSERT(gid[4] == gid[5], "BF grouping is unchanged");
+}
+
+/* The daemon reports why a GPU search failed in a 128-byte field: the reason of a RAFT CUDA error must survive.
+ * The input is the message seen on the 8x A100 host (2026-12-01, cuVS 26.04). */
+static void
+test_condense_search_error(void)
+{
+    char out[128];
+    const char *raft = "CUDA error encountered at: file=/tmp/conda-bld-output/bld/rattler-build_libcuvs-headers/work/"
+                       "cpp/src/neighbors/detail/cagra/search_multi_cta.cuh line=241: call='cudaPeekAtLastError()', "
+                       "Reason=cudaErrorInvalidValue:invalid argument\nObtained 10 stack frames\n#1 in libcuvs.so";
+    cuvs_condense_search_error(raft, out, sizeof out);
+    ASSERT(strcmp(out, "cudaErrorInvalidValue:invalid argument at search_multi_cta.cuh:241") == 0,
+           "a RAFT CUDA error keeps its reason, file and line");
+    cuvs_condense_search_error("std::bad_alloc: out_of_memory: CUDA error (failed to allocate 614400000 bytes)",
+                               out, sizeof out);
+    ASSERT(strcmp(out, "std::bad_alloc: out_of_memory: CUDA error (failed to allocate 614400000 bytes)") == 0,
+           "other text is kept as is");
+    cuvs_condense_search_error("file= line= Reason=x", out, 8);
+    ASSERT(strlen(out) <= 7, "output is bounded by outlen");
+    cuvs_condense_search_error(NULL, out, sizeof out);
+    ASSERT(out[0] == '\0', "NULL gives an empty reason");
 }
 
 static void
@@ -1893,6 +1920,7 @@ main(void)
     test_vectors_rejections();
     test_cagra_search_params();
     test_rmm_pool_size();
+    test_condense_search_error();
     test_bf_batch_group();
     test_shards_roundtrip();
     test_shards_rejections();

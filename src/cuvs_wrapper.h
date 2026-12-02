@@ -603,6 +603,15 @@ void cuvs_set_inject_extend_oom(int enable);
  * so the daemon can report an after-admission OOM (ADR-086: no eviction, no
  * retry) apart from a non-OOM build failure. */
 int cuvs_last_build_was_oom(void);
+/* cuvs_cagra_search and cuvs_bf_search return 0 on success, 2 for a query whose
+ * dimension differs from the index, CUVS_SEARCH_FAILED_OOM when the search ran out
+ * of GPU memory (std::bad_alloc, incl. RMM out_of_memory), and 1 for any other
+ * failure, for example a CUDA kernel launch error. The daemon reports only the
+ * OOM case as "GPU VRAM exhausted". cuvs_last_search_error() returns the reason of
+ * the most recent failed search on the calling thread ("" when none), for example
+ * "cudaErrorInvalidValue:invalid argument at search_multi_cta.cuh:241". */
+#define CUVS_SEARCH_FAILED_OOM 3
+const char *cuvs_last_search_error(void);
 /* Pool-upstream growth request matched to the final build exception, not the caller's logical bytes.
  * Per request thread; read and clear. No captured request (including synthetic
  * OOM or an exception propagated from another host thread) returns -1. */

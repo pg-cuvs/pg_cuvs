@@ -7982,6 +7982,19 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
                                      "after cuvs.circuit_breaker_threshold consecutive "
                                      "failures new plans use CPU.")));
                     break;
+                case CUVS_STATUS_GPU_SEARCH_FAILED:
+                    /* Not a memory shortage: e.g. a CUDA kernel launch error in one
+                     * shard. Before this status it was reported as VRAM exhausted. */
+                    ereport(ERROR,
+                            (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                             errmsg("pg_cuvs: GPU search failed, not for lack of GPU memory; "
+                                    "new plans use CPU after cuvs.circuit_breaker_threshold "
+                                    "consecutive failures in this backend"),
+                             errdetail("pg_cuvs_server: %s", cuvs_ipc_last_error()),
+                             errhint("The failure is inside the GPU search, so freeing GPU memory, "
+                                     "REINDEX or a lower cuvs.k does not help; the pg_cuvs_server "
+                                     "log has the full error.")));
+                    break;
                 case CUVS_STATUS_OOM_FALLBACK:
                     /* I3 (C5): a reload admission rejection carries err_out. */
                     cuvs_report_admission(CUVS_ADMISSION_OBJ_LOAD,
@@ -8248,6 +8261,19 @@ flat_gettuple(IndexScanDesc scan, ScanDirection dir)
                                      "This backend's circuit breaker counts the failure; "
                                      "after cuvs.circuit_breaker_threshold consecutive "
                                      "failures new plans use CPU.")));
+                    break;
+                case CUVS_STATUS_GPU_SEARCH_FAILED:
+                    /* Not a memory shortage: e.g. a CUDA kernel launch error in one
+                     * shard. Before this status it was reported as VRAM exhausted. */
+                    ereport(ERROR,
+                            (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                             errmsg("pg_cuvs: GPU search failed, not for lack of GPU memory; "
+                                    "new plans use CPU after cuvs.circuit_breaker_threshold "
+                                    "consecutive failures in this backend"),
+                             errdetail("pg_cuvs_server: %s", cuvs_ipc_last_error()),
+                             errhint("The failure is inside the GPU search, so freeing GPU memory, "
+                                     "REINDEX or a lower cuvs.k does not help; the pg_cuvs_server "
+                                     "log has the full error.")));
                     break;
                 case CUVS_STATUS_OOM_FALLBACK:
                     /* I3 (C5): a reload admission rejection carries err_out. */
@@ -10075,7 +10101,8 @@ cuvs_rls_exact_from_table(Oid heap_oid, Oid index_oid, uint32_t metric, const fl
 static bool
 cuvs_rls_daemon_has_no_answer(int rc)
 {
-    return rc == CUVS_STATUS_NO_VECTORS || rc == CUVS_STATUS_OOM_FALLBACK || rc == CUVS_STATUS_ERROR;
+    return rc == CUVS_STATUS_NO_VECTORS || rc == CUVS_STATUS_OOM_FALLBACK ||
+           rc == CUVS_STATUS_GPU_SEARCH_FAILED || rc == CUVS_STATUS_ERROR;
 }
 
 /* Is the daemon's brute-force data of the index incomplete or unusable for a filtered search?  Rows added to
