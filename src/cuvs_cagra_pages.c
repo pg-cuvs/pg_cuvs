@@ -288,7 +288,13 @@ read_cagra_meta(Relation index, BufferAccessStrategy strategy, CuvsCagraMeta *me
     LockBuffer(buf, BUFFER_LOCK_SHARE);
     found = page_meta(BufferGetPage(buf));
     if (found != NULL)
-        memcpy(meta, found, sizeof(*meta));
+    {
+        PageHeader header = (PageHeader) BufferGetPage(buf);
+        Size bytes = header->pd_lower - MAXALIGN(SizeOfPageHeaderData);
+
+        memset(meta, 0, sizeof(*meta));
+        memcpy(meta, found, Min(bytes, sizeof(*meta)));
+    }
     if (prefix_readable)
         *prefix_readable = found != NULL || page_meta_prefix(BufferGetPage(buf)) != NULL;
     UnlockReleaseBuffer(buf);
@@ -364,7 +370,7 @@ init_pending(Page page, uint64 nonce, uint64 first_pos, uint32 vector_dim)
 
 void
 cuvs_cagra_init_pages(Relation index, ForkNumber fork, uint64 index_nonce,
-                      uint64 graph_nonce, int dim, uint32 metric,
+                      uint64 graph_nonce, int dim, uint32 metric, uint32 graph_degree,
                       const uint64 *tids, int64 n, bool pending_vectors)
 {
     CuvsCagraMeta meta = {0};
@@ -387,6 +393,7 @@ cuvs_cagra_init_pages(Relation index, ForkNumber fork, uint64 index_nonce,
     meta.metric = metric;
     meta.index_nonce = index_nonce;
     meta.graph_nonce = graph_nonce;
+    meta.graph_degree = graph_degree;
     meta.base_nonce = graph_nonce != 0 ? graph_nonce : cuvs_cagra_nonce();
     meta.n_slots = n;
     meta.base_slots = n;
@@ -1500,7 +1507,8 @@ rebuild_parent_matches(const CuvsCagraMeta *meta, const CuvsCagraMeta *parent)
  */
 CuvsCagraFoldStatus
 cuvs_cagra_publish_rebuild(Relation index, const CuvsCagraMeta *parent, uint64 graph_nonce,
-                           const ItemPointerData *live_tids, uint64 live, XLogRecPtr *commit_lsn)
+                           uint32 graph_degree, const ItemPointerData *live_tids, uint64 live,
+                           XLogRecPtr *commit_lsn)
 {
     const uint64 capacity = (uint64) CUVS_CAGRA_PAGE_DIR *
         CUVS_CAGRA_PAGE_EXTENT * CUVS_CAGRA_TIDS_PER_PAGE;
@@ -1617,6 +1625,7 @@ cuvs_cagra_publish_rebuild(Relation index, const CuvsCagraMeta *parent, uint64 g
     meta = (CuvsCagraMeta *) PageGetContents(page);
     meta->base_nonce = graph_nonce;
     meta->graph_nonce = graph_nonce;
+    meta->graph_degree = graph_degree;
     meta->pending_origin += meta->folded;
     meta->n_slots = live;
     meta->base_slots = live;

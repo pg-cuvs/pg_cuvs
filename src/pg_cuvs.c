@@ -3684,18 +3684,30 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 
         if (index != NULL)
         {
-            int artifact_degree;
-            int graph_degree;
+            uint32 graph_degree = 0;
 
-            page_format = cuvs_cagra_has_pages(index);
-            artifact_degree = cuvs_cagra_artifact_graph_degree(index_oid);
-            graph_degree = artifact_degree > 0 ? artifact_degree
-                           : cuvs_cagra_reloption_graph_degree(index);
-            wide_graph_degree = graph_degree > CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE;
-#ifndef CUVS_PAGE_FORMAT
+            page_format = cuvs_cagra_relation_cache(index)->page_format;
             if (page_format)
+            {
+#ifdef CUVS_PAGE_FORMAT
+                CuvsCagraMeta meta;
+
+                /* Old metapages leave the width unknown. The daemon checks
+                 * the actual graph at execution, which can fall back to heap. */
+                if (cuvs_cagra_read_meta(index, &meta) && meta.graph_degree <= 512)
+                    graph_degree = meta.graph_degree;
+#else
                 cuvs_cagra_require_legacy(index);
 #endif
+            }
+            else
+            {
+                int artifact_degree = cuvs_cagra_artifact_graph_degree(index_oid);
+
+                graph_degree = artifact_degree > 0 ? artifact_degree
+                               : cuvs_cagra_reloption_graph_degree(index);
+            }
+            wide_graph_degree = graph_degree > CUVS_CAGRA_MULTI_CTA_MAX_GRAPH_DEGREE;
             index_close(index, NoLock);
         }
     }
@@ -5238,6 +5250,7 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
     int    rc = CUVS_STATUS_OK;
     CuvsPageBuildRequest page_request = {0};
     uint64_t graph_nonce = 0;
+    uint32_t page_degree = 0;
     bool page_pin = false;
 
     memset(&bs, 0, sizeof(bs));
@@ -5442,7 +5455,7 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
                 (uint32_t) graph_degree,
                 (uint32_t) intermediate_graph_degree,
                 build_algo,
-                page_format ? &page_request : NULL, &graph_nonce, &page_pin);
+                page_format ? &page_request : NULL, &graph_nonce, &page_pin, &page_degree);
 
 #ifdef CUVS_PAGE_FORMAT
             if (page_format)
@@ -5512,7 +5525,7 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
             }
             cuvs_cagra_init_pages(indexRel, MAIN_FORKNUM, page_request.index_nonce,
                                   graph_nonce, bs.dim > 0 ? bs.dim : Max(typmod, 0),
-                                  bs.metric, bs.tids, bs.n_vecs, pending_vectors);
+                                  bs.metric, page_degree, bs.tids, bs.n_vecs, pending_vectors);
             if (page_pin && indexRel->rd_createSubid == InvalidSubTransactionId)
                 cuvs_page_queue_pin_publication(indexRel);
         }
@@ -5947,7 +5960,7 @@ cuvs_ambuildempty(Relation indexRel)
             Max(0, TupleDescAttr(RelationGetDescr(indexRel), 0)->atttypmod);
 
         cuvs_cagra_init_pages(indexRel, INIT_FORKNUM, cuvs_cagra_nonce(), 0,
-                             dim, meta.metric, NULL, 0, pending_vectors);
+                             dim, meta.metric, 0, NULL, 0, pending_vectors);
     }
 #else
     (void)indexRel;

@@ -268,7 +268,8 @@ rebuild_index(Relation index, uint64 system_identifier, uint64 boot_id, uint64 i
             if (attempt < race_pauses)
                 rebuild_test_race(index, &meta);
 #endif
-            status = cuvs_cagra_publish_rebuild(index, &meta, reply.graph_nonce, tids, live, &lsn);
+            status = cuvs_cagra_publish_rebuild(index, &meta, reply.graph_nonce,
+                                                 reply.width_after, tids, live, &lsn);
         }
         PG_CATCH();
         {
@@ -664,6 +665,13 @@ recover_index(Relation index, bool *loaded)
         .graph_nonce = meta.graph_nonce, .n_slots = meta.n_slots, .folded = meta.folded,
     };
     root = cuvs_cagra_recovery_options(index, &degree, &intermediate, &algo);
+    /* A heap rehydration replaces the same published graph. Keep its width
+     * even if ALTER INDEX changed the options for the next rebuild. */
+    if (meta.graph_degree > 0 && meta.graph_degree <= 512)
+    {
+        degree = (int) meta.graph_degree;
+        intermediate = Max(intermediate, degree);
+    }
     status = cuvs_ipc_page_recover(cuvs_socket_path, db, oid, meta.dim, meta.metric, degree,
                                    intermediate, algo, root, &request, NULL, -1, NULL, &reconcile_due);
     if (reconcile_due)
