@@ -407,6 +407,31 @@ headroom_tree(const char *root, uint64_t requested, char *err, size_t len)
 }
 
 static void
+test_page_overlay_default_tree(void)
+{
+    char root[320], meminfo[512], cg[512], cgroot[512], err[160] = "";
+    snprintf(root, sizeof(root), "%s/overlay", tmpdir);
+    mkdir(root, 0700);
+    snprintf(meminfo, sizeof(meminfo), "%s/proc/meminfo", root);
+    snprintf(cg, sizeof(cg), "%s/proc/self/cgroup", root);
+    snprintf(cgroot, sizeof(cgroot), "%s/sys/fs/cgroup", root);
+    CuvsHostMemPaths paths = {meminfo, cg, cgroot};
+
+    put(root, "/proc/meminfo", "MemAvailable: 134217728 kB\n");
+    put(root, "/proc/self/cgroup", "0::/a/b\n");
+    put(root, "/sys/fs/cgroup/a/b/memory.max", "max\n");
+    CHECK(page_overlay_default_at(&paths, err, sizeof(err)) == (UINT64_C(8) << 30));
+    put(root, "/sys/fs/cgroup/a/memory.max", "4294967296\n");
+    put(root, "/sys/fs/cgroup/a/memory.current", "1073741824\n");
+    CHECK(page_overlay_default_at(&paths, err, sizeof(err)) == 402653184);
+    put(root, "/sys/fs/cgroup/a/b/memory.max", "1073741824\n");
+    put(root, "/sys/fs/cgroup/a/b/memory.current", "268435456\n");
+    CHECK(page_overlay_default_at(&paths, err, sizeof(err)) == 100663296);
+    unlink(meminfo);
+    CHECK(page_overlay_default_at(&paths, err, sizeof(err)) == 0 && err[0] != '\0');
+}
+
+static void
 test_host_headroom_tree(void)
 {
     char root[320], err[160];
@@ -763,6 +788,7 @@ main(void)
     test_lw_pending();
     test_host_guard_production();
     test_host_headroom_tree();
+    test_page_overlay_default_tree();
     test_callers();
     if (failures)
     {
