@@ -202,8 +202,8 @@ legacy `cagra` or `flat` index has ten: `enable_cuvs = off`, a graph wider than 
 unless `cuvs.search_mode = 'brute_force'`, an open circuit breaker, the
 `.stale` sidecar, delete drift, a missing daemon socket, a missing `.tids` artifact, a build
 record that is not for the index's current relfilenode, and an unusable `.delta` or
-`.tombstone`. `pg_stat_gpu_fallback` (§6) records which one closed. An
-experimental page-format `cagra` index (`CUVS_PAGE_FORMAT=1`) has three: `enable_cuvs = off`,
+`.tombstone`. `pg_stat_gpu_fallback` (§6) records which one closed. A
+page-format `cagra` index has three: `enable_cuvs = off`,
 the wide-graph gate, and a missing daemon socket. The other eight read sidecar files, the
 build record or circuit breaker state that page-format scans do not use. With the gates open, a page-format index is costed by the same
 regimes as a legacy one.
@@ -769,7 +769,7 @@ cagra/ivfpq") rather than silently failing.
 | `build_algo` | enum | `auto` | `auto`, `ivf_pq`, `nn_descent` | CAGRA build algorithm. The IVF-PQ kNN search (`ivf_pq`, or `auto` when cuVS picks IVF-PQ) uses fp32 LUT, internal and coarse distances when 4 x max\|x\|^2 of the corpus (max\|x\|^2 for inner product and cosine) reaches 65504, the fp16 maximum; otherwise cuVS's fp16 defaults stay. The daemon logs `[cuvs_cagra_build_multi] knn precision` with the bound and the choice. Compaction (`pg_cuvs_compact`, VACUUM) rebuilds the kept rows with cuVS's `auto` choice under the same rule, whatever this option is, and logs `[cuvs_cagra_compact] knn precision`; `REINDEX` rebuilds with this option |
 | `index_dir` | string | (uses `cuvs.index_dir`) | path | Per-index artifact directory (ADR-045); self-describes in `reloptions` so no-GUC sessions still find it |
 
-**Experimental page format (`CUVS_PAGE_FORMAT=1`).** An expression CAGRA index
+**Page format (default).** An expression CAGRA index
 uses page storage only when its result type declares `vector(n)` with
 `1 ≤ n ≤ 2030`; an expression without a declared dimension or above that limit
 uses legacy storage, regardless of table contents, TRUNCATE, or REINDEX. Pending
@@ -787,19 +787,18 @@ PostgreSQL's acknowledgment, a graph retained for older snapshots, or a graph
 recovered with placeholder rows or slots outside the GPU graph. Scans of those
 graphs keep using exact heap search.
 
-**Experimental resident pending search.** With matching page-format builds of
-PostgreSQL's extension and its daemon, set `cuvs.page_resident_search=on` in
-`postgresql.conf` and restart the preloaded primary. This setting defaults to
-`off`. A regular CAGRA Index Scan can reuse the daemon's committed pending
+**Resident pending search.** With matching page-format builds of PostgreSQL's
+extension and its daemon, `cuvs.page_resident_search` defaults to `on`. Change
+it in `postgresql.conf` and restart the preloaded primary. A regular CAGRA Index Scan can reuse the daemon's committed pending
 prefix and send at most 4,096 remaining positions. PostgreSQL scores larger
 unsupplied ranges in 4,096-position chunks. The search admits up to 200,000
 pending positions relative to the selected graph and verifies each returned
 candidate against the scan snapshot. Retained graphs for old snapshots count
 toward the daemon's VRAM budget.
 
-With native page-format fold support, `cuvs.resident_supply=on` starts a
-background supplier that visits page-format CAGRA indexes and releases expired
-graph history. This postmaster setting also defaults to `off`. The worker uses
+With native page-format fold support, `cuvs.resident_supply` defaults to `on`
+and starts a background supplier that visits page-format CAGRA indexes and
+releases expired graph history. Change this setting at restart. The worker uses
 the daemon's `--page-overlay-host-bytes` budget.
 
 Native page-format daemons can opt into GPU scoring for the resident prefix
@@ -822,12 +821,13 @@ device returns scores through pinned memory. The daemon resolves uncertain
 scores with its existing ordered CPU calculation and passes all finite scores
 to the resident cursor's visibility checks.
 
-**Experimental page-format fold (`PGCUVS_BETA3A_GPU_FOLD=1`).** Build both the
-extension and daemon with this option and `CUVS_PAGE_FORMAT=1`, using the
+**Native page-format fold (default).** Build both the extension and daemon
+with the same settings and use the
 matching cuVS `cpp/src` tree as `CUVS_BETA3A_SDK_SOURCE`. The fold reads only
 unpatched v26.04.00 headers: `scripts/fetch-cuvs-fold-source.sh DIR` places them
 and prints the path, and `infra/brev/bootstrap.sh` and the GPU workflows set the
-variable this way. The fold option defaults to `0`. On a preloaded primary, `SELECT pg_cuvs_compact('index_name');` folds
+variable this way. Set `PGCUVS_BETA3A_GPU_FOLD=0` to keep page storage without
+native folding. On a preloaded primary, `SELECT pg_cuvs_compact('index_name');` folds
 the pending rows of the specified page-format CAGRA index into its GPU graph.
 Each step either supplies up to 4,096 committed pending positions to the
 daemon or publishes one fold the daemon has prepared. The call repeats these
@@ -1077,7 +1077,7 @@ may differ from the source graph. It uses the stored `m` and raises
 `ef_construction` to at least `2 * m` for the build if needed. When it raises
 that value, the build runs serially and leaves the catalog options unchanged.
 
-**Experimental page-format sources (`CUVS_PAGE_FORMAT=1`).** A page-format
+**Page-format sources.** A page-format
 CAGRA index can be a source in every mode and for `pg_cuvs_build_hnsw()`.
 The conversion reads the index's published head and the heap TIDs of its
 slots, and the daemon exports the GPU graph of exactly that head (IPC opcodes
@@ -1591,7 +1591,7 @@ cagra_batch_count`
 The single most useful row for "is this index healthy": `resident`, `search_mode` (did it stay on
 GPU?), `error_count`, p50/p95/p99 latency, `stale`, `delta_rows`.
 
-An experimental page-format CAGRA index (`CUVS_PAGE_FORMAT=1`) has one row for its resident page
+A page-format CAGRA index has one row for its resident page
 graph, and the view leaves out any legacy daemon entry under the same OID. Its search counters and
 latency describe the logical index: they continue when a fold replaces the graph and start again
 after a `REINDEX`, a daemon restart, a recovery rebuild, or an eviction after which the daemon

@@ -1561,7 +1561,7 @@ _PG_init(void)
         DefineCustomBoolVariable(
             "cuvs.page_resident_search",
             "Use the daemon's resident pending rows for experimental page-format index scans.",
-            NULL, &cuvs_page_resident_search, false, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+            NULL, &cuvs_page_resident_search, true, PGC_POSTMASTER, 0, NULL, NULL, NULL);
 #ifdef CUVS_CAGRA_FOLD_ENABLED
         cuvs_cagra_resident_supply_register();
 #endif

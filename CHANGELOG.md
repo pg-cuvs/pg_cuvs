@@ -12,6 +12,15 @@ exists for 0.9.0.
 
 ### Changed
 
+- New single-GPU CAGRA indexes use page storage and PostgreSQL WAL by default.
+  Native builds use the fold headers for the installed cuVS SDK and enable
+  resident search and background supply at startup. Existing legacy indexes
+  keep their format until rebuilt. A legacy-only build (`CUVS_PAGE_FORMAT=0`)
+  still supports legacy sharded builds and refuses to open a page-format index.
+  `PGCUVS_BETA3A_GPU_FOLD=0` keeps page storage with native folding disabled.
+  `pg_stat_gpu_search.cagra_batch_count` tracks legacy batches. Page-format
+  resident batch dispatches appear as `[page_resident_batch]` in the daemon log.
+
 - A sharded CAGRA index is read-only until pg_cuvs supports MVCC for it. INSERT, COPY
   and an UPDATE that adds an index entry (any non-HOT update) stop with SQLSTATE 0A000,
   `pg_cuvs: sharded index "..." does not accept new rows`. The HINT gives

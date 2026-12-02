@@ -200,11 +200,9 @@ COMMENT ON VIEW pg_stat_gpu_search IS
   '(#133/ADR-083) counts 3O->gpu_bf_prefilter retries triggered by a short-fill '
   'collapse detection (anti-correlated filter) -- watch it against '
   'search_count to see an index "quietly went slow" on a hostile filter shape. '
-  'cagra_batch_count (#160) counts coalesced CAGRA micro-batch dispatches, the '
-  'cagra twin of bf_batch_count -- non-zero only while cuvs.cagra_batch_wait_us '
-  'is set, and the way to confirm that window is actually routing through the '
-  'daemon batch worker. One dispatch can serve many concurrent requests, so '
-  'search_count / cagra_batch_count is the average coalesced batch width.';
+  'cagra_batch_count (#160) counts legacy CAGRA micro-batch dispatches. '
+  'Page-format resident CAGRA batches are recorded as [page_resident_batch] '
+  'in the daemon log.';
 
 -- ----------------------------------------------------------------
 -- pg_stat_gpu_cache — daemon-global VRAM tiered-cache counters.

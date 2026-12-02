@@ -66,7 +66,7 @@ Pick the path from the situation, then verify with `EXPLAIN` and your own embedd
 | Fast build/rebuild needed, CPU serving preferred | CAGRA build + `USING pg_cuvs_hnsw` | ~2× faster than pgvector native build on real embeddings (1M×1024, end-to-end); much higher on synthetic random data (1M×384, pgvector's HNSW worst case). Serves as standard pgvector HNSW afterward |
 | On-prem RAG, embedding GPU pool already available | Reuse GPU for batch index build via the GPU Build Accelerator: the HNSW export path (GPU CAGRA build → pgvector-servable HNSW) | GPU pool not idle; online search stays on pgvector HNSW CPU path |
 | Larger-than-VRAM / billion-scale / NVMe cold tier | pgvectorscale DiskANN or VectorChord | the pg_cuvs DiskANN path is a no-go in cuVS 26.04; revisit when demand is confirmed |
-| Multi-GPU placement within one daemon | pg_cuvs CAGRA with `shard_count` | Measure recall and latency at the intended shard count; neither changes monotonically |
+| Multi-GPU placement within one daemon | Legacy pg_cuvs CAGRA with `shard_count` | Measure recall and latency at the intended shard count; neither changes monotonically |
 
 ## Quick start
 
@@ -80,17 +80,25 @@ use the manual path below for an existing installation.
 The following manual example assumes PG16 and its development headers,
 pgvector, the selected CUDA/cuVS SDK, and compiler dependencies are already
 installed, with the SDK environment active and PG16's `pg_config` on `PATH`.
-For a patched SDK, use its documented build flags instead of the plain `make`.
+New single-GPU CAGRA indexes use PostgreSQL page storage and WAL by default.
+The default native build needs the fold headers that match the installed cuVS SDK.
 
 ```bash
 # Install BOTH artifacts. `make install` alone does not install the daemon.
+export CUVS_BETA3A_SDK_SOURCE="$(scripts/fetch-cuvs-fold-source.sh "$HOME/.cache/pg_cuvs/cuvs-fold-src")"
 make
 make server
-sudo make install install-server
+sudo -E make install install-server
 
 # Example persistent directory shared by the postgres backend and daemon.
 sudo install -d -o postgres -g postgres -m 0750 /var/lib/postgresql/cuvs_indexes
 ```
+
+Pass `PGCUVS_BETA3A_GPU_FOLD=0` to all build and install commands to keep
+page storage without native folding. Use `CUVS_PAGE_FORMAT=0` for a legacy-only
+build, including creation of sharded indexes. An existing legacy index keeps
+its format until rebuilt. A legacy-only build refuses to open a page-format
+index, so keep a page-capable build when rolling back a cluster that has one.
 
 Add `pg_cuvs` to the existing `shared_preload_libraries` list in
 `postgresql.conf` and set matching paths. Preserve other preload entries:

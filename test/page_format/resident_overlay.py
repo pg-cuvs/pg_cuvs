@@ -919,6 +919,15 @@ def resident_bf_batch(cluster, trace):
     resident_batch(cluster, trace, brute_force=True)
 
 
+def resident_batch_default(cluster, trace):
+    with session(cluster, "defaults") as client:
+        for name in ("cuvs.page_resident_search", "cuvs.resident_supply"):
+            value = client.sql(f"SHOW {name}")
+            expect(value == "on", f"{name} defaults to {value}")
+            emit(gate="pg-default", name=name, value=value)
+    resident_batch(cluster, trace, with_pending=True)
+
+
 CASES = {
     "base-filter": base_filter,
     "base-filter-hold": base_filter_hold,
@@ -934,6 +943,7 @@ CASES = {
     "batch": resident_batch,
     "batch-pending": resident_batch_pending,
     "bf-batch": resident_bf_batch,
+    "batch-default": resident_batch_default,
 }
 
 FOLD_PHASES = {
@@ -963,6 +973,8 @@ def main():
         settings["cuvs.page_resident_search"] = "on"
     if args.case in ("batch-pending", "held-fold", "pinned-fold"):
         settings["cuvs.resident_supply"] = "off"
+    elif args.case != "batch-default":
+        settings.setdefault("cuvs.resident_supply", "off")
     trace = args.trace or args.case not in ("rank-red", "cold-boundary")
     logs = args.logs.resolve()
     logs.mkdir(parents=True, exist_ok=True)
@@ -990,7 +1002,7 @@ def main():
                 try:
                     setup(cluster, settings, nearest_base=args.case == "rank-red",
                           base_rows=4352 if args.case in ("base-filter", "base-filter-hold") else BASE_ROWS,
-                          base_x="i" if args.case in ("batch", "batch-pending", "bf-batch") else None)
+                          base_x="i" if args.case in ("batch", "batch-pending", "bf-batch", "batch-default") else None)
                     if phase:
                         fold(cluster, trace, daemon, phase)
                     else:

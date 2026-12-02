@@ -155,7 +155,7 @@ jobs:
           make
           sudo -E make install
           make server
-          sudo make install-server
+          sudo -E make install-server
           sudo systemctl restart postgresql
           sudo systemctl restart pg-cuvs-server
           sleep 3

@@ -16,7 +16,8 @@ def main():
     parser.add_argument("--source", required=True)
     args = parser.parse_args()
     if not args.source:
-        parser.exit(2, "β3a native fold requires CUVS_BETA3A_SDK_SOURCE (cuVS cpp/src)\n")
+        parser.exit(2, "β3a native fold requires CUVS_BETA3A_SDK_SOURCE (cuVS cpp/src); "
+                    "set PGCUVS_BETA3A_GPU_FOLD=0 to build page format without it\n")
     root = Path(args.source)
     for rel, expected in EXPECTED.items():
         source = root / rel

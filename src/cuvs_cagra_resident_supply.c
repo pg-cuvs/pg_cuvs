@@ -645,7 +645,7 @@ cuvs_cagra_resident_supply_register(void)
         return;
     DefineCustomBoolVariable("cuvs.resident_supply",
         "Periodically supply committed pending rows of page-format CAGRA indexes.",
-        NULL, &resident_supply_enabled, false, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+        NULL, &resident_supply_enabled, true, PGC_POSTMASTER, 0, NULL, NULL, NULL);
     if (!resident_supply_enabled)
         return;
 
