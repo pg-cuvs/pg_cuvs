@@ -1,10 +1,11 @@
 -- delta_tail_merge.sql: rows appended to .delta one by one, across the threshold at which the daemon
--- moves them into its GPU delta index, are merged as the sequential scan ranks them: three metrics on a
--- sharded index (every INSERT goes to .delta), and the micro-batch path on an unsharded one.
--- A page-format build (CUVS_PAGE_FORMAT=1, which defines cuvs.page_resident_search) is not
--- sharded and keeps inserted rows in the index pages, not in .delta: there the same searches run
--- on unsharded indexes and must still rank as the sequential scan does, and the daemon merge
--- counter is not checked.
+-- moves them into its GPU delta index, are merged as the sequential scan ranks them: three metrics and
+-- the micro-batch path, on an unsharded index whose VRAM budget makes the daemon refuse EXTEND, so
+-- every INSERT goes to .delta. (A sharded index used to send every INSERT there; it now takes no new
+-- rows, see shard_write_lock.)
+-- A page-format build (CUVS_PAGE_FORMAT=1, which defines cuvs.page_resident_search) keeps inserted
+-- rows in the index pages, not in .delta: there the same searches must still rank as the sequential
+-- scan does, and the daemon merge counter is not checked.
 
 SET client_min_messages = warning;
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -28,9 +29,9 @@ BEGIN
   PERFORM set_config('cuvs.itopk_size', '512', true);
   PERFORM set_config('enable_bitmapscan', 'off', true);
   FOR c IN SELECT * FROM (VALUES
-      ('cosine',   'vector_cosine_ops', '<=>', 2, 0),
-      ('ip',       'vector_ip_ops',     '<#>', 2, 0),
-      ('l2',       'vector_l2_ops',     '<->', 2, 0),
+      ('cosine',   'vector_cosine_ops', '<=>', 1, 0),
+      ('ip',       'vector_ip_ops',     '<#>', 1, 0),
+      ('l2',       'vector_l2_ops',     '<->', 1, 0),
       ('l2_batch', 'vector_l2_ops',     '<->', 1, 200)) AS x(name, ops, op, shards, wait_us)
   LOOP
     CREATE TABLE dtm (id int, v vector(8));

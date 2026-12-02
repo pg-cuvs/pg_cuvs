@@ -126,16 +126,16 @@ FROM pg_stat_gpu_search WHERE index_oid = 'pd_gpu_cagra'::regclass;
 RESET cuvs.cagra_batch_wait_us;
 CREATE TABLE pd_shard (id bigint, embedding vector(4));
 INSERT INTO pd_shard SELECT g, ('['||g||',1,0,0]')::vector FROM generate_series(1,200) g;
--- On a page-format build the same checks run on an unsharded index.
-\if :page_build
-\else
-SET cuvs.shard_count = 2;
-\endif
+-- The index is unsharded: a sharded index takes no new rows (shard_write_lock). A VRAM budget of
+-- the index's own size makes the daemon refuse EXTEND, so the two rows go to .delta as they did on
+-- a sharded index. A page-format build keeps them in the index pages.
 SET client_min_messages = warning;
 CREATE INDEX pd_shard_cagra ON pd_shard USING cagra (embedding vector_l2_ops);
 RESET client_min_messages;
-RESET cuvs.shard_count;
+SELECT COALESCE(vram_bytes, 0) AS pd_shard_vb FROM pg_stat_gpu_search WHERE index_oid = 'pd_shard_cagra'::regclass \gset
+SELECT pg_cuvs_set_vram_budget(:pd_shard_vb) \g /dev/null
 INSERT INTO pd_shard VALUES (901,'[900,0,0,0]'),(902,'[902,0,0,0]');
+SELECT pg_cuvs_set_vram_budget(0) \g /dev/null
 SELECT ARRAY(SELECT id FROM pd_shard ORDER BY embedding <-> '[900,0,0,0]'::vector LIMIT 4) AS cpu_shard_top4;
 SELECT delta_merged_count = 0 AS cpu_no_gpu_merge,
        delta_search_mode = CASE WHEN :'page_build'::boolean THEN 'none' ELSE 'cpu' END AS delta_mode_reported

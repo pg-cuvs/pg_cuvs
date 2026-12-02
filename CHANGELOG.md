@@ -12,6 +12,14 @@ exists for 0.9.0.
 
 ### Changed
 
+- A sharded CAGRA index is read-only until pg_cuvs supports MVCC for it. INSERT, COPY
+  and an UPDATE that adds an index entry (any non-HOT update) stop with SQLSTATE 0A000,
+  `pg_cuvs: sharded index "..." does not accept new rows`. The HINT gives
+  `SET cuvs.shard_count = 1; REINDEX INDEX ...` to rebuild the index as a single-GPU index.
+  Before, the row went to the index's `.delta` sidecar only: outside the WAL and the
+  visibility rules of the single-GPU path, and marked stale once `cuvs.max_delta_rows`
+  was reached. A HOT update, a row with a NULL vector, DELETE, VACUUM and searches are
+  unchanged.
 - IVF-PQ indexes reject INSERT, COPY, and updates that add an index entry
   with SQLSTATE `0A000`. Previously a newly inserted row could be visible
   in the heap and missing from IVF-PQ search results. Load rows before
