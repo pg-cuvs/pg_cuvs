@@ -174,6 +174,11 @@ exists for 0.9.0.
   renames and before its update can mark a correct pair stale. Copying or restoring
   the files to new inodes can also require a REINDEX. Sharded, IVF-PQ and flat indexes
   have no `.pair`.
+- The `pg-cuvs-server` unit written by `infra/brev/bootstrap.sh` no longer passes
+  `--gpu-devices 0`, so the daemon uses every visible GPU, its documented default. Before,
+  a multi-GPU host placed every shard of a sharded index on GPU 0. `GPU_DEVICES=0,1`
+  during bootstrap restricts the list; a malformed list stops the bootstrap. An existing
+  unit keeps `--gpu-devices 0` until it is rewritten.
 
 ## [0.9.3] - 2026-12-01
 

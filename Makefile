@@ -460,6 +460,7 @@ test-source-checks: test-hnsw-auto-overflow test-hnsw-explicit-route
 	done; \
 	exit $$rc
 	python3 -I -B test/unit/check_cagra_relcache_source.py
+	python3 -I -B test/unit/check_bootstrap_gpu_devices.py
 
 # PostgreSQL 16, pgvector and the CPU shim. Uses private builds and clusters.
 .PHONY: test-page-format

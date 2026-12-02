@@ -64,6 +64,21 @@ lists the index, and queries fall back to a seq scan without erroring. Rebuild w
 REINDEX or give the index its own persistent `index_dir`; see the `IDX` comment in
 `bootstrap.sh`. On a long-lived host, also watch for `systemd-tmpfiles` reaping it.
 
+### GPUs the daemon uses
+
+The generated unit lets the daemon use every visible GPU, which is the daemon's own
+default. To restrict it, give a comma-separated list of CUDA device ids during bootstrap:
+
+```bash
+ssh <name> 'GPU_DEVICES=0,1 bash ~/bootstrap.sh'
+```
+
+The list reaches the unit as `GPU_DEVICES_ARGS=--gpu-devices 0,1` in
+`/etc/default/pg-cuvs-server`; edit that line (empty for every GPU) and run
+`sudo systemctl restart pg-cuvs-server` to change it later. A malformed list stops the
+bootstrap. Units written by an earlier bootstrap pass `--gpu-devices 0` and keep using
+GPU 0 only until the unit is rewritten.
+
 ### RMM pool and upstream quota
 
 The GPU daemon defaults to an initial 512 MiB pool per allowed GPU, with an
