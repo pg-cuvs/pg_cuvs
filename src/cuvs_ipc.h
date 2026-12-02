@@ -1022,6 +1022,21 @@ int cuvs_ipc_search_pages(const char *socket_path, uint32_t db_oid, uint32_t ind
     const uint32_t *excluded, uint32_t words,
     CuvsResult *results, int *count, uint32_t *latency_us);
 
+/* SEARCH_PAGES_FILTERED carries the filter strategy in use_prefilter, chosen by the
+ * backend from cuvs.stream_bf_selectivity_threshold and cuvs.filter_auto_threshold
+ * as for a legacy index. A daemon that predates the field ignores it and answers
+ * with the brute-force filter. */
+#define CUVS_PAGE_FILTER_BF     0U  /* brute force over the filter set (search_mode brute_force) */
+#define CUVS_PAGE_FILTER_CAGRA  1U  /* CAGRA with the filter bitset, BF retry on a short fill (cagra_prefilter) */
+#define CUVS_PAGE_FILTER_STREAM 2U  /* exact distances over the filter set (stream_bf) */
+
+int cuvs_ipc_search_pages_filtered(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
+    const CuvsPageSearchRequest *request, const float *queries, int nq, int dim, int k,
+    uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
+    uint32_t search_mode, uint32_t bf_precision, uint32_t bf_batch_wait_us, uint32_t strategy,
+    const uint32_t *excluded, uint32_t words,
+    CuvsResult *results, int *count, uint32_t *latency_us);
+
 /* ----------------------------------------------------------------
  * STATS reply payload (CUVS_OP_STATUS).
  *

@@ -175,7 +175,30 @@ FROM cuvs_filtered_knn(
 ) f
 JOIN fc_anti ON fc_anti.ctid = f.ctid;
 
-SELECT search_mode AS anti_mode
+-- The selectivity (0.5) picks the brute-force filter. A legacy index built in
+-- cagra mode has no brute-force index, so the daemon streams the filter set from
+-- the .vectors sidecar (stream_bf). A page-format build (cuvs.page_resident_search
+-- defined) has no sidecar: the first request finds no resident brute-force copy,
+-- is answered exactly from the heap and starts that copy, which then serves the
+-- filter (brute_force). Repeat the call until it does; a legacy build is served
+-- on the first call.
+DO $$
+BEGIN
+    IF current_setting('cuvs.page_resident_search', true) IS NOT NULL THEN
+        FOR attempt IN 1..50 LOOP
+            PERFORM count(*) FROM cuvs_filtered_knn(
+                'fc_anti_cagra'::regclass, '[0,0]'::vector(2),
+                ARRAY(SELECT encoded_tid FROM fc_anti_filter), 10);
+            EXIT WHEN (SELECT search_mode FROM pg_stat_gpu_search
+                       WHERE index_oid = 'fc_anti_cagra'::regclass) = 'brute_force';
+            PERFORM pg_sleep(0.1);
+        END LOOP;
+    END IF;
+END
+$$;
+
+SELECT search_mode = CASE WHEN current_setting('cuvs.page_resident_search', true) IS NULL
+                          THEN 'stream_bf' ELSE 'brute_force' END AS anti_mode_ok
 FROM pg_stat_gpu_search
 WHERE index_oid = 'fc_anti_cagra'::regclass;
 

@@ -646,6 +646,7 @@ typedef struct PageCagraGraph
     time_t last_search_at;
     uint32_t last_requested_k, last_returned_k, last_search_mode;
     uint64_t bf_batch_count;   /* coalesced brute-force dispatches (bf_batch_wait_us) */
+    uint64_t prefilter_fallback_count; /* CAGRA filter short fills retried with BF */
     CuvsPageOverlay overlay;
     PageCagraRetiredBoot *retired_boots;
     uint32_t fold_pins;
@@ -1442,12 +1443,11 @@ find_page_graph(const CuvsCmdFrame *cmd, const CuvsPageSearchRequest *request)
     return NULL;
 }
 
-/* Record a completed page search on the registered graph of its lineage:
- * itself, the parent of a fold candidate, or the current head for an
- * ancestor. Caller holds g_index_mutex. */
-static void
-record_page_search_stat(PageCagraGraph *graph, const CuvsCmdFrame *cmd, uint32_t status,
-                        uint32_t latency_us, uint32_t returned_k, const char *err)
+/* The registered graph of a page graph's lineage: itself, the parent of a
+ * fold candidate, or the current head for an ancestor. Caller holds
+ * g_index_mutex. */
+static PageCagraGraph *
+page_stat_owner_locked(PageCagraGraph *graph)
 {
     PageCagraGraph *owner = NULL;
 
@@ -1461,6 +1461,17 @@ record_page_search_stat(PageCagraGraph *graph, const CuvsCmdFrame *cmd, uint32_t
             owner = entry;
     if (!owner)
         owner = graph;   /* a lineage that is no longer registered is not reported */
+    return owner;
+}
+
+/* Record a completed page search on the registered graph of its lineage.
+ * Caller holds g_index_mutex. */
+static void
+record_page_search_stat(PageCagraGraph *graph, const CuvsCmdFrame *cmd, uint32_t status,
+                        uint32_t latency_us, uint32_t returned_k, const char *err)
+{
+    PageCagraGraph *owner = page_stat_owner_locked(graph);
+
     search_stats_record(&owner->stats, status, latency_us, err);
     owner->last_search_at = time(NULL);
     if (status == CUVS_STATUS_OK)
@@ -13813,6 +13824,7 @@ handle_stats(int client_fd, const CuvsCmdFrame *cmd)
         s->shard_count      = 1;
         s->search_mode      = page->last_search_mode;
         s->bf_batch_count   = page->bf_batch_count;
+        s->prefilter_fallback_count = page->prefilter_fallback_count;
         s->n_extended       = (int64_t)page->folded;   /* slots folded since the base graph */
         s->page_format      = 1;
     }
@@ -19134,6 +19146,65 @@ page_bf_batch_search(const PageCagraGraph *graph, const CuvsCmdFrame *cmd,
     return status;
 }
 
+/* A filtered page search by the strategy the backend chose (CUVS_PAGE_FILTER_*).
+ * The CAGRA filter falls back to the brute-force filter, when that copy is
+ * resident, on a GPU error or a short fill: fewer rows than k or than the
+ * filter admits, which is how a masked traversal that misses the passing rows
+ * shows (#133, as on a legacy index). *mode is the pg_stat_gpu_search code of
+ * the path that answered and *retried is set when a short fill was retried. */
+static int
+page_graph_search_filtered(PageCagraGraph *graph, const CuvsCmdFrame *cmd, const float *queries,
+                           int nq, int k, const uint32_t *excluded, CuvsSearchResult *raw,
+                           uint32_t *mode, bool *retried)
+{
+    CuvsBfIndex bf = graph->bf[cmd->bf_precision];
+    int rc = 1;
+
+    *retried = false;
+    if (cmd->use_prefilter == CUVS_PAGE_FILTER_CAGRA && graph->handle)
+    {
+        uint64_t admitted = 0;
+        bool short_fill = false;
+
+        for (uint64_t slot = 0; slot < graph->n_slots; ++slot)
+            if (!(excluded[slot >> 5] & (1u << (slot & 31))))
+                ++admitted;
+        rc = 0;
+        for (int q = 0; q < nq && rc == 0; ++q)
+        {
+            CuvsSearchResult *row = raw + (size_t) q * k;
+            int filled = 0;
+
+            for (int i = 0; i < k; ++i)
+                row[i].item_id = -1;
+            rc = cuvs_cagra_search_filtered(graph->handle, queries + (size_t) q * graph->dim,
+                                            graph->dim, k, excluded, (int64_t) graph->n_slots,
+                                            row, graph->gpu, cmd->itopk_size, cmd->search_width);
+            for (int i = 0; rc == 0 && i < k; ++i)
+                if (row[i].item_id != CUVS_PAD_ITEM_ID && row[i].item_id >= 0)
+                    ++filled;
+            if (rc == 0 && (uint64_t) filled < ((uint64_t) k < admitted ? (uint64_t) k : admitted))
+                short_fill = true;
+        }
+        if (rc == 0 && !(short_fill && bf))
+        {
+            *mode = 4;   /* cagra_prefilter */
+            return 0;
+        }
+        if (!bf)
+            return rc;
+        *retried = rc == 0;
+    }
+    if (!bf)
+        return 1;
+    for (int q = 0; q < nq; ++q)
+        if (cuvs_bf_search_filtered(bf, queries + (size_t) q * graph->dim, graph->dim, k,
+                                    excluded, graph->n_slots, raw + (size_t) q * k, graph->gpu) != 0)
+            return 1;
+    *mode = cmd->use_prefilter == CUVS_PAGE_FILTER_STREAM ? 6 : 3;   /* stream_bf : brute_force */
+    return 0;
+}
+
 /* Base-only serving. Slot ranges are independent from the legacy registry. */
 static void
 handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
@@ -19164,7 +19235,8 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
         cmd->k == 0 || cmd->k > CUVS_PAGE_SEARCH_MAX_K || cmd->search_mode > 1 || cmd->bf_precision > 1 ||
         cmd->n_vecs < 1 || cmd->n_vecs > 1024 || batch != (cmd->n_vecs > 1) ||
         request.n_slots == 0 || request.n_slots > INT32_MAX ||
-        (filtered ? cmd->n_filter_tids != (request.n_slots + 31) / 32 :
+        (filtered ? cmd->n_filter_tids != (request.n_slots + 31) / 32 ||
+                    cmd->use_prefilter > CUVS_PAGE_FILTER_STREAM :
                     cmd->n_filter_tids != 0))
         goto done;
     if (request.tail != request.folded)
@@ -19210,7 +19282,8 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
     else if (graph->proxy_rows)
         reply.status = CUVS_STATUS_NOT_FOUND; /* This opcode has no slot-overlay merge. */
 #endif
-    else if ((filtered || cmd->search_mode == 1) && !graph->bf[cmd->bf_precision])
+    else if ((filtered ? cmd->use_prefilter != CUVS_PAGE_FILTER_CAGRA || !graph->handle :
+                         cmd->search_mode == 1) && !graph->bf[cmd->bf_precision])
     {
         report_missing_bf = page_bf_miss_locked(graph, cmd->bf_precision, &bf_build);
         reply.status = CUVS_STATUS_NO_VECTORS;
@@ -19255,7 +19328,12 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
     else
     {
         int k = (int) (graph->n_slots < cmd->k ? graph->n_slots : cmd->k);
-        int rc = page_graph_search(graph, cmd, vectors, nq, k, filtered ? filter : NULL, raw);
+        uint32_t filter_mode = 3;
+        bool short_fill_retried = false;
+        int rc = filtered ?
+            page_graph_search_filtered(graph, cmd, vectors, nq, k, filter, raw,
+                                       &filter_mode, &short_fill_retried) :
+            page_graph_search(graph, cmd, vectors, nq, k, NULL, raw);
 
         reply.status = rc == 0 ? CUVS_STATUS_OK : CUVS_STATUS_OOM_FALLBACK;
         if (rc == 0)
@@ -19288,6 +19366,14 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
                                     (uint32_t) ((finish.tv_sec - start.tv_sec) * 1000000 +
                                                 (finish.tv_nsec - start.tv_nsec) / 1000),
                                     reply.n_results / (uint32_t) nq, NULL);
+            if (filtered)
+            {
+                PageCagraGraph *owner = page_stat_owner_locked(graph);
+
+                owner->last_search_mode = filter_mode;
+                if (short_fill_retried)
+                    ++owner->prefilter_fallback_count;
+            }
         }
         else
             record_page_search_stat(graph, cmd, reply.status, 0, 0,
@@ -20282,6 +20368,7 @@ page_fold_result_with_history_locked(const CuvsPageFoldResult *result, uint64_t 
         candidate->last_returned_k = parent->last_returned_k;
         candidate->last_search_mode = parent->last_search_mode;
         candidate->bf_batch_count = parent->bf_batch_count;
+        candidate->prefilter_fallback_count = parent->prefilter_fallback_count;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
         candidate->fold_pending_since = parent->fold_pending_since;
         candidate->fold_urgent_upto = parent->fold_urgent_upto;
