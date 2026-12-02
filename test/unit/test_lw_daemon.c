@@ -845,7 +845,14 @@ main(void)
         CHECK(pin_budget_allows_locked(1, 60) && !pin_budget_allows_locked(1, 61));
         CHECK(page_pin_phase(CUVS_PAGE_PIN_ABORT) == CUVS_STATUS_OK);
         CHECK(page.user_pinned && !replacement.user_pinned && page_graph_reclaimable(&replacement));
+        /* A discarded compaction candidate can leave a second, unpinned
+         * graph of the old incarnation in front of its pinned head. */
+        PageCagraGraph stale = page;
+        stale.user_pinned = false;
+        stale.next = &page;
+        g_page_graphs = &stale;
         CHECK(page_pin_phase(CUVS_PAGE_PIN_PREPARE) == CUVS_STATUS_OK);
+        CHECK(!page_graph_reclaimable(&replacement));
         CHECK(page_pin_phase(CUVS_PAGE_PIN_COMMIT) == CUVS_STATUS_OK);
         CHECK(!page.user_pinned && replacement.user_pinned && !replacement.pin_previous_index_nonce);
         g_indexes = saved_indexes;

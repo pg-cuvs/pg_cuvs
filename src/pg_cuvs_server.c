@@ -1402,7 +1402,8 @@ page_pin_parent_locked(const PageCagraGraph *child)
 {
     if (child->rebuild_parent_base_nonce || child->pin_previous_index_nonce)
         for (PageCagraGraph *page = g_page_graphs; page; page = page->next)
-            if (page_pin_child_of(child, page))
+            if (page_pin_child_of(child, page) &&
+                (!child->pin_previous_index_nonce || page->user_pinned))
                 return page;
     return NULL;
 }
