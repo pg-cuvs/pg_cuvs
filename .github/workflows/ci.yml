@@ -258,6 +258,8 @@ jobs:
           cat /tmp/shim_daemon.log || true
 
       - name: Regression suite (Tier-1 subset + isolation)
+        env:
+          PGCUVS_CPU_SHIM: "1"
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           # Tier-1 subset: REGRESS minus GPU-graph tests (see Makefile
