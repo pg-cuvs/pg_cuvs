@@ -156,45 +156,31 @@ SELECT pg_temp.vdim_error('CREATE INDEX vdim_ivfpq_mixed_i ON vdim_ivfpq_mixed U
 CREATE TABLE vdim_ivfpq_valid AS SELECT * FROM vdim_seed WHERE id <= 32 ORDER BY id;
 CREATE INDEX vdim_ivfpq_i ON vdim_ivfpq_valid USING ivfpq (v vector_l2_ops) WITH (n_lists=1, pq_bits=4, pq_dim=2);
 SELECT n_vecs = 32 FROM pg_stat_gpu_search WHERE index_oid = 'vdim_ivfpq_i'::regclass;
-SELECT pg_temp.vdim_error('INSERT INTO vdim_ivfpq_valid VALUES (33, ''[0,0,0,0,0]'')', 'vdim_ivfpq_valid', 'vdim_ivfpq_i', false);
-SELECT count(*) = 32 FROM vdim_ivfpq_valid;
-SELECT pg_temp.vdim_same_rows('vdim_ivfpq_valid', 'vdim_ivfpq_i', '[0,0,0,0]');
-INSERT INTO vdim_ivfpq_valid VALUES (34, '[0,0,0,0]');
-REINDEX INDEX vdim_ivfpq_i;
-SELECT count(*) = 33 FROM vdim_ivfpq_valid;
 SELECT pg_temp.vdim_same_rows('vdim_ivfpq_valid', 'vdim_ivfpq_i', '[0,0,0,0]');
 BEGIN;
-SAVEPOINT before_truncate;
 TRUNCATE vdim_ivfpq_valid;
 SELECT pg_temp.vdim_empty_plan('vdim_ivfpq_valid', '[0,0,0,0]');
-ROLLBACK TO before_truncate;
-SELECT pg_temp.vdim_error('INSERT INTO vdim_ivfpq_valid VALUES (35, ''[0,0,0,0,0]'')', 'vdim_ivfpq_valid', 'vdim_ivfpq_i', false);
-COMMIT;
+ROLLBACK;
+SELECT pg_temp.vdim_same_rows('vdim_ivfpq_valid', 'vdim_ivfpq_i', '[0,0,0,0]');
 TRUNCATE vdim_ivfpq_valid;
 SELECT pg_temp.vdim_empty_plan('vdim_ivfpq_valid', '[0,0,0,0]');
+-- Load the new dimension before creating a read-only IVF-PQ index.
+DROP INDEX vdim_ivfpq_i;
 SELECT pg_temp.vdim_reload('vdim_ivfpq_valid', 6);
-REINDEX INDEX vdim_ivfpq_i;
+CREATE INDEX vdim_ivfpq_i ON vdim_ivfpq_valid USING ivfpq (v vector_l2_ops) WITH (n_lists=1, pq_bits=4, pq_dim=2);
 SELECT pg_temp.vdim_same_rows('vdim_ivfpq_valid', 'vdim_ivfpq_i', '[0,0,0,0,0,0]');
 SELECT n_vecs = 32 FROM pg_stat_gpu_search WHERE index_oid = 'vdim_ivfpq_i'::regclass;
 DELETE FROM vdim_ivfpq_valid;
 REINDEX INDEX vdim_ivfpq_i;
 SELECT pg_temp.vdim_empty_plan('vdim_ivfpq_valid', '[1,2,3,4,5,6]');
+DROP INDEX vdim_ivfpq_i;
 SELECT pg_temp.vdim_reload('vdim_ivfpq_valid', 4);
-REINDEX INDEX vdim_ivfpq_i;
+CREATE INDEX vdim_ivfpq_i ON vdim_ivfpq_valid USING ivfpq (v vector_l2_ops) WITH (n_lists=1, pq_bits=4, pq_dim=2);
 SELECT pg_temp.vdim_same_rows('vdim_ivfpq_valid', 'vdim_ivfpq_i', '[0,0,0,0]');
 SELECT n_vecs = 32 FROM pg_stat_gpu_search WHERE index_oid = 'vdim_ivfpq_i'::regclass;
 INSERT INTO vdim_ivfpq_mixed VALUES (0, NULL);
 CREATE INDEX vdim_ivfpq_mixed_partial ON vdim_ivfpq_mixed USING ivfpq (v vector_l2_ops) WITH (n_lists=1, pq_bits=4, pq_dim=2)
     WHERE id <= 32 AND v IS NOT NULL;
 SELECT pg_temp.vdim_same_rows('vdim_ivfpq_mixed', 'vdim_ivfpq_mixed_partial', '[0,0,0,0]', 'id <= 32 AND v IS NOT NULL');
--- A rolled-back REINDEX leaves the files of a 6-dimension build that is not the index's current build. An insert that
--- matches the table (4 dimensions) is not checked against it.
-BEGIN;
-TRUNCATE vdim_ivfpq_valid;
-SELECT pg_temp.vdim_reload('vdim_ivfpq_valid', 6);
-REINDEX INDEX vdim_ivfpq_i;
-ROLLBACK;
-INSERT INTO vdim_ivfpq_valid VALUES (36, '[0,0,0,1]');
-SELECT count(*) = 33 FROM vdim_ivfpq_valid;
 DROP TABLE vdim_ivfpq_mixed, vdim_ivfpq_valid;
 DROP TABLE vdim_seed;

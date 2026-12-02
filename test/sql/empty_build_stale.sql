@@ -9,9 +9,8 @@
 -- must be equal. Then the control: CREATE INDEX on an empty table and then rows (no
 -- old build exists, the planner avoids the index without its files). Last, a rolled-back
 -- TRUNCATE must change nothing: the index is still used and answers like the heap.
---
--- The plan is not asserted: once the rebuild with no rows is handled the planner
--- correctly takes the heap, and before that it took the index.
+-- The IVF-PQ checks verify the empty heap plan and the absence of a daemon
+-- entry after TRUNCATE and empty CREATE. The index refuses a refill in both cases.
 
 \set ON_ERROR_STOP on
 SET client_min_messages = WARNING;
@@ -75,15 +74,15 @@ SET enable_seqscan = off;
 SELECT count(*) = 5 AS searched FROM (SELECT id FROM ebs_q ORDER BY v <-> '[1,0,0,0]' LIMIT 5) s;
 RESET enable_seqscan;
 TRUNCATE ebs_q;
-INSERT INTO ebs_q SELECT g + 1000, ARRAY[201 - g, 0, 0, 0]::real[]::vector FROM generate_series(1, 200) g;
+\set ON_ERROR_STOP off
+INSERT INTO ebs_q VALUES (1, '[0,0,0,0]');
+\set ON_ERROR_STOP on
+SELECT :'SQLSTATE' = '0A000' AS truncated_write_refused;
 SET enable_seqscan = off;
-SELECT string_agg(id::text, ',' ORDER BY d, id) AS ans FROM (SELECT id, v <-> '[1,0,0,0]' d FROM ebs_q ORDER BY v <-> '[1,0,0,0]' LIMIT 5) s \gset
+SELECT NOT ebs_uses_index('SELECT id FROM ebs_q ORDER BY v <-> ''[1,0,0,0]'' LIMIT 5') AS empty_index_avoided;
+SELECT count(*) = 0 AS empty_answer FROM (SELECT id FROM ebs_q ORDER BY v <-> '[1,0,0,0]' LIMIT 5) s;
 RESET enable_seqscan;
-SET enable_indexscan = off;
-SET enable_bitmapscan = off;
-SELECT string_agg(id::text, ',' ORDER BY d, id) = :'ans' AS answers_like_the_heap FROM (SELECT id, v <-> '[1,0,0,0]' d FROM ebs_q ORDER BY v <-> '[1,0,0,0]' LIMIT 5) s;
-RESET enable_indexscan;
-RESET enable_bitmapscan;
+SELECT count(*) = 0 AS no_daemon_entry FROM pg_cuvs_index_status() WHERE index_oid = 'ebs_q_i'::regclass;
 DROP TABLE ebs_q;
 
 -- cagra: control, CREATE INDEX on an empty table
@@ -117,15 +116,15 @@ DROP TABLE ebs_f0;
 -- ivfpq: control, CREATE INDEX on an empty table
 CREATE TABLE ebs_q0 (id int, v vector(4));
 CREATE INDEX ebs_q0_i ON ebs_q0 USING ivfpq (v vector_l2_ops) WITH (n_lists = 4, pq_bits = 8, pq_dim = 2);
-INSERT INTO ebs_q0 SELECT g + 1000, ARRAY[201 - g, 0, 0, 0]::real[]::vector FROM generate_series(1, 200) g;
+\set ON_ERROR_STOP off
+INSERT INTO ebs_q0 VALUES (1, '[0,0,0,0]');
+\set ON_ERROR_STOP on
+SELECT :'SQLSTATE' = '0A000' AS empty_write_refused;
 SET enable_seqscan = off;
-SELECT string_agg(id::text, ',' ORDER BY d, id) AS ans FROM (SELECT id, v <-> '[1,0,0,0]' d FROM ebs_q0 ORDER BY v <-> '[1,0,0,0]' LIMIT 5) s \gset
+SELECT NOT ebs_uses_index('SELECT id FROM ebs_q0 ORDER BY v <-> ''[1,0,0,0]'' LIMIT 5') AS empty_index_avoided;
+SELECT count(*) = 0 AS empty_answer FROM (SELECT id FROM ebs_q0 ORDER BY v <-> '[1,0,0,0]' LIMIT 5) s;
 RESET enable_seqscan;
-SET enable_indexscan = off;
-SET enable_bitmapscan = off;
-SELECT string_agg(id::text, ',' ORDER BY d, id) = :'ans' AS answers_like_the_heap FROM (SELECT id, v <-> '[1,0,0,0]' d FROM ebs_q0 ORDER BY v <-> '[1,0,0,0]' LIMIT 5) s;
-RESET enable_indexscan;
-RESET enable_bitmapscan;
+SELECT count(*) = 0 AS no_daemon_entry FROM pg_cuvs_index_status() WHERE index_oid = 'ebs_q0_i'::regclass;
 DROP TABLE ebs_q0;
 
 -- cagra: a rolled-back TRUNCATE leaves the index as it was (still used, same answer)

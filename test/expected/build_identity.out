@@ -202,7 +202,7 @@ SELECT * FROM bi_case('bi4');
 (1 row)
 
 DROP TABLE bi4;
--- 5. flat and ivfpq: a rolled-back REINDEX of the refilled table.
+-- 5. flat and ivfpq: a rolled-back REINDEX of a changed corpus.
 CREATE TABLE bi5 (id int, v vector(4));
 SELECT bi_fill_old('bi5');
  bi_fill_old 
@@ -232,12 +232,7 @@ SELECT bi_fill_old('bi6');
 (1 row)
 
 CREATE INDEX bi6_i ON bi6 USING ivfpq (v vector_l2_ops) WITH (n_lists = 4, pq_bits = 8, pq_dim = 2);
-BEGIN; TRUNCATE bi6; SELECT bi_fill_new('bi6'); REINDEX INDEX bi6_i; ROLLBACK;
- bi_fill_new 
--------------
- 
-(1 row)
-
+BEGIN; DELETE FROM bi6 WHERE id <= 50; REINDEX INDEX bi6_i; ROLLBACK;
 SELECT * FROM bi_case('bi6');
  index_used | index_answer | like_heap 
 ------------+--------------+-----------

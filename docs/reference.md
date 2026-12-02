@@ -26,6 +26,16 @@ pg_cuvs registers four index AMs. All reuse pgvector's `vector` type and operato
 | `ivfpq` | `CREATE INDEX i ON t USING ivfpq (col vector_l2_ops)` | `n_lists`, `pq_bits`, `pq_dim`, `index_dir` | GPU daemon | `.ivfpq`, `.tids` |
 | `pg_cuvs_hnsw` | `CREATE INDEX i ON t USING pg_cuvs_hnsw (col vector_l2_ops) WITH (source='my_cagra', mode='nsw')` | `source`, `mode`, `m`, `ef_construction`, `build_algo` | **pgvector** (CPU) | pgvector-format pages in this index's PostgreSQL relation; optional `.hnsw` hnswlib conversion sidecar, not the index storage |
 
+**IVF-PQ writes.** An INSERT, COPY, or UPDATE that PostgreSQL sends to an
+`ivfpq` index fails with SQLSTATE `0A000`, including for an empty index.
+HOT updates, DELETE, VACUUM, and searches work. Rows that fail a partial
+index's predicate do not reach the index. Load rows before creating an IVF-PQ
+index. `REINDEX INDEX` rebuilds it from existing rows. Replace it with a
+single-GPU CAGRA index to keep the table writable. Concurrent CREATE INDEX or
+REINDEX can fail with the same SQLSTATE if PostgreSQL needs to add a tuple
+while validating the new index. A rebuild can leave an older tombstone
+sidecar. Verify search results after rebuilding an index that had tombstones.
+
 **Vector dimensions.** For a column declared as `vector` with no dimension,
 `cagra`, `flat`, and `ivfpq` infer the dimension from the first live,
 non-NULL vector visited during the index build. For a partial index, only
@@ -34,7 +44,7 @@ rows satisfying its predicate participate. A different dimension aborts
 and index, both dimensions, and the index TID (which can be the root of a
 HOT update chain). In an extension built with the experimental page format,
 page-format and expression `cagra` builds report a mixed dimension with
-their own error. Inserts into the index, and updates that insert a new index
+their own error. For `cagra` and `flat`, inserts into the index and updates that insert a new index
 entry, must match the dimension of its current build. When the index has no
 current build (after `TRUNCATE`, a build with no eligible vectors, a
 rolled-back `REINDEX`, or any other state `pg_cuvs_build_identity_status()`

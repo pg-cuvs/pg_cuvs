@@ -9312,7 +9312,7 @@ cuvs_amvacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
  *
  * ivfpq_ambuild  — scans the heap and builds an IVF-PQ index via the daemon.
  * ivfpq_gettuple — runs one IVF-PQ search on first call, iterates results.
- * ivfpq_aminsert — no-op; IVF-PQ is rebuild-only (REINDEX after bulk loads).
+ * ivfpq_aminsert — reject new index entries until IVF-PQ supports MVCC.
  *
  * Scan state is the same CuvsScanState used by CAGRA (compatible allocation).
  * cuvs_beginscan and cuvs_endscan are reused directly.
@@ -9432,11 +9432,16 @@ ivfpq_aminsert(Relation indexRel, Datum *values, bool *isnull,
                IndexUniqueCheck checkUnique,
                bool indexUnchanged, IndexInfo *indexInfo)
 {
-    /* IVF-PQ indexes new rows on REINDEX, but enforce the built dimension
-     * at INSERT just as the other AMs do. */
-    (void)heapRel; (void)checkUnique; (void)indexUnchanged; (void)indexInfo;
-    if (!isnull[0])
-        cuvs_check_untyped_index_dimension(indexRel, heapRel, values[0]);
+    const char *name = RelationGetRelationName(indexRel);
+
+    ereport(ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("pg_cuvs: IVF-PQ index \"%s\" does not accept new rows", name),
+             errdetail("An IVF-PQ index is read-only until pg_cuvs supports MVCC for it: INSERT, COPY and an UPDATE "
+                       "that adds an index entry are refused; DELETE, VACUUM and searches work."),
+             errhint("Use REINDEX INDEX %s to rebuild from existing rows. "
+                     "To enable writes, replace the index with a single-GPU CAGRA index.",
+                     quote_qualified_identifier(get_namespace_name(RelationGetNamespace(indexRel)), name))));
     return false;
 }
 

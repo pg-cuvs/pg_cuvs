@@ -35,7 +35,7 @@ SHOW cuvs.ivfpq_n_probes;
 -- Build a small table and IVF-PQ index.
 -- 20 rows, dim=4, n_lists=4 → ~5 vectors/cluster.
 -- pq_dim=2 divides dim=4 evenly; pq_bits=8 is the default.
-CREATE TABLE ivfpq_items (id int, embedding vector(4));
+CREATE TABLE ivfpq_items (id int, embedding vector(4), note text) WITH (fillfactor=60);
 INSERT INTO ivfpq_items VALUES
     (1,  '[1,0,0,0]'), (2,  '[0,1,0,0]'),
     (3,  '[0,0,1,0]'), (4,  '[0,0,0,1]'),
@@ -112,5 +112,76 @@ WHERE index_name = 'ivfpq_idx';
  ivfpq
 (1 row)
 
+CREATE FUNCTION pg_temp.ivfpq_write_refused(command text) RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE
+    detail text;
+    hint text;
+BEGIN
+    EXECUTE command;
+    RETURN false;
+EXCEPTION WHEN feature_not_supported THEN
+    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, hint = PG_EXCEPTION_HINT;
+    RETURN SQLSTATE = '0A000'
+       AND SQLERRM = 'pg_cuvs: IVF-PQ index "ivfpq_idx" does not accept new rows'
+       AND detail LIKE '%INSERT, COPY and an UPDATE that adds an index entry%'
+       AND hint LIKE 'Use REINDEX INDEX %ivfpq_idx to rebuild from existing rows.%'
+       AND hint LIKE '%single-GPU CAGRA index%';
+END;
+$$;
+SELECT pg_temp.ivfpq_write_refused('INSERT INTO ivfpq_items VALUES (21, ''[0,0,0,0]'')') AS insert_refused;
+ insert_refused 
+----------------
+ t
+(1 row)
+
+SELECT pg_temp.ivfpq_write_refused('INSERT INTO ivfpq_items VALUES (21, NULL)') AS null_insert_refused;
+ null_insert_refused 
+---------------------
+ t
+(1 row)
+
+SELECT pg_temp.ivfpq_write_refused('UPDATE ivfpq_items SET embedding = ''[0,0,0,0]'' WHERE id = 1') AS vector_update_refused;
+ vector_update_refused 
+-----------------------
+ t
+(1 row)
+
+CREATE INDEX ivfpq_id_idx ON ivfpq_items (id);
+SELECT pg_temp.ivfpq_write_refused('UPDATE ivfpq_items SET id = 21 WHERE id = 1') AS nonhot_update_refused;
+ nonhot_update_refused 
+-----------------------
+ t
+(1 row)
+
+\set ON_ERROR_STOP off
+\set VERBOSITY sqlstate
+COPY ivfpq_items (id, embedding) FROM STDIN;
+ERROR:  0A000
+\set VERBOSITY default
+\set ON_ERROR_STOP on
+SELECT count(*) = 20 AND count(*) FILTER (WHERE id = 21 OR embedding = '[0,0,0,0]') = 0 AS writes_rolled_back FROM ivfpq_items;
+ writes_rolled_back 
+--------------------
+ t
+(1 row)
+
+BEGIN;
+UPDATE ivfpq_items SET note = 'hot' WHERE id = 1;
+SELECT note = 'hot' AS hot_update_kept FROM ivfpq_items WHERE id = 1;
+ hot_update_kept 
+-----------------
+ t
+(1 row)
+
+SELECT n_tup_hot_upd = 1 AS used_hot FROM pg_stat_xact_user_tables WHERE relid = 'ivfpq_items'::regclass;
+ used_hot 
+----------
+ t
+(1 row)
+
+COMMIT;
+DELETE FROM ivfpq_items WHERE id = 20;
+VACUUM ivfpq_items;
+REINDEX INDEX ivfpq_idx;
 -- Cleanup
 DROP TABLE ivfpq_items;

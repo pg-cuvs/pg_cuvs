@@ -358,7 +358,7 @@ The capabilities below are implemented. Original VM checks used GCP
 |------------|-------------------------|
 | GPU scans can fail after planning | Daemon loss, OOM, and stale replies raise errors; retry after rollback and verify the new plan. `enable_cuvs=off` disables the GPU planner path. |
 | Stale delivery remains best-effort (#202) | A daemon outage can lose the stale marker. Delta and tombstone files share the `cuvs.max_delta_rows` limit. A normal VACUUM can hit it; increasing the limit does not clear an existing stale marker. See [write-path recovery](docs/playbooks/drop-and-write-path-diagnosis.md). |
-| IVF-PQ inserts are not indexed incrementally | `ivfpq_aminsert` is a no-op. Rebuild after loading or changing vectors; ordinary REINDEX can leave an old tombstone sidecar, so verify recovery. |
+| IVF-PQ indexes are read-only | INSERT, COPY and non-HOT UPDATE that reach the index stop with `0A000`. Load rows before creating the IVF-PQ index, or replace it with a single-GPU CAGRA index to keep writing. See [index access methods](docs/reference.md#1-index-access-methods). |
 | GPU sidecars are outside PostgreSQL WAL | Validate backup/restore and physical-replica procedures; do not infer artifact replication from catalog replication. |
 | Memory admission is a preflight check | RMM quota, build estimates, and physical-free checks do not reserve memory against other processes or bound every SDK allocation. See [memory accounting](docs/reference.md#rmm-quota-and-memory-accounting). |
 | HNSW layout and build resources | Export must fit PostgreSQL pages; disk space, host budget, SDK patches, and the selected build route matter. See [build options](docs/hnsw-build-options.md). |

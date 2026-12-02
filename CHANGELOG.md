@@ -12,6 +12,12 @@ exists for 0.9.0.
 
 ### Changed
 
+- IVF-PQ indexes reject INSERT, COPY, and updates that add an index entry
+  with SQLSTATE `0A000`. Previously a newly inserted row could be visible
+  in the heap and missing from IVF-PQ search results. Load rows before
+  creating an IVF-PQ index, or replace it with a single-GPU CAGRA index to
+  keep writing.
+
 - The daemon admits a CAGRA build on bounds measured per kNN graph algorithm instead
   of `final + ceil(final × ρ / 1000)` alone (ADR-091). That term asked about 10.6
   times the final size of a large build, and it under-reserved small explicit
