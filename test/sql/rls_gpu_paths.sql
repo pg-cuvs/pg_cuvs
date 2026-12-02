@@ -255,6 +255,9 @@ SELECT rls_t_state('tombstone');
 SELECT rls_t_judge();
 
 -- ---- The policy hides every row near the query: the ranking over what the caller can see is exact ----
+-- Use brute-force candidates for these exact-ranking cells: a full-length approximate CAGRA list is not an
+-- exact nearest-first prefix, so a visible false positive could otherwise skip the exact pass.
+SET cuvs.search_mode = 'brute_force';
 -- 2500 rows; alice owns only the 11 rows with the largest ids, bob the rest. The 2000 candidates nearest
 -- to a query at 0 are all bob's, so the answer comes from the exact pass; a query at 2.4953 finds alice's
 -- rows among its candidates; k = 12 is more than the 11 rows alice can see.
@@ -277,6 +280,7 @@ INSERT INTO rls_t_far_ret SELECT 'batch12', query_idx, ctid
 INSERT INTO rls_t_far_ret SELECT 'fknn8', 0, ctid
   FROM cuvs_filtered_knn('rls_t_far_idx'::regclass, '[0,0,0,0]'::vector, NULL::bigint[], 8);
 RESET ROLE;
+RESET cuvs.search_mode;
 
 -- ---- What came back, as seen by a superuser ------------------------------
 CREATE VIEW rls_t_returned AS SELECT label, caller, path, owner_name FROM rls_t_ret WHERE owner_name IS NOT NULL;

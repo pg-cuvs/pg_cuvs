@@ -7,7 +7,8 @@
 # policy once s2 commits, and returns alice's rows only.
 #
 # The outer query does not name the table (it would wait for the lock itself): the row ids are read from the
-# offsets of the ctids, rows 1..60 being on the first page in id order. alice owns the even ids.
+# offsets of the ctids, rows 1..60 being on the first page in id order. alice owns the even ids. The caller
+# searches in brute-force mode: this spec tests lock-and-policy visibility, not approximate CAGRA recall.
 
 setup
 {
@@ -34,7 +35,7 @@ teardown
 }
 
 session s1
-setup     { SET ROLE iso_lk_alice; }
+setup     { SET ROLE iso_lk_alice; SET cuvs.search_mode = 'brute_force'; }
 step s1_batch { SELECT array_agg(((b.ctid::text)::point)[1]::int ORDER BY ((b.ctid::text)::point)[1]::int) AS ids
                 FROM pg_cuvs_batch_search('iso_l'::regclass, ARRAY['[0,0,0,0]'::vector], 8) b; }
 step s1_knn   { SELECT array_agg(((b.ctid::text)::point)[1]::int ORDER BY ((b.ctid::text)::point)[1]::int) AS ids
