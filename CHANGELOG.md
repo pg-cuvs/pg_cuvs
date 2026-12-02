@@ -80,6 +80,12 @@ exists for 0.9.0.
   graph, whether the worker is still connected, and frees the graph when it is not or when the
   reply cannot be delivered. A worker cancelled after the reply reached its socket but before it
   read the reply still leaves the graph until the daemon restarts.
+- A partial index (`CREATE INDEX ... WHERE`) on `cagra`, `flat` or `pg_cuvs_hnsw` could be
+  refused before its heap scan because the checks estimated its size from the whole
+  table's row count (`reltuples`), not from the rows its predicate accepts. These
+  checks now skip partial indexes; the build memory limit is enforced on the rows the
+  scan reads, so a partial build that does not fit is refused after scanning past the
+  limit rather than before the scan.
 
 - Rows that `INSERT` added to a default-format `cagra` index through EXTEND lived only in the daemon's
   memory until the next save (an eviction, a compaction or a `SIGTERM`). When the daemon

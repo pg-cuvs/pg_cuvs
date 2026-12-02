@@ -1149,6 +1149,13 @@ obtained from the daemon). Stale statistics can
 mislead the early decision; run `ANALYZE` first. The `cagra` AM likewise refuses a
 certain AR0 (estimated final size over the per-GPU limit, unsharded) before its scan
 when statistics exist.
+A partial index (`CREATE INDEX ... WHERE`) holds only the rows its predicate accepts,
+which `reltuples` does not tell, so none of these checks runs before its scan: the
+`pg_cuvs_hnsw` route is decided after the scan (the receipt says
+`after_scan_preflight_unavailable`), and `cagra` and `flat` skip both the AR0 refusal
+and the `cuvs.max_build_mem_mb` estimate. The build memory limit is then enforced on
+the rows actually read, so a partial build that does not fit is refused only after
+it has scanned enough rows to exceed the limit, not before the scan.
 Explicit `ace` consumes the matching patched SDK/planner and a private disk workdir.
 `nn_descent` requests a resident NN-descent base graph and never falls back to another
 builder. It rejects fewer than 16 rows, nonfinite inputs and inputs whose conservative
