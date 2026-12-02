@@ -357,6 +357,21 @@ single-GPU CAGRA index. The following still work: a HOT update, a row whose vect
 adds no index entry), DELETE, VACUUM and searches. Rows that an earlier version kept in a sharded
 index's `.delta` sidecar are still searched until the next REINDEX.
 
+**What else a sharded index does not support.** Each refusal has SQLSTATE `0A000`, a message that
+names the path and the index, the cause in `DETAIL`, and the way out in `HINT`. A path that keeps
+working without the feature says so with a NOTICE.
+
+| Path | What happens | Message |
+|---|---|---|
+| Filtered search: `cuvs_filtered_knn` with a TID list, and the filtered custom scan (`cuvs.filtered_knn_hook`) | ERROR `0A000` when the search reaches the daemon's filtered search. Below `cuvs.stream_bf_selectivity_threshold` the streaming brute-force path is tried first, as before | `pg_cuvs: filtered search is not supported on sharded index "..."`; the HINT rebuilds it with `cuvs.shard_count = 1`. A caller that a row-level security policy applies to is still answered from the table |
+| `CREATE INDEX ... USING pg_cuvs_hnsw ... WITH (source = ...)`, `pg_cuvs_build_hnsw` | ERROR `0A000` | `pg_cuvs_hnsw: source index "..." is sharded`; the HINT rebuilds the source with `cuvs.shard_count = 1`. REINDEX of an existing HNSW index whose source became sharded builds it from the heap, with the reason in its NOTICE |
+| `pg_cuvs_compact`, and VACUUM's compaction | NOTICE, once per call or VACUUM; the deleted rows stay as tombstones, which searches skip | `pg_cuvs: sharded index "..." is not compacted`; the HINT is `REINDEX INDEX ...` |
+| `cuvs.search_more` | the normal search answers; `EXPLAIN ANALYZE` shows `Extra Reason: sharded`; NOTICE once per backend | `pg_cuvs: cuvs.search_more is not used for sharded index "..."` |
+| `cuvs.shard_count > 1` on a page-format build | ERROR `0A000` | `the experimental CAGRA page format is not sharded`; the DETAIL gives the setting, the HINT says to set it to 0 or 1 |
+
+Before, a filtered search ended as `XX000` `search failed (status 1)`, a sharded `source` as an
+`XX000` export failure, and compaction and `cuvs.search_more` did nothing without a word.
+
 ### IVF-PQ / streaming updates
 
 | GUC | Type | Default | Range | Set by | Purpose |

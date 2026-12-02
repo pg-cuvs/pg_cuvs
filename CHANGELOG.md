@@ -60,6 +60,15 @@ exists for 0.9.0.
   Explicit `build_algo = nn_descent` is not changed.
 - `cuvs.rmm_pool_status` reports `scratch_cap_permille` and `scratch_cap_mb`, and its
   `version` is 4.
+- A path that a sharded CAGRA index does not support now says so. A filtered search
+  (`cuvs_filtered_knn` with a TID list, the filtered custom scan) and a `pg_cuvs_hnsw`
+  index with a sharded `source` stop with SQLSTATE 0A000, a message that names the path
+  and the index, and a HINT that rebuilds the index with `cuvs.shard_count = 1`; before,
+  they ended as XX000 "search failed (status 1)" and an XX000 export failure.
+  `pg_cuvs_compact` and VACUUM's compaction, which skip a sharded index, raise a NOTICE
+  with `REINDEX` as the HINT, and `cuvs.search_more` raises a NOTICE once per backend and
+  reports `Extra Reason: sharded` instead of `dirty_source`. The page-format refusal of
+  `cuvs.shard_count > 1` gains a DETAIL and a HINT.
 
 ### Fixed
 
