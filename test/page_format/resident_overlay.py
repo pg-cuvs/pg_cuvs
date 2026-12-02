@@ -815,7 +815,7 @@ def pinned_fold(cluster, trace):
     held_fold(cluster, trace, user_pin=True)
 
 
-def resident_batch(cluster, trace):
+def resident_batch(cluster, trace, *, brute_force=False):
     log = cluster.logs / "daemon-resident.log"
 
     def prepare(reader, label, x, ids):
@@ -825,35 +825,77 @@ def resident_batch(cluster, trace):
         return prepare_probe(reader, label, ids, trace, index_query=index_query,
                              heap_query=heap_query), index_query
 
+    def counters(client):
+        return json.loads(client.sql(f"""
+            SELECT json_build_array(search_count, bf_batch_count)
+            FROM pg_stat_gpu_search WHERE index_oid = '{INDEX}'::regclass
+        """))
+
     with (session(cluster, "batch-writer") as writer, session(cluster, "batch-old") as old,
           session(cluster, "batch-fresh") as new):
+        if brute_force:
+            writer.sql("SET cuvs.search_mode='brute_force'; SET enable_seqscan=off")
+            deadline = time.monotonic() + 30
+            while True:
+                writer.sql(INDEX_QUERY)
+                if writer.sql("SELECT pg_cuvs_last_search_index() IS NOT NULL") == "t":
+                    break
+                require(time.monotonic() < deadline, "the page BF copy never became searchable")
+                time.sleep(0.02)
+            for reader in (old, new):
+                reader.sql("SET cuvs.search_mode='brute_force'")
         old_snapshot = begin(old)
         writer.sql(f"DELETE FROM {TABLE} WHERE id = 1")
+        fresh_ids = [2, 3, 4]
+        if brute_force:
+            insert(writer, BASE_ROWS + 1, 1.125)
+            fresh_ids = [BASE_ROWS + 1, 2, 3]
         new_snapshot = begin(new)
         require(old_snapshot != new_snapshot, "batch fixture snapshots match")
         check_heap_visibility(old, 1, True)
         check_heap_visibility(new, 1, False)
         physical = state(writer)
-        require(physical["n_slots"] == BASE_ROWS and physical["tail"] == physical["folded"] == 0,
-                f"fixture changed the base graph or overlay: {physical}")
+        require(physical["n_slots"] == BASE_ROWS and physical["folded"] == 0
+                and physical["tail"] == int(brute_force),
+                f"unexpected base graph or pending extent: {physical}")
+        if brute_force:
+            before = counters(writer)
         first_log = len(log.read_text().splitlines())
         controls = [prepare(old, "batch-off-old", 255.75, [256, 255, 254]),
-                    prepare(new, "batch-off-fresh", 1.25, [2, 3, 4])]
+                    prepare(new, "batch-off-fresh", 1.25, fresh_ids)]
         for client, (pending, query) in zip((old, new), controls):
             reply = finish_probe(client, "batch-off", (*pending, client.send(query)), trace)
             require(reply["graph_nonce"] == physical["graph_nonce"], "zero wait missed pinned graph")
         expect(not any("[page_resident_batch]" in line for line in log.read_text().splitlines()[first_log:]),
                "zero wait dispatched a resident batch")
 
+        window = "bf" if brute_force else "cagra"
+        if brute_force:
+            expect(counters(writer) == [before[0] + 2, before[1]],
+                   "zero BF window changed dispatch count or counted a scan twice")
         for client in (old, new):
-            client.sql("SET LOCAL cuvs.cagra_batch_wait_us=10000")
+            client.sql(f"SET LOCAL cuvs.{window}_batch_wait_us=10000")
         for _ in range(8):
             prepared = [prepare(old, "batch-on-old", 255.75, [256, 255, 254]),
-                        prepare(new, "batch-on-fresh", 1.25, [2, 3, 4])]
+                        prepare(new, "batch-on-fresh", 1.25, fresh_ids)]
             first_log = len(log.read_text().splitlines())
+            if brute_force:
+                before = counters(writer)
             markers = [client.send(query) for client, (_, query) in zip((old, new), prepared)]
             replies = [finish_probe(client, label, (*data, marker), trace) for client, label,
                        (data, _), marker in zip((old, new), ("batch-on-old", "batch-on-fresh"), prepared, markers)]
+            if brute_force:
+                after = counters(writer)
+                expect(after[0] == before[0] + 2, f"two BF scans changed search count: {before}, {after}")
+                dispatches = after[1] - before[1]
+                expect(dispatches in (1, 2), f"a positive BF window dispatched {dispatches} batches")
+                expect(all(reply["graph_nonce"] == physical["graph_nonce"] for reply in replies),
+                       "BF scans changed graph generation")
+                if dispatches == 1:
+                    emit(gate="two-snapshot-resident-bf-batch", dispatches=dispatches,
+                         snapshots=[old_snapshot, new_snapshot], graph_nonce=physical["graph_nonce"])
+                    return
+                continue
             events = [line for line in log.read_text().splitlines()[first_log:]
                       if "[page_resident_batch]" in line and "size=2 " in line and "status=0" in line]
             if events:
@@ -865,6 +907,10 @@ def resident_batch(cluster, trace):
                 emit(gate="two-snapshot-resident-batch", dispatches=events, snapshots=[old_snapshot, new_snapshot])
                 return
         raise Invalid("both readers were correct but never coalesced in the same resident dispatch")
+
+
+def resident_bf_batch(cluster, trace):
+    resident_batch(cluster, trace, brute_force=True)
 
 
 CASES = {
@@ -880,6 +926,7 @@ CASES = {
     "capacity": capacity,
     "mvcc": mvcc,
     "batch": resident_batch,
+    "bf-batch": resident_bf_batch,
 }
 
 FOLD_PHASES = {
@@ -905,7 +952,7 @@ def main():
         name, value = setting.split("=")
         settings[name] = value
 
-    if args.case in ("batch", "held-fold", "pinned-fold"):
+    if args.case in ("batch", "bf-batch", "held-fold", "pinned-fold"):
         settings["cuvs.page_resident_search"] = "on"
     if args.case in ("held-fold", "pinned-fold"):
         settings["cuvs.resident_supply"] = "off"
@@ -936,7 +983,7 @@ def main():
                 try:
                     setup(cluster, settings, nearest_base=args.case == "rank-red",
                           base_rows=4352 if args.case in ("base-filter", "base-filter-hold") else BASE_ROWS,
-                          base_x="i" if args.case == "batch" else None)
+                          base_x="i" if args.case in ("batch", "bf-batch") else None)
                     if phase:
                         fold(cluster, trace, daemon, phase)
                     else:

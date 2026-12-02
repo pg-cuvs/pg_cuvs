@@ -1509,7 +1509,8 @@ int
 cuvs_ipc_search_page_resident(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     const CuvsPageOverlayRequest *request, const float *query, int dim, int k,
     uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
-    uint32_t search_mode, uint32_t bf_precision, uint32_t cagra_batch_wait_us,
+    uint32_t search_mode, uint32_t bf_precision,
+    uint32_t cagra_batch_wait_us, uint32_t bf_batch_wait_us,
     const CuvsPageSupplement *supplement,
     CuvsPageResidentCursor *cursor,
     CuvsPageOverlayResult *base_results, size_t base_capacity,
@@ -1520,7 +1521,8 @@ cuvs_ipc_search_page_resident(const char *socket_path, uint32_t db_oid, uint32_t
         .db_oid = db_oid, .index_oid = index_oid, .dim = (uint32_t) dim, .k = (uint32_t) k,
         .metric = metric, .itopk_size = itopk_size, .search_width = search_width,
         .n_vecs = 1, .search_mode = search_mode, .bf_precision = bf_precision,
-        .use_cpu_hnsw = use_cpu_hnsw, .cagra_batch_wait_us = cagra_batch_wait_us};
+        .use_cpu_hnsw = use_cpu_hnsw, .cagra_batch_wait_us = cagra_batch_wait_us,
+        .bf_batch_wait_us = bf_batch_wait_us};
     CuvsPageResidentAdvance limits = {.base_k = cmd.k, .pending_limit = cmd.k};
     CuvsPageOverlayRequest frame;
     PageOverlayConnection connection;
