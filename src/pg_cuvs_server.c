@@ -698,6 +698,10 @@ static PageCagraGraph *g_page_graphs;
 static PageCagraGraph *g_page_ancestors;
 static int g_n_page_graphs;
 
+static size_t page_pin_bytes(const PageCagraGraph *page);
+static size_t page_pin_charge(const PageCagraGraph *page);
+static bool pin_budget_allows_locked(int dev, size_t extra);
+
 /* Under g_index_mutex. A feature without producers leaves its counter at zero. */
 static unsigned g_page_recovery_owners;
 static unsigned g_page_bf_owners;
@@ -1200,6 +1204,13 @@ page_graph_register_fold_locked(const PageGraphFoldRef *source,
         event->graph_nonce == parent->base_nonce ||
         bytes > SIZE_MAX - g_page_graph_bytes[parent->gpu])
         return false;
+
+    if (parent->user_pinned)
+    {
+        size_t charge = page_pin_charge(parent);
+        if (bytes > charge && !pin_budget_allows_locked(parent->gpu, bytes - charge))
+            return false;
+    }
 
     for (entry = g_page_graphs; entry; entry = entry->next)
     {
@@ -18183,6 +18194,20 @@ page_pin_bytes(const PageCagraGraph *page)
     return page->bytes + page->bf_bytes[0] + page->bf_bytes[1];
 }
 
+/* Reserve any growth of an offered generation before PostgreSQL commits it. */
+static size_t
+page_pin_charge(const PageCagraGraph *page)
+{
+    size_t bytes = page_pin_bytes(page);
+    if (page->fold_candidate)
+    {
+        size_t candidate = page_pin_bytes(page->fold_candidate);
+        if (candidate > bytes)
+            bytes = candidate;
+    }
+    return bytes;
+}
+
 /* The registry lock protects the shared legacy and page pin charge. */
 static bool
 pin_budget_allows_locked(int dev, size_t extra)
@@ -18205,7 +18230,7 @@ pin_budget_allows_locked(int dev, size_t extra)
     for (const PageCagraGraph *page = g_page_graphs; page; page = page->next)
         if (page->gpu == dev && page->user_pinned)
         {
-            size_t bytes = page_pin_bytes(page);
+            size_t bytes = page_pin_charge(page);
             if (bytes > limit)
                 return false;
             limit -= bytes;
@@ -18241,7 +18266,7 @@ handle_page_manual(int client_fd, const CuvsCmdFrame *cmd)
         status = CUVS_STATUS_NOT_FOUND;
     else if (graph->user_pinned)
         message = "already pinned";
-    else if (!pin_budget_allows_locked(graph->gpu, page_pin_bytes(graph)))
+    else if (!pin_budget_allows_locked(graph->gpu, page_pin_charge(graph)))
     {
         status = CUVS_STATUS_ERROR;
         message = "pin limit: page graph would exceed --pin-max-pct";
@@ -19070,7 +19095,11 @@ page_bf_complete(PageBfBuild *build, bool replied)
     }
 
     pthread_mutex_lock(&g_index_mutex);
-    if (bf && !graph->fold_retired && !g_shutdown)
+    size_t charge = page_pin_charge(graph);
+    size_t with_bf = page_pin_bytes(graph) + build->resident_bytes;
+    if (bf && !graph->fold_retired && !g_shutdown &&
+        (!graph->user_pinned || with_bf <= charge ||
+         pin_budget_allows_locked(graph->gpu, with_bf - charge)))
     {
         graph->bf[precision] = bf;
         graph->bf_bytes[precision] = build->resident_bytes;
@@ -20515,6 +20544,8 @@ page_fold_result_with_history_locked(const CuvsPageFoldResult *result, uint64_t 
         candidate->last_search_mode = parent->last_search_mode;
         candidate->bf_batch_count = parent->bf_batch_count;
         candidate->prefilter_fallback_count = parent->prefilter_fallback_count;
+        candidate->user_pinned = parent->user_pinned;
+        parent->user_pinned = false;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
         candidate->fold_pending_since = parent->fold_pending_since;
         candidate->fold_urgent_upto = parent->fold_urgent_upto;
