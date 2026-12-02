@@ -8698,6 +8698,31 @@ done:
     return ok;
 }
 
+/* A sharded CAGRA index (a "<db>_<idx>.shards" manifest in its index_dir) is read-only until pg_cuvs supports MVCC for it
+ * (decision 2026-12-02: MVCC first for single-GPU CAGRA; sharded and multi-GPU indexes stay write-locked meanwhile). A row added
+ * to one went only to its .delta sidecar, outside the WAL and visibility rules the single-GPU path follows, so it is refused here,
+ * before it is written anywhere. Every aminsert of a current build comes here: INSERT, COPY, and an UPDATE that adds an index
+ * entry (a non-HOT update, whichever column changed). A HOT update, DELETE, VACUUM and searches do not reach it. */
+static void
+cuvs_refuse_sharded_write(Relation indexRel)
+{
+    char        path[MAXPGPATH];
+    struct stat st;
+    const char *name = RelationGetRelationName(indexRel);
+
+    snprintf(path, sizeof(path), "%s/%u_%u.shards",
+             cuvs_resolve_index_dir_rel(indexRel), (uint32_t) MyDatabaseId, (uint32_t) RelationGetRelid(indexRel));
+    if (stat(path, &st) != 0)
+        return;
+    ereport(ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("pg_cuvs: sharded index \"%s\" does not accept new rows", name),
+             errdetail("A sharded CAGRA index is read-only until pg_cuvs supports MVCC for it: INSERT, COPY and an UPDATE "
+                       "that adds an index entry are refused; DELETE, VACUUM and searches work."),
+             errhint("To write to the table, rebuild the index as a single-GPU CAGRA index: SET cuvs.shard_count = 1; "
+                     "REINDEX INDEX %s;", quote_identifier(name))));
+}
+
 /* aminsert fires per inserted/updated row. Phase 3A: record the new vector in
  * the durable .delta sidecar so a query merges it with the base CAGRA results
  * — no rebuild, no stale reroute. The daemon is NOT told stale, so it keeps
@@ -8755,6 +8780,8 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
         if (cuvs_index_is_stale(oid))
             return false;
     }
+
+    cuvs_refuse_sharded_write(indexRel);
 
     cuvs_check_untyped_index_dimension(indexRel, heapRel, values[0]);
 

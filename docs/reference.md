@@ -348,6 +348,15 @@ co-deploy the extension and daemon (`make install && make install-server`).
 | `cuvs.shard_overfetch` | int | `0` | 0–4096 | USERSET | Extra candidates per shard before the global top-k merge |
 | `cuvs.parallel_fanout` | bool | `on` | — | USERSET | Dispatch per-shard searches concurrently (off = sequential) |
 
+**A sharded index is read-only.** Until pg_cuvs supports MVCC for sharded indexes, a sharded CAGRA
+index takes no new rows. INSERT, COPY and an UPDATE that adds an index entry stop with SQLSTATE
+`0A000` and the message `pg_cuvs: sharded index "..." does not accept new rows`. An UPDATE adds an
+index entry whenever it is not HOT, whichever column it changes. The HINT says how to make the
+table writable again: `SET cuvs.shard_count = 1; REINDEX INDEX ...` rebuilds the index as a
+single-GPU CAGRA index. The following still work: a HOT update, a row whose vector is NULL (it
+adds no index entry), DELETE, VACUUM and searches. Rows that an earlier version kept in a sharded
+index's `.delta` sidecar are still searched until the next REINDEX.
+
 ### IVF-PQ / streaming updates
 
 | GUC | Type | Default | Range | Set by | Purpose |
