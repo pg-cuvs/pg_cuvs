@@ -673,6 +673,11 @@ recover_index(Relation index, bool *loaded)
     lineage = cuvs_cagra_read_lineage(index, &meta, &remaining, &lsn);
     if (!lineage)
         return false;
+#ifndef CUVS_CAGRA_FOLD_ENABLED
+    /* A fold-off build authorizes the same committed base, but hydrates it
+     * from PostgreSQL rather than reading a native-fold checkpoint. */
+    remaining = 0;
+#endif
     XLogFlush(lsn);
     /* A previous PG life may hold the only copy that fits the VRAM budget.
      * Confirm its retirement before staging a replacement or selecting a file. */

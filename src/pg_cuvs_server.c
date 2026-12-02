@@ -702,7 +702,7 @@ static int g_n_page_graphs;
 static unsigned g_page_recovery_owners;
 static unsigned g_page_bf_owners;
 static unsigned g_shutdown_commands;
-#ifdef CUVS_PAGE_FORMAT
+#ifdef CUVS_CAGRA_FOLD_ENABLED
 /* How long a database stays quiet after a sweep found nothing to do: the
  * longest a committed index the daemon has no record of waits for a sweep,
  * and the interval of routine reconciliation sweeps. A lost graph of an
@@ -22891,6 +22891,7 @@ done:
     return status;
 }
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
 static void
 handle_page_sweep(int client_fd, const CuvsCmdFrame *cmd)
 {
@@ -22967,6 +22968,8 @@ handle_page_sweep(int client_fd, const CuvsCmdFrame *cmd)
         (void) send_all(client_fd, &request.generation, sizeof(request.generation));
 }
 
+#endif
+
 static void
 handle_page_recovery(int client_fd, const CuvsCmdFrame *cmd)
 {
@@ -22994,6 +22997,13 @@ handle_page_recovery(int client_fd, const CuvsCmdFrame *cmd)
         request.operation == CUVS_PAGE_RECOVERY_INSTALL ||
         (request.operation != CUVS_PAGE_RECOVERY_INSTALL_AUTHORIZED && (rows_fd >= 0 || request.placeholder_rows)))
         goto done;
+#ifndef CUVS_CAGRA_FOLD_ENABLED
+    if (request.target.folded || request.source.graph_nonce ||
+        (request.operation != CUVS_PAGE_RECOVERY_CHECK &&
+         request.operation != CUVS_PAGE_RECOVERY_RETIRE_AUTHORIZED &&
+         request.operation != CUVS_PAGE_RECOVERY_INSTALL_AUTHORIZED))
+        goto done;
+#endif
 
     if (request.operation == CUVS_PAGE_RECOVERY_CHECK)
     {
@@ -23004,6 +23014,7 @@ handle_page_recovery(int client_fd, const CuvsCmdFrame *cmd)
             page_storage_observe_locked(scope, &request);
         reply.status = page_recovery_resident_locked(cmd, &request) ?
             CUVS_STATUS_OK : CUVS_STATUS_NOT_FOUND;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
         /* This incarnation is committed and the sweep sees it, so its result
          * decides. A missing graph counts as lost until a later check finds
          * it resident: the database may already be quiet, and the recovery
@@ -23025,6 +23036,7 @@ handle_page_recovery(int client_fd, const CuvsCmdFrame *cmd)
                 reply.n_results = 1;
             }
         }
+#endif
         pthread_mutex_unlock(&g_index_mutex);
         page_storage_put(scope);
         release_retired_page_overlays();
