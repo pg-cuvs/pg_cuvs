@@ -33,7 +33,8 @@ receive_once(void *data)
 }
 
 static CuvsCmdFrame
-send_resident(const struct sockaddr_un *addr, int listener, uint32_t wait)
+send_resident(const struct sockaddr_un *addr, int listener, uint32_t search_mode, uint32_t cagra_wait,
+              uint32_t bf_wait)
 {
     ResidentWireProbe received = {.listener = listener};
     CuvsPageOverlayRequest requested = {.boot_id = 14, .base = {
@@ -49,7 +50,7 @@ send_resident(const struct sockaddr_un *addr, int listener, uint32_t wait)
 
     assert(pthread_create(&worker, NULL, receive_once, &received) == 0);
     assert(cuvs_ipc_search_page_resident(addr->sun_path, 11, 12, &requested, query, 4, 2,
-        CUVS_METRIC_L2, 128, 2, 0, 0, 0, wait, NULL, &cursor,
+        CUVS_METRIC_L2, 128, 2, 0, search_mode, 0, cagra_wait, bf_wait, NULL, &cursor,
         base, 2, pending, 2, &window, &latency, &progress) == CUVS_STATUS_NOT_FOUND);
     assert(cursor.fd == -1 && pthread_join(worker, NULL) == 0);
     requested.base.length = sizeof(requested);
@@ -76,12 +77,17 @@ main(void)
     listener = socket(AF_UNIX, SOCK_STREAM, 0);
     assert(listener >= 0 && bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0);
     assert(listen(listener, 1) == 0);
-    CuvsCmdFrame off = send_resident(&addr, listener, 0);
+    CuvsCmdFrame off = send_resident(&addr, listener, 0, 0, 0);
     assert(memcmp(&off, &expected, sizeof(off)) == 0);
-    CuvsCmdFrame on = send_resident(&addr, listener, 731);
+    CuvsCmdFrame on = send_resident(&addr, listener, 0, 731, 0);
     expected.cagra_batch_wait_us = 731;
     assert(memcmp(&on, &expected, sizeof(on)) == 0);
+    CuvsCmdFrame bf = send_resident(&addr, listener, 1, 0, 1294);
+    expected.search_mode = 1;
+    expected.cagra_batch_wait_us = 0;
+    expected.bf_batch_wait_us = 1294;
+    assert(memcmp(&bf, &expected, sizeof(bf)) == 0);
     assert(close(listener) == 0 && unlink(addr.sun_path) == 0 && rmdir(dir) == 0);
-    puts("PASS resident wait=0 baseline bytes and positive-window field");
+    puts("PASS resident wait=0 baseline bytes and independent positive windows");
     return 0;
 }

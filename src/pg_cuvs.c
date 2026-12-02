@@ -7873,6 +7873,7 @@ page_start_resident(IndexScanDesc scan, CuvsScanState *ss, const CuvsCagraMeta *
                                           cuvs_itopk_size, cuvs_search_width, cuvs_cpu_hnsw_fallback,
                                           cuvs_search_mode, cuvs_bf_precision,
                                           (uint32) cuvs_cagra_batch_wait_us,
+                                          (uint32) cuvs_bf_batch_wait_us,
                                           supplement.positions ? &supplement : NULL, cursor, base,
                                           CUVS_PAGE_SEARCH_MAX_K, pending, CUVS_PAGE_SEARCH_MAX_K,
                                           &window, latency, &progress);
