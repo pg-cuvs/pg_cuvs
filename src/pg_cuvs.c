@@ -11899,14 +11899,33 @@ cuvs_manual_rel(FunctionCallInfo fcinfo, uint32 op)
     Relation target = index_open(relid, NoLock);
     if (cuvs_relation_is_page_cagra(target))
     {
-        if (op != CUVS_OP_UNLOAD && op != CUVS_OP_UNPIN)
-            cuvs_require_legacy_operation(target);
         if (target->rd_createSubid != InvalidSubTransactionId ||
             target->rd_newRelfilelocatorSubid != InvalidSubTransactionId)
             ereport(ERROR,
                     (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-                     errmsg("cannot unload or unpin the legacy graph before the page-format build commits"),
+                     errmsg("cannot manage the graph before the page-format build commits"),
                      errhint("Run the operation after committing the index build.")));
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (op == CUVS_OP_LOAD)
+        {
+            bool loaded;
+
+            if (RecoveryInProgress() || !target->rd_index->indisvalid ||
+                !target->rd_index->indisready || !target->rd_index->indislive)
+                ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                errmsg("cannot load a page-format index during recovery or before it is usable")));
+            if (!cuvs_cagra_load_committed(target, &loaded))
+            {
+                CHECK_FOR_INTERRUPTS();
+                ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                errmsg("could not load the committed page-format graph")));
+            }
+            index_close(target, AccessShareLock);
+            PG_RETURN_TEXT_P(cstring_to_text(loaded ? "loaded" : "already resident"));
+        }
+#endif
+        if (op != CUVS_OP_UNLOAD && op != CUVS_OP_UNPIN)
+            cuvs_require_legacy_operation(target);
         if (op == CUVS_OP_UNLOAD)
             op = CUVS_OP_UNLOAD_PAGE_LEGACY;
     }

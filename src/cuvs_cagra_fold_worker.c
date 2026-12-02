@@ -640,7 +640,7 @@ authorize_index_recovery(Relation index, const CuvsCagraMeta *meta,
  * Returns true when the index needs nothing: the sweep cannot recover it,
  * or the daemon holds its head. */
 static bool
-recover_index(Relation index)
+recover_index(Relation index, bool *loaded)
 {
     CuvsCagraMeta meta;
     CuvsPageRecoveryRequest request = {
@@ -657,9 +657,11 @@ recover_index(Relation index)
     Relation heap = NULL;
     bool rehydrate = false, reconcile_due = false;
 
+    if (loaded)
+        *loaded = false;
     if (!RelationNeedsWAL(index) || !cuvs_cagra_has_pages(index) ||
         !cuvs_cagra_read_meta(index, &meta) || !meta.graph_nonce || meta.n_slots < 2)
-        return true;
+        return loaded == NULL;
     request.index_nonce = meta.index_nonce;
     request.base_nonce = meta.base_nonce;
     request.target = (CuvsPageRecoveryHead) {
@@ -770,8 +772,19 @@ recover_index(Relation index)
     if (corpus >= 0)
         FileClose(corpus);
     pfree(lineage);
+    if (loaded && status == CUVS_STATUS_OK)
+    {
+        *loaded = true;
+        return true;
+    }
     /* The next sweep confirms what this attempt registered. */
     return false;
+}
+
+bool
+cuvs_cagra_load_committed(Relation index, bool *loaded)
+{
+    return recover_index(index, loaded);
 }
 
 /* The launcher's answer for one database, passed in bgw_extra. */
@@ -858,7 +871,7 @@ cuvs_cagra_recovery_worker_main(Datum arg)
                 InvalidateCatalogSnapshot();
                 if (index && index->rd_rel->relkind == RELKIND_INDEX && index->rd_rel->relam == am &&
                     index->rd_index->indisvalid && index->rd_index->indisready &&
-                    index->rd_index->indislive && !recover_index(index))
+                    index->rd_index->indislive && !recover_index(index, NULL))
                     settled = false;
                 if (index)
                     relation_close(index, NoLock);

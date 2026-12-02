@@ -20,7 +20,7 @@ BEGIN
     BEGIN
         PERFORM pg_cuvs_load('page_dirty_idx'::regclass);
         RAISE EXCEPTION 'manual LOAD opened the legacy graph through a page-format index';
-    EXCEPTION WHEN feature_not_supported THEN
+    EXCEPTION WHEN object_not_in_prerequisite_state THEN
         NULL;
     END;
     BEGIN

@@ -178,6 +178,7 @@ extern int cuvs_test_rebuild_race;
 extern int cuvs_test_page_rebuild_timeout_s;
 #endif
 void cuvs_cagra_register_recovery_launcher(void);
+bool cuvs_cagra_load_committed(Relation index, bool *loaded);
 const char *cuvs_cagra_recovery_options(Relation index, int *degree,
                                       int *intermediate, uint32 *algo);
 
