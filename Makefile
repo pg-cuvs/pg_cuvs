@@ -411,7 +411,7 @@ install-server-test: server-test
 # Deliberately independent of PGXS/pg_config/CUDA so it runs on a laptop.
 # librt exists on Linux (CI/VM) but not macOS — link it only where present.
 TEST_RT_LIB := $(shell [ "$$(uname -s)" = "Linux" ] && echo -lrt)
-test-unit: test-compact-retry test-device-norm test-failed-allocation test-build-oom-log test-peak-log-switch test/unit/test_cuvs_util.c src/cuvs_util.c src/cuvs_util.h src/cuvs_ipc.h \
+test-unit: test-gpu-devices-daemon test-compact-retry test-device-norm test-failed-allocation test-build-oom-log test-peak-log-switch test/unit/test_cuvs_util.c src/cuvs_util.c src/cuvs_util.h src/cuvs_ipc.h \
            test/unit/test_build_corpus.c src/cuvs_build_corpus.c src/cuvs_build_corpus.h \
            test-hnsw-build test-hnsw-build-ipc test-hnsw-owner-lease test-hnsw-ace-quality test-hnsw-admission test-admission-contract \
            test-hnsw-nn-policy test-hnsw-nn-route test-hnsw-nn-precision test-hnsw-nn-capacity test-hnsw-nn-sdk-params test-hnsw-nn-consumer test-hnsw-nn-upper-receipt test-hnsw-nn-center test-hnsw-nn-mutations test-hnsw-ace-origin-json test-hnsw-ace-planner-branch test-hnsw-sdk-plan-gate test-hnsw-gpu-link-lines \
@@ -1768,6 +1768,17 @@ test-rmm-pending:
 # ADR-089 AR8 pool-capacity premise through the actual daemon source (Linux
 # CPU CI): Q6 shape refused, order AR1 -> AR8 -> AR6 -> make_room, nothing
 # evicted or reserved, err_out and [admit] fields, knob parsing.
+# --gpu-devices: a malformed, repeated or absent id refuses daemon startup (CPU shim).
+EXTRA_CLEAN += test-gpu-devices-daemon
+.PHONY: test-gpu-devices-daemon
+test-gpu-devices-daemon:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
+		test/unit/test_gpu_devices_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-gpu-devices-daemon
+	./test-gpu-devices-daemon
+
 EXTRA_CLEAN += test-ar8-daemon
 .PHONY: test-ar8-daemon
 test-ar8-daemon:

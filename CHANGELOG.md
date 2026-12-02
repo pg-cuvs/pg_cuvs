@@ -61,6 +61,10 @@ exists for 0.9.0.
 - The GPU statistics functions and views now filter per-index rows by table SELECT privilege and row-level security visibility. Daemon-wide cache/memory statistics are visible to superusers and members of `pg_monitor` or `pg_read_all_stats`; the four statistics views are granted to PUBLIC while the functions enforce the row filter.
 - `pg_cuvs_reset_circuit` now requires ownership of the index or superuser privileges instead of being callable by every role.
 - A request for more results than one CAGRA search can return is answered exactly from brute-force data when possible instead of allowing the daemon search call to fail fatally; when the required data is unavailable the caller receives an ordinary error.
+- `pg_cuvs_server --gpu-devices` reads its list strictly. Each id was read with `atoi()`, so
+  `0-7` meant GPU 0 alone, `-1` passed the range check, and an id listed twice was dropped
+  without a word. A malformed id, a repeated id, an empty list or a missing value now stops
+  startup with a message naming the problem, as an id the host does not have already did.
 - The managed large_workspace estimate of a CAGRA build whose kNN graph is built with
   IVF-PQ (`build_algo = ivf_pq`, or `auto` resolved to IVF-PQ) is now
   `n × (5 × intermediate_graph_degree + 4)` bytes instead of also counting the
