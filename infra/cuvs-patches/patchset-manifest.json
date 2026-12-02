@@ -45,6 +45,10 @@
     {
       "path": "0007-cagra-prune-rank-index.patch",
       "sha256": "dae5a4fa072bbfeb3676d4d83677913bd922445aca41026815b0028d2685fe6d"
+    },
+    {
+      "path": "0008-device-dynamic-smem-cap.patch",
+      "sha256": "48a7e530b569bd2c8b3985c0667e80d2f0f2ce45f81439986eda607061d33c2f"
     }
   ],
   "runtime_markers": {
@@ -117,6 +121,14 @@
     "cpp/src/neighbors/detail/cagra/graph_core.cuh": {
       "base_sha256": "c77ad7878831d73a9dd637bb1e35b6450a6e4588312149b48580816b08cbb0d9",
       "final_sha256": "8b2fb100d45f7168bb20a343a3fccb368a2b476da6a52ba1e505eac2a2f77baa"
+    },
+    "cpp/src/neighbors/detail/smem_utils.cuh": {
+      "base_sha256": "c404afd43e0bb90f525cf720e4a8341ba554c8fd6176b32a9643a4a7073896d0",
+      "final_sha256": "a06584debba78f7824660410b9a18153cff5c191be2494820710d6a8ab2f216d"
+    },
+    "cpp/src/neighbors/detail/cagra/search_multi_cta_kernel-inl.cuh": {
+      "base_sha256": "393c0751e94db86802764302f2861b4009019a1430d1a142e76124d703f4f95d",
+      "final_sha256": "fea41a1665e27a6ffca21199f37d168257a9705ecfb5849b06720b48818f57ed"
     }
   },
   "source_prefix_states": {

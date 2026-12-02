@@ -12,8 +12,13 @@ readonly EXPECTED_PATCH4_SHA="8777280bc918cc26e8bca0bbf38021e1e901ccda8510e54373
 readonly EXPECTED_PATCH5_SHA="9fdaa065195e5234097c1083ffd5b984bb9ff79b10991bc4626649a9cd58b86b"
 readonly EXPECTED_PATCH6_SHA="3acd107a74bd0fc29ee72e2e206558f86d4bc374e506775af60496b87ae48fa4"
 readonly EXPECTED_PATCH7_SHA="dae5a4fa072bbfeb3676d4d83677913bd922445aca41026815b0028d2685fe6d"
+readonly EXPECTED_PATCH8_SHA="48a7e530b569bd2c8b3985c0667e80d2f0f2ce45f81439986eda607061d33c2f"
+readonly EXPECTED_BASE_SMEM_UTILS_SHA="c404afd43e0bb90f525cf720e4a8341ba554c8fd6176b32a9643a4a7073896d0"
+readonly EXPECTED_FINAL_SMEM_UTILS_SHA="a06584debba78f7824660410b9a18153cff5c191be2494820710d6a8ab2f216d"
+readonly EXPECTED_BASE_MULTI_CTA_KERNEL_SHA="393c0751e94db86802764302f2861b4009019a1430d1a142e76124d703f4f95d"
+readonly EXPECTED_FINAL_MULTI_CTA_KERNEL_SHA="fea41a1665e27a6ffca21199f37d168257a9705ecfb5849b06720b48818f57ed"
 readonly EXPECTED_RAFT_PATCH_SHA="a2d153ccc4a6b3d61bf4c9bbadf6c98f8e104a85352312d2588b90899c58058c"
-readonly EXPECTED_PATCHSET_MANIFEST_SHA="c7497eebae3b86b9e74d9dfca11630a44f94f4af6b96831519f9f83d128ad548"
+readonly EXPECTED_PATCHSET_MANIFEST_SHA="7d90b70b1ea6b0797d6cb573e3d5f366ce1a4b0d8a9c2086bd64410c56c5dabe"
 readonly EXPECTED_BASE_HNSW_HPP_SHA="6c8530e39c6ed5fa4eb3fe7b9c6c24022842147c41814fc4c130fdb5a6b8fd0b"
 readonly EXPECTED_PATCH1_HNSW_HPP_SHA="49adab846921272a2aaf28f3c5749fb85925fbfde8ca43cd0af61e51adcbba99"
 readonly EXPECTED_PATCH3_HNSW_HPP_SHA="88192b1da4cb50a2de5a0f374854c1d0659734215136f86d7e53e52c0a1dc911"
@@ -54,6 +59,7 @@ readonly PATCH4_FILE="${SCRIPT_DIR}/0004-hnsw-upper-precision.patch"
 readonly PATCH5_FILE="${SCRIPT_DIR}/0005-hnsw-resident-nn-upper.patch"
 readonly PATCH6_FILE="${SCRIPT_DIR}/0006-cagra-consumer-row-sort.patch"
 readonly PATCH7_FILE="${SCRIPT_DIR}/0007-cagra-prune-rank-index.patch"
+readonly PATCH8_FILE="${SCRIPT_DIR}/0008-device-dynamic-smem-cap.patch"
 readonly RAFT_PATCH_FILE="${SCRIPT_DIR}/raft/0001-raft-select-k-key-bitwidth.patch"
 readonly PATCHSET_MANIFEST_FILE="${SCRIPT_DIR}/patchset-manifest.json"
 readonly HNSW_HPP_REL="cpp/src/neighbors/detail/hnsw.hpp"
@@ -65,6 +71,8 @@ readonly PRECISION_HEADER_REL="cpp/src/neighbors/detail/hnsw_precision.hpp"
 readonly NN_CONTRACT_REL="cpp/src/neighbors/detail/cuvs_hnsw_nn_upper_contract.h"
 readonly ROW_SORT_PLAN_REL="cpp/src/neighbors/detail/cagra/consumer_row_sort_plan.hpp"
 readonly GRAPH_CORE_REL="cpp/src/neighbors/detail/cagra/graph_core.cuh"
+readonly MULTI_CTA_KERNEL_REL="cpp/src/neighbors/detail/cagra/search_multi_cta_kernel-inl.cuh"
+readonly SMEM_UTILS_REL="cpp/src/neighbors/detail/smem_utils.cuh"
 readonly EXPECTED_TRACKED_0001="$(printf '%s\n' "$HNSW_HPP_REL" | LC_ALL=C sort)"
 readonly EXPECTED_TRACKED_0002="$(printf '%s\n' "$HNSW_CPP_REL" "$HNSW_HPP_REL" | LC_ALL=C sort)"
 readonly EXPECTED_TRACKED_0003="$(printf '%s\n' "$CAGRA_BUILD_REL" "$CAGRA_CPP_REL" "$HNSW_CPP_REL" "$HNSW_HPP_REL" | LC_ALL=C sort)"
@@ -73,6 +81,8 @@ readonly EXPECTED_TRACKED_0004="$EXPECTED_TRACKED_0003"
 readonly EXPECTED_TRACKED_0005="$EXPECTED_TRACKED_0003"
 readonly EXPECTED_TRACKED_0006="$EXPECTED_TRACKED_0003"
 readonly EXPECTED_TRACKED_0007="$(printf '%s\n' "$GRAPH_CORE_REL" "$CAGRA_BUILD_REL" "$CAGRA_CPP_REL" "$HNSW_CPP_REL" "$HNSW_HPP_REL" | LC_ALL=C sort)"
+
+readonly EXPECTED_TRACKED_0008="$(printf '%s\n' "$EXPECTED_TRACKED_0007" "$SMEM_UTILS_REL" "$MULTI_CTA_KERNEL_REL" | LC_ALL=C sort)"
 
 if [[ $# -ne 3 ]]; then
   echo "usage: $0 CUVS_SOURCE_ROOT EMPTY_ISOLATED_INSTALL_PREFIX SDK_BUILD_DIR" >&2
@@ -154,6 +164,7 @@ readonly PATCH4_SHA="$(sha256_of "$PATCH4_FILE")"
 readonly PATCH5_SHA="$(sha256_of "$PATCH5_FILE")"
 readonly PATCH6_SHA="$(sha256_of "$PATCH6_FILE")"
 readonly PATCH7_SHA="$(sha256_of "$PATCH7_FILE")"
+readonly PATCH8_SHA="$(sha256_of "$PATCH8_FILE")"
 readonly RAFT_PATCH_SHA="$(sha256_of "$RAFT_PATCH_FILE")"
 readonly PATCHSET_MANIFEST_SHA="$(sha256_of "$PATCHSET_MANIFEST_FILE")"
 for patch_tuple in \
@@ -164,6 +175,7 @@ for patch_tuple in \
   "0005:$PATCH5_SHA:$EXPECTED_PATCH5_SHA" \
   "0006:$PATCH6_SHA:$EXPECTED_PATCH6_SHA" \
   "0007:$PATCH7_SHA:$EXPECTED_PATCH7_SHA" \
+  "0008:$PATCH8_SHA:$EXPECTED_PATCH8_SHA" \
   "raft-0001:$RAFT_PATCH_SHA:$EXPECTED_RAFT_PATCH_SHA" \
   "manifest:$PATCHSET_MANIFEST_SHA:$EXPECTED_PATCHSET_MANIFEST_SHA"; do
   IFS=: read -r patch_name actual_sha expected_sha <<< "$patch_tuple"
@@ -235,13 +247,14 @@ source_state_matches() {
       expected_tracked="$EXPECTED_TRACKED_0006"
       expected_untracked="$(printf '%s\n' "$ACE_GUARD_REL" "$PRECISION_HEADER_REL" "$NN_CONTRACT_REL" "$ROW_SORT_PLAN_REL" | LC_ALL=C sort)"
       ;;
-    7)
+    7|8)
       # 0001..0006 and 0007 (graph_core.cuh, which no earlier patch changes).
       expected_hpp="$EXPECTED_FINAL_HNSW_HPP_SHA"
       expected_cpp="$EXPECTED_FINAL_HNSW_CPP_SHA"
       expected_cagra="$EXPECTED_PATCHED_CAGRA_CPP_SHA"
       expected_cagra_build="$EXPECTED_FINAL_CAGRA_BUILD_SHA"
       expected_tracked="$EXPECTED_TRACKED_0007"
+      [[ "$prefix_level" == 8 ]] && expected_tracked="$EXPECTED_TRACKED_0008"
       expected_untracked="$(printf '%s\n' "$ACE_GUARD_REL" "$PRECISION_HEADER_REL" "$NN_CONTRACT_REL" "$ROW_SORT_PLAN_REL" | LC_ALL=C sort)"
       ;;
     4+6|4+6+7)
@@ -257,7 +270,7 @@ source_state_matches() {
       ;;
     *) return 1 ;;
   esac
-  # Which patches the state contains (ordinal levels 0..7 or 4+6[+7]).
+  # Which patches the state contains (ordinal levels 0..8 or 4+6[+7]).
   local has3=0 has4=0 has5=0 has6=0 has7=0
   case "$prefix_level" in
     4+6) has3=1; has4=1; has6=1 ;;
@@ -307,6 +320,15 @@ source_state_matches() {
     source_file_matches "$GRAPH_CORE_REL" "$EXPECTED_BASE_GRAPH_CORE_SHA" || return 1
   fi
 
+  local expected_smem="$EXPECTED_BASE_SMEM_UTILS_SHA"
+  local expected_multi_cta="$EXPECTED_BASE_MULTI_CTA_KERNEL_SHA"
+  if [[ "$prefix_level" == 8 ]]; then
+    expected_smem="$EXPECTED_FINAL_SMEM_UTILS_SHA"
+    expected_multi_cta="$EXPECTED_FINAL_MULTI_CTA_KERNEL_SHA"
+  fi
+  source_file_matches "$SMEM_UTILS_REL" "$expected_smem" || return 1
+  source_file_matches "$MULTI_CTA_KERNEL_REL" "$expected_multi_cta" || return 1
+
   actual_tracked="$(git -C "$SOURCE_ROOT" diff --name-only HEAD | LC_ALL=C sort)"
   actual_untracked="$(git -C "$SOURCE_ROOT" ls-files --others --exclude-standard | LC_ALL=C sort)"
   actual_ignored="$(git -C "$SOURCE_ROOT" ls-files --others --ignored --exclude-standard | LC_ALL=C sort)"
@@ -317,7 +339,7 @@ source_state_matches() {
 }
 
 SOURCE_PATCH_LEVEL=""
-for candidate_level in 0 1 2 3 4 5 6 7 4+6 4+6+7; do
+for candidate_level in 0 1 2 3 4 5 6 7 8 4+6 4+6+7; do
   if source_state_matches "$candidate_level"; then
     if [[ -n "$SOURCE_PATCH_LEVEL" ]]; then
       echo "source checkout ambiguously matches multiple patch-prefix states" >&2
@@ -327,7 +349,7 @@ for candidate_level in 0 1 2 3 4 5 6 7 4+6 4+6+7; do
   fi
 done
 if [[ -z "$SOURCE_PATCH_LEVEL" ]]; then
-  echo "source checkout is not clean, an exact ordered patch prefix from 0001 through 0007, or 0001..0004+0006[+0007]" >&2
+  echo "source checkout is not clean, an exact ordered patch prefix from 0001 through 0008, or 0001..0004+0006[+0007]" >&2
   echo "tracked changes:" >&2
   git -C "$SOURCE_ROOT" diff --name-only HEAD >&2
   echo "untracked/ignored paths:" >&2
@@ -383,8 +405,12 @@ if [[ "$SOURCE_PATCH_LEVEL" == 6 ]]; then
   apply_next_patch "$PATCH7_FILE" 7
   SOURCE_PATCH_LEVEL=7
 fi
-if [[ "$SOURCE_PATCH_LEVEL" != 7 ]] || ! source_state_matches 7; then
-  echo "source checkout did not reach the exact complete 0001..0007 patch state" >&2
+if [[ "$SOURCE_PATCH_LEVEL" == 7 ]]; then
+  apply_next_patch "$PATCH8_FILE" 8
+  SOURCE_PATCH_LEVEL=8
+fi
+if [[ "$SOURCE_PATCH_LEVEL" != 8 ]] || ! source_state_matches 8; then
+  echo "source checkout did not reach the exact complete 0001..0008 patch state" >&2
   exit 2
 fi
 
@@ -777,7 +803,7 @@ echo "source=$SOURCE_ROOT"
 echo "source_commit=$ACTUAL_COMMIT"
 echo "source_archive_sha256=$EXPECTED_SOURCE_ARCHIVE_SHA"
 echo "source_initial_patch_level=$INITIAL_PATCH_LEVEL"
-echo "patch_prefix=0001+0002+0003+0004+0005+0006+0007"
+echo "patch_prefix=0001+0002+0003+0004+0005+0006+0007+0008"
 echo "0001_patch_sha256=$PATCH1_SHA"
 echo "0002_patch_sha256=$PATCH2_SHA"
 echo "0003_patch_sha256=$PATCH3_SHA"
@@ -785,6 +811,9 @@ echo "0004_patch_sha256=$PATCH4_SHA"
 echo "0005_patch_sha256=$PATCH5_SHA"
 echo "0006_patch_sha256=$PATCH6_SHA"
 echo "0007_patch_sha256=$PATCH7_SHA"
+echo "0008_patch_sha256=$PATCH8_SHA"
+echo "smem_utils_sha256=$(sha256_of "${SOURCE_ROOT}/${SMEM_UTILS_REL}")"
+echo "multi_cta_kernel_sha256=$(sha256_of "${SOURCE_ROOT}/${MULTI_CTA_KERNEL_REL}")"
 echo "raft_select_k_patch_sha256=$RAFT_PATCH_SHA"
 echo "patchset_manifest_sha256=$PATCHSET_MANIFEST_SHA"
 echo "hnsw_hpp_sha256=$(sha256_of "${SOURCE_ROOT}/${HNSW_HPP_REL}")"
@@ -1283,13 +1312,16 @@ cp "$cuvs_cache" "${RUN_ROOT}/CMakeCache-final.txt"
 cat > "${RUN_ROOT}/sdk-provenance.txt" <<EOF
 source_commit=$ACTUAL_COMMIT
 source_archive_sha256=$EXPECTED_SOURCE_ARCHIVE_SHA
-patch_prefix=0001+0002+0003+0004+0005+0006+0007
+patch_prefix=0001+0002+0003+0004+0005+0006+0007+0008
 patch_0001_sha256=$PATCH1_SHA
 patch_0002_sha256=$PATCH2_SHA
 patch_0003_sha256=$PATCH3_SHA
 patch_0004_sha256=$PATCH4_SHA
 patch_0006_sha256=$PATCH6_SHA
 patch_0007_sha256=$PATCH7_SHA
+patch_0008_sha256=$PATCH8_SHA
+source_smem_utils_sha256=$(sha256_of "${SOURCE_ROOT}/${SMEM_UTILS_REL}")
+source_multi_cta_kernel_sha256=$(sha256_of "${SOURCE_ROOT}/${MULTI_CTA_KERNEL_REL}")
 raft_select_k_patch_sha256=$RAFT_PATCH_SHA
 patchset_manifest_sha256=$PATCHSET_MANIFEST_SHA
 source_hnsw_hpp_sha256=$(sha256_of "${SOURCE_ROOT}/${HNSW_HPP_REL}")
