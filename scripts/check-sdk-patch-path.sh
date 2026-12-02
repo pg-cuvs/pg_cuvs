@@ -2,15 +2,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, JAESOL SHIN
 # SPDX-License-Identifier: PostgreSQL
 # Pre-PR check of the patched cuVS SDK build path. Needs git, python3 and make;
-# no CUDA, no GPU, no pg_config.
-#   1. infra/cuvs-patches 0001..0007 apply to the pinned cuVS source and every manifest hash
+# and a C++17 compiler. No CUDA, GPU or pg_config.
+#   1. infra/cuvs-patches 0001..0008 apply to the pinned cuVS source and every manifest hash
 #      matches (scripts/prepare-patched-cuvs-source.sh).
 #   2. scripts/verify-hnsw-sdk-plan.py accepts the patched planner source.
 #   3. With CUVS_SDK_SOURCE_INCLUDE set, the Makefile's nvcc command for src/cuvs_wrapper.o
 #      and the extension/daemon link flags carry what the patched planner needs. With it
 #      empty, the nvcc command does not carry --expt-relaxed-constexpr (builds without the
 #      planner are unchanged).
-# The 0001..0007 patch glob and the manifest file count come from
+# The 0001..0008 patch glob and the manifest file count come from
 # prepare-patched-cuvs-source.sh; this script does not check them itself.
 # The temporary patched tree is removed on every normal exit, on errors and on
 # SIGINT/SIGTERM; after SIGKILL it stays in the temporary directory.
@@ -95,6 +95,32 @@ for var in SHLIB_LINK SERVER_LDFLAGS; do
 done
 [[ "$fail" == 0 ]] || { echo "nvcc: $nvcc_line"; echo "nvcc (default): $nvcc_default"; echo "links: $links"; exit 1; }
 echo "OK: patch set, planner source and planner build flags"
+
+mkdir -p "$TMP/stub/raft/core" "$TMP/stub/raft/util"
+: > "$TMP/stub/raft/util/cudart_utils.hpp"
+cat > "$TMP/stub/raft/core/error.hpp" <<'HEADER'
+#define RAFT_CUDA_TRY(x) do { if ((x) != cudaSuccess) throw std::runtime_error("CUDA error"); } while (0)
+#define RAFT_EXPECTS(x, ...) do { if (!(x)) throw std::runtime_error("CUDA error"); } while (0)
+HEADER
+"${CXX:-c++}" -std=c++17 -pthread -I"$TMP/stub" -I"$SRC/neighbors/detail" \
+  "$ROOT/test/unit/test_sdk_smem_cap.cpp" -o "$TMP/test_sdk_smem_cap"
+for mode in warm opt-in errors; do
+  "$TMP/test_sdk_smem_cap" "$mode"
+done
+mkdir -p "$TMP/stock"
+git -C "$TMP/cuvs" show level-0007:cpp/src/neighbors/detail/smem_utils.cuh > "$TMP/stock/smem_utils.cuh"
+"${CXX:-c++}" -std=c++17 -pthread -DSDK_SMEM_STOCK -I"$TMP/stub" -I"$TMP/stock" \
+  "$ROOT/test/unit/test_sdk_smem_cap.cpp" -o "$TMP/test_sdk_smem_stock"
+for mode in warm opt-in; do
+  stock_rc=0
+  "$TMP/test_sdk_smem_stock" "$mode" > "$TMP/stock-$mode.log" 2>&1 || stock_rc=$?
+  [[ "$stock_rc" == 1 ]]
+  grep -Fx "launch exceeds this device's cap" "$TMP/stock-$mode.log" >/dev/null
+done
+echo "OK: stock MULTI_CTA warm-up and opt-in controls failed as expected"
+grep -Fxq '  cuvs::neighbors::detail::launch_kernel_with_context_smem_cap(kernel, smem_size, kernel_launcher);' \
+  "$SRC/neighbors/detail/cagra/search_multi_cta_kernel-inl.cuh"
+echo "OK: MULTI_CTA dynamic shared memory cap per CUDA context"
 
 if [[ "$manual_checks" == 1 ]]; then
   git -C "$TMP/cuvs" show level-0005:cpp/src/neighbors/detail/cagra/cagra_build.cuh > "$TMP/canonical.cuh"

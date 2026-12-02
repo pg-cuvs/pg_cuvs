@@ -1,0 +1,62 @@
+diff --git a/cpp/src/neighbors/detail/cagra/search_multi_cta_kernel-inl.cuh b/cpp/src/neighbors/detail/cagra/search_multi_cta_kernel-inl.cuh
+index ff24724..3170540 100644
+--- a/cpp/src/neighbors/detail/cagra/search_multi_cta_kernel-inl.cuh
++++ b/cpp/src/neighbors/detail/cagra/search_multi_cta_kernel-inl.cuh
+@@ -629,7 +629,7 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
+                                                          num_executed_iterations,
+                                                          sample_filter);
+   };
+-  cuvs::neighbors::detail::safely_launch_kernel_with_smem_size(kernel, smem_size, kernel_launcher);
++  cuvs::neighbors::detail::launch_kernel_with_context_smem_cap(kernel, smem_size, kernel_launcher);
+ }
+
+ }  // namespace multi_cta_search
+diff --git a/cpp/src/neighbors/detail/smem_utils.cuh b/cpp/src/neighbors/detail/smem_utils.cuh
+index 73bc8c5..bf1e72b 100644
+--- a/cpp/src/neighbors/detail/smem_utils.cuh
++++ b/cpp/src/neighbors/detail/smem_utils.cuh
+@@ -8,6 +8,7 @@
+ #include <cstdint>
+ #include <mutex>
+ #include <raft/core/error.hpp>
++#include <raft/util/cudart_utils.hpp>
+
+ namespace cuvs::neighbors::detail {
+
+@@ -70,4 +71,36 @@ void safely_launch_kernel_with_smem_size(KernelT const& kernel,
+   return launch(kernel);
+ }
+
++inline auto dynamic_smem_update_mutex() -> std::mutex&
++{
++  static std::mutex mutex;
++  return mutex;
++}
++
++/** Raise the launch kernel's dynamic shared-memory cap on the current CUDA
++ * context only when it is below the requested size. Preserve any higher cap,
++ * including the device default. */
++template <typename KernelT, typename KernelLauncherT>
++void launch_kernel_with_context_smem_cap(KernelT const& kernel,
++                                         uint32_t smem_size,
++                                         KernelLauncherT const& launch)
++{
++  auto read_cap = [&]() {
++    cudaFuncAttributes attrs{};
++    RAFT_CUDA_TRY(cudaFuncGetAttributes(&attrs, kernel));
++    return static_cast<uint32_t>(attrs.maxDynamicSharedSizeBytes);
++  };
++
++  if (smem_size > read_cap()) {
++    // All call sites can update an attribute of the same kernel. Recheck
++    // under their shared lock so concurrent requests never lower the cap.
++    std::lock_guard<std::mutex> guard(dynamic_smem_update_mutex());
++    if (smem_size > read_cap()) {
++      RAFT_CUDA_TRY(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
++                                       smem_size));
++    }
++  }
++  return launch(kernel);
++}
++
+ }  // namespace cuvs::neighbors::detail
