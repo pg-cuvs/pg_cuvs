@@ -520,7 +520,7 @@ send_build_approval(int fd)
 /* Once approved, receive the complete result (including a page nonce)
  * without running the interruptible wait callback. */
 static int
-recv_build_terminal(int fd, uint64_t *graph_nonce_out, bool approved)
+recv_build_terminal(int fd, uint64_t *graph_nonce_out, bool *page_pin_out, bool approved)
 {
     CuvsReplyHeader hdr;
 
@@ -531,19 +531,21 @@ recv_build_terminal(int fd, uint64_t *graph_nonce_out, bool approved)
     if (hdr.status == CUVS_STATUS_OK && graph_nonce_out &&
         recv_all(fd, graph_nonce_out, sizeof(*graph_nonce_out)) != 0)
         return CUVS_STATUS_ERROR;
+    if (page_pin_out && graph_nonce_out && hdr.status == CUVS_STATUS_OK)
+        *page_pin_out = hdr.n_results == 1;
     if (approved && g_build_terminal_cb)
         g_build_terminal_cb();
     return (int) hdr.status;
 }
 
 static int
-recv_build_result(int fd, bool approval_protocol, uint64_t *graph_nonce_out)
+recv_build_result(int fd, bool approval_protocol, uint64_t *graph_nonce_out, bool *page_pin_out)
 {
     CuvsReplyHeader hdr;
     int waiting;
 
     if (!approval_protocol)
-        return recv_build_terminal(fd, graph_nonce_out, false);
+        return recv_build_terminal(fd, graph_nonce_out, page_pin_out, false);
     if (g_wait_cb && g_wait_cb())
         return CUVS_STATUS_CANCELED;
     waiting = recv_all_interruptible(fd, &hdr, sizeof(hdr), 0);
@@ -559,7 +561,7 @@ recv_build_result(int fd, bool approval_protocol, uint64_t *graph_nonce_out)
     waiting = send_build_approval(fd);
     if (waiting != CUVS_STATUS_OK)
         return waiting;
-    return recv_build_terminal(fd, graph_nonce_out, true);
+    return recv_build_terminal(fd, graph_nonce_out, page_pin_out, true);
 }
 
 /* the identity set for this index goes with this one frame only, so a path that does not set it sends 0 and is refused.
@@ -2804,7 +2806,8 @@ cuvs_ipc_build(
     uint32_t       intermediate_graph_degree,
     uint32_t       build_algo,
     const CuvsPageBuildRequest *page_build,
-    uint64_t       *graph_nonce_out)
+    uint64_t       *graph_nonce_out,
+    bool           *page_pin_out)
 {
     char shm_key[64] = "";
     int  legacy_shm_fd = -1;   /* CORPUS_HEAP only: created + unlinked here */
@@ -2814,6 +2817,8 @@ cuvs_ipc_build(
     CuvsCmdFrame cmd;
     char dir_buf[CUVS_PAGE_INDEX_DIR_SIZE] = {0};
 
+    if (page_pin_out)
+        *page_pin_out = false;
     if (page_build && index_dir && strlen(index_dir) >= sizeof(dir_buf))
         return CUVS_STATUS_INVALID_PAGE_ROOT;
 
@@ -2879,7 +2884,7 @@ cuvs_ipc_build(
     if (cuvs_fd_send(sock, pass_fd, dir_buf, sizeof(dir_buf)) < 0)
         goto cleanup;
 
-    rc = recv_build_result(sock, approval_protocol, page_build ? graph_nonce_out : NULL);
+    rc = recv_build_result(sock, approval_protocol, page_build ? graph_nonce_out : NULL, page_pin_out);
 
 cleanup:
     if (sock >= 0)
@@ -2981,7 +2986,7 @@ cuvs_ipc_build_flat(
     if (cuvs_fd_send(sock, pass_fd, dir_buf, sizeof(dir_buf)) < 0)
         goto cleanup;
 
-    rc = recv_build_result(sock, approval_protocol, NULL);
+    rc = recv_build_result(sock, approval_protocol, NULL, NULL);
 
 cleanup:
     if (sock >= 0)
@@ -3070,7 +3075,7 @@ cuvs_ipc_build_multi(
     if (send_all(sock, partials, (size_t)n_partials * sizeof(CuvsPartialDesc)) < 0)
         goto cleanup;
 
-    rc = recv_build_result(sock, approval_protocol, NULL);
+    rc = recv_build_result(sock, approval_protocol, NULL, NULL);
 
 cleanup:
     if (sock >= 0)
@@ -3970,7 +3975,7 @@ cuvs_ipc_build_ivfpq(
     if (cuvs_fd_send(sock, -1, dir_buf, sizeof(dir_buf)) < 0)
         goto cleanup;
 
-    rc = recv_build_result(sock, approval_protocol, NULL);
+    rc = recv_build_result(sock, approval_protocol, NULL, NULL);
 
 cleanup:
     if (sock >= 0) close(sock);

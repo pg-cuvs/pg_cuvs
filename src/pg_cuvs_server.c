@@ -12227,6 +12227,16 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
         CuvsReplyHeader reply = {0};
 
         PageCagraGraph *entry = NULL;
+        /* A PAGE_BUILD success reply uses n_results to announce an older
+         * user pin on this OID. Ordinary builds need no commit handshake. */
+        for (const PageCagraGraph *page = g_page_graphs; page; page = page->next)
+            if (page->user_pinned && page->system_identifier == page_build->system_identifier &&
+                page->db_oid == cmd->db_oid && page->index_oid == cmd->index_oid &&
+                page->index_nonce != page_build->index_nonce)
+            {
+                reply.n_results = 1;
+                break;
+            }
 
         if (page_status == 0 && g_n_indexes + g_n_page_graphs < g_max_indexes)
             entry = calloc(1, sizeof(*entry));
@@ -22536,6 +22546,8 @@ page_recovery_resident_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryReq
 
     if (!graph || !page_graph_use_boot_locked(owner, request->boot_id, &obsolete))
         return false;
+    if (graph == owner)
+        finish_page_pin_publication_locked(owner);
     if (graph != owner)
         graph->fold_seen_by_pg = true;
     defer_page_overlay_release(obsolete);

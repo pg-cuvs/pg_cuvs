@@ -1479,7 +1479,7 @@ int cuvs_ipc_build(
     uint32_t       build_algo                /* 3R; CUVS_CAGRA_BUILD_* (0=AUTO) */
 ,
     const CuvsPageBuildRequest *page_build,
-    uint64_t *graph_nonce_out);
+    uint64_t *graph_nonce_out, bool *page_pin_out);
 
 /*
  * cuvs_ipc_build_flat — ADR-073: send a BUILD_FLAT command to the daemon.

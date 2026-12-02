@@ -1775,6 +1775,13 @@ reservations, so an in-flight build never triggers reclaim by itself.
 
 | `pg_cuvs_build_status()` | everyone (rows filtered) | One row per in-flight CAGRA build that runs outside the daemon lock: `index_name`, `gpu`, `db_oid`, `index_oid`, `algo`, `path` (`single` or `multi`), `started_at` (wall clock when the build was admitted and reserved), `n`, `dim`, `final` (resident footprint), `scratch` (`reserved_n - final`), `reserved_n` (the N held in `pending_bytes` until the build ends), `policy` (`--cagra-build-overflow` passed to this build), `lw_ub` (the large_workspace upper bound this build added to `lw_pending`), `lw_ub_src` (`admission`: the value of this build's admission check; `none`: no admission check ran, `lw_ub` is NULL), `phase` (`building`). Same row filter as `pg_cuvs_index_status()`. A `CREATE INDEX` build's index is not visible to other sessions until commit, so only superusers and members of `pg_monitor` or `pg_read_all_stats` see it; a `REINDEX` build is visible to the owner (except the owner of a table with `FORCE ROW LEVEL SECURITY`, to whom the policy applies). Sharded CAGRA builds and IVF-PQ builds hold the daemon lock for the whole build and never appear; a status call made during one waits until it ends |
 
+Page-format CAGRA can load and pin committed, WAL-logged graphs on a primary.
+With folding disabled, LOAD reconstructs the committed base from PostgreSQL
+slots. The per-GPU pin budget covers both legacy and page-format graphs.
+For page format, an ordinary same-OID REINDEX transfers the pin at commit
+and leaves the previous pin intact on rollback. The rebuild must fit the
+pin budget before it can commit.
+
 `pg_cuvs_memory_status()` also has these columns per GPU: `budget_bytes`
 (`--max-vram-mb`, 0 = unlimited), `quota_bytes` (the RMM pool quota, 0 = none),
 `pool_used` and `pool_reserved` (RMM pool bytes; NULL when the GPU has no quota or

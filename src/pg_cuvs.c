@@ -5062,6 +5062,7 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
     int    rc = CUVS_STATUS_OK;
     CuvsPageBuildRequest page_request = {0};
     uint64_t graph_nonce = 0;
+    bool page_pin = false;
 
     memset(&bs, 0, sizeof(bs));
 #ifdef CUVS_PAGE_FORMAT
@@ -5263,7 +5264,7 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
                 (uint32_t) graph_degree,
                 (uint32_t) intermediate_graph_degree,
                 build_algo,
-                page_format ? &page_request : NULL, &graph_nonce);
+                page_format ? &page_request : NULL, &graph_nonce, &page_pin);
 
 #ifdef CUVS_PAGE_FORMAT
             if (page_format)
@@ -5334,6 +5335,8 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
             cuvs_cagra_init_pages(indexRel, MAIN_FORKNUM, page_request.index_nonce,
                                   graph_nonce, bs.dim > 0 ? bs.dim : Max(typmod, 0),
                                   bs.metric, bs.tids, bs.n_vecs, pending_vectors);
+            if (page_pin && indexRel->rd_createSubid == InvalidSubTransactionId)
+                cuvs_page_queue_pin_publication(indexRel);
         }
 #endif
     }
@@ -5461,11 +5464,7 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
             if (page_format && n_vecs < 2)
                 cuvs_page_empty_rebuild(indexRel);
             else if (page_format)
-            {
                 cuvs_empty_rebuild_cancel(RelationGetRelid(indexRel));
-                if (indexRel->rd_createSubid == InvalidSubTransactionId)
-                    cuvs_page_queue_pin_publication(indexRel);
-            }
             else if (n_vecs == 0)
             {
                 /* legacy format, nothing built: as below */

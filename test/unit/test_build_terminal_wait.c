@@ -345,7 +345,7 @@ call_op(enum BuildOp op, const char *path, uint64_t *nonce_out)
         case BUILD_PAGES:
             return cuvs_ipc_build(path, 1, 2, &corpus, NULL, NULL, 2, 2, 0, "/tmp",
                                   3, 4, 1, 0, 0, 0, 0,
-                                  op == BUILD_PAGES ? &page : NULL, nonce_out);
+                                  op == BUILD_PAGES ? &page : NULL, nonce_out, NULL);
         case BUILD_FLAT:
             return cuvs_ipc_build_flat(path, 1, 2, &corpus, NULL, NULL, 2, 2, 0, "/tmp", 3, 4);
         case BUILD_MULTI:
