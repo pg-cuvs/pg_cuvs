@@ -5615,9 +5615,21 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
     heap_rel = table_open(heap_oid, ShareLock);
     cagra_rel = index_open(cagra_oid, AccessShareLock);
     if (cagra_rel->rd_rel->relam != get_am_oid("cagra", false))
+    {
+        Oid ivfpq_am = get_am_oid("ivfpq", true);
+        if (OidIsValid(ivfpq_am) && cagra_rel->rd_rel->relam == ivfpq_am)
+            ereport(ERROR,
+                    (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                     errmsg("pg_cuvs_build_hnsw: \"%s\" is an IVF-PQ index, not a cagra index",
+                            get_rel_name(cagra_oid)),
+                     errdetail("pg_cuvs_build_hnsw converts a single-GPU CAGRA graph; an IVF-PQ index has no CAGRA graph to export."),
+                     errhint("Build a CAGRA index first: CREATE INDEX ... USING cagra (col opclass).")));
         ereport(ERROR,
-                (errmsg("pg_cuvs_build_hnsw: \"%s\" is not a cagra index",
-                        get_rel_name(cagra_oid))));
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("pg_cuvs_build_hnsw: \"%s\" is not a cagra index",
+                        get_rel_name(cagra_oid)),
+                 errhint("Build a CAGRA index first: CREATE INDEX ... USING cagra (col opclass).")));
+    }
     cuvs_require_maintained_index(cagra_rel, true, "pg_cuvs_build_hnsw");
     HnswPageSource page;
     char *hint;
@@ -6170,10 +6182,21 @@ cuvs_hnsw_ambuild_impl(Relation heapRel, Relation indexRel, IndexInfo *indexInfo
         if (HeapTupleIsValid(ctup))
             ReleaseSysCache(ctup);
         if (!OidIsValid(cagra_am) || src_relam != cagra_am)
+        {
+            Oid ivfpq_am = get_am_oid("ivfpq", true);
+            if (OidIsValid(ivfpq_am) && src_relam == ivfpq_am)
+                ereport(ERROR,
+                        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                         errmsg("pg_cuvs_hnsw: source \"%s\" is an IVF-PQ index, not a cagra index",
+                                source_name),
+                         errdetail("pg_cuvs_hnsw converts a single-GPU CAGRA graph; an IVF-PQ index has no CAGRA graph to export."),
+                         errhint("Build a CAGRA index first: CREATE INDEX ... USING cagra (col opclass).")));
             ereport(ERROR,
-                    (errmsg("pg_cuvs_hnsw: source \"%s\" must be a cagra index",
+                    (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                     errmsg("pg_cuvs_hnsw: source \"%s\" must be a cagra index",
                             source_name),
                      errhint("Build it first: CREATE INDEX ... USING cagra (col opclass).")));
+        }
 
         /* #162: dim-ceiling pre-check using the source CAGRA's own
          * graph_degree reloption, before paying the IPC round-trip. */

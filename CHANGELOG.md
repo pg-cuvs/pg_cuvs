@@ -88,6 +88,15 @@ exists for 0.9.0.
   per build on 2026-12-02). A shard that fails to build now lets the other shards of its round finish
   before the index fails, and a shard refused admission ends the build before its
   round's shards are built; either way no shard file is kept, as before.
+- Unsupported paths on an `ivfpq` index now report clear SQLSTATEs and guidance matching the
+  sharded CAGRA convention: `cuvs_filtered_knn` and `pg_cuvs_hnsw` (`source` / `pg_cuvs_build_hnsw`)
+  stop with SQLSTATE `0A000`, DETAIL and HINT; `pg_cuvs_compact` and VACUUM's compaction raise a
+  NOTICE once per call or VACUUM with a `REINDEX` HINT; `cuvs.search_more` raises a NOTICE once
+  per backend and reports `Extra Reason: ivfpq`; and IVF-PQ reload failures during search now
+  distinguish VRAM exhaustion (`53200` with admission details), missing/unloaded artifacts (`55000`
+  with `REINDEX` HINT), and daemon unavailability (`08006`) instead of reporting `XX000` `NOT_FOUND`.
+  Also fixed a planner reloption aliasing bug where `cuvsamcostestimate` read `CuvsIvfPqOptions.n_lists`
+  as `CuvsCagraOptions.graph_degree` and blocked GPU scans whenever `n_lists > 224`.
 
 ### Fixed
 

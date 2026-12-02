@@ -16752,20 +16752,31 @@ handle_search_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
     pthread_mutex_lock(&g_index_mutex);
 
     IndexEntry *e = find_index(cmd->db_oid, cmd->index_oid);
+    int         load_rc = 0;
     if (!e)
     {
-        int load_rc = load_index(cmd->db_oid, cmd->index_oid, CUVS_RQ_LOAD);
+        load_rc = load_index(cmd->db_oid, cmd->index_oid, CUVS_RQ_LOAD);
         if (load_rc == 0)
             e = find_index(cmd->db_oid, cmd->index_oid);
     }
 
     if (!e || !e->ivfpq_handle)
     {
-        pthread_mutex_unlock(&g_index_mutex);
         CuvsReplyHeader hdr = {0};
-        hdr.status = e ? CUVS_STATUS_NOT_FOUND : CUVS_STATUS_NOT_FOUND;
-        snprintf(hdr.error, sizeof(hdr.error), "IVF-PQ index %u/%u not found",
-                 cmd->db_oid, cmd->index_oid);
+        if (load_rc == -2)
+        {
+            hdr.status = CUVS_STATUS_OOM_FALLBACK;
+            if (t_reload_rej.reason != CUVS_ADMISSION_NONE &&
+                cuvs_admission_encode(&t_reload_rej, hdr.err_out, sizeof(hdr.err_out)) < 0)
+                hdr.err_out[0] = '\0';
+        }
+        else
+        {
+            hdr.status = CUVS_STATUS_NOT_FOUND;
+            snprintf(hdr.error, sizeof(hdr.error), "IVF-PQ index %u/%u not found",
+                     cmd->db_oid, cmd->index_oid);
+        }
+        pthread_mutex_unlock(&g_index_mutex);
         send_all(client_fd, &hdr, sizeof(hdr));
         return;
     }
