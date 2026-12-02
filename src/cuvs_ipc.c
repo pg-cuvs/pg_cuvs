@@ -1902,7 +1902,7 @@ cuvs_ipc_page_history_prune(const char *socket_path, uint32_t db_oid, uint32_t i
     return page_fold_exchange(socket_path, &cmd, &prune, sizeof(prune), NULL);
 }
 
-#ifdef CUVS_CAGRA_FOLD_ENABLED
+#ifdef CUVS_PAGE_FORMAT
 static int
 page_recovery_exchange(const char *socket_path, CuvsCmdFrame *cmd, const char *root,
                        const CuvsPageRecoveryRequest *request, const void *input,
@@ -2064,6 +2064,9 @@ cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t index
                                   CUVS_PAGE_RECOVERY_BATCH, listed, NULL);
 }
 
+#endif
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
 /* The rebuild runs on the GPU while this waits, as a legacy COMPACT does. */
 #define PAGE_REBUILD_TIMEOUT_SEC 600
 int cuvs_ipc_page_rebuild_timeout_sec = PAGE_REBUILD_TIMEOUT_SEC;

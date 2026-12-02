@@ -677,6 +677,8 @@ int cuvs_ipc_page_rebuild_result(const char *socket_path, uint32_t db_oid, uint3
  * older daemon's unknown op, leaves *work true. */
 int cuvs_ipc_page_sweep(const char *socket_path, uint32_t db_oid,
     CuvsPageSweepRequest *request, bool *work);
+#endif
+#ifdef CUVS_PAGE_FORMAT
 int cuvs_ipc_page_recover(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
     uint32_t algo, const char *root, const CuvsPageRecoveryRequest *request,

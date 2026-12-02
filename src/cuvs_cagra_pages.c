@@ -39,9 +39,7 @@ cuvs_cagra_require_legacy(Relation index)
 #include "access/xloginsert.h"
 #include "cuvs_cagra_history.h"
 #include "cuvs_util.h"
-#ifdef CUVS_CAGRA_FOLD_ENABLED
 #include "cuvs_page_recovery.h"
-#endif
 #include "executor/tuptable.h"
 #include "lib/stringinfo.h"
 #include "storage/bufpage.h"
@@ -1066,7 +1064,6 @@ fold_log_tail(Relation index, const CuvsCagraMeta *meta, Page page)
     return tag;
 }
 
-#ifdef CUVS_CAGRA_FOLD_ENABLED
 /* Copy one PG-authoritative lineage while publication is excluded. No IPC
  * or heap scan runs under FCL. Any malformed or changing chain is rejected. */
 CuvsPageRecoveryHead *
@@ -1074,9 +1071,11 @@ cuvs_cagra_read_lineage(Relation index, const CuvsCagraMeta *expected, uint32 *c
 {
     CuvsCagraMeta meta;
     CuvsPageRecoveryHead *heads = NULL;
-    uint32 capacity = 0;
     uint32 used = 0;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    uint32 capacity = 0;
     BlockNumber block, blocks;
+#endif
     bool valid = false;
     CuvsPageRecoveryHead target = {
         .graph_nonce = expected->graph_nonce, .n_slots = expected->n_slots, .folded = expected->folded,
@@ -1100,6 +1099,13 @@ cuvs_cagra_read_lineage(Relation index, const CuvsCagraMeta *expected, uint32 *c
         XLogRecPtrIsInvalid(*lsn))
         goto done;
 
+#ifndef CUVS_CAGRA_FOLD_ENABLED
+    if (meta.folded || meta.graph_nonce != meta.base_nonce || meta.n_slots != meta.base_slots)
+        goto done;
+    heads = palloc(sizeof(*heads));
+    heads[used++] = target;
+    valid = true;
+#else
     blocks = RelationGetNumberOfBlocks(index);
     if (!meta.foldlog_head || meta.foldlog_head > meta.foldlog_tail || meta.foldlog_tail >= blocks)
         goto done;
@@ -1147,6 +1153,7 @@ cuvs_cagra_read_lineage(Relation index, const CuvsCagraMeta *expected, uint32 *c
             break;
         block = tag.next;
     }
+#endif
 done:
     UnlockPage(index, 0, ShareLock);
     if (!valid)
@@ -1158,7 +1165,6 @@ done:
     *count = used;
     return heads;
 }
-#endif
 
 /* The event is retained by the daemon until acknowledged. A replacement
  * worker can prove the same publication from the current metapage and log. */

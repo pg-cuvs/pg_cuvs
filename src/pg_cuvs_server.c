@@ -42,6 +42,8 @@
 #include "cuvs_cagra_fold.h"
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 #include "cuvs_cagra_fold_capacity.h"
+#endif
+#ifdef CUVS_PAGE_FORMAT
 #include "cuvs_page_recovery.h"
 #include <limits.h>
 #endif
@@ -660,7 +662,7 @@ typedef struct PageCagraGraph
     uint64_t fold_lsn;
     uint64_t fold_offer_order;
     bool fold_seen_by_pg;
-#ifdef CUVS_CAGRA_FOLD_ENABLED
+#ifdef CUVS_PAGE_FORMAT
     CuvsPageGraphBoundary boundary;
     CuvsPageOverlayChunk *proxy_rows;
     uint64_t placeholder_boot;
@@ -700,7 +702,7 @@ static int g_n_page_graphs;
 static unsigned g_page_recovery_owners;
 static unsigned g_page_bf_owners;
 static unsigned g_shutdown_commands;
-#ifdef CUVS_CAGRA_FOLD_ENABLED
+#ifdef CUVS_PAGE_FORMAT
 /* How long a database stays quiet after a sweep found nothing to do: the
  * longest a committed index the daemon has no record of waits for a sweep,
  * and the interval of routine reconciliation sweeps. A lost graph of an
@@ -828,7 +830,7 @@ page_sweep_absent_locked(uint32_t db, uint32_t index, const CuvsPageSearchReques
     page_sweep_lost_locked(head->system_identifier, db, index, head->index_nonce);
 }
 #endif
-#ifdef CUVS_CAGRA_FOLD_ENABLED
+#ifdef CUVS_PAGE_FORMAT
 /* A gate protects one (db, index) namespace. File operations within it
  * always select an exact incarnation. A page DROP covers that namespace. */
 typedef struct PageStorageScope
@@ -11163,7 +11165,7 @@ persist_empty_page_build(const CuvsCmdFrame *cmd, const CuvsPageBuildRequest *re
     return -1;
 }
 
-#ifdef CUVS_CAGRA_FOLD_ENABLED
+#ifdef CUVS_PAGE_FORMAT
 _Static_assert(sizeof(CuvsPageManifest) == 120, "page manifest layout");
 _Static_assert(offsetof(CuvsPageManifest, manifest_crc) == 116, "page manifest CRC position");
 _Static_assert(offsetof(CuvsPageManifest, placeholder_boot) == CUVS_PAGE_MANIFEST_V1_SIZE,
@@ -11537,7 +11539,7 @@ page_hnsw_file_seal(const char *graph, PageHnswFile *out)
     return true;
 }
 
-#ifdef CUVS_CAGRA_FOLD_ENABLED
+#ifdef CUVS_PAGE_FORMAT
 /* Recovery: accept the restored base's hnswlib file only with a valid
  * record of the same size. Its content is checked when it is exported. */
 static bool
@@ -13997,7 +13999,7 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
 #endif
     pthread_mutex_lock(&g_index_mutex);
 
-#ifdef CUVS_CAGRA_FOLD_ENABLED
+#ifdef CUVS_PAGE_FORMAT
     page_storage_invalidate(db, idx);
 #endif
     bool page_dropped = drop_page_graphs(db, idx);
@@ -19422,6 +19424,9 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
             CUVS_STATUS_PAGE_NEED; /* An ordinary scan retries with its PG boot ID. */
     else if (graph->proxy_rows)
         reply.status = CUVS_STATUS_NOT_FOUND; /* This opcode has no slot-overlay merge. */
+#elif defined(CUVS_PAGE_FORMAT)
+    else if (graph->recovery_placeholders)
+        reply.status = CUVS_STATUS_NOT_FOUND;
 #endif
     else if ((filtered ? cmd->use_prefilter != CUVS_PAGE_FILTER_CAGRA || !graph->handle :
                          cmd->search_mode == 1) && !graph->bf[cmd->bf_precision])
@@ -20996,6 +21001,9 @@ page_overlay_search_status(const CuvsCmdFrame *cmd, const CuvsPageOverlayRequest
         return CUVS_STATUS_NOT_FOUND;
     if (graph->proxy_rows && cmd->search_mode == 1)
         return CUVS_STATUS_NO_VECTORS;
+#elif defined(CUVS_PAGE_FORMAT)
+    if (graph->recovery_placeholders)
+        return CUVS_STATUS_NOT_FOUND;
 #endif
     if (cmd->search_mode == 1 && !graph->bf[cmd->bf_precision])
         return CUVS_STATUS_NO_VECTORS;
@@ -21933,7 +21941,7 @@ done:
     page_bf_complete(&bf_build, replied);
 }
 
-#ifdef CUVS_CAGRA_FOLD_ENABLED
+#ifdef CUVS_PAGE_FORMAT
 /* Exact resident identity used to tie a reconciliation to the PG life
  * that requested it. An unresolved FOLD_READY candidate grants no authority. */
 static PageCagraGraph *
@@ -22664,6 +22672,10 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
     bool registered = false, owns_gpu = false;
     PageStorageScope *scope = NULL;
 
+#ifndef CUVS_CAGRA_FOLD_ENABLED
+    if (restore || request->target.folded)
+        return CUVS_STATUS_NOT_FOUND;
+#endif
     if ((restore && !cuvs_page_recovery_lineage(&request->source, &request->target)) ||
         (!restore && !request->build_xid) ||
         (restore && input_rows > CUVS_PAGE_OVERLAY_MAX) ||
@@ -22777,10 +22789,16 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
                                   cmd->graph_degree, cmd->intermediate_graph_degree,
                                   knn_algo, device, CUVS_LW_OVERFLOW_ERROR, NULL);
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
     CuvsCagraFoldShape shape;
     bool usable = handle && cuvs_cagra_fold_shape(handle, &shape) == 0 &&
         shape.rows == graph_rows && shape.dim == cmd->dim &&
         (!restore || shape.degree == manifest.graph_degree);
+#else
+    /* A fresh build consumed exactly the spool's validated rows and
+     * dimension. Fold-off builds do not expose native fold shape metadata. */
+    bool usable = handle != NULL;
+#endif
 #ifdef CUVS_TEST_HOOKS
     if (usable && proxy)
         page_overlay_test_gate("CUVS_TEST_PAGE_RECOVERY_INSTALL_FIFO");
@@ -23096,6 +23114,9 @@ done:
 /* Under L0. The graph a rebuild reads must be the exact head PG named,
  * with every slot a graph row. Recovery placeholders and proxy rows have
  * no trustworthy vector to keep. */
+#endif
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
 static PageCagraGraph *
 page_rebuild_source_locked(const CuvsCmdFrame *cmd, const CuvsPageRebuildRequest *request)
 {
@@ -23617,10 +23638,12 @@ connection_thread(void *arg)
             handle_page_history_prune(client_fd, &cmd);
             break;
 #endif
-#ifdef CUVS_CAGRA_FOLD_ENABLED
+#ifdef CUVS_PAGE_FORMAT
         case CUVS_OP_PAGE_RECOVERY:
             handle_page_recovery(client_fd, &cmd);
             break;
+#endif
+#ifdef CUVS_CAGRA_FOLD_ENABLED
         case CUVS_OP_PAGE_REBUILD:
             handle_page_rebuild(client_fd, &cmd);
             break;

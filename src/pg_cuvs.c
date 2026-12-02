@@ -2269,7 +2269,7 @@ cuvs_resolve_build_params_rel(Relation indexRel, int *graph_degree,
                         *intermediate_graph_degree, *graph_degree)));
 }
 
-#ifdef CUVS_CAGRA_FOLD_ENABLED
+#ifdef CUVS_PAGE_FORMAT
 const char *
 cuvs_cagra_recovery_options(Relation index, int *degree, int *intermediate, uint32 *algo)
 {
@@ -11907,7 +11907,6 @@ cuvs_manual_rel(FunctionCallInfo fcinfo, uint32 op)
                     (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                      errmsg("cannot manage the graph before the page-format build commits"),
                      errhint("Run the operation after committing the index build.")));
-#ifdef CUVS_CAGRA_FOLD_ENABLED
         if (op == CUVS_OP_LOAD || op == CUVS_OP_PIN)
         {
             if (RecoveryInProgress() || !target->rd_index->indisvalid ||
@@ -11926,7 +11925,6 @@ cuvs_manual_rel(FunctionCallInfo fcinfo, uint32 op)
                 PG_RETURN_TEXT_P(cstring_to_text(loaded ? "loaded" : "already resident"));
             }
         }
-#endif
         if (op == CUVS_OP_PIN || op == CUVS_OP_UNPIN)
         {
             CuvsCagraMeta meta;

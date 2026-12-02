@@ -24,11 +24,11 @@
 #include "storage/lmgr.h"
 #include "tcop/tcopprot.h"
 #include "utils/snapmgr.h"
-#ifdef CUVS_CAGRA_FOLD_ENABLED
 #include "cuvs_page_recovery.h"
+#include <unistd.h>
+#ifdef CUVS_CAGRA_FOLD_ENABLED
 #include "storage/ipc.h"
 #include "storage/procarray.h"
-#include <unistd.h>
 #include "utils/memutils.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
@@ -482,10 +482,6 @@ fold_worker_config(void)
 }
 #endif
 
-#ifdef CUVS_CAGRA_FOLD_ENABLED
-PGDLLEXPORT void cuvs_cagra_recovery_launcher_main(Datum arg);
-PGDLLEXPORT void cuvs_cagra_recovery_worker_main(Datum arg);
-
 static bool
 recovery_head_matches(Relation index, const CuvsCagraMeta *expected)
 {
@@ -786,6 +782,10 @@ cuvs_cagra_load_committed(Relation index, bool *loaded)
 {
     return recover_index(index, loaded);
 }
+
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+PGDLLEXPORT void cuvs_cagra_recovery_launcher_main(Datum arg);
+PGDLLEXPORT void cuvs_cagra_recovery_worker_main(Datum arg);
 
 /* The launcher's answer for one database, passed in bgw_extra. */
 typedef struct RecoverySweepGrant
