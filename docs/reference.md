@@ -348,6 +348,13 @@ co-deploy the extension and daemon (`make install && make install-server`).
 | `cuvs.shard_overfetch` | int | `0` | 0–4096 | USERSET | Extra candidates per shard before the global top-k merge |
 | `cuvs.parallel_fanout` | bool | `on` | — | USERSET | Dispatch per-shard searches concurrently (off = sequential) |
 
+A sharded build places shard *i* on usable GPU *i* mod *N* (on another GPU when that one refuses the
+shard's memory) and builds in rounds of at most one shard per GPU: the shards of a round are admitted
+one after another, then built, serialized and checksummed in parallel, one thread per GPU. With more
+shards than GPUs, a GPU builds its next shard after the round ends. A shard that fails to build fails
+the index after the rest of its round finishes; a shard refused admission ends the build before its
+round is built. Either way no shard file is kept.
+
 **A sharded index is read-only.** Until pg_cuvs supports MVCC for sharded indexes, a sharded CAGRA
 index takes no new rows. INSERT, COPY and an UPDATE that adds an index entry stop with SQLSTATE
 `0A000` and the message `pg_cuvs: sharded index "..." does not accept new rows`. An UPDATE adds an
