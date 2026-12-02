@@ -98,6 +98,13 @@ jobs:
         timeout-minutes: 20
         run: make test-unit
 
+      # test-unit runs only the check half of test_shm_reserve: the reserve half needs a /dev/shm of at most 256 MiB, and
+      # the runner's is larger, so it runs in a container whose /dev/shm is 32 MiB (a segment that does not fit must fail
+      # with ENOSPC when it is reserved, not with SIGBUS when it is written).
+      - name: Shared memory reservation in a 32 MiB /dev/shm
+        timeout-minutes: 10
+        run: docker run --rm --shm-size=32m -v "$PWD:/src" -w /src -u "$(id -u):$(id -g)" gcc:12 make test-shm-reserve
+
       # The HNSW route source checks (Makefile: test-source-checks) are not
       # prerequisites of test-unit, so this is the step that runs them. Each one
       # also has to fail on planted defects, so a check that stops guarding its

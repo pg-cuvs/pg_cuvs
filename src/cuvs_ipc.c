@@ -1016,6 +1016,32 @@ make_shm_key(char *key, size_t keylen)
  * SO_PEERCRED on `sock` gives the kernel-verified uid of the daemon process
  * that accepted this connection; a segment the real daemon created has
  * st_uid == that uid. Linux-only (SO_PEERCRED + struct ucred). */
+/* The reason the last request segment could not be allocated (cuvs_shm_reserve), until cuvs_ipc_take_shm_error reads
+ * it: the calls return only a status, and the backend's error report names the cause from here. */
+static char g_ipc_shm_err[256];
+const char *
+cuvs_ipc_take_shm_error(void)
+{
+    static char taken[sizeof(g_ipc_shm_err)];
+    memcpy(taken, g_ipc_shm_err, sizeof(taken));
+    g_ipc_shm_err[0] = '\0';
+    return taken;
+}
+
+/* The size shm_check_daemon_owner's fstat saw, for the fd it checked: the check before mapping a reply segment costs no
+ * further system call. */
+static int   g_owner_fd = -1;
+static off_t g_owner_size = -1;
+static int
+owner_checked_size_ok(int fd, size_t bytes)
+{
+#ifdef __linux__
+    return fd == g_owner_fd && g_owner_size >= 0 && (uint64_t) g_owner_size >= (uint64_t) bytes;
+#else
+    return cuvs_shm_check_size(fd, bytes, NULL, 0) == 0;   /* no owner fstat on other platforms */
+#endif
+}
+
 static int
 shm_check_daemon_owner(int sock, int fd)
 {
@@ -1028,6 +1054,7 @@ shm_check_daemon_owner(int sock, int fd)
         return 0;
     if (fstat(fd, &st) != 0)
         return 0;
+    g_owner_fd = fd; g_owner_size = st.st_size;   /* the length check before mapping reuses this fstat */
     return st.st_uid == cred.uid;
 #else
     (void)sock; (void)fd;
@@ -1056,10 +1083,9 @@ shm_write_build_payload(const char   *shm_key,
      * explicitly rather than rely on shm_open's mode argument (#87). */
     fchmod(fd, 0644);
 
-    if (ftruncate(fd, (off_t)total) < 0)
+    if ((errno = cuvs_shm_reserve(fd, 0, total, g_ipc_shm_err, sizeof(g_ipc_shm_err))) != 0)   /* every page now: the writes below cannot fault */
     {
-        shm_unlink(shm_key);
-        close(fd);
+        int e = errno; shm_unlink(shm_key); close(fd); errno = e;
         return -1;
     }
 
@@ -1092,10 +1118,9 @@ shm_write_query_batch(const char *shm_key, const float *queries,
     if (fd < 0)
         return -1;
     fchmod(fd, 0644);   /* guarantee daemon (other uid) read access; see above (#87) */
-    if (ftruncate(fd, (off_t)total) < 0)
+    if ((errno = cuvs_shm_reserve(fd, 0, total, g_ipc_shm_err, sizeof(g_ipc_shm_err))) != 0)   /* every page now: the writes below cannot fault */
     {
-        shm_unlink(shm_key);
-        close(fd);
+        int e = errno; shm_unlink(shm_key); close(fd); errno = e;
         return -1;
     }
     void *mem = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -1122,10 +1147,9 @@ shm_write_page_bytes(const char *shm_key, const void *query_vec, size_t vec_byte
 
     fchmod(fd, 0644);   /* guarantee daemon (other uid) read access; see above (#87) */
 
-    if (ftruncate(fd, (off_t)vec_bytes) < 0)
+    if ((errno = cuvs_shm_reserve(fd, 0, vec_bytes, g_ipc_shm_err, sizeof(g_ipc_shm_err))) != 0)   /* every page now: the writes below cannot fault */
     {
-        shm_unlink(shm_key);
-        close(fd);
+        int e = errno; shm_unlink(shm_key); close(fd); errno = e;
         return -1;
     }
 
@@ -1159,7 +1183,8 @@ shm_write_page_supplement(const char *key, const CuvsPageSupplement *supplement,
 
     if (fd < 0)
         return -1;
-    if (fchmod(fd, 0644) == 0 && ftruncate(fd, (off_t) bytes) == 0)
+    if (fchmod(fd, 0644) == 0 &&
+        (errno = cuvs_shm_reserve(fd, 0, bytes, g_ipc_shm_err, sizeof(g_ipc_shm_err))) == 0)
         memory = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (memory == MAP_FAILED)
     {
@@ -2111,7 +2136,10 @@ cuvs_ipc_search(
 
     shm_fd = shm_write_query(shm_key, query_vec, dim);
     if (shm_fd < 0)
-        goto cleanup;       /* rc stays CUVS_STATUS_ERROR — our side issue */
+    {
+        if (errno == ECANCELED) rc = CUVS_STATUS_CANCELED;   /* a cancel while the space was reserved: not a GPU failure */
+        goto cleanup;
+    }       /* rc stays CUVS_STATUS_ERROR — our side issue */
 
     {
         int canceled;
@@ -2251,7 +2279,10 @@ cuvs_ipc_search_batch(
         goto cleanup;
     shm_fd = shm_write_query_batch(req_key, queries, n_queries, dim);
     if (shm_fd < 0)
+    {
+        if (errno == ECANCELED) rc = CUVS_STATUS_CANCELED;   /* a cancel while the space was reserved: not a GPU failure */
         goto cleanup;       /* our-side error -> CUVS_STATUS_ERROR */
+    }
 
     /* A large batch can take longer than a single search; use a generous
      * timeout (mirrors export_adjacency). */
@@ -2316,7 +2347,8 @@ cuvs_ipc_search_batch(
 
     if (!shm_check_daemon_owner(sock, reply_fd))   /* #87 finding 1 */
         goto cleanup;
-    rmem = mmap(NULL, rtotal, PROT_READ, MAP_SHARED, reply_fd, 0);
+    rmem = owner_checked_size_ok(reply_fd, rtotal)   /* shorter than its header says: do not read past it */
+         ? mmap(NULL, rtotal, PROT_READ, MAP_SHARED, reply_fd, 0) : MAP_FAILED;
     if (rmem == MAP_FAILED)
         goto cleanup;
 
@@ -2741,6 +2773,11 @@ cuvs_ipc_build(
     if (corpus->kind == CORPUS_MEMFD)
     {
         pass_fd = corpus->fd;                 /* anonymous; daemon mmaps the fd */
+        if ((errno = cuvs_corpus_seal_size((CuvsBuildCorpus *) corpus)) != 0)   /* no shrink after the daemon's size check */
+        {
+            LOG_ERROR("[cuvs_ipc_build] sealing the build corpus failed errno=%d\n", errno);
+            return CUVS_STATUS_ERROR;
+        }
     }
     else if (corpus->kind == CORPUS_SHM)
     {
@@ -2754,6 +2791,7 @@ cuvs_ipc_build(
         if (legacy_shm_fd < 0) {
             LOG_ERROR("[cuvs_ipc_build] shm_write FAILED errno=%d (%s)\n",
                     errno, strerror(errno));
+            if (errno == ECANCELED) rc = CUVS_STATUS_CANCELED;   /* a cancel while the space was reserved */
             goto cleanup;
         }
     }
@@ -2844,6 +2882,11 @@ cuvs_ipc_build_flat(
     if (corpus->kind == CORPUS_MEMFD)
     {
         pass_fd = corpus->fd;                 /* anonymous; daemon mmaps the fd */
+        if ((errno = cuvs_corpus_seal_size((CuvsBuildCorpus *) corpus)) != 0)   /* no shrink after the daemon's size check */
+        {
+            LOG_ERROR("[cuvs_ipc_build] sealing the build corpus failed errno=%d\n", errno);
+            return CUVS_STATUS_ERROR;
+        }
     }
     else if (corpus->kind == CORPUS_SHM)
     {
@@ -2857,6 +2900,7 @@ cuvs_ipc_build_flat(
         if (legacy_shm_fd < 0) {
             LOG_ERROR("[cuvs_ipc_build_flat] shm_write FAILED errno=%d (%s)\n",
                     errno, strerror(errno));
+            if (errno == ECANCELED) rc = CUVS_STATUS_CANCELED;   /* a cancel while the space was reserved */
             goto cleanup;
         }
     }
@@ -3024,7 +3068,9 @@ cuvs_ipc_export_adjacency(
     int         *graph_degree_out,
     int         *dim_out,
     uint32_t    *metric_out,
-    const CuvsPageExportSource *page)
+    const CuvsPageExportSource *page,
+    char        *err_out,
+    size_t       err_len)
 {
     int  sock = -1;
     int  shm_fd = -1;
@@ -3053,6 +3099,10 @@ cuvs_ipc_export_adjacency(
 
     if (hdr.status != CUVS_STATUS_OK) {
         rc = (int)hdr.status;
+        if (err_out && err_len) {   /* e.g. /dev/shm too small for the segment, with the sizes */
+            hdr.error[sizeof(hdr.error) - 1] = '\0';
+            snprintf(err_out, err_len, "%s", hdr.error);
+        }
         goto cleanup;
     }
 
@@ -3076,17 +3126,30 @@ cuvs_ipc_export_adjacency(
 
     /* shm layout: [uint32_t n_vecs][uint32_t graph_degree][uint32_t dim][uint32_t pad]
      *             [adj: n*gd*4][vecs: n*dim*4][tids: n*8] */
-    size_t adj_bytes  = n_vecs * (size_t)graph_degree * sizeof(uint32_t);
-    size_t vecs_bytes = n_vecs * (size_t)dim * sizeof(float);
-    size_t tids_bytes = n_vecs * sizeof(uint64_t);
+    size_t adj_bytes, vecs_bytes, tids_bytes, total;
     size_t hdr_bytes  = 4 * sizeof(uint32_t);  /* n_vecs, gd, dim, pad */
-    size_t total      = hdr_bytes + adj_bytes + vecs_bytes + tids_bytes;
+    /* The sizes come from the daemon's reply: a product that wraps around would pass the length check with a short
+     * total and the copies below would read past the mapping (review R3 L4). */
+    if (__builtin_mul_overflow(n_vecs, (size_t) graph_degree * sizeof(uint32_t), &adj_bytes)
+        || __builtin_mul_overflow(n_vecs, (size_t) dim * sizeof(float), &vecs_bytes)
+        || __builtin_mul_overflow(n_vecs, sizeof(uint64_t), &tids_bytes)
+        || __builtin_add_overflow(hdr_bytes, adj_bytes, &total)
+        || __builtin_add_overflow(total, vecs_bytes, &total)
+        || __builtin_add_overflow(total, tids_bytes, &total))
+    {
+        LOG_ERROR("[export_adjacency] reply sizes overflow n=%zu gd=%d dim=%d\n", n_vecs, graph_degree, dim);
+        goto cleanup;
+    }
 
     if (!shm_check_daemon_owner(sock, shm_fd)) {   /* #87 finding 1 */
         LOG_ERROR("[export_adjacency] shm owner mismatch on passed fd\n");
         goto cleanup;
     }
 
+    if (!owner_checked_size_ok(shm_fd, total)) {   /* do not read past its end */
+        LOG_ERROR("[export_adjacency] the segment is shorter than the %zu bytes its reply names\n", total);
+        goto cleanup;
+    }
     mem = mmap(NULL, total, PROT_READ, MAP_SHARED, shm_fd, 0);
     if (mem == MAP_FAILED) {
         LOG_ERROR("[export_adjacency] mmap failed errno=%d\n", errno);
@@ -3356,7 +3419,10 @@ cuvs_ipc_search_filtered(
         goto cleanup;
     shm_fd = shm_write_query(shm_key, query_vec, dim);
     if (shm_fd < 0)
+    {
+        if (errno == ECANCELED) rc = CUVS_STATUS_CANCELED;   /* a cancel while the space was reserved: not a GPU failure */
         goto cleanup;
+    }
 
     /* --- filter shm (flat uint64_t[n_filter]) --- */
     if (has_filter)
@@ -3369,8 +3435,9 @@ cuvs_ipc_search_filtered(
         if (filter_shm_fd < 0)
             goto cleanup;
         fchmod(filter_shm_fd, 0644);   /* guarantee daemon (other uid) read access; see above (#87) */
-        if (ftruncate(filter_shm_fd, (off_t)filter_bytes) < 0)
+        if ((errno = cuvs_shm_reserve(filter_shm_fd, 0, filter_bytes, g_ipc_shm_err, sizeof(g_ipc_shm_err))) != 0)   /* every page now */
         {
+            if (errno == ECANCELED) rc = CUVS_STATUS_CANCELED;   /* a cancel while the space was reserved: not a GPU failure */
             shm_unlink(filter_shm_key);
             goto cleanup;
         }
@@ -3513,7 +3580,10 @@ cuvs_ipc_search_stream_bf(
         goto cleanup;
     shm_fd = shm_write_query(shm_key, query_vec, dim);
     if (shm_fd < 0)
+    {
+        if (errno == ECANCELED) rc = CUVS_STATUS_CANCELED;   /* a cancel while the space was reserved: not a GPU failure */
         goto cleanup;
+    }
 
     /* --- filter shm (flat uint64_t[n_filter]) --- */
     {
@@ -3525,8 +3595,9 @@ cuvs_ipc_search_stream_bf(
         if (filter_shm_fd < 0)
             goto cleanup;
         fchmod(filter_shm_fd, 0644);   /* guarantee daemon (other uid) read access; see above (#87) */
-        if (ftruncate(filter_shm_fd, (off_t)filter_bytes) < 0)
+        if ((errno = cuvs_shm_reserve(filter_shm_fd, 0, filter_bytes, g_ipc_shm_err, sizeof(g_ipc_shm_err))) != 0)   /* every page now */
         {
+            if (errno == ECANCELED) rc = CUVS_STATUS_CANCELED;   /* a cancel while the space was reserved: not a GPU failure */
             shm_unlink(filter_shm_key);
             goto cleanup;
         }
@@ -3681,8 +3752,17 @@ cuvs_ipc_search_bf_transient(
         cuvs_corpus_close(&corpus);
         return CUVS_STATUS_ERROR;
     }
-    memcpy(corpus.base, corpus_vecs, vec_bytes);
-    memcpy((char *)corpus.base + vec_bytes, corpus_tids, tid_bytes);
+    {
+        char m[256];
+        if (cuvs_corpus_write(&corpus, 0, corpus_vecs, vec_bytes, m, sizeof(m)) != 0
+            || cuvs_corpus_write(&corpus, vec_bytes, corpus_tids, tid_bytes, m, sizeof(m)) != 0)
+        {
+            if (err_out && err_len)
+                snprintf(err_out, err_len, "transient BF corpus: %s", m);
+            cuvs_corpus_close(&corpus);
+            return CUVS_STATUS_ERROR;
+        }
+    }
     if (corpus.kind == CORPUS_MEMFD)
         pass_fd = corpus.fd;   /* anonymous; daemon mmaps via SCM_RIGHTS */
 
@@ -3691,7 +3771,10 @@ cuvs_ipc_search_bf_transient(
         goto cleanup;
     shm_fd = shm_write_query(shm_key, query_vec, dim);
     if (shm_fd < 0)
+    {
+        if (errno == ECANCELED) rc = CUVS_STATUS_CANCELED;   /* a cancel while the space was reserved: not a GPU failure */
         goto cleanup;
+    }
 
     sock = uds_connect(socket_path);
     if (sock < 0)
@@ -3809,6 +3892,7 @@ cuvs_ipc_build_ivfpq(
     if (shm_fd < 0) {
         LOG_ERROR("[cuvs_ipc_build_ivfpq] shm_write FAILED errno=%d (%s)\n",
                   errno, strerror(errno));
+        if (errno == ECANCELED) rc = CUVS_STATUS_CANCELED;   /* a cancel while the space was reserved */
         goto cleanup;
     }
 
@@ -3882,7 +3966,10 @@ cuvs_ipc_search_ivfpq(
         goto cleanup;
     shm_fd = shm_write_query(shm_key, query_vec, dim);
     if (shm_fd < 0)
+    {
+        if (errno == ECANCELED) rc = CUVS_STATUS_CANCELED;   /* a cancel while the space was reserved: not a GPU failure */
         goto cleanup;
+    }
 
     sock = uds_connect(socket_path);
     if (sock < 0) {
@@ -3983,6 +4070,7 @@ cuvs_ipc_extend(
     if (shm_fd < 0) {
         LOG_ERROR("[cuvs_ipc_extend] shm_write FAILED errno=%d (%s)\n",
                   errno, strerror(errno));
+        if (errno == ECANCELED) rc = CUVS_STATUS_CANCELED;   /* a cancel while the space was reserved */
         goto cleanup;
     }
 

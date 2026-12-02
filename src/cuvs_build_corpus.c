@@ -2,9 +2,12 @@
  * cuvs_build_corpus.c — leak-safe build-payload handoff. See cuvs_build_corpus.h
  * for the contract. PostgreSQL-free by design.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE   /* memfd_create, MFD_CLOEXEC */
+#endif
 
 #include "cuvs_build_corpus.h"
+#include "cuvs_util.h"   /* cuvs_shm_reserve */
 
 #include <stdio.h>
 #include <string.h>
@@ -66,6 +69,24 @@ shm_key_random(unsigned char *buf, size_t len)
  * the caller must not proceed to shm_open with an unrandomized name (#87
  * finding 2); open_shm() failing just drops the T2 tier, cuvs_corpus_open()
  * falls through to the heap tier same as any other open_shm() failure. */
+static char g_instance_tag[24];   /* "" = untagged; "i" and 16 hex digits from the extension */
+
+static int reap_prefix(int do_unlink, long min_age, const char *prefix, int untagged_only);
+
+void
+cuvs_corpus_set_instance_tag(const char *tag)
+{
+    size_t i, n = 0;
+
+    g_instance_tag[0] = '\0';
+    if (tag == NULL)
+        return;
+    for (i = 0; tag[i] != '\0' && n < sizeof(g_instance_tag) - 1; i++)
+        if ((tag[i] >= '0' && tag[i] <= '9') || (tag[i] >= 'a' && tag[i] <= 'z'))
+            g_instance_tag[n++] = tag[i];
+    g_instance_tag[n] = '\0';
+}
+
 static int
 build_shm_name(char *name, size_t namelen)
 {
@@ -78,7 +99,10 @@ build_shm_name(char *name, size_t namelen)
     for (size_t i = 0; i < sizeof(rnd); i++)
         snprintf(hex + i * 2, 3, "%02x", rnd[i]);
 
-    snprintf(name, namelen, "/" BLD_PREFIX "%d_%d_%s", (int) getpid(), seq++, hex);
+    if (g_instance_tag[0] != '\0')
+        snprintf(name, namelen, "/" BLD_PREFIX "%s_%d_%d_%s", g_instance_tag, (int) getpid(), seq++, hex);
+    else
+        snprintf(name, namelen, "/" BLD_PREFIX "%d_%d_%s", (int) getpid(), seq++, hex);
     return 0;
 }
 
@@ -87,14 +111,16 @@ static int
 open_memfd(CuvsBuildCorpus *c, size_t bytes)
 {
 #ifdef __linux__
-    int fd = memfd_create("pg_cuvs_build", MFD_CLOEXEC);
+    int fd = memfd_create("pg_cuvs_build", MFD_CLOEXEC | MFD_ALLOW_SEALING);   /* sealed at the hand-off */
+    void *mem;
+
     if (fd < 0)
         return -1;
-    if (ftruncate(fd, (off_t) bytes) < 0)
+    if (ftruncate(fd, (off_t) bytes) < 0)   /* memfd: not reserved, see cuvs_corpus_ensure */
     {
         int e = errno; close(fd); errno = e; return -1;
     }
-    void *mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    mem = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (mem == MAP_FAILED)
     {
         int e = errno; close(fd); errno = e; return -1;
@@ -136,7 +162,7 @@ open_shm(CuvsBuildCorpus *c, size_t bytes)
      * is still valid; the reaper only runs where /dev/shm exists (Linux), and
      * there flock() on tmpfs succeeds. */
     (void) flock(fd, LOCK_EX);
-    if (ftruncate(fd, (off_t) bytes) < 0)
+    if (ftruncate(fd, (off_t) bytes) < 0)   /* sparse capacity; the rows are reserved as they are written */
     {
         int e = errno; shm_unlink(name); close(fd); errno = e; return -1;
     }
@@ -198,6 +224,7 @@ cuvs_corpus_open(CuvsBuildCorpus *c, size_t init_bytes)
     c->fd = -1;
     c->base = NULL;
     c->map_bytes = 0;
+    c->reserved = 0;
     return 0;
 }
 
@@ -226,6 +253,8 @@ cuvs_corpus_resize(CuvsBuildCorpus *c, size_t new_bytes)
     }
     if (ftruncate(c->fd, (off_t) new_bytes) < 0)
         return -1;                   /* errno set; segment exists; close() still cleans */
+    if (c->reserved > new_bytes)
+        c->reserved = new_bytes;     /* shrunk below what was allocated */
 
     mem = mmap(NULL, new_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, c->fd, 0);
     if (mem == MAP_FAILED)
@@ -233,6 +262,18 @@ cuvs_corpus_resize(CuvsBuildCorpus *c, size_t new_bytes)
 
     c->base = mem;
     c->map_bytes = new_bytes;
+    return 0;
+}
+
+int
+cuvs_corpus_seal_size(CuvsBuildCorpus *c)
+{
+#ifdef __linux__
+    if (c->kind == CORPUS_MEMFD && c->fd >= 0 && fcntl(c->fd, F_ADD_SEALS, F_SEAL_SHRINK) != 0)
+        return errno;
+#else
+    (void) c;
+#endif
     return 0;
 }
 
@@ -255,6 +296,7 @@ cuvs_corpus_close(CuvsBuildCorpus *c)
         c->fd = -1;
     }
     c->map_bytes = 0;
+    c->reserved = 0;
     c->kind = CORPUS_NONE;
 }
 
@@ -283,6 +325,7 @@ cuvs_corpus_detach(CuvsBuildCorpus *c, char *name_out, size_t name_len)
         }
         c->shm_name[0] = '\0';   /* not ours to unlink anymore */
         c->map_bytes = 0;
+        c->reserved = 0;
         c->kind = CORPUS_NONE;
         return;
     }
@@ -295,15 +338,41 @@ cuvs_corpus_detach(CuvsBuildCorpus *c, char *name_out, size_t name_len)
 int
 cuvs_corpus_reap_orphans(int do_unlink)
 {
-    DIR           *d;
-    time_t         now;
-    int            found = 0;
-    long           min_age = REAP_MIN_AGE_S;
-    const char    *age_env = getenv("CUVS_REAP_MIN_AGE");  /* test seam */
-    struct dirent *ent;
+    long        min_age = REAP_MIN_AGE_S;
+    const char *age_env = getenv("CUVS_REAP_MIN_AGE");  /* test seam */
 
     if (age_env != NULL)
         min_age = strtol(age_env, NULL, 10);
+    return reap_prefix(do_unlink, min_age, BLD_PREFIX, 1);
+}
+
+int
+cuvs_corpus_reap_orphans_age(int do_unlink, long min_age)
+{
+    return reap_prefix(do_unlink, min_age, BLD_PREFIX, 0);
+}
+
+int
+cuvs_corpus_reap_own_orphans(int do_unlink)
+{
+    char prefix[BLD_PREFIX_LEN + sizeof(g_instance_tag) + 2];
+
+    if (g_instance_tag[0] == '\0')
+        return 0;
+    snprintf(prefix, sizeof(prefix), BLD_PREFIX "%s_", g_instance_tag);
+    return reap_prefix(do_unlink, 0, prefix, 0);
+}
+
+/* untagged_only: skip names whose part after BLD_PREFIX begins with a letter (an instance tag; untagged names begin
+ * with the pid). */
+static int
+reap_prefix(int do_unlink, long min_age, const char *prefix, int untagged_only)
+{
+    size_t         prefix_len = strlen(prefix);
+    DIR           *d;
+    time_t         now;
+    int            found = 0;
+    struct dirent *ent;
 
     d = opendir("/dev/shm");
     if (d == NULL)
@@ -317,8 +386,10 @@ cuvs_corpus_reap_orphans(int do_unlink)
         struct stat st;
         int         fd;
 
-        if (strncmp(ent->d_name, BLD_PREFIX, BLD_PREFIX_LEN) != 0)
+        if (strncmp(ent->d_name, prefix, prefix_len) != 0)
             continue;
+        if (untagged_only && ent->d_name[BLD_PREFIX_LEN] >= 'a' && ent->d_name[BLD_PREFIX_LEN] <= 'z')
+            continue;                /* another instance's (or this one's): its postmaster reaps it */
 
         snprintf(path, sizeof(path), "/dev/shm/%s", ent->d_name);
         if (stat(path, &st) == 0 && (now - st.st_mtime) < min_age)
@@ -460,5 +531,37 @@ cuvs_fd_recv(int sock, void *payload, size_t len, int *out_fd)
         }
         got += (size_t) r;
     }
+    return 0;
+}
+
+
+int
+cuvs_corpus_ensure(CuvsBuildCorpus *c, size_t upto, char *msg, size_t msglen)
+{
+    size_t to;
+    int    rc;
+
+    if (msg && msglen) msg[0] = '\0';
+    if (c->kind != CORPUS_SHM || upto <= c->reserved)
+        return 0;
+    to = ((upto + CUVS_CORPUS_RESERVE_STEP - 1) / CUVS_CORPUS_RESERVE_STEP) * CUVS_CORPUS_RESERVE_STEP;
+    if (to > c->map_bytes)
+        to = c->map_bytes;
+    if (to < upto)
+        to = upto;
+    rc = cuvs_shm_reserve(c->fd, c->reserved, to, msg, msglen);
+    if (rc != 0)
+        return rc;
+    c->reserved = to;
+    return 0;
+}
+
+int
+cuvs_corpus_write(CuvsBuildCorpus *c, size_t off, const void *src, size_t len, char *msg, size_t msglen)
+{
+    int rc = cuvs_corpus_ensure(c, off + len, msg, msglen);
+    if (rc != 0)
+        return rc;
+    memcpy((char *) c->base + off, src, len);
     return 0;
 }

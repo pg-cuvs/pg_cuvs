@@ -1558,6 +1558,10 @@ int cuvs_ipc_export_hnsw_shm(
     const CuvsPageExportSource *page
 );
 
+/* The reason the last request segment (query, batch, filter, build rows) could not be allocated in /dev/shm, or "";
+ * reading it clears it. */
+const char *cuvs_ipc_take_shm_error(void);
+
 int cuvs_ipc_export_adjacency(
     const char  *socket_path,
     uint32_t     db_oid,
@@ -1569,7 +1573,9 @@ int cuvs_ipc_export_adjacency(
     int         *graph_degree_out,
     int         *dim_out,
     uint32_t    *metric_out,     /* CUVS_METRIC_* of the source CAGRA index */
-    const CuvsPageExportSource *page
+    const CuvsPageExportSource *page,
+    char        *err_out,        /* the daemon's reason on failure (may be NULL) */
+    size_t       err_len
 );
 
 /* CUVS_OP_EXPORT_HNSW_UPPER. On CUVS_STATUS_OK the caller owns and

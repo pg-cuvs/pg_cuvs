@@ -18,6 +18,7 @@
 #include "fmgr.h"
 #include "funcapi.h"
 #include "miscadmin.h"
+#include "access/xlog.h"            /* GetSystemIdentifier: the build segments' instance tag */
 #include "utils/guc.h"
 #include "utils/rel.h"
 #include "utils/rls.h"
@@ -45,6 +46,8 @@
 #include "access/xact.h"           /* GetTransactionSnapshot (re-include safe) */
 #include "optimizer/optimizer.h"   /* plan_create_index_workers (§4A-2) */
 #include "storage/shm_toc.h"       /* shm_toc for the parallel DSM (§4A-2) */
+#include "storage/dsm.h"           /* on_dsm_detach: partial cleanup when a parallel build is abandoned */
+#include "port/atomics.h"         /* pg_atomic_*: partial names published across the parallel DSM */
 #include "utils/snapmgr.h"         /* SnapshotAny / RegisterSnapshot (§4A-2) */
 #include "utils/inval.h"           /* relcache invalidation interface */
 #include "storage/sinval.h"          /* immediate nontransactional plan invalidation */
@@ -1165,6 +1168,55 @@ cuvs_fb_shmem_request(void)
 #endif
 }
 
+/* For cuvs_shm_reserve: would CHECK_FOR_INTERRUPTS end this statement now? Reads the flags only; the caller unlinks
+ * what it reserved and returns, and the next CHECK_FOR_INTERRUPTS reports the cancel or termination. */
+static int
+cuvs_reserve_interrupted(void)
+{
+    if (!InterruptPending || InterruptHoldoffCount != 0 || CritSectionCount != 0)
+        return 0;
+    return ProcDiePending || (QueryCancelPending && QueryCancelHoldoffCount == 0);
+}
+
+/* Name this cluster's build segments (inherited by every backend the postmaster forks), so that the any-age reaper
+ * below touches only this instance's: another cluster on the same host may be in the middle of a parallel build whose
+ * partials no process holds (between the worker that wrote one and the daemon that reads it). The tag is a 64-bit hash
+ * of the system identifier, the data directory's path and its device and inode, so it stays the same across restarts of
+ * this cluster and differs for a copy of it (same identifier, or same path in another container). */
+static void
+cuvs_set_corpus_instance_tag(void)
+{
+    static bool tagged = false;   /* the postmaster keeps it across a crash reset */
+    uint64      sysid, dev = 0, ino = 0;
+    uint64      h = UINT64CONST(14695981039346656037);   /* FNV-1a, 64 bits */
+    char        tag[24];
+    const char *p;
+    int         i;
+    struct stat st;
+
+    if (tagged)
+        return;
+    tagged = true;
+    sysid = GetSystemIdentifier();
+    /* the directory itself as well as its path: two containers that use the same path (an image's default) on one
+     * /dev/shm, or a replica with the same system identifier, still differ */
+    if (DataDir && stat(DataDir, &st) == 0)
+    {
+        dev = (uint64) st.st_dev;
+        ino = (uint64) st.st_ino;
+    }
+    for (i = 0; i < 8; i++)
+        h = (h ^ ((sysid >> (8 * i)) & 0xff)) * UINT64CONST(1099511628211);
+    for (i = 0; i < 8; i++)
+        h = (h ^ ((dev >> (8 * i)) & 0xff)) * UINT64CONST(1099511628211);
+    for (i = 0; i < 8; i++)
+        h = (h ^ ((ino >> (8 * i)) & 0xff)) * UINT64CONST(1099511628211);
+    for (p = DataDir ? DataDir : ""; *p; p++)
+        h = (h ^ (uint64) (unsigned char) *p) * UINT64CONST(1099511628211);
+    snprintf(tag, sizeof(tag), "i%016llx", (unsigned long long) h);
+    cuvs_corpus_set_instance_tag(tag);
+}
+
 static void
 cuvs_fb_shmem_startup(void)
 {
@@ -1172,6 +1224,17 @@ cuvs_fb_shmem_startup(void)
 
     if (prev_shmem_startup_hook)
         prev_shmem_startup_hook();
+
+    /* In the postmaster, before it starts any backend: at start and again after a crash, when it resets shared memory.
+     * No build of this instance can be running then, so every lock-free build segment this instance named belongs to
+     * a process that is gone; reclaim those at any age (the reaper in _PG_init runs only at start and skips segments
+     * younger than 10 s, which after a crash is all of them). A crashed build otherwise leaves its rows in /dev/shm
+     * until a full restart. Another instance's segments are left to the aged reaper. */
+    if (!IsUnderPostmaster)
+    {
+        cuvs_set_corpus_instance_tag();
+        cuvs_corpus_reap_own_orphans(1);
+    }
 
     LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
     g_fb = ShmemInitStruct("pg_cuvs fallback stats", cuvs_fb_memsize(), &found);
@@ -2022,6 +2085,8 @@ _PG_init(void)
      * by the leak-verification harness to exercise the T2 reaper / heap path on
      * a memfd-capable host. */
     cuvs_corpus_force_kind(getenv("CUVS_FORCE_CORPUS"));
+    /* A large shared memory reservation stops between its steps when a cancel or termination is pending. */
+    cuvs_shm_set_reserve_interrupt(cuvs_reserve_interrupted);
 
     /* ADR-057: at server (re)start, reclaim any T2 build-corpus shm orphans a
      * crashed/killed build left in a previous lifetime. The default memfd tier
@@ -4344,6 +4409,45 @@ typedef struct CuvsBuildState {
     CuvsBuildCorpus corpus;
 } CuvsBuildState;
 
+/* An ereport aux argument: when the last request segment could not be allocated in /dev/shm, say so with the sizes and
+ * what to do (it replaces a generic hint given before it); else nothing. */
+static int
+cuvs_shm_error_detail(void)
+{
+    const char *e = cuvs_ipc_take_shm_error();
+    if (e == NULL || e[0] == '\0')
+        return 0;
+    errdetail_internal("%s", e);
+    return errhint("pg_cuvs passes queries, filters and build rows to the GPU daemon through /dev/shm, which had no "
+                   "room for this one; free it or enlarge it (in a container, --shm-size).");
+}
+
+/* Write len bytes at off into the build corpus (cuvs_corpus_write: a named /dev/shm corpus allocates them first), so a
+ * /dev/shm too small for the table's rows ends the build with this error. The heap tier is a plain copy into the
+ * caller's buffer. */
+static void
+cuvs_corpus_write_or_error(CuvsBuildCorpus *c, float *heap_vectors, size_t off, const void *src, size_t len)
+{
+    char msg[256];
+    int  rc;
+    if (c->kind == CORPUS_HEAP)
+    {
+        memcpy((char *) heap_vectors + off, src, len);
+        return;
+    }
+    rc = cuvs_corpus_write(c, off, src, len, msg, sizeof(msg));
+    if (rc != 0)
+        CHECK_FOR_INTERRUPTS();   /* a reservation that stopped for a pending cancel reports the cancel */
+    if (rc != 0)
+        ereport(ERROR,
+                (errcode(rc == ENOSPC ? ERRCODE_DISK_FULL : ERRCODE_OUT_OF_MEMORY),
+                 errmsg("pg_cuvs: the build corpus could not take more rows: %s", msg),
+                 rc == ENOSPC ? errhint("A parallel build, and a build where memfd is unavailable, pass the rows "
+                                        "through /dev/shm, which must hold them (in a container, --shm-size); a "
+                                        "build with max_parallel_maintenance_workers = 0 on a system with memfd does "
+                                        "not.") : 0));
+}
+
 static void
 grow_build_buffers(CuvsBuildState *bs)
 {
@@ -4501,8 +4605,8 @@ cuvs_build_callback(Relation index,
         grow_build_buffers(bs);
 
     /* Copy vector floats into flat buffer */
-    float *dst = bs->vectors + (bs->n_vecs * bs->dim);
-    memcpy(dst, vec->x, (size_t)bs->dim * sizeof(float));
+    cuvs_corpus_write_or_error(&bs->corpus, bs->vectors, (size_t) bs->n_vecs * bs->dim * sizeof(float),
+                               vec->x, (size_t) bs->dim * sizeof(float));
 
     /* Encode TID as block<<16|offset */
     bs->tids[bs->n_vecs] =
@@ -4533,6 +4637,7 @@ typedef struct CuvsPartialSlot {
     int64   n_vecs;          /* vectors this participant produced (0 = empty share) */
     double  reltuples;       /* heap tuples it scanned (for pg_class stats) */
     char    shm_name[64];    /* named-shm holding its [vecs][tids]; "" if empty */
+    pg_atomic_uint32 named;  /* 1 once shm_name holds the whole name of a segment this participant created */
 } CuvsPartialSlot;
 
 typedef struct ParallelCuvsShared {
@@ -4543,8 +4648,49 @@ typedef struct ParallelCuvsShared {
     Size    cap_bytes;
     pg_atomic_uint64 corpus_bytes;   /* what the participants' partials have grown to, together (bounded by cap_bytes) */
     int     nparticipants;   /* nworkers + 1 (leader slot is slots[nparticipants-1]) */
+    bool    collected;       /* leader copied the slots out after every participant finished: the partials are its now */
+    pg_atomic_uint32 abandoned;   /* 1 once the leader left the build without collecting: partials are to be unlinked */
     CuvsPartialSlot slots[FLEXIBLE_ARRAY_MEMBER];
 } ParallelCuvsShared;
+
+/*
+ * A participant's partial must not outlive a build the leader abandons (an error in any participant, a cancel, a
+ * worker terminated by the leader's abort, which runs no PG_FINALLY). Each participant publishes the segment's name in
+ * its slot as soon as it creates it (name first, then `named`). Two sides then unlink:
+ *   - the leader, when it detaches the DSM without having collected (its abort, or a FATAL exit): it sets `abandoned`
+ *     and then unlinks every published name;
+ *   - a worker, when it detaches the DSM (its normal end or its exit after a terminate): it reads `abandoned` and, if
+ *     set, unlinks its own name.
+ * With a full barrier between each side's write and read, a name published after the leader's scan is seen by its
+ * worker as abandoned. Unlinking a name twice, or one whose segment its owner already closed, is ENOENT and harmless.
+ */
+static void
+cuvs_partials_leader_detach(dsm_segment *seg, Datum arg)
+{
+    ParallelCuvsShared *shared = (ParallelCuvsShared *) DatumGetPointer(arg);
+    int         i;
+
+    (void) seg;
+    if (shared->collected)
+        return;
+    pg_atomic_write_u32(&shared->abandoned, 1);
+    pg_memory_barrier();
+    for (i = 0; i < shared->nparticipants; i++)
+        if (pg_atomic_read_u32(&shared->slots[i].named))
+            shm_unlink(shared->slots[i].shm_name);
+}
+
+static void
+cuvs_partials_worker_detach(dsm_segment *seg, Datum arg)
+{
+    ParallelCuvsShared *shared = (ParallelCuvsShared *) DatumGetPointer(arg);
+    CuvsPartialSlot    *slot = &shared->slots[ParallelWorkerNumber];
+
+    (void) seg;
+    pg_memory_barrier();
+    if (pg_atomic_read_u32(&shared->abandoned) && pg_atomic_read_u32(&slot->named))
+        shm_unlink(slot->shm_name);
+}
 
 /* Scan a (parallel) share into a named-shm partial; record (n_vecs, reltuples,
  * shm_name) into *slot. The segment is detached by name (the leader opens +
@@ -4582,6 +4728,10 @@ cuvs_scan_shm_partial(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
                  errmsg("pg_cuvs: parallel build: shm partial unavailable: %m")));
     }
     cuvs_corpus_force_kind(NULL);
+    /* Publish the name before anything can fail or be terminated (see cuvs_partials_leader_detach). */
+    strlcpy(slot->shm_name, bs.corpus.shm_name, sizeof(slot->shm_name));
+    pg_write_barrier();
+    pg_atomic_write_u32(&slot->named, 1);
     bs.vectors = (float *) bs.corpus.base;
     bs.tids = (uint64_t *) malloc((Size) 64 * sizeof(uint64_t));
     if (bs.tids == NULL)
@@ -4607,7 +4757,7 @@ cuvs_scan_shm_partial(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
             if (cuvs_corpus_resize(&bs.corpus, vb + tb) != 0)
                 ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY),
                                 errmsg("pg_cuvs: parallel partial finalize: %m")));
-            memcpy((char *) bs.corpus.base + vb, bs.tids, tb);
+            cuvs_corpus_write_or_error(&bs.corpus, bs.vectors, vb, bs.tids, tb);
             slot->n_vecs = bs.n_vecs;
             cuvs_corpus_detach(&bs.corpus, slot->shm_name, sizeof(slot->shm_name));
         }
@@ -4638,7 +4788,7 @@ cuvs_build_worker_main(dsm_segment *seg, shm_toc *toc)
     Relation   indexRel = index_open(shared->index_oid, AccessExclusiveLock);
     IndexInfo *indexInfo = BuildIndexInfo(indexRel);
 
-    (void) seg;
+    on_dsm_detach(seg, cuvs_partials_worker_detach, PointerGetDatum(shared));
     cuvs_scan_shm_partial(heapRel, indexRel, indexInfo, pscan,
                           shared->dim, shared->metric, shared->cap_bytes, &shared->corpus_bytes,
                           &shared->slots[ParallelWorkerNumber]);
@@ -4662,6 +4812,7 @@ cuvs_build_parallel(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
     ParallelTableScanDesc  pscan;
     Size       scan_sz, shared_sz;
     int        nparticipants = request_workers + 1;   /* leader participates */
+    CuvsPartialDesc *descs_alloc;
     int        i;
     CuvsPartialSlot *slots;
     int64      total = 0;
@@ -4695,13 +4846,17 @@ cuvs_build_parallel(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
     shared->cap_bytes = cap_bytes;
     pg_atomic_init_u64(&shared->corpus_bytes, 0);
     shared->nparticipants = nparticipants;
+    shared->collected = false;
+    pg_atomic_init_u32(&shared->abandoned, 0);
     for (i = 0; i < nparticipants; i++)
     {
         shared->slots[i].n_vecs = 0;
         shared->slots[i].reltuples = 0;
         shared->slots[i].shm_name[0] = '\0';
+        pg_atomic_init_u32(&shared->slots[i].named, 0);
     }
     shm_toc_insert(pcxt->toc, PCUVS_KEY_SHARED, shared);
+    on_dsm_detach(pcxt->seg, cuvs_partials_leader_detach, PointerGetDatum(shared));
 
     pscan = shm_toc_allocate(pcxt->toc, scan_sz);
     table_parallelscan_initialize(heapRel, pscan, SnapshotAny);
@@ -4709,16 +4864,21 @@ cuvs_build_parallel(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
 
     LaunchParallelWorkers(pcxt);
 
-    /* Leader scans its own share into the last slot. */
+    /* Leader scans its own share into the last slot. If it or any worker fails, the abort destroys the parallel
+     * context and cuvs_partials_leader_detach / cuvs_partials_worker_detach unlink every partial: the cleanup below
+     * covers only the daemon handoff, and a partial left in /dev/shm would hold its space until a restart reaps it. */
     cuvs_scan_shm_partial(heapRel, indexRel, indexInfo, pscan, dim, metric, cap_bytes, &shared->corpus_bytes,
                           &shared->slots[nparticipants - 1]);
-
     WaitForParallelWorkersToFinish(pcxt);
 
     /* Copy results out of DSM (freed by DestroyParallelContext), then leave
      * parallel mode before the daemon handoff. The partials persist by name. */
     slots = (CuvsPartialSlot *) palloc(nparticipants * sizeof(CuvsPartialSlot));
+    /* allocated before `collected`: from there on only the PG_FINALLY below unlinks the partials, so nothing between
+     * the two may raise */
+    descs_alloc = (CuvsPartialDesc *) palloc(nparticipants * sizeof(CuvsPartialDesc));
     memcpy(slots, shared->slots, nparticipants * sizeof(CuvsPartialSlot));
+    shared->collected = true;
     DestroyParallelContext(pcxt);
     ExitParallelMode();
 
@@ -4733,6 +4893,7 @@ cuvs_build_parallel(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
     if (total == 0)
     {
         pfree(slots);
+        pfree(descs_alloc);
         return true;   /* empty table — nothing to build */
     }
 
@@ -4741,8 +4902,7 @@ cuvs_build_parallel(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
      * the GPU (cuvs_cagra_build_multi). We own the partials and unlink them after
      * the daemon replies; on any error the flock reaper (ADR-057) is the backstop. */
     {
-        CuvsPartialDesc *descs =
-            (CuvsPartialDesc *) palloc(nparticipants * sizeof(CuvsPartialDesc));
+        CuvsPartialDesc *descs = descs_alloc;
         uint32  ndesc = 0;
 
         for (i = 0; i < nparticipants; i++)
@@ -4779,7 +4939,8 @@ cuvs_build_parallel(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
                          errmsg("pg_cuvs: BUILD failed (status %d); CREATE INDEX "
                                 "aborted to preserve catalog durability", rc),
                          errhint("Check pg_cuvs_server journal (journalctl -u "
-                                 "pg-cuvs-server).")));
+                                 "pg-cuvs-server)."),
+                 cuvs_shm_error_detail()));
             }
         }
         PG_FINALLY();
@@ -5009,7 +5170,7 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
                     ereport(ERROR,
                             (errcode(ERRCODE_OUT_OF_MEMORY),
                              errmsg("pg_cuvs: failed to finalize build corpus: %m")));
-                memcpy((char *) bs.corpus.base + vec_bytes, bs.tids, tid_bytes);
+                cuvs_corpus_write_or_error(&bs.corpus, bs.vectors, vec_bytes, bs.tids, tid_bytes);
             }
 
             if (page_format)
@@ -5085,7 +5246,8 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
                         (errcode(ERRCODE_INTERNAL_ERROR),
                          errmsg("pg_cuvs: BUILD failed (status %d); CREATE INDEX "
                                 "aborted to preserve catalog durability", rc),
-                         errhint("%s", hint)));
+                         errhint("%s", hint),
+                 cuvs_shm_error_detail()));
             }
         }
 
@@ -5375,7 +5537,7 @@ cuvs_build_flat_from_heap(Relation heapRel, Relation indexRel, IndexInfo *indexI
                     ereport(ERROR,
                             (errcode(ERRCODE_OUT_OF_MEMORY),
                              errmsg("pg_cuvs: failed to finalize build corpus: %m")));
-                memcpy((char *) bs.corpus.base + vec_bytes, bs.tids, tid_bytes);
+                cuvs_corpus_write_or_error(&bs.corpus, bs.vectors, vec_bytes, bs.tids, tid_bytes);
             }
 
             cuvs_identity_for(build_index_oid, indexRel);
@@ -5421,7 +5583,8 @@ cuvs_build_flat_from_heap(Relation heapRel, Relation indexRel, IndexInfo *indexI
                         (errcode(ERRCODE_INTERNAL_ERROR),
                          errmsg("pg_cuvs: flat BUILD failed (status %d); CREATE INDEX "
                                 "aborted to preserve catalog durability", rc),
-                         errhint("%s", hint)));
+                         errhint("%s", hint),
+                 cuvs_shm_error_detail()));
             }
         }
     }
@@ -7849,7 +8012,8 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
                             (errcode(ERRCODE_INTERNAL_ERROR),
                              errmsg("pg_cuvs: GPU search failed (status %d); "
                                     "new plans use CPU after cuvs.circuit_breaker_threshold "
-                                    "consecutive failures in this backend", rc)));
+                                    "consecutive failures in this backend", rc),
+                 cuvs_shm_error_detail()));
                     break;
             }
             return false;
@@ -8105,7 +8269,8 @@ flat_gettuple(IndexScanDesc scan, ScanDirection dir)
                             (errcode(ERRCODE_INTERNAL_ERROR),
                              errmsg("pg_cuvs: GPU search failed (status %d); "
                                     "new plans use CPU after cuvs.circuit_breaker_threshold "
-                                    "consecutive failures in this backend", rc)));
+                                    "consecutive failures in this backend", rc),
+                 cuvs_shm_error_detail()));
                     break;
             }
             return false;
@@ -8484,7 +8649,9 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
                     (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
                      errmsg("pg_cuvs: cannot insert while CAGRA compaction is pending"),
                      errhint("Complete compaction, or REINDEX if the index is stale, then retry the transaction.")));
-        /* BUILD_FAILED / daemon down → fall through to delta. */
+        /* BUILD_FAILED / daemon down → fall through to delta. No error is raised, so a segment that could not be
+         * allocated is not reported here; drop its message so that it is not attached to a later, unrelated error. */
+        (void) cuvs_ipc_take_shm_error();
     }
 
     if (!cuvs_delta_append(indexRel, tid, vec->x, (int) vec->dim, metric))
@@ -9174,7 +9341,8 @@ ivfpq_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
                         (errcode(ERRCODE_INTERNAL_ERROR),
                          errmsg("pg_cuvs: IVF-PQ BUILD failed (status %d); "
                                 "CREATE INDEX aborted", rc),
-                         errhint("%s", hint)));
+                         errhint("%s", hint),
+                 cuvs_shm_error_detail()));
             }
         }
     }
@@ -9352,7 +9520,8 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
                              errmsg("pg_cuvs: IVF-PQ search failed (status %d: %s); "
                                     "new plans use CPU after cuvs.circuit_breaker_threshold "
                                     "consecutive failures in this backend",
-                                    rc, cuvs_status_str(rc))));
+                                    rc, cuvs_status_str(rc)),
+                             cuvs_shm_error_detail()));
                     break;
             }
             return false;
@@ -10434,7 +10603,8 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
                         cuvs_report_proto_mismatch(rc);
                         ereport(ERROR,
                                 (errcode(ERRCODE_INTERNAL_ERROR),
-                                 errmsg("pg_cuvs_batch_search: batch search failed (status %d)", rc)));
+                                 errmsg("pg_cuvs_batch_search: batch search failed (status %d)", rc),
+                 cuvs_shm_error_detail()));
                         break;
                 }
             }
@@ -12333,7 +12503,8 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
             cuvs_report_proto_mismatch(rc);
             ereport(ERROR,
                     (errcode(ERRCODE_INTERNAL_ERROR),
-                     errmsg("cuvs_filtered_knn: search failed (status %d)", rc)));
+                     errmsg("cuvs_filtered_knn: search failed (status %d)", rc),
+                 cuvs_shm_error_detail()));
         }
 
         /* --- Materialize (ctid, distance) rows. --- */
@@ -12719,7 +12890,8 @@ cuvs_cs_build(CuvsFilteredScanState *state, EState *estate)
         cuvs_report_proto_mismatch(rc);
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
-                 errmsg("cuvs filtered scan: search failed (status %d)", rc)));
+                 errmsg("cuvs filtered scan: search failed (status %d)", rc),
+                 cuvs_shm_error_detail()));
     }
     state->built  = true;
     state->cursor = 0;
@@ -13424,7 +13596,8 @@ cuvs_tbf_build(CuvsTransientBFScanState *state, EState *estate)
         ereport(ERROR,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("cuvs transient BF: search failed (status %d)%s%s", rc,
-                        errbuf[0] ? ": " : "", errbuf)));
+                        errbuf[0] ? ": " : "", errbuf),
+                 cuvs_shm_error_detail()));
     }
 
     state->built  = true;
