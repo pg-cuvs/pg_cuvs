@@ -52,6 +52,11 @@ BEGIN
         RAISE EXCEPTION 'UNLOAD accepted a pinned graph';
     EXCEPTION WHEN object_in_use THEN NULL;
     END;
+    IF pg_cuvs_unpin((SELECT oid FROM pg_database WHERE datname=current_database()),
+                     'manual_idx'::regclass::oid) IS DISTINCT FROM 'unpinned'
+       OR pg_cuvs_pin('manual_idx') IS DISTINCT FROM 'pinned' THEN
+        RAISE EXCEPTION 'the OID form did not unpin the page graph';
+    END IF;
     IF pg_cuvs_unpin('manual_idx') IS DISTINCT FROM 'unpinned'
        OR pg_cuvs_unload('manual_idx') IS DISTINCT FROM 'unloaded' THEN
         RAISE EXCEPTION 'UNPIN did not make the graph unloadable';

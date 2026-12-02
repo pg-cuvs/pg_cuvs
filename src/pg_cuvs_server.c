@@ -18276,13 +18276,34 @@ handle_page_manual(int client_fd, const CuvsCmdFrame *cmd)
     int status = CUVS_STATUS_OK;
 
     if (recv_all(client_fd, &request, sizeof(request)) != 0 ||
-        request.length != sizeof(request) ||
+        request.length != sizeof(request) || !request.system_identifier ||
+        (!request.index_nonce && cmd->k != CUVS_OP_UNPIN) ||
         (cmd->k != CUVS_OP_PIN && cmd->k != CUVS_OP_UNPIN))
     {
         reply_msg(client_fd, CUVS_STATUS_ERROR, "invalid page cache request");
         return;
     }
     pthread_mutex_lock(&g_index_mutex);
+    if (!request.index_nonce)
+    {
+        /* The superuser OID form can address another database. It still
+         * belongs to the sending PostgreSQL cluster. */
+        status = CUVS_STATUS_NOT_FOUND;
+        for (PageCagraGraph *page = g_page_graphs; page; page = page->next)
+            if (page->system_identifier == request.system_identifier &&
+                page->db_oid == cmd->db_oid && page->index_oid == cmd->index_oid)
+            {
+                if (page->user_pinned)
+                    message = "unpinned";
+                else if (status == CUVS_STATUS_NOT_FOUND)
+                    message = "not pinned";
+                status = CUVS_STATUS_OK;
+                page->user_pinned = false;
+            }
+        pthread_mutex_unlock(&g_index_mutex);
+        reply_msg(client_fd, status, "%s", message);
+        return;
+    }
     PageCagraGraph *graph = find_page_graph(cmd, &request);
     if (graph)
     {
@@ -19131,11 +19152,19 @@ page_bf_complete(PageBfBuild *build, bool replied)
     }
 
     pthread_mutex_lock(&g_index_mutex);
-    size_t charge = page_pin_charge(graph);
-    size_t with_bf = page_pin_bytes(graph) + build->resident_bytes;
-    if (bf && !graph->fold_retired && !g_shutdown &&
-        (!graph->user_pinned || with_bf <= charge ||
-         pin_budget_allows_locked(graph->gpu, with_bf - charge)))
+    bool publish = bf && !graph->fold_retired && !g_shutdown;
+    if (publish)
+    {
+        const PageCagraGraph *parent = page_rebuild_parent_locked(graph);
+        const PageCagraGraph *owner = parent ? parent : graph;
+        if (owner->user_pinned)
+        {
+            size_t charge = page_pin_charge(owner);
+            size_t with_bf = page_pin_bytes(graph) + build->resident_bytes;
+            publish = with_bf <= charge || pin_budget_allows_locked(graph->gpu, with_bf - charge);
+        }
+    }
+    if (publish)
     {
         graph->bf[precision] = bf;
         graph->bf_bytes[precision] = build->resident_bytes;

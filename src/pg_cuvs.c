@@ -11971,6 +11971,18 @@ cuvs_manual_oid(FunctionCallInfo fcinfo, uint32 op, const char *fn)
     int  rc;
 
     cuvs_require_superuser(fn);
+#ifdef CUVS_PAGE_FORMAT
+    if (op == CUVS_OP_UNPIN)
+    {
+        CuvsPageSearchRequest request = {
+            .length = sizeof(request), .system_identifier = GetSystemIdentifier(),
+        };
+        rc = cuvs_ipc_page_manual(cuvs_socket_path, op, PG_GETARG_OID(0), PG_GETARG_OID(1),
+                                  &request, msg, sizeof(msg));
+        if (rc != CUVS_STATUS_NOT_FOUND)
+            return cuvs_manual_result(rc, msg);
+    }
+#endif
     rc = cuvs_ipc_manual(cuvs_socket_path, op, (uint32_t) PG_GETARG_OID(0),
                          (uint32_t) PG_GETARG_OID(1), msg, sizeof(msg));
     return cuvs_manual_result(rc, msg);

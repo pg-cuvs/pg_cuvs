@@ -789,6 +789,34 @@ main(void)
     test_host_guard_production();
     test_host_headroom_tree();
     test_page_overlay_default_tree();
+    {
+        /* Each kind fits by itself, but page and legacy pins share EV-6. */
+        IndexEntry legacy = {.valid = 1, .pinned = 1, .vram_bytes = 250};
+        PageCagraGraph page = {.user_pinned = true, .bytes = 300};
+        IndexEntry *saved_indexes = g_indexes;
+        PageCagraGraph *saved_pages = g_page_graphs;
+        int saved_count = g_n_indexes;
+        size_t saved_budget = g_max_vram_per_gpu[0], saved_quota = g_rmm_pool_limits[0];
+        unsigned saved_pin_pct = g_reclaim.pin_max_pct;
+        g_indexes = &legacy;
+        g_n_indexes = 1;
+        g_page_graphs = &page;
+        g_max_vram_per_gpu[0] = 1000;
+        g_rmm_pool_limits[0] = 0;
+        g_reclaim.pin_max_pct = 60;
+        CHECK(pin_budget_allows_locked(0, 50));
+        CHECK(!pin_budget_allows_locked(0, 51));
+        PageCagraGraph candidate = {.bytes = 348};
+        page.fold_candidate = &candidate;
+        CHECK(pin_budget_allows_locked(0, 2));
+        CHECK(!pin_budget_allows_locked(0, 3));
+        g_indexes = saved_indexes;
+        g_n_indexes = saved_count;
+        g_page_graphs = saved_pages;
+        g_max_vram_per_gpu[0] = saved_budget;
+        g_rmm_pool_limits[0] = saved_quota;
+        g_reclaim.pin_max_pct = saved_pin_pct;
+    }
     test_callers();
     if (failures)
     {
