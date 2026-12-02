@@ -43,7 +43,7 @@
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 #include "cuvs_cagra_fold_capacity.h"
 #endif
-#ifdef CUVS_PAGE_FORMAT
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
 #include "cuvs_page_recovery.h"
 #include <limits.h>
 #endif
@@ -664,7 +664,7 @@ typedef struct PageCagraGraph
     uint64_t fold_lsn;
     uint64_t fold_offer_order;
     bool fold_seen_by_pg;
-#ifdef CUVS_PAGE_FORMAT
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
     CuvsPageGraphBoundary boundary;
     CuvsPageOverlayChunk *proxy_rows;
     uint64_t placeholder_boot;
@@ -836,7 +836,7 @@ page_sweep_absent_locked(uint32_t db, uint32_t index, const CuvsPageSearchReques
     page_sweep_lost_locked(head->system_identifier, db, index, head->index_nonce);
 }
 #endif
-#ifdef CUVS_PAGE_FORMAT
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
 /* A gate protects one (db, index) namespace. File operations within it
  * always select an exact incarnation. A page DROP covers that namespace. */
 typedef struct PageStorageScope
@@ -11202,7 +11202,7 @@ persist_empty_page_build(const CuvsCmdFrame *cmd, const CuvsPageBuildRequest *re
     return -1;
 }
 
-#ifdef CUVS_PAGE_FORMAT
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
 _Static_assert(sizeof(CuvsPageManifest) == 120, "page manifest layout");
 _Static_assert(offsetof(CuvsPageManifest, manifest_crc) == 116, "page manifest CRC position");
 _Static_assert(offsetof(CuvsPageManifest, placeholder_boot) == CUVS_PAGE_MANIFEST_V1_SIZE,
@@ -11576,7 +11576,7 @@ page_hnsw_file_seal(const char *graph, PageHnswFile *out)
     return true;
 }
 
-#ifdef CUVS_PAGE_FORMAT
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
 /* Recovery: accept the restored base's hnswlib file only with a valid
  * record of the same size. Its content is checked when it is exported. */
 static bool
@@ -14046,7 +14046,7 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
 #endif
     pthread_mutex_lock(&g_index_mutex);
 
-#ifdef CUVS_PAGE_FORMAT
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
     page_storage_invalidate(db, idx);
 #endif
     bool page_dropped = drop_page_graphs(db, idx);
@@ -22118,7 +22118,7 @@ done:
     page_bf_complete(&bf_build, replied);
 }
 
-#ifdef CUVS_PAGE_FORMAT
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
 /* Exact resident identity used to tie a reconciliation to the PG life
  * that requested it. An unresolved FOLD_READY candidate grants no authority. */
 static PageCagraGraph *
@@ -23856,7 +23856,7 @@ connection_thread(void *arg)
             handle_page_history_prune(client_fd, &cmd);
             break;
 #endif
-#ifdef CUVS_PAGE_FORMAT
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
         case CUVS_OP_PAGE_RECOVERY:
             handle_page_recovery(client_fd, &cmd);
             break;

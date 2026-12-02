@@ -1904,7 +1904,7 @@ cuvs_ipc_page_history_prune(const char *socket_path, uint32_t db_oid, uint32_t i
     return page_fold_exchange(socket_path, &cmd, &prune, sizeof(prune), NULL);
 }
 
-#ifdef CUVS_PAGE_FORMAT
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
 static int
 page_recovery_exchange(const char *socket_path, CuvsCmdFrame *cmd, const char *root,
                        const CuvsPageRecoveryRequest *request, const void *input,
