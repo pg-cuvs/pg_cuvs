@@ -10592,6 +10592,50 @@ restore_sharded_vectors(const char *dir, const char *path, const char *saved)
  * avoids holding an IndexEntry* across ensure_vram, whose eviction can shift
  * g_indexes[] and invalidate the pointer.
  * ---------------------------------------------------------------- */
+/* One shard of a sharded CAGRA build, run on its own thread (one per GPU): build,
+ * serialize to the shard's .tmp file, fsync, checksum. Touches no registry state;
+ * build_sharded holds g_index_mutex meanwhile. */
+typedef struct ShardBuildJob {
+    AdmitLine        al;          /* this shard's [admit]/[build_*] fields */
+    const float     *vecs;        /* first row of the shard in the host corpus */
+    int64_t          n;
+    uint32_t         dim, metric;
+    int              gd, igd;
+    uint32_t         knn_algo;
+    int              dev;
+    const char      *tmp_path;
+    CuvsCagraIndex   h;           /* out: NULL when the build failed */
+    int              persisted;   /* out: serialized, fsynced and checksummed */
+    uint32_t         crc;         /* out: CRC-32 of the shard file */
+    int              threaded;
+} ShardBuildJob;
+
+static void *
+shard_build_worker(void *p)
+{
+    ShardBuildJob *j = (ShardBuildJob *) p;
+
+    log_build_begin(&j->al);
+    j->al.build_started_us = admission_mono_us();
+    j->h = cuvs_cagra_build(j->vecs, j->n, (int) j->dim, j->metric, j->gd, j->igd,
+                            j->knn_algo, j->dev, CUVS_LW_OVERFLOW_ERROR, NULL);
+    j->al.build_finished_us = admission_mono_us();
+    /* I4 / CK-28: shards are not admitted through N_m/AR6/AR7, so they never get
+     * the managed large_workspace, whatever the active policy. The OOM flag is
+     * thread-local: read it on the thread that built. */
+    log_build_end(&j->al, NULL, j->h != NULL,
+                  j->h ? "built" : cuvs_last_build_was_oom() ? "oom" : "failed");
+    if (!j->h)
+        return NULL;
+    if (cuvs_cagra_serialize(j->h, j->tmp_path, j->dev) != 0)
+        return NULL;
+    chmod_sidecar(j->tmp_path);
+    if (fsync_path(j->tmp_path) != 0 || crc32_file(j->tmp_path, &j->crc) != 0)
+        return NULL;
+    j->persisted = 1;
+    return NULL;
+}
+
 static void
 build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
               const float *vecs, const uint64_t *tids_in,
@@ -10627,7 +10671,8 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
     uint64_t        *new_tids    = malloc(tid_bytes);
     ShardEntry      *shards      = calloc((size_t)sc, sizeof(ShardEntry));
     CuvsShardRecord *recs        = calloc((size_t)sc, sizeof(CuvsShardRecord));
-    char           (*shard_tmp)[576]   = malloc((size_t)sc * sizeof(*shard_tmp));
+    /* Zeroed: a failed build cleans up every shard, named or not yet named. */
+    char           (*shard_tmp)[576]   = calloc((size_t)sc, sizeof(*shard_tmp));
     char           (*shard_final)[512] = malloc((size_t)sc * sizeof(*shard_final));
     if (!new_tids || !shards || !recs || !shard_tmp || !shard_final)
     {
@@ -10648,79 +10693,56 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
         munmap(mem, total);
         return;
     }
-    /* --- Build + place each shard over a contiguous range. --- */
+    /* --- Build + place each shard over a contiguous range. ---
+     * Shards are built in rounds of at most one shard per GPU: the shards of a round
+     * are admitted here one after another, in shard order and against the state their
+     * GPU is in (earlier shards on it already built), exactly as the sequential loop
+     * did, and then built, serialized, fsynced and checksummed in parallel, one thread
+     * per GPU. The registry lock stays held throughout, as before; the workers touch
+     * no registry state. Before, every shard ran on this thread one after another,
+     * so N GPUs built no faster than one (8x A100, 30M x 768: 8 shards 590 s). */
+    int64_t *shard_off = malloc((size_t) sc * sizeof(int64_t));
+    ShardBuildJob *jobs = calloc((size_t) sc, sizeof(ShardBuildJob));
+    pthread_t     *job_threads = malloc((size_t) sc * sizeof(pthread_t));
     int64_t base   = n_vecs / sc;
     int64_t rem    = n_vecs % sc;
-    int64_t off    = 0;
     int     n_gpus = n_usable_gpus();
     int     ok     = 1;
-    int     i      = 0;
     int     n_reserved = 0;   /* ADR-070 Bug #2: shards with an active VRAM reservation */
     CuvsAdmissionFields shard_rej;   /* I3: per-shard admission rejection */
     int     shard_rejected = 0;
-    for (i = 0; i < sc; i++)
+    if (!shard_off || !jobs || !job_threads)
+        ok = 0;
+    for (int s = 0, o = 0; ok && s < sc; s++)
     {
-        int64_t shard_n = base + (i < rem ? 1 : 0);
-        /* C3: shards have no reservation; only their admission value is N. */
-        size_t  final   = estimate_vram_bytes(shard_n, (int)dim, (int)cmd->graph_degree);
-        /* ADR-091: one kNN choice for this shard's admission, logs and build. */
-        uint32_t knn_algo = cagra_resolve_auto_knn(cmd->build_algo, shard_n, (int)dim,
-                                                   (int)cmd->intermediate_graph_degree, final);
-        size_t  needed  = admission_needed_bytes(final, shard_n, (int)dim, knn_algo);
-        int     dev     = usable_gpu(i % n_gpus);   /* round-robin spread */
+        shard_off[s] = o;
+        o += base + (s < rem ? 1 : 0);
+    }
+    int next = 0;
+    while (ok && next < sc)
+    {
+        int round_used[CUVS_MAX_GPUS] = {0};
+        int nj = 0, first = next;
 
-        shard_cagra_path(shard_final[i], 512, save_dir,
-                         cmd->db_oid, cmd->index_oid, (uint32_t)i);
-        snprintf(shard_tmp[i], 576, "%s.tmp", shard_final[i]);
-
-        if (physical_build_check(dev, "BUILD_SHARD", cmd, &shard_rej))
+        for (; next < sc; next++)
         {
-            shard_rej.i = (uint32_t)i;
-            shard_rej.present |= CUVS_ADM_F_I;
-            shard_rejected = 1;
-            ok = 0;
-            break;
-        }
+            int     i       = next;
+            int64_t shard_n = base + (i < rem ? 1 : 0);
+            /* C3: shards have no reservation; only their admission value is N. */
+            size_t  final   = estimate_vram_bytes(shard_n, (int)dim, (int)cmd->graph_degree);
+            /* ADR-091: one kNN choice for this shard's admission, logs and build. */
+            uint32_t knn_algo = cagra_resolve_auto_knn(cmd->build_algo, shard_n, (int)dim,
+                                                       (int)cmd->intermediate_graph_degree, final);
+            size_t  needed  = admission_needed_bytes(final, shard_n, (int)dim, knn_algo);
+            int     dev     = usable_gpu(i % n_gpus);   /* round-robin spread */
 
-        g_cur_requester_idx = cmd->index_oid;
-        AdmitLine al = {.op = "BUILD", .path = "sharded",
-                        .algo = admission_algo_name(knn_algo), .knn = knn_algo, .gpu = dev,
-                        .db = cmd->db_oid, .idx = cmd->index_oid, .dim = dim,
-                        .gd = cmd->graph_degree ? cmd->graph_degree : 64,
-                        .igd = cmd->intermediate_graph_degree
-                               ? cmd->intermediate_graph_degree : 128,
-                        .n = shard_n, .final = final, .needed = needed,
-                        .shape = cuvs_build_shape_class(shard_n, dim, metric,
-                                                        cmd->graph_degree,
-                                                        cmd->intermediate_graph_degree,
-                                                        knn_algo)};
-        al.pending_before = g_pending_rmm_build_vram[dev];
-        al.evictions_before = g_cache_evictions[dev];
-        if (ensure_vram(needed, dev, CUVS_RQ_BUILD_SHARD, NULL, &al) != 0)
-        {
-            int alt = pick_gpu_for_build(needed, CUVS_RQ_BUILD_SHARD);
-            al.gpu = alt;
-            if (alt < 0)
-                admission_fill(&shard_rej, CUVS_ADMISSION_AR0, needed, -1);
-            else
-            {
-                al.pending_before = g_pending_rmm_build_vram[alt];
-                al.evictions_before = g_cache_evictions[alt];
-            }
-            if (alt < 0 || ensure_vram(needed, alt, CUVS_RQ_BUILD_SHARD, &shard_rej, &al) != 0)
-            {
-                note_build_admission(cmd->db_oid, cmd->index_oid, needed,
-                                     alt >= 0 ? alt : dev, 0, 0);
-                LOG_WARN("[build_sharded] shard %d (%lld vecs) won't fit on any GPU\n",
-                         i, (long long)shard_n);
-                log_admit(&al, shard_rej.reason);
-                shard_rej.i = (uint32_t) i;
-                shard_rej.present |= CUVS_ADM_F_I;
-                shard_rejected = 1;
-                ok = 0;
-                break;
-            }
-            dev = alt;
+            if (round_used[dev])
+                break;   /* this GPU already builds a shard of the round */
+
+            shard_cagra_path(shard_final[i], 512, save_dir,
+                             cmd->db_oid, cmd->index_oid, (uint32_t)i);
+            snprintf(shard_tmp[i], 576, "%s.tmp", shard_final[i]);
+
             if (physical_build_check(dev, "BUILD_SHARD", cmd, &shard_rej))
             {
                 shard_rej.i = (uint32_t)i;
@@ -10729,66 +10751,127 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
                 ok = 0;
                 break;
             }
-        }
-        if (i == 0)   /* F-3: an admitted build drops its earlier rejects */
-            note_build_admission(cmd->db_oid, cmd->index_oid, needed, dev, 1, 0);
-        log_admit(&al, CUVS_ADMISSION_NONE);   /* one [admit] line per shard (v5) */
 
-        /* I4 / CK-28: shards are not admitted through N_m/AR6/AR7, so they
-         * never get the managed large_workspace, whatever the active policy. */
-        log_build_begin(&al);
-        al.build_started_us = admission_mono_us();
-        CuvsCagraIndex h = cuvs_cagra_build(vecs + (size_t)off * dim, shard_n,
-                                            (int)dim, metric,
-                                            (int)cmd->graph_degree,
-                                            (int)cmd->intermediate_graph_degree,
-                                            knn_algo, dev,
-                                            CUVS_LW_OVERFLOW_ERROR, NULL);
-        al.build_finished_us = admission_mono_us();
-        log_build_end(&al, NULL, h != NULL,
-                      h ? "built" : cuvs_last_build_was_oom() ? "oom" : "failed");
-        if (!h)
-        {
-            LOG_ERROR("[build_sharded] cuvs_cagra_build failed for shard %d\n", i);
-            ok = 0;
+            g_cur_requester_idx = cmd->index_oid;
+            AdmitLine al = {.op = "BUILD", .path = "sharded",
+                            .algo = admission_algo_name(knn_algo), .knn = knn_algo, .gpu = dev,
+                            .db = cmd->db_oid, .idx = cmd->index_oid, .dim = dim,
+                            .gd = cmd->graph_degree ? cmd->graph_degree : 64,
+                            .igd = cmd->intermediate_graph_degree
+                                   ? cmd->intermediate_graph_degree : 128,
+                            .n = shard_n, .final = final, .needed = needed,
+                            .shape = cuvs_build_shape_class(shard_n, dim, metric,
+                                                            cmd->graph_degree,
+                                                            cmd->intermediate_graph_degree,
+                                                            knn_algo)};
+            al.pending_before = g_pending_rmm_build_vram[dev];
+            al.evictions_before = g_cache_evictions[dev];
+            if (ensure_vram(needed, dev, CUVS_RQ_BUILD_SHARD, NULL, &al) != 0)
+            {
+                int alt = pick_gpu_for_build(needed, CUVS_RQ_BUILD_SHARD);
+                if (alt >= 0 && round_used[alt] && nj > 0)
+                    break;   /* admit it again once the round has built */
+                al.gpu = alt;
+                if (alt < 0)
+                    admission_fill(&shard_rej, CUVS_ADMISSION_AR0, needed, -1);
+                else
+                {
+                    al.pending_before = g_pending_rmm_build_vram[alt];
+                    al.evictions_before = g_cache_evictions[alt];
+                }
+                if (alt < 0 || ensure_vram(needed, alt, CUVS_RQ_BUILD_SHARD, &shard_rej, &al) != 0)
+                {
+                    note_build_admission(cmd->db_oid, cmd->index_oid, needed,
+                                         alt >= 0 ? alt : dev, 0, 0);
+                    LOG_WARN("[build_sharded] shard %d (%lld vecs) won't fit on any GPU\n",
+                             i, (long long)shard_n);
+                    log_admit(&al, shard_rej.reason);
+                    shard_rej.i = (uint32_t) i;
+                    shard_rej.present |= CUVS_ADM_F_I;
+                    shard_rejected = 1;
+                    ok = 0;
+                    break;
+                }
+                dev = alt;
+                if (physical_build_check(dev, "BUILD_SHARD", cmd, &shard_rej))
+                {
+                    shard_rej.i = (uint32_t)i;
+                    shard_rej.present |= CUVS_ADM_F_I;
+                    shard_rejected = 1;
+                    ok = 0;
+                    break;
+                }
+            }
+            if (i == 0)   /* F-3: an admitted build drops its earlier rejects */
+                note_build_admission(cmd->db_oid, cmd->index_oid, needed, dev, 1, 0);
+            log_admit(&al, CUVS_ADMISSION_NONE);   /* one [admit] line per shard (v5) */
+
+            ShardBuildJob *j = &jobs[i];
+            j->al       = al;
+            j->vecs     = vecs + (size_t) shard_off[i] * dim;
+            j->n        = shard_n;
+            j->dim      = dim;
+            j->metric   = metric;
+            j->gd       = (int) cmd->graph_degree;
+            j->igd      = (int) cmd->intermediate_graph_degree;
+            j->knn_algo = knn_algo;
+            j->dev      = dev;
+            j->tmp_path = shard_tmp[i];
+            shards[i].gpu_device_id = (uint32_t) dev;
+            shards[i].vram_bytes    = final;
+            round_used[dev] = 1;
+            nj++;
+        }
+
+        /* A refused shard ends the build: the admitted shards of its round are not
+         * built (their [admit] lines stay; nothing was reserved for them). */
+        if (!ok)
             break;
-        }
-
-        shards[i].shard_id      = (uint32_t)i;
-        shards[i].handle        = h;
-        shards[i].tid_offset    = off;
-        shards[i].n_vecs        = shard_n;
-        shards[i].gpu_device_id = (uint32_t)dev;
-        shards[i].vram_bytes    = final;
-        shards[i].valid         = 1;
-
-        int shard_serialized = (cuvs_cagra_serialize(h, shard_tmp[i], dev) == 0);
-        if (shard_serialized)
-            chmod_sidecar(shard_tmp[i]);
-        if (!shard_serialized || fsync_path(shard_tmp[i]) != 0)
+        /* Build the admitted shards of this round, one thread per GPU; a shard whose
+         * thread cannot start runs here. */
+        for (int s = first; s < first + nj; s++)
         {
-            LOG_ERROR("[build_sharded] serialize/fsync failed for shard %d\n", i);
-            ok = 0;
-            break;
+            jobs[s].threaded = pthread_create(&job_threads[s], NULL, shard_build_worker, &jobs[s]) == 0;
+            if (!jobs[s].threaded)
+                shard_build_worker(&jobs[s]);
         }
-
-        uint32_t acrc = 0;
-        if (crc32_file(shard_tmp[i], &acrc) != 0)
+        for (int s = first; s < first + nj; s++)
+            if (jobs[s].threaded)
+                pthread_join(job_threads[s], NULL);
+        for (int s = first; s < first + nj; s++)
         {
-            ok = 0;
-            break;
+            ShardBuildJob *j = &jobs[s];
+            if (j->h)
+            {
+                shards[s].shard_id      = (uint32_t)s;
+                shards[s].handle        = j->h;
+                shards[s].tid_offset    = shard_off[s];
+                shards[s].n_vecs        = j->n;
+                shards[s].valid         = 1;
+            }
+            if (!j->h)
+            {
+                LOG_ERROR("[build_sharded] cuvs_cagra_build failed for shard %d\n", s);
+                ok = 0;
+            }
+            else if (!j->persisted)
+            {
+                LOG_ERROR("[build_sharded] serialize/fsync/crc failed for shard %d\n", s);
+                ok = 0;
+            }
+            recs[s].shard_id       = (uint32_t)s;
+            recs[s].gpu_device_id  = (uint32_t)j->dev;
+            recs[s].tid_offset     = shard_off[s];
+            recs[s].n_vecs         = j->n;
+            recs[s].dim            = dim;
+            recs[s].metric         = metric;
+            recs[s].artifact_crc32 = j->crc;
+            recs[s].reserved       = 0;
         }
-        recs[i].shard_id       = (uint32_t)i;
-        recs[i].gpu_device_id  = (uint32_t)dev;
-        recs[i].tid_offset     = off;
-        recs[i].n_vecs         = shard_n;
-        recs[i].dim            = dim;
-        recs[i].metric         = metric;
-        recs[i].artifact_crc32 = acrc;
-        recs[i].reserved       = 0;
-
-        off += shard_n;
     }
+    free(shard_off);
+    free(jobs);
+    free(job_threads);
 
     /* ADR-070 Bug #2: builds done (or aborted) — release every shard reservation.
      * The lock is held continuously from here through the registry insert below,
@@ -10832,11 +10915,12 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
 
     if (!ok)
     {
-        for (int j = 0; j <= i && j < sc; j++)
+        for (int j = 0; j < sc; j++)
         {
             if (shards[j].valid && shards[j].handle)
                 cuvs_cagra_free(shards[j].handle, shards[j].gpu_device_id);
-            unlink(shard_tmp[j]);
+            if (shard_tmp[j][0])
+                unlink(shard_tmp[j]);
         }
         pthread_mutex_unlock(&g_index_mutex);
         free(new_tids); free(shards); free(recs); free(shard_tmp); free(shard_final);

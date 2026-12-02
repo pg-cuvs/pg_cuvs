@@ -1586,6 +1586,18 @@ test-lw-daemon:
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-lw-daemon
 	./test-lw-daemon
 
+# build_sharded through the actual daemon source (Linux CPU shim): shards built in rounds of one per
+# GPU, in parallel, one build per GPU at a time; a failed build or a refused round leaves nothing.
+EXTRA_CLEAN += test-shard-parallel-daemon
+.PHONY: test-shard-parallel-daemon
+test-shard-parallel-daemon:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
+		test/unit/test_shard_parallel_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-shard-parallel-daemon
+	./test-shard-parallel-daemon
+
 EXTRA_CLEAN += test-page-fold-lifetime test-page-fold-events
 .PHONY: test-page-fold-lifetime test-page-fold-events
 ifeq ($(shell uname -s),Linux)
@@ -1654,6 +1666,7 @@ ifeq ($(shell uname -s),Linux)
 test-unit: test-physical-build-guard
 test-unit: test-legacy-bf-sidecar
 test-unit: test-delta-cache-daemon
+test-unit: test-shard-parallel-daemon
 
 # the host upper-layer builder: levels and file size fixed by the input whatever the thread count,
 # every element above level 0 linked on level 1, level 0 without self links or duplicates, the cancel stop.

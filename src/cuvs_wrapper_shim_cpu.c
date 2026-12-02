@@ -304,8 +304,8 @@ void cuvs_shim_lw_reset(void)
     g_shim_lw_peak = 0;
     g_shim_lw_free_at_peak = UINT64_MAX;
 }
-uint32_t cuvs_shim_lw_calls(uint32_t policy) { return policy < 2 ? g_shim_lw_calls[policy] : 0; }
-uint32_t cuvs_shim_lw_last_policy(void) { return g_shim_lw_last; }
+uint32_t cuvs_shim_lw_calls(uint32_t policy) { return policy < 2 ? __atomic_load_n(&g_shim_lw_calls[policy], __ATOMIC_RELAXED) : 0; }
+uint32_t cuvs_shim_lw_last_policy(void) { return __atomic_load_n(&g_shim_lw_last, __ATOMIC_RELAXED); }
 void cuvs_shim_lw_set_peak(uint64_t peak, uint64_t free_at_peak)
 {
     g_shim_lw_peak = peak;
@@ -316,8 +316,9 @@ static void
 shim_lw_record(uint32_t lw_overflow, CuvsLwBuildStats *lw_out)
 {
     int managed = lw_overflow == 1u;   /* CUVS_LW_OVERFLOW_MANAGED */
-    g_shim_lw_calls[managed]++;
-    g_shim_lw_last = lw_overflow;
+    /* Atomic: the shards of a sharded build run on one thread per GPU. */
+    __atomic_fetch_add(&g_shim_lw_calls[managed], 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_shim_lw_last, lw_overflow, __ATOMIC_RELAXED);
     if (!lw_out) return;
     memset(lw_out, 0, sizeof(*lw_out));
     lw_out->free_at_peak = UINT64_MAX;

@@ -69,6 +69,15 @@ exists for 0.9.0.
   with `REINDEX` as the HINT, and `cuvs.search_more` raises a NOTICE once per backend and
   reports `Extra Reason: sharded` instead of `dirty_source`. The page-format refusal of
   `cuvs.shard_count > 1` gains a DETAIL and a HINT.
+- A sharded CAGRA build runs its shards in parallel, one thread per GPU, instead of one
+  after another on one thread. Shards are built in rounds of at most one per GPU: each
+  round's shards are admitted in shard order as before, then built, serialized, fsynced
+  and checksummed at the same time. With more shards than GPUs a GPU starts its next
+  shard after the round ends. On an 8x A100 host a 30M x 768 index with 8 shards spent
+  331 s building shards sequentially and 90 s building them in parallel (one run
+  per build on 2026-12-02). A shard that fails to build now lets the other shards of its round finish
+  before the index fails, and a shard refused admission ends the build before its
+  round's shards are built; either way no shard file is kept, as before.
 
 ### Fixed
 
