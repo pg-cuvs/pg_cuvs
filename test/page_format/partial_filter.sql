@@ -60,7 +60,16 @@ DO $$
 DECLARE
     initial_count bigint;
     actual int[];
+    line record;
+    gpu boolean := false;
 BEGIN
+    FOR line IN EXECUTE $q$EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF)
+        SELECT id FROM page_pf WHERE keep AND category=2
+        ORDER BY v <-> '[0,0,0,0]'::vector LIMIT 3$q$
+    LOOP
+        gpu := gpu OR line."QUERY PLAN" LIKE '%GPU IPC latency%';
+    END LOOP;
+    INSERT INTO page_pf_checks VALUES ('pending custom reaches base GPU', gpu);
     SELECT search_count INTO initial_count FROM pg_stat_gpu_search WHERE index_oid='page_pf_idx'::regclass;
     SELECT ARRAY(
         SELECT p.id FROM cuvs_filtered_knn('page_pf_idx'::regclass, '[0,0,0,0]'::vector,
@@ -78,10 +87,29 @@ DECLARE failures text;
 BEGIN
     SELECT string_agg(label, ', ' ORDER BY label) INTO failures
     FROM page_pf_checks WHERE passed IS DISTINCT FROM true;
-    IF failures IS NOT NULL OR (SELECT count(*) FROM page_pf_checks) <> 6 THEN
+    IF failures IS NOT NULL OR (SELECT count(*) FROM page_pf_checks) <> 7 THEN
         RAISE EXCEPTION 'partial filter checks failed: %', failures;
     END IF;
 END $$;
+
+-- A call that names only the index must not run its predicate as a reader.
+-- The stored entries can answer this call with both folded and pending rows.
+CREATE ROLE page_pf_reader NOLOGIN;
+GRANT SELECT ON page_pf TO page_pf_reader;
+SET ROLE page_pf_reader;
+DO $$
+DECLARE actual int[];
+BEGIN
+    SELECT ARRAY(
+        SELECT p.id FROM cuvs_filtered_knn('page_pf_idx'::regclass, '[0,0,0,0]'::vector,
+            ARRAY(SELECT ctid FROM page_pf WHERE category=2), 3) f
+        JOIN page_pf p ON p.ctid=f.ctid ORDER BY f.distance, p.id
+    ) INTO actual;
+    IF actual IS DISTINCT FROM ARRAY[201,2,8] THEN
+        RAISE EXCEPTION 'partial filter for nonowner returned %', actual;
+    END IF;
+END $$;
+RESET ROLE;
 RESET enable_indexscan;
 RESET enable_seqscan;
 RESET cuvs.filtered_knn_hook;
@@ -89,3 +117,4 @@ RESET cuvs.k;
 RESET cuvs.filter_auto_threshold;
 RESET cuvs.stream_bf_selectivity_threshold;
 DROP TABLE page_pf;
+DROP ROLE page_pf_reader;
