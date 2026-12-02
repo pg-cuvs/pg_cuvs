@@ -85,6 +85,18 @@ if ! { [ "$RMM_POOL_MAX_PERCENT" -ge 1 ] && [ "$RMM_POOL_MAX_PERCENT" -le 100 ];
   echo "FATAL: RMM_POOL_MAX_PERCENT must be an integer from 1 to 100" >&2
   exit 1
 fi
+# >>> gpu-devices (test/unit/check_bootstrap_gpu_devices.py runs this block)
+# GPUs the daemon uses: empty means every visible GPU (the daemon's default), otherwise a
+# comma-separated list of CUDA device ids such as 0,1,2,3. The unit used to pass
+# `--gpu-devices 0`, so on a multi-GPU host every shard of a sharded index went to GPU 0.
+GPU_DEVICES=${GPU_DEVICES:-}
+case "$GPU_DEVICES" in
+  *[!0-9,]*|,*|*,|*,,*)
+    echo "FATAL: GPU_DEVICES must be empty (every visible GPU) or a comma-separated list of device ids, e.g. 0,1" >&2
+    exit 1 ;;
+esac
+GPU_DEVICES_ARGS=${GPU_DEVICES:+--gpu-devices $GPU_DEVICES}
+# <<< gpu-devices
 
 # The Brev image runs its own apt on first boot. Racing it dies with "Could not
 # get lock /var/lib/dpkg/lock-frontend", which is exactly how a bootstrap once
@@ -323,7 +335,10 @@ sudo chmod 755 /usr/local/bin/pg-cuvs-wait-socket
 # indexes had not yet been saved and reintroduces the stale-socket race above.
 # A benchmark can change this file and restart the daemon to compare pool=0
 # against pool=N without rewriting the unit or changing PostgreSQL GUCs.
-printf 'RMM_POOL_MB=%s\nRMM_POOL_MAX_PERCENT=%s\n' "$RMM_POOL_MB" "$RMM_POOL_MAX_PERCENT" \
+# GPU_DEVICES_ARGS is empty (every visible GPU) or `--gpu-devices <list>`; the unit
+# expands it unbraced, so an empty value adds no argument.
+printf 'RMM_POOL_MB=%s\nRMM_POOL_MAX_PERCENT=%s\nGPU_DEVICES_ARGS=%s\n' \
+  "$RMM_POOL_MB" "$RMM_POOL_MAX_PERCENT" "$GPU_DEVICES_ARGS" \
   | sudo tee /etc/default/pg-cuvs-server > /dev/null
 sudo tee /etc/systemd/system/pg-cuvs-server.service > /dev/null <<UNIT
 [Unit]
@@ -336,10 +351,11 @@ User=$(id -un)
 Group=$(id -gn)
 Environment=RMM_POOL_MB=512
 Environment=RMM_POOL_MAX_PERCENT=90
+Environment=GPU_DEVICES_ARGS=
 EnvironmentFile=-/etc/default/pg-cuvs-server
 ExecStartPre=/bin/mkdir -p $IDX
 ExecStartPre=-/bin/rm -f /tmp/.s.pg_cuvs
-ExecStart=$(pg_config --bindir)/pg_cuvs_server --socket /tmp/.s.pg_cuvs --index-dir $IDX --gpu-devices 0 --rmm-pool-mb \${RMM_POOL_MB} --rmm-pool-max-percent \${RMM_POOL_MAX_PERCENT}
+ExecStart=$(pg_config --bindir)/pg_cuvs_server --socket /tmp/.s.pg_cuvs --index-dir $IDX \$GPU_DEVICES_ARGS --rmm-pool-mb \${RMM_POOL_MB} --rmm-pool-max-percent \${RMM_POOL_MAX_PERCENT}
 ExecStartPost=/usr/local/bin/pg-cuvs-wait-socket
 TimeoutStartSec=600
 TimeoutStopSec=300
