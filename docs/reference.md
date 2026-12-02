@@ -36,6 +36,19 @@ REINDEX can fail with the same SQLSTATE if PostgreSQL needs to add a tuple
 while validating the new index. A rebuild can leave an older tombstone
 sidecar. Verify search results after rebuilding an index that had tombstones.
 
+**IVF-PQ unsupported and fallback paths.** Operations that require a single-GPU
+CAGRA graph report why an `ivfpq` index cannot take that path:
+
+| Path | Behavior on an `ivfpq` index | Message / SQLSTATE |
+|---|---|---|
+| `cuvs_filtered_knn` | ERROR `0A000` | `pg_cuvs: filtered search is not supported for IVF-PQ index "..."`; the HINT recommends `USING cagra` |
+| Filtered `WHERE ... ORDER BY ... LIMIT`, RLS | Ordinary index scan with PostgreSQL heap recheck/post-filter (or Seq Scan); the filtered and transient brute-force CustomScans are not offered | Answers through the table or ordinary index scan; note that post-filtering a single `cuvs.k` list can return fewer than `LIMIT` rows at low selectivity |
+| `pg_cuvs_hnsw` `WITH (source = '...')` or `pg_cuvs_build_hnsw` | ERROR `0A000` | `pg_cuvs_hnsw: source "..." is an IVF-PQ index, not a cagra index` (or `pg_cuvs_build_hnsw: ...`); the DETAIL explains that IVF-PQ has no CAGRA graph |
+| `pg_cuvs_compact`, and VACUUM's compaction | NOTICE, once per call or VACUUM; not compacted in place | `pg_cuvs: IVF-PQ index "..." is not compacted`; the HINT is `REINDEX INDEX ...` |
+| `cuvs.search_more` | Normal IVF-PQ search answers; `EXPLAIN ANALYZE` shows `Extra Reason: ivfpq`; NOTICE once per backend | `pg_cuvs: cuvs.search_more is not used for IVF-PQ index "..."` |
+| `pg_cuvs_load`, `pg_cuvs_unload`, `pg_cuvs_pin`, `pg_cuvs_unpin` | Supported via the legacy daemon sidecar path (`.ivfpq`, `.tids`); unaffected by `CUVS_PAGE_FORMAT=1` builds | Returns `"loaded"`, `"unloaded"`, `"pinned"`, `"unpinned"` |
+| Reload failure during search (VRAM admission rejection, missing/corrupt `.ivfpq`, daemon unavailable) | ERROR `53200` with admission DETAIL/HINT on VRAM rejection, `55000` with `REINDEX` HINT when not loaded/missing, `08006` when daemon is unavailable | Matches the CAGRA runtime failure SQLSTATEs instead of reporting `XX000` `NOT_FOUND` |
+
 **Vector dimensions.** For a column declared as `vector` with no dimension,
 `cagra`, `flat`, and `ivfpq` infer the dimension from the first live,
 non-NULL vector visited during the index build. For a partial index, only

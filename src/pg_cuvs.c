@@ -2393,7 +2393,12 @@ cuvs_warn_wide_graph_degree(int graph_degree)
 int
 cuvs_cagra_reloption_graph_degree(Relation cagra_rel)
 {
-    CuvsCagraOptions *opts = (CuvsCagraOptions *) cagra_rel->rd_options;
+    CuvsCagraOptions *opts;
+
+    if (cagra_rel == NULL || cagra_rel->rd_indam == NULL ||
+        cagra_rel->rd_indam->amoptions != cuvs_cagra_amoptions)
+        return 64;
+    opts = (CuvsCagraOptions *) cagra_rel->rd_options;
 
     return (opts != NULL) ? opts->graph_degree : 64;
 }
@@ -3700,7 +3705,8 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
                 cuvs_cagra_require_legacy(index);
 #endif
             }
-            else
+            else if (index->rd_indam != NULL &&
+                     index->rd_indam->amoptions == cuvs_cagra_amoptions)
             {
                 int artifact_degree = cuvs_cagra_artifact_graph_degree(index_oid);
 
@@ -9561,6 +9567,13 @@ cuvs_report_compact_width(Relation indexRel, bool keep_width, int graph_degree,
  * the resident graph's width, and a WARNING says so. A width change (e.g.
  * after ALTER INDEX ... SET (graph_degree)) gets a NOTICE. Other AMs (ivfpq, flat) have different
  * rd_options layouts and send 0 (they have no CAGRA graph to rebuild). */
+static bool
+cuvs_index_is_ivfpq(Relation indexRel)
+{
+    return indexRel != NULL && indexRel->rd_indam != NULL &&
+           indexRel->rd_indam->amoptions == cuvs_ivfpq_amoptions;
+}
+
 static int
 cuvs_compact_rel(Relation indexRel, Oid index_oid)
 {
@@ -9572,8 +9585,17 @@ cuvs_compact_rel(Relation indexRel, Oid index_oid)
     uint32_t width_after = 0;
     int      rc;
 
-    /* The daemon compacts one CAGRA graph; for a sharded index it answered "not loaded", which every caller took as
-     * nothing to do. Say so instead, once per compaction, and leave the tombstones (searches skip them). */
+    /* The daemon compacts one CAGRA graph; for a sharded or IVF-PQ index it answered "not loaded", which every caller
+     * took as nothing to do. Say so instead, once per compaction. */
+    if (cuvs_index_is_ivfpq(indexRel))
+    {
+        ereport(NOTICE,
+                (errmsg("pg_cuvs: IVF-PQ index \"%s\" is not compacted", RelationGetRelationName(indexRel)),
+                 errdetail("Compaction rebuilds one single-GPU CAGRA graph; an IVF-PQ index is not compacted in place."),
+                 errhint("REINDEX INDEX %s rebuilds the IVF-PQ index without deleted rows.",
+                         quote_identifier(RelationGetRelationName(indexRel)))));
+        return CUVS_STATUS_OK;
+    }
     if (cuvs_index_sharded(indexRel))
     {
         ereport(NOTICE,
@@ -9735,9 +9757,10 @@ cuvs_ambulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
             if (xlog_tids)
                 pfree(xlog_tids);
 
-            /* 3Q: advisory auto-compact when dead ratio >= threshold. A sharded index is not compacted; amvacuumcleanup
-             * says so once per VACUUM. */
-            if (all_ok && cuvs_compact_delete_ratio > 0 && !cuvs_index_sharded(indexRel) &&
+            /* 3Q: advisory auto-compact when dead ratio >= threshold. Sharded and IVF-PQ indexes are not compacted;
+             * amvacuumcleanup says so once per VACUUM. */
+            if (all_ok && cuvs_compact_delete_ratio > 0 &&
+                !cuvs_index_sharded(indexRel) && !cuvs_index_is_ivfpq(indexRel) &&
                 n_total_vecs > 0 && cuvs_socket_path && cuvs_socket_path[0] != '\0' &&
                 (double) stats->tuples_removed / (double) n_total_vecs
                     >= cuvs_compact_delete_ratio)
@@ -10076,6 +10099,49 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
                      * interrupt be raised and end the scan, exactly as before
                      * this switch gained a default arm. */
                     CHECK_FOR_INTERRUPTS();
+                    break;
+                case CUVS_STATUS_UNAVAILABLE:
+                    ereport(ERROR,
+                            (errcode(ERRCODE_CONNECTION_FAILURE),
+                             errmsg("pg_cuvs: GPU daemon unavailable after planning; "
+                                    "connecting to the daemon socket failed"),
+                             errhint("The daemon may have stopped or restarted, a running "
+                                     "daemon could not be reached, or the socket failed the "
+                                     "cuvs.daemon_uid owner check; for a running daemon a "
+                                     "\"[cuvs_ipc]\" line in the server log gives the reason. "
+                                     "This backend's circuit breaker counts the failure; "
+                                     "after cuvs.circuit_breaker_threshold consecutive "
+                                     "failures new plans use CPU.")));
+                    break;
+                case CUVS_STATUS_GPU_SEARCH_FAILED:
+                    ereport(ERROR,
+                            (errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+                             errmsg("pg_cuvs: GPU search failed, not for lack of GPU memory; "
+                                    "new plans use CPU after cuvs.circuit_breaker_threshold "
+                                    "consecutive failures in this backend"),
+                             errdetail("pg_cuvs_server: %s", cuvs_ipc_last_error()),
+                             errhint("The failure is inside the GPU search, so freeing GPU memory, "
+                                     "REINDEX or a lower cuvs.k does not help; the pg_cuvs_server "
+                                     "log has the full error.")));
+                    break;
+                case CUVS_STATUS_OOM_FALLBACK:
+                    cuvs_report_admission(CUVS_ADMISSION_OBJ_LOAD,
+                                          RelationGetRelid(scan->indexRelation),
+                                          scan->indexRelation);
+                    ereport(ERROR,
+                            (errcode(ERRCODE_OUT_OF_MEMORY),
+                             errmsg("pg_cuvs: GPU VRAM exhausted; "
+                                    "new plans use CPU after cuvs.circuit_breaker_threshold "
+                                    "consecutive failures in this backend"),
+                             errhint("REINDEX or reduce cuvs.k to lower GPU memory use.")));
+                    break;
+                case CUVS_STATUS_NOT_FOUND:
+                    ereport(ERROR,
+                            (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                             errmsg("pg_cuvs: ivfpq index not loaded on GPU daemon; "
+                                    "new plans use CPU after cuvs.circuit_breaker_threshold "
+                                    "consecutive failures in this backend"),
+                             errhint("REINDEX the index to reload it on the daemon.")));
                     break;
                 default:
                     /* Everything else used to fall through to `return false`,
@@ -12837,7 +12903,18 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
     Oid       cagra_am = get_am_oid("cagra", true);
     if (!OidIsValid(cagra_am) || indexRel->rd_rel->relam != cagra_am)
     {
+        bool is_ivfpq = cuvs_index_is_ivfpq(indexRel);
+        char *index_name = pstrdup(RelationGetRelationName(indexRel));
+
         index_close(indexRel, AccessShareLock);
+        if (is_ivfpq)
+            ereport(ERROR,
+                    (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                     errmsg("pg_cuvs: filtered search is not supported for IVF-PQ index \"%s\"",
+                            index_name),
+                     errdetail("cuvs_filtered_knn and filtered GPU scans run on an unsharded CAGRA index only."),
+                     errhint("For filtered GPU search, create a CAGRA index instead: "
+                             "CREATE INDEX ... USING cagra (col opclass).")));
         ereport(ERROR,
                 (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                  errmsg("cuvs_filtered_knn: relation is not a \"USING cagra\" index")));
@@ -14407,7 +14484,8 @@ cuvs_more_index_shape(IndexScan *scan, RangeTblEntry *rte, Var *column, Const *q
     index = index_open(scan->indexid, NoLock);
     if (heap->rd_rel->relkind == RELKIND_RELATION && !heap->rd_rel->relispartition &&
         heap->rd_rel->relam == HEAP_TABLE_AM_OID && !heap->rd_rel->relrowsecurity &&
-        !heap->rd_rel->relhassubclass && index->rd_rel->relam == get_am_oid("cagra", true) &&
+        !heap->rd_rel->relhassubclass &&
+        (index->rd_rel->relam == get_am_oid("cagra", true) || cuvs_index_is_ivfpq(index)) &&
         index->rd_index->indrelid == rte->relid && index->rd_index->indisvalid &&
         index->rd_index->indnatts == 1 && index->rd_index->indkey.values[0] == column->varattno &&
         RelationGetIndexExpressions(index) == NIL && RelationGetIndexPredicate(index) == NIL &&
@@ -14623,6 +14701,24 @@ cuvs_more_build(CuvsMoreState *state)
         !ScanDirectionIsForward(estate->es_direction) ||
         cuvs_breaker_state(oid) == CUVS_CIRCUIT_OPEN)
         return "ineligible";
+    if (cuvs_index_is_ivfpq(index))
+    {
+        /* Once per backend: the setting is on and an IVF-PQ index answers without it. */
+        static bool noticed = false;
+
+        if (!noticed)
+        {
+            noticed = true;
+            ereport(NOTICE,
+                    (errmsg("pg_cuvs: cuvs.search_more is not used for IVF-PQ index \"%s\"",
+                            RelationGetRelationName(index)),
+                     errdetail("The additional candidate search runs on an unsharded CAGRA index only; this backend "
+                               "does not repeat this notice."),
+                     errhint("For the additional search, create a single-GPU CAGRA index instead: "
+                             "CREATE INDEX ... USING cagra (col opclass).")));
+        }
+        return "ivfpq";
+    }
     if (cuvs_index_sharded(index))
     {
         /* Once per backend: the setting is on and a sharded index answers without it. */
