@@ -2024,6 +2024,7 @@ def run(work, logs, *, u12_only=False):
         dead.start()
         try:
             dead.file("postgres", "beta1a_dead")
+            dead.file("postgres", "partial_filter")
             dead.run("createdb", ["u13"], "createdb-u13")
             dead.sql("u13", "u13-extensions", "-c",
                      "CREATE EXTENSION vector; CREATE EXTENSION pg_cuvs; CREATE EXTENSION pageinspect;")
