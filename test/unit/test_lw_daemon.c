@@ -216,7 +216,7 @@ managed_build(void *unused)
     CuvsAdmissionReason r;
     (void)unused;
     pthread_mutex_lock(&g_index_mutex);
-    r = lw_admission_check(0, 0, SHAPE_N, SHAPE_DIM, SHAPE_IGD, &ws);
+    r = lw_admission_check(0, 0, CUVS_CAGRA_BUILD_AUTO, SHAPE_N, SHAPE_DIM, SHAPE_IGD, &ws);
     if (r == CUVS_ADMISSION_NONE) { lw_pending_reserve(ws.lw_ub, 0); atomic_fetch_add(&admitted, 1); }
     else { atomic_store(&last_reason, (int)r); atomic_fetch_add(&refused, 1); }
     pthread_mutex_unlock(&g_index_mutex);
@@ -260,10 +260,24 @@ test_lw_pending(void)
     uint64_t ub;
     CuvsAdmissionWorkspaceInput ws;
     reset_knobs();
-    ub = lw_ub_for_build(SHAPE_N, SHAPE_DIM, SHAPE_IGD);
+    ub = lw_ub_for_build(SHAPE_N, SHAPE_DIM, SHAPE_IGD, CUVS_CAGRA_BUILD_AUTO);
     CHECK(ub == cuvs_lw_ub_bytes(cuvs_lw_shape_bytes(SHAPE_N, SHAPE_DIM, SHAPE_IGD),
                                  CUVS_MANAGED_LW_MARGIN_PERMILLE_DEFAULT));
     CHECK(ub > 0);
+    /* ADR-092: an IVF-PQ build (explicit or auto resolved) reserves the prune
+     * term, below the auto estimate for this shape; the admission input
+     * carries the same value. */
+    {
+        uint64_t ivf = lw_ub_for_build(SHAPE_N, SHAPE_DIM, SHAPE_IGD, CUVS_CAGRA_BUILD_IVF_PQ);
+        CHECK(ivf == cuvs_lw_ub_bytes(cuvs_lw_shape_bytes_for(SHAPE_N, SHAPE_DIM, SHAPE_IGD,
+                                                              CUVS_LW_KNN_IVF_PQ),
+                                      CUVS_MANAGED_LW_MARGIN_PERMILLE_DEFAULT));
+        CHECK(ivf < ub);
+        CHECK(lw_ub_for_build(SHAPE_N, SHAPE_DIM, SHAPE_IGD, CUVS_CAGRA_BUILD_AUTO_IVF_PQ) == ivf);
+        CHECK(lw_ub_for_build(SHAPE_N, SHAPE_DIM, SHAPE_IGD, CUVS_CAGRA_BUILD_NN_DESCENT) == ub);
+        (void)lw_admission_check(0, 0, CUVS_CAGRA_BUILD_IVF_PQ, SHAPE_N, SHAPE_DIM, SHAPE_IGD, &ws);
+        CHECK(ws.lw_ub == ivf);
+    }
     /* Off: phys_free in {2 ub - 1, 2 ub, 2 ub + 1}. */
     race(0, 2 * ub - 1, 0, 1, CUVS_ADMISSION_AR6);
     race(0, 2 * ub, 0, 2, -1);
@@ -279,21 +293,21 @@ test_lw_pending(void)
     g_fixture_phys_free = ub;
     g_lw_host_guard_fn = fixture_host_guard;
     pthread_mutex_lock(&g_index_mutex);
-    CHECK(lw_admission_check(0, 0, SHAPE_N, SHAPE_DIM, SHAPE_IGD, &ws) == CUVS_ADMISSION_NONE);
+    CHECK(lw_admission_check(0, 0, CUVS_CAGRA_BUILD_AUTO, SHAPE_N, SHAPE_DIM, SHAPE_IGD, &ws) == CUVS_ADMISSION_NONE);
     lw_pending_reserve(ws.lw_ub, 0);
-    CHECK(lw_admission_check(0, 0, SHAPE_N, SHAPE_DIM, SHAPE_IGD, &ws) == CUVS_ADMISSION_AR6);
+    CHECK(lw_admission_check(0, 0, CUVS_CAGRA_BUILD_AUTO, SHAPE_N, SHAPE_DIM, SHAPE_IGD, &ws) == CUVS_ADMISSION_AR6);
     CHECK(ws.lw_pending == ub && ws.lw_ub == ub && ws.phys_free == ub);
     lw_pending_release(ub, 0);
-    CHECK(lw_admission_check(0, 0, SHAPE_N, SHAPE_DIM, SHAPE_IGD, &ws) == CUVS_ADMISSION_NONE);
+    CHECK(lw_admission_check(0, 0, CUVS_CAGRA_BUILD_AUTO, SHAPE_N, SHAPE_DIM, SHAPE_IGD, &ws) == CUVS_ADMISSION_NONE);
     /* GPU isolation: another device's pending does not count. */
     lw_pending_reserve(ub, 1);
-    CHECK(lw_admission_check(0, 0, SHAPE_N, SHAPE_DIM, SHAPE_IGD, &ws) == CUVS_ADMISSION_NONE);
+    CHECK(lw_admission_check(0, 0, CUVS_CAGRA_BUILD_AUTO, SHAPE_N, SHAPE_DIM, SHAPE_IGD, &ws) == CUVS_ADMISSION_NONE);
     lw_pending_release(ub, 1);
     /* Policy error: no lw_ub, no pending, never AR6/AR7. */
     g_cagra_build_overflow = CUVS_LW_OVERFLOW_ERROR;
     g_fixture_phys_free = 0;
-    CHECK(lw_ub_for_build(SHAPE_N, SHAPE_DIM, SHAPE_IGD) == 0);
-    CHECK(lw_admission_check(0, 0, SHAPE_N, SHAPE_DIM, SHAPE_IGD, &ws) == CUVS_ADMISSION_NONE);
+    CHECK(lw_ub_for_build(SHAPE_N, SHAPE_DIM, SHAPE_IGD, CUVS_CAGRA_BUILD_AUTO) == 0);
+    CHECK(lw_admission_check(0, 0, CUVS_CAGRA_BUILD_AUTO, SHAPE_N, SHAPE_DIM, SHAPE_IGD, &ws) == CUVS_ADMISSION_NONE);
     CHECK(ws.managed == 0 && ws.lw_ub == 0);
     /* Release never underflows. */
     lw_pending_release(5, 0);
@@ -352,7 +366,7 @@ test_host_guard_production(void)
     CHECK(g_lw_host_guard_fn == lw_host_guard_bytes);
     direct = lw_host_guard_bytes();
     pthread_mutex_lock(&g_index_mutex);
-    (void)lw_admission_check(0, 0, 1000, 128, 128, &ws);   /* AR7 input path */
+    (void)lw_admission_check(0, 0, CUVS_CAGRA_BUILD_AUTO, 1000, 128, 128, &ws);   /* AR7 input path */
     pthread_mutex_unlock(&g_index_mutex);
     after = mem_available_half();
     if (cgroup_is_v2_only())

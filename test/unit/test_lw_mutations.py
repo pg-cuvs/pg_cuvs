@@ -42,6 +42,22 @@ MUTATIONS = {
         'growth = in->n_m; (void)pool_slack;')], {'policy'}),
     'shape_uses_dim_not_ld': (POLICY, [(
         'uint64_t ld = ((uint64_t)dim + 3u) / 4u * 4u;', 'uint64_t ld = dim;')], {'policy'}),
+    # ADR-092: per-algorithm L_shape.
+    'ivf_shape_takes_sort': (POLICY, [(
+        '    return cuvs_lw_sat_mul(rows, cuvs_lw_sat_add(5u * g, 4u));\n}',
+        '    (void)rows; (void)g;\n    return cuvs_lw_shape_bytes(n, dim, igd);\n}')], {'policy', 'daemon'}),
+    'resolved_auto_shape_takes_sort': (POLICY, [(
+        ' && knn_algo != CUVS_LW_KNN_AUTO_IVF_PQ)', ')')], {'policy', 'daemon'}),
+    'nnd_shape_takes_prune': (POLICY, [(
+        '    if (knn_algo != CUVS_LW_KNN_IVF_PQ && knn_algo != CUVS_LW_KNN_AUTO_IVF_PQ)\n',
+        '    if (knn_algo == UINT32_MAX)\n')], {'policy', 'daemon'}),
+    'daemon_lw_ignores_algo': (SERVER, [(
+        'cuvs_lw_shape_bytes_for(n, dim, intermediate_graph_degree, knn_algo)',
+        'cuvs_lw_shape_bytes(n, dim, intermediate_graph_degree)')], {'daemon'}),
+    'lw_check_ignores_algo': (SERVER, [(
+        'ws->lw_ub = lw_ub_for_build(n, dim, intermediate_graph_degree, knn_algo);',
+        'ws->lw_ub = lw_ub_for_build(n, dim, intermediate_graph_degree, CUVS_CAGRA_BUILD_AUTO);')],
+        {'daemon'}),
     'shape_prune_term_dropped': (POLICY, [(
         'return sort_term > prune_term ? sort_term : prune_term;',
         '(void)prune_term; return sort_term;')], {'policy'}),

@@ -2239,6 +2239,7 @@ typedef struct AdmitLine {
     const char *shape;           /* cuvs_build_shape_class(); NULL = na */
     int         gpu;
     uint32_t    db, idx, dim, gd, igd;
+    uint32_t    knn;             /* CUVS_CAGRA_BUILD_* the build runs (ADR-092); 0 = AUTO */
     int64_t     n;
     size_t      final, needed;
     size_t      pending_before;
@@ -4469,7 +4470,7 @@ static int bind_hnsw_source(const char *dir, const char *graph_path, const char 
                             const CuvsHnswFileIdentity *previous_graph);
 static void fchmod_sidecar(FILE *f, const char *path);
 static void chmod_sidecar(const char *path);
-static CuvsAdmissionReason lw_admission_check(int device_id, uint64_t needed,
+static CuvsAdmissionReason lw_admission_check(int device_id, uint64_t needed, uint32_t knn_algo,
     int64_t n, uint32_t dim, int intermediate_graph_degree,
     CuvsAdmissionWorkspaceInput *ws);
 
@@ -6687,7 +6688,7 @@ retry_fold_reclaim:
         CuvsAdmissionReason wr;
         if (!line->workspace_valid)
         {
-            wr = lw_admission_check(device_id, needed, line->n, line->dim,
+            wr = lw_admission_check(device_id, needed, line->knn, line->n, line->dim,
                                      (int)line->igd, &line->workspace);
             line->workspace_valid = 1;
         }
@@ -6985,13 +6986,17 @@ note_build_admission(uint32_t db_oid, uint32_t index_oid, size_t needed,
  * part. Call every function here under g_index_mutex.
  * ---------------------------------------------------------------- */
 
-/* lw_ub of one cagra build; 0 under policy error (no lw_pending is held). */
+_Static_assert(CUVS_LW_KNN_IVF_PQ == CUVS_CAGRA_BUILD_IVF_PQ &&
+               CUVS_LW_KNN_AUTO_IVF_PQ == CUVS_CAGRA_BUILD_AUTO_IVF_PQ,
+               "cuvs_lw_shape_bytes_for() knows the IVF-PQ build values");
+/* lw_ub of one cagra build; 0 under policy error (no lw_pending is held).
+ * knn_algo is the CUVS_CAGRA_BUILD_* value the build runs (ADR-092). */
 static uint64_t
-lw_ub_for_build(int64_t n, uint32_t dim, int intermediate_graph_degree)
+lw_ub_for_build(int64_t n, uint32_t dim, int intermediate_graph_degree, uint32_t knn_algo)
 {
     if (g_cagra_build_overflow != CUVS_LW_OVERFLOW_MANAGED)
         return 0;
-    return cuvs_lw_ub_bytes(cuvs_lw_shape_bytes(n, dim, intermediate_graph_degree),
+    return cuvs_lw_ub_bytes(cuvs_lw_shape_bytes_for(n, dim, intermediate_graph_degree, knn_algo),
                             g_managed_lw_margin_permille);
 }
 
@@ -7044,7 +7049,7 @@ static uint64_t (*g_lw_host_guard_fn)(void) = lw_host_guard_bytes;
  * ws->lw_ub is what the caller reserves with lw_pending_reserve once the
  * build is admitted) and returns NONE, AR6 or AR7 from the shared hook. */
 static __attribute__((unused)) CuvsAdmissionReason   /* called by the I3-A admission */
-lw_admission_check(int device_id, uint64_t needed, int64_t n, uint32_t dim,
+lw_admission_check(int device_id, uint64_t needed, uint32_t knn_algo, int64_t n, uint32_t dim,
                    int intermediate_graph_degree, CuvsAdmissionWorkspaceInput *ws)
 {
     CuvsRmmPoolStats pool;
@@ -7058,7 +7063,7 @@ lw_admission_check(int device_id, uint64_t needed, int64_t n, uint32_t dim,
         ws->pool_used = pool.used_bytes;
     }
     ws->phys_free = cuvs_vram_physical_free_bytes_on(device_id);
-    ws->lw_ub = lw_ub_for_build(n, dim, intermediate_graph_degree);
+    ws->lw_ub = lw_ub_for_build(n, dim, intermediate_graph_degree, knn_algo);
     ws->lw_pending = g_lw_pending[device_id];
     ws->host_guard = g_lw_host_guard_fn();
     return cuvs_admission_workspace_check(ws);
@@ -10381,7 +10386,7 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
 
         g_cur_requester_idx = cmd->index_oid;
         AdmitLine al = {.op = "BUILD", .path = "sharded",
-                        .algo = admission_algo_name(knn_algo), .gpu = dev,
+                        .algo = admission_algo_name(knn_algo), .knn = knn_algo, .gpu = dev,
                         .db = cmd->db_oid, .idx = cmd->index_oid, .dim = dim,
                         .gd = cmd->graph_degree ? cmd->graph_degree : 64,
                         .igd = cmd->intermediate_graph_degree
@@ -10834,7 +10839,7 @@ admission_auto_shard_rejection(const CuvsCmdFrame *cmd, const char *path,
                                                (int)cmd->intermediate_graph_degree, final);
     size_t needed = admission_needed_bytes(final, cmd->n_vecs, (int)cmd->dim, knn_algo);
     AdmitLine al = {.op = "BUILD", .path = path,
-        .algo = admission_algo_name(knn_algo), .gpu = -1,
+        .algo = admission_algo_name(knn_algo), .knn = knn_algo, .gpu = -1,
         .db = cmd->db_oid, .idx = cmd->index_oid, .dim = cmd->dim,
         .gd = cmd->graph_degree ? cmd->graph_degree : 64,
         .igd = cmd->intermediate_graph_degree ? cmd->intermediate_graph_degree : 128,
@@ -11743,7 +11748,7 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
     size_t needed = admission_needed_bytes(final, cmd->n_vecs, (int)cmd->dim, knn_algo);
     CuvsAdmissionFields rej, oom_rej;
     AdmitLine al = {.op = "BUILD", .path = "single",
-                    .algo = admission_algo_name(knn_algo), .gpu = -1,
+                    .algo = admission_algo_name(knn_algo), .knn = knn_algo, .gpu = -1,
                     .db = cmd->db_oid, .idx = cmd->index_oid, .dim = cmd->dim,
                     .gd = cmd->graph_degree ? cmd->graph_degree : 64,
                     .igd = cmd->intermediate_graph_degree ? cmd->intermediate_graph_degree : 128,
@@ -13217,7 +13222,7 @@ handle_build_multi(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir
         int  vectors_committed = 0;
         int  build_oom, build_att;
         AdmitLine al = {.op = "BUILD", .path = "multi",
-                        .algo = admission_algo_name(knn_algo), .gpu = target_gpu,
+                        .algo = admission_algo_name(knn_algo), .knn = knn_algo, .gpu = target_gpu,
                         .db = cmd->db_oid, .idx = cmd->index_oid, .dim = cmd->dim,
                         .gd = cmd->graph_degree ? cmd->graph_degree : 64,
                         .igd = cmd->intermediate_graph_degree ? cmd->intermediate_graph_degree : 128,

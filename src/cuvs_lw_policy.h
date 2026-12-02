@@ -75,6 +75,29 @@ cuvs_lw_shape_bytes(int64_t n, uint32_t dim, int igd)
     return sort_term > prune_term ? sort_term : prune_term;
 }
 
+/* ADR-092: L_shape for the kNN graph algorithm a build actually runs. An
+ * IVF-PQ build allocates only the prune term from the large workspace: on one
+ * A100 80GB with cuVS 26.04 its large_workspace peak equalled n x (5 igd + 4)
+ * in all 40 IVF-PQ builds measured (10k-15M rows, dim 128-1536, igd 32-1024),
+ * while every NN-descent build peaked at the sort term. IVF-PQ (explicit, or
+ * auto resolved to it by the daemon) therefore takes the prune term; auto
+ * (cuVS chooses), nn_descent and unknown values keep cuvs_lw_shape_bytes().
+ * The values equal CUVS_CAGRA_BUILD_IVF_PQ / CUVS_CAGRA_BUILD_AUTO_IVF_PQ
+ * (cuvs_ipc.h; the daemon asserts it). */
+#define CUVS_LW_KNN_IVF_PQ       1u
+#define CUVS_LW_KNN_AUTO_IVF_PQ  3u
+
+static inline uint64_t
+cuvs_lw_shape_bytes_for(int64_t n, uint32_t dim, int igd, uint32_t knn_algo)
+{
+    uint64_t rows = n > 0 ? (uint64_t)n : 0;
+    uint64_t g = igd > 0 ? (uint64_t)igd : CUVS_LW_DEFAULT_IGD;
+
+    if (knn_algo != CUVS_LW_KNN_IVF_PQ && knn_algo != CUVS_LW_KNN_AUTO_IVF_PQ)
+        return cuvs_lw_shape_bytes(n, dim, igd);
+    return cuvs_lw_sat_mul(rows, cuvs_lw_sat_add(5u * g, 4u));
+}
+
 /* lw_ub = ceil(L_shape x margin / 1000). */
 static inline uint64_t
 cuvs_lw_ub_bytes(uint64_t shape_bytes, uint32_t margin_permille)

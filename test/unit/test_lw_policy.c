@@ -305,6 +305,38 @@ test_hook(void)
     CHECK(cuvs_admission_workspace_check(NULL) == CUVS_ADMISSION_NONE);
 }
 
+/* ADR-092: L_shape per kNN algorithm, pinned to measured large_workspace
+ * peaks ([build_peak] lw_peak, one A100 80GB PCIe, cuVS 26.04): IVF-PQ builds
+ * peak at the prune term, NN-descent builds (explicit, or chosen by cuVS for
+ * auto) at the sort term. 1 = ivf_pq, 2 = nn_descent, 0 = auto, 3 = auto
+ * resolved to ivf_pq by the daemon. */
+static void
+test_shape_for_algo(void)
+{
+    static const struct { int64_t n; uint32_t dim; int igd; uint32_t algo; uint64_t lw_peak; } m[] = {
+        {10000000, 768, 128, 1, 6440000000ull},
+        {5000000, 1536, 128, 1, 3220000000ull},
+        {1000000, 128, 128, 1, 644000000ull},
+        {100000, 768, 1024, 1, 512400000ull},
+        {1000000, 768, 256, 1, 1284000000ull},
+        {100000, 768, 32, 1, 16400000ull},
+        {5000000, 768, 128, 2, 17920000000ull},
+        {1000000, 768, 128, 0, 3584000000ull},
+        {100000, 128, 128, 0, 102400000ull},
+    };
+    for (unsigned i = 0; i < sizeof(m) / sizeof(m[0]); i++)
+        CHECK(cuvs_lw_shape_bytes_for(m[i].n, m[i].dim, m[i].igd, m[i].algo) == m[i].lw_peak);
+    /* auto resolved to IVF-PQ takes the IVF-PQ term; unknown values keep max. */
+    CHECK(cuvs_lw_shape_bytes_for(10000000, 768, 128, CUVS_LW_KNN_AUTO_IVF_PQ) == 6440000000ull);
+    CHECK(cuvs_lw_shape_bytes_for(10000000, 768, 128, 7) == cuvs_lw_shape_bytes(10000000, 768, 128));
+    CHECK(cuvs_lw_shape_bytes_for(10000000, 768, 128, 0) == cuvs_lw_shape_bytes(10000000, 768, 128));
+    /* Where the prune term is the larger (small dim, wide igd), nothing changes. */
+    CHECK(cuvs_lw_shape_bytes_for(1000, 4, 256, CUVS_LW_KNN_IVF_PQ) == cuvs_lw_shape_bytes(1000, 4, 256));
+    CHECK(cuvs_lw_shape_bytes_for(1000, 128, 0, CUVS_LW_KNN_IVF_PQ) == 1000ull * (5 * 128 + 4));
+    CHECK(cuvs_lw_shape_bytes_for(-5, 128, 128, CUVS_LW_KNN_IVF_PQ) == 0);
+    CHECK(cuvs_lw_shape_bytes_for(INT64_MAX, 1536, 256, CUVS_LW_KNN_IVF_PQ) == CUVS_LW_SATURATED);
+}
+
 int
 main(void)
 {
@@ -312,6 +344,7 @@ main(void)
     test_shape_class();
     test_margin_from_lw8();
     test_shape_and_ub();
+    test_shape_for_algo();
     test_admission_boundaries();
     test_parsers();
     test_oom_score_adj();
