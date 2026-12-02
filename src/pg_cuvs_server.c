@@ -17539,7 +17539,11 @@ page_overlay_default_at(const CuvsHostMemPaths *paths, char *error, size_t error
     uint64_t remaining;
     const uint64_t ceiling = UINT64_C(8) << 30;
     if (cuvs_host_memory_remaining_at(paths, &remaining, error, error_len) != 0)
+    {
+        if (error_len && !error[0])
+            snprintf(error, error_len, "could not read available memory or cgroup headroom");
         return 0;
+    }
     uint64_t limit = remaining / 8;
     if (limit > ceiling)
         limit = ceiling;

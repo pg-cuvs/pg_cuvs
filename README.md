@@ -119,6 +119,20 @@ created by the development bootstrap, not by `make install`; for a persistent
 service and a separate daemon user, follow [deployment operations](design/ops-gpu-playbook.md),
 including socket/directory access and `cuvs.daemon_uid`.
 
+For page-format indexes, `--page-overlay-host-bytes N` caps the daemon's shared
+host-memory budget for overlays. If omitted, startup uses one eighth of
+`MemAvailable` bounded by the daemon's cgroup headroom, capped at 8 GiB.
+An unavailable memory reading yields a zero budget. Explicit `0` disables
+overlay allocation, and an explicit positive value sets the byte limit.
+Startup does not reserve memory for this budget.
+
+In a native A100 test, the daemon chose about 114 MiB under a 1 GiB cgroup
+limit and 498 MiB under a 4 GiB limit, with a successful GPU query and no
+OOM events in either case. In a two-graph pressure test, the daemon refused
+the request that exceeded the shared budget. The affected SQL search used
+the exact heap path, and both graphs stayed resident. See the
+[daemon flag reference](docs/reference.md).
+
 In the target database, as an extension-installing role:
 
 ```sql
