@@ -2658,6 +2658,69 @@ cuvs_cagra_file_layout(int64_t n_rows, int dim, int graph_degree, uint32_t metri
 }
 
 static bool
+cagra_pread_all(int fd, std::string &buf, uint64_t off)
+{
+    size_t got = 0;
+    while (got < buf.size()) {
+        ssize_t r = pread(fd, &buf[got], buf.size() - got, (off_t)(off + got));
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+
+extern "C" int
+cuvs_cagra_file_rows(const char *path, int64_t n_rows, int dim, uint32_t metric, uint64_t *rows_off)
+{
+    CuvsCagraFileLayout probe, l;
+    struct stat st;
+
+    if (!path || !rows_off || cuvs_cagra_file_layout(n_rows, dim, 64, metric, &probe) != 0)
+        return -1;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    int rc = 1;
+    try {
+        if (fstat(fd, &st) != 0) {
+            close(fd);
+            return -1;
+        }
+        const uint64_t size       = (uint64_t)st.st_size;
+        const uint64_t rows_bytes = (uint64_t)n_rows * (uint32_t)dim * sizeof(float);
+        const uint64_t per_degree = (uint64_t)n_rows * sizeof(uint32_t);
+        const uint64_t frame      = probe.graph_body_off + (probe.dataset_body_off - probe.middle_off);
+        /* The npy headers can differ by a few bytes between degrees, so the
+         * degree the size leaves room for is this one or the next. */
+        uint64_t deg0 = size > frame + rows_bytes ? (size - frame - rows_bytes) / per_degree : 0;
+        for (uint64_t deg = deg0; rc == 1 && deg >= 1 && deg <= deg0 + 1 && deg <= 1024; deg++) {
+            if (cuvs_cagra_file_layout(n_rows, dim, (int)deg, metric, &l) != 0 || l.total_bytes != size)
+                continue;
+            std::string head, middle;
+            cagra_file_pieces(l.n_rows, l.dim, l.graph_degree, l.stride, cuvs_distance_type(metric),
+                              head, middle);
+            std::string fhead(head.size(), '\0'), fmiddle(middle.size(), '\0');
+            if (!cagra_pread_all(fd, fhead, 0) || !cagra_pread_all(fd, fmiddle, l.middle_off)) {
+                rc = -1;
+                break;
+            }
+            if (fhead == head && fmiddle == middle) {
+                *rows_off = l.dataset_body_off;
+                rc = 0;
+            }
+        }
+    } catch (const std::exception &e) {
+        fprintf(stderr, "[cuvs_cagra_file_rows] exception: %s\n", e.what());
+        rc = -1;
+    }
+    close(fd);
+    return rc;
+}
+
+static bool
 cagra_pwrite_all(int fd, const void *buf, size_t len, uint64_t off)
 {
     const char *p = static_cast<const char *>(buf);

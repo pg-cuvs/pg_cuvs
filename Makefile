@@ -1573,6 +1573,19 @@ gpu-anbench-agg:
 # nothing, so it could test code that was never deployed.
 gpu-cycle: gpu-deploy gpu-test
 
+# Where a sharded index's brute-force rows come from, through the actual daemon source (Linux CPU shim):
+# no .vectors from a sharded build, each shard's rows read from its own file, an older index's .vectors
+# still served, REINDEX retiring it, an unusable shard file failing closed.
+EXTRA_CLEAN += test-shard-bf-source-daemon
+.PHONY: test-shard-bf-source-daemon
+test-shard-bf-source-daemon:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
+		test/unit/test_shard_bf_source_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-shard-bf-source-daemon
+	./test-shard-bf-source-daemon
+
 # I4 / ADR-088 through the actual daemon source (Linux CPU CI, non-root for the
 # EACCES branch): knob refusal, oom_score_adj, CK-3b lw_pending, per-caller
 # policy through handle_build/_multi/build_sharded, spill NOTICE, pool status.
@@ -1663,6 +1676,7 @@ test-shm-map-read:
 EXTRA_CLEAN += test-physical-build-guard
 .PHONY: test-physical-build-guard test-physical-build-mutations
 ifeq ($(shell uname -s),Linux)
+test-unit: test-shard-bf-source-daemon
 test-unit: test-physical-build-guard
 test-unit: test-legacy-bf-sidecar
 test-unit: test-delta-cache-daemon

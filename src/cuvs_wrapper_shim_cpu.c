@@ -662,6 +662,23 @@ int cuvs_cagra_write_prefix(CuvsCagraIndex index, int fd, const CuvsCagraFileLay
                             int device_id)
 { (void)index; (void)fd; (void)layout; (void)device_id; return -1; }
 
+/* The shim's own file (shim_write): magic, metric, dim, n, then the rows. */
+int cuvs_cagra_file_rows(const char *path, int64_t n_rows, int dim, uint32_t metric,
+                         uint64_t *rows_off)
+{
+    FILE *f = path && rows_off ? fopen(path, "rb") : NULL;
+    uint32_t magic = 0, fmetric = 0;
+    int fdim = 0; int64_t n = 0;
+    int ok;
+    if (!f) return -1;
+    ok = fread(&magic, sizeof(magic), 1, f) == 1 && fread(&fmetric, sizeof(fmetric), 1, f) == 1 &&
+         fread(&fdim, sizeof(fdim), 1, f) == 1 && fread(&n, sizeof(n), 1, f) == 1;
+    fclose(f);
+    if (!ok || magic != SHIM_MAGIC || fmetric != metric || fdim != dim || n != n_rows) return 1;
+    *rows_off = sizeof(magic) + sizeof(fmetric) + sizeof(fdim) + sizeof(n);
+    return 0;
+}
+
 int cuvs_ivfpq_build(const float *vecs, int64_t n_vecs, int dim, uint32_t metric,
                      uint32_t n_lists, uint32_t pq_bits, uint32_t pq_dim,
                      int device_id, CuvsIvfPqIndex *out)

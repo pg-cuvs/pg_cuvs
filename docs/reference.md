@@ -216,7 +216,7 @@ decoder.
 | `gpu_cagra` | 0 | GPU CAGRA approximate NN (default) |
 | `cpu_hnsw` | 1 | CPU HNSW fallback via `.hnsw` sidecar (`cuvs.cpu_hnsw_fallback`) |
 | `cpu_fallback` | 2 | Generic CPU path (seqscan / pgvector) after a daemon-side gate |
-| `brute_force` | 3 | GPU exact BF over the `.vectors` sidecar (`cuvs.search_mode='brute_force'` on a `cagra` index). **Deprecated** — use `USING flat` instead (ADR-073) |
+| `brute_force` | 3 | GPU exact BF over the `.vectors` sidecar (`cuvs.search_mode='brute_force'` on a `cagra` index); a sharded index has no sidecar and each shard's BF reads the rows of its own `.sNNN.cagra` file. **Deprecated** — use `USING flat` instead (ADR-073) |
 | `cagra_prefilter` | 4 | CAGRA with GPU BITSET prefilter (3O filtered search) |
 | `ivfpq` | 5 | GPU IVF-PQ (`ivfpq` AM) |
 | `stream_bf` | 6 | Out-of-core filtered BF streamed from `.vectors` (ADR-064) |

@@ -4533,14 +4533,114 @@ free_shard_bf_caches(IndexEntry *e)
         }
 }
 
+/* Read exactly len bytes at off; 0, or -1 on an error or a short file. */
+static int
+read_full_at(int fd, void *buf, size_t len, off_t off)
+{
+    size_t got = 0;
+    while (got < len)
+    {
+        ssize_t r = pread(fd, (char *) buf + got, len - got, off + (off_t) got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            return -1;
+        got += (size_t) r;
+    }
+    return 0;
+}
+
+/* main_bf_mtime of a sharded entry whose brute-force indexes were built from the
+ * shard files rather than a `.vectors` sidecar. */
+#define CUVS_SHARD_BF_FROM_SHARD_FILES ((int64_t) -1)
+
+/* Build every shard's brute-force index from the rows its own `.sNNN.cagra`
+ * file holds (cagra::serialize keeps the dataset; cuvs_cagra_file_rows finds
+ * it). Sharded builds write no `.vectors` copy; the shard files were checked
+ * against the manifest CRCs when the entry was loaded. One shard's rows are in
+ * host memory at a time. Same VRAM rule and all-or-nothing result as the
+ * sidecar path below. Caller holds the mutex. */
+static int
+refresh_shard_bf_from_shard_files(IndexEntry *e, uint32_t want_precision)
+{
+    if (e->main_bf_mtime == CUVS_SHARD_BF_FROM_SHARD_FILES && e->bf_precision == want_precision)
+    {
+        int ready = 1;
+        for (int s = 0; s < e->shard_count; s++)
+            if (!e->shards[s].bf_idx) { ready = 0; break; }
+        if (ready)
+            return 1;
+    }
+    free_shard_bf_caches(e);
+    e->main_bf_mtime = CUVS_SHARD_BF_FROM_SHARD_FILES;
+    e->bf_precision  = want_precision;
+
+    int ok = 1;
+    for (int s = 0; ok && s < e->shard_count; s++)
+    {
+        ShardEntry *sh  = &e->shards[s];
+        int         dev = (int) sh->gpu_device_id;
+        size_t      row_bytes = (size_t) sh->n_vecs * (size_t) e->dim * sizeof(float);
+        size_t      needed = (size_t) sh->n_vecs * (size_t) e->dim * (want_precision == 1 ? 2 : 4);
+        char        path[512];
+        uint64_t    off = 0;
+        float      *rows = NULL;
+        int         fd, frc;
+
+        if ((g_max_vram_per_gpu[dev] > 0
+             && total_vram_used(dev) + needed > g_max_vram_per_gpu[dev])
+            || needed > gpu_free_vram_bytes(dev))
+        {
+            ok = 0;
+            break;
+        }
+        shard_cagra_path(path, sizeof(path), g_index_dir, e->db_oid, e->index_oid, (uint32_t) s);
+        frc = cuvs_cagra_file_rows(path, sh->n_vecs, (int) e->dim, e->metric, &off);
+        if (frc != 0)
+        {
+            LOG_WARN("pg_cuvs_server: sharded BF %u/%u: rows of shard %d not found in %s (rc=%d)\n",
+                     e->db_oid, e->index_oid, s, path, frc);
+            ok = 0;
+            break;
+        }
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+        rows = fd >= 0 ? malloc(row_bytes) : NULL;
+        if (!rows || read_full_at(fd, rows, row_bytes, (off_t) off) != 0)
+            ok = 0;
+        if (fd >= 0)
+            close(fd);
+        if (ok)
+        {
+            sh->bf_idx = cuvs_bf_build(rows, sh->n_vecs, (int) e->dim, e->metric,
+                                       want_precision, dev);
+            if (!sh->bf_idx)
+                ok = 0;
+            else
+                sh->bf_vram_bytes = needed;
+        }
+        free(rows);
+    }
+    if (!ok)
+    {
+        free_shard_bf_caches(e);
+        return 0;
+    }
+    LOG_INFO("pg_cuvs_server: sharded BF cache %u/%u built from the shard files (%d shards, %s)\n",
+             e->db_oid, e->index_oid, e->shard_count,
+             want_precision == 1 ? "float16" : "float32");
+    return 1;
+}
+
 /* Phase 3L: ensure every shard of e has a resident brute-force index over its
- * vector range, built at want_precision by slicing the single global `.vectors`
- * sidecar at each shard's tid_offset. Returns 1 if all shards are ready, 0 if
- * the sidecar is missing / stale (generation mismatch) / shape-mismatched / a
- * shard won't fit — in which case the caller fails closed with NO_VECTORS.
- * Lazily (re)builds when the sidecar mtime or the precision changes; reuses
- * main_bf_mtime/bf_precision as the generation tracker (main_bf_idx is unused
- * for sharded). Best-effort, NON-evicting, all-or-nothing. Caller holds mutex. */
+ * vector range, built at want_precision. A sharded build writes no `.vectors`
+ * sidecar: the rows come from the shard files (above). An index built before
+ * that keeps its sidecar, sliced here at each shard's tid_offset. Returns 1 if
+ * all shards are ready, 0 if the source is stale (generation mismatch) /
+ * shape-mismatched / unreadable / a shard won't fit — in which case the caller
+ * fails closed with NO_VECTORS. Lazily (re)builds when the sidecar mtime or the
+ * precision changes; reuses main_bf_mtime/bf_precision as the generation
+ * tracker (main_bf_idx is unused for sharded). Best-effort, NON-evicting,
+ * all-or-nothing. Caller holds mutex. */
 static int
 refresh_shard_bf_caches(IndexEntry *e, uint32_t want_precision)
 {
@@ -4557,11 +4657,7 @@ refresh_shard_bf_caches(IndexEntry *e, uint32_t want_precision)
 
     vectors_file_path(path, sizeof(path), g_index_dir, e->db_oid, e->index_oid);
     if (stat(path, &st) != 0)
-    {
-        free_shard_bf_caches(e);        /* sidecar gone -> brute_force unavailable */
-        e->main_bf_mtime = 0;
-        return 0;
-    }
+        return refresh_shard_bf_from_shard_files(e, want_precision);
     if ((int64_t) st.st_mtime == e->main_bf_mtime && e->bf_precision == want_precision)
     {
         int ready = 1;
@@ -10883,33 +10979,15 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
         g_pending_build_vram[shards[r].gpu_device_id] -= shards[r].vram_bytes;
     n_reserved = 0;
 
-    /* Phase 3L: persist one global `.vectors` sidecar (same build-order layout
-     * as the global `.tids`) while `vecs` is still mapped. Per-shard BF indexes
-     * are sliced from this at load time by tid_offset. Best-effort: a failure
-     * leaves brute_force unavailable but never fails the sharded build. */
-    char vecs_final[512], vecs_tmp[576], vecs_saved[576] = {0};
-    int  vectors_committed = 0;
+    /* No `.vectors` copy of the corpus: every shard file already holds its own
+     * rows (cuvs_cagra_serialize keeps the dataset) and brute-force search reads
+     * them from there (refresh_shard_bf_caches). The copy wrote the whole corpus
+     * a second time, an estimated 150 s of a 590 s 30M x 768 8-shard build
+     * (8x A100, 2026-12-01). A `.vectors` left by an earlier build of this index
+     * is retired below before the new base becomes visible. */
+    char vecs_final[512], vecs_saved[576] = {0};
     vectors_file_path(vecs_final, sizeof(vecs_final), save_dir, cmd->db_oid, cmd->index_oid);
-    snprintf(vecs_tmp, sizeof(vecs_tmp), "%s.tmp", vecs_final);
     uint32_t base_gen = cuvs_crc32(new_tids, tid_bytes);   /* .tids body_crc32 — also the 3C manifest base_generation */
-    if (ok)
-    {
-        FILE *vf = fopen(vecs_tmp, "wb");
-        int vok = (vf != NULL);
-        if (vok) fchmod_sidecar(vf, vecs_tmp);
-        if (vok && cuvs_vectors_write(vf, n_vecs, dim, metric, base_gen, vecs) != 0) vok = 0;
-        if (vok && fflush(vf) != 0) vok = 0;
-        if (vok && fsync(fileno(vf)) != 0) vok = 0;
-        if (vf && fclose(vf) != 0) vok = 0;
-        if (vok) {
-            vectors_committed = 1;
-        } else {
-            if (vf) unlink(vecs_tmp);
-            LOG_WARN("[build_sharded] .vectors sidecar not written for %u/%u; "
-                     "brute_force unavailable until REINDEX\n",
-                     cmd->db_oid, cmd->index_oid);
-        }
-    }
 
     munmap(mem, total);   /* vecs no longer needed past the build loop */
 
@@ -10987,7 +11065,6 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
         }
         unlink(tids_tmp);
         unlink(shards_tmp);
-        unlink(vecs_tmp);   /* Phase 3L: drop our un-committed sidecar tmp */
         pthread_mutex_unlock(&g_index_mutex);
         free(new_tids); free(shards); free(recs); free(shard_tmp); free(shard_final);
         send_error_code(client_fd, persist_status, persist_error);
@@ -11019,7 +11096,6 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
                 unlink(vecs_saved);
         }
         unlink(tids_tmp);   unlink(shards_tmp);
-        unlink(vecs_tmp);   /* Phase 3L: .vectors not yet renamed; drop tmp */
         for (int j = renamed; j < sc; j++) unlink(shard_tmp[j]);
         for (int j = 0; j < sc; j++)
             cuvs_cagra_free(shards[j].handle, shards[j].gpu_device_id);
@@ -11033,20 +11109,6 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
     if (dir_fd >= 0) { fsync(dir_fd); close(dir_fd); }
     if (vecs_saved[0])
         unlink(vecs_saved);
-
-    /* Phase 3L: commit the global .vectors sidecar (non-fatal, like unsharded).
-     * A crash before this rename leaves no sidecar to pair with the new base. */
-    if (vectors_committed) {
-        if (rename(vecs_tmp, vecs_final) != 0) {
-            LOG_WARN("[build_sharded] rename %s -> %s failed errno=%d; brute_force unavailable\n",
-                     vecs_tmp, vecs_final, errno);
-            unlink(vecs_tmp); unlink(vecs_final);
-            vectors_committed = 0;
-        } else {
-            int vdir_fd = open(save_dir, O_RDONLY);
-            if (vdir_fd >= 0) { fsync(vdir_fd); close(vdir_fd); }
-        }
-    }
 
     /* Clear staleness marker and any legacy unsharded .cagra for this OID so a
      * reload sees only the sharded artifacts. Also remove orphan shard files
