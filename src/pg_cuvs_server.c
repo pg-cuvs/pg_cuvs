@@ -17530,6 +17530,21 @@ handle_inject_build_oom(int client_fd, const CuvsCmdFrame *cmd)
 /* Host RAM headroom with injectable roots (tests use a fake tree): half of what cuvs_host_memory_remaining_at reads,
  * at most `requested`; 0 on any failure. hnsw_host_headroom() below is the production entry with the real paths. */
 typedef CuvsHostMemPaths HostHeadroomPaths;
+static const CuvsHostMemPaths system_host_mem_paths = {
+    "/proc/meminfo", "/proc/self/cgroup", "/sys/fs/cgroup"};
+
+static size_t
+page_overlay_default_at(const CuvsHostMemPaths *paths, char *error, size_t error_len)
+{
+    uint64_t remaining;
+    const uint64_t ceiling = UINT64_C(8) << 30;
+    if (cuvs_host_memory_remaining_at(paths, &remaining, error, error_len) != 0)
+        return 0;
+    uint64_t limit = remaining / 8;
+    if (limit > ceiling)
+        limit = ceiling;
+    return limit > SIZE_MAX ? SIZE_MAX : (size_t) limit;
+}
 
 static uint64_t
 host_headroom_at(const HostHeadroomPaths *paths, uint64_t requested,
@@ -17544,9 +17559,7 @@ host_headroom_at(const HostHeadroomPaths *paths, uint64_t requested,
 static uint64_t
 hnsw_host_headroom(uint64_t requested, char *error, size_t error_len)
 {
-    static const HostHeadroomPaths system_paths = {
-        "/proc/meminfo", "/proc/self/cgroup", "/sys/fs/cgroup"};
-    return host_headroom_at(&system_paths, requested, error, error_len);
+    return host_headroom_at(&system_host_mem_paths, requested, error, error_len);
 }
 
 #ifdef CUVS_TEST_HOOKS
@@ -24491,6 +24504,8 @@ static const char cuvs_ar8_startup_rule[] =
 int
 main(int argc, char **argv)
 {
+    bool overlay_budget_explicit = false;
+
     cuvs_reclaim_params_default(&g_reclaim);
     /* Parse arguments */
     int lw_flag;
@@ -24516,6 +24531,7 @@ main(int argc, char **argv)
                 return 1;
             }
             g_page_overlay_budget.limit = (size_t) bytes;
+            overlay_budget_explicit = true;
         }
         else if (strcmp(argv[i], "--rmm-pool-mb") == 0)
         {
@@ -24712,6 +24728,15 @@ main(int argc, char **argv)
     LOG_INFO("pg_cuvs_server: starting (socket=%s index-dir=%s snapshot=%s)\n",
             g_socket_path, g_index_dir,
             g_snapshot_uri[0] ? g_snapshot_uri : "disabled");
+
+    char overlay_budget_error[160] = "";
+    if (!overlay_budget_explicit)
+        g_page_overlay_budget.limit = page_overlay_default_at(&system_host_mem_paths,
+            overlay_budget_error, sizeof(overlay_budget_error));
+    if (overlay_budget_error[0])
+        LOG_WARN("page overlay host memory unavailable: %s\n", overlay_budget_error);
+    LOG_INFO("page overlay host budget: bytes=%zu source=%s\n", g_page_overlay_budget.limit,
+             overlay_budget_explicit ? "explicit" : overlay_budget_error[0] ? "unavailable" : "auto");
 
 #ifdef __linux__
     /* #87 (DiD): SO_PEERCRED owner verification (finding 1) closes the
