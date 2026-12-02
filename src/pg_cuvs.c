@@ -8703,16 +8703,36 @@ done:
  * to one went only to its .delta sidecar, outside the WAL and visibility rules the single-GPU path follows, so it is refused here,
  * before it is written anywhere. Every aminsert of a current build comes here: INSERT, COPY, and an UPDATE that adds an index
  * entry (a non-HOT update, whichever column changed). A HOT update, DELETE, VACUUM and searches do not reach it. */
-static void
-cuvs_refuse_sharded_write(Relation indexRel)
+/* Whether the index's build is sharded: a "<db>_<idx>.shards" manifest in its index_dir (the directory the build-identity check
+ * reads). One stat, no daemon round trip. */
+static bool
+cuvs_index_sharded(Relation indexRel)
 {
     char        path[MAXPGPATH];
     struct stat st;
-    const char *name = RelationGetRelationName(indexRel);
 
     snprintf(path, sizeof(path), "%s/%u_%u.shards",
              cuvs_resolve_index_dir_rel(indexRel), (uint32_t) MyDatabaseId, (uint32_t) RelationGetRelid(indexRel));
-    if (stat(path, &st) != 0)
+    return stat(path, &st) == 0;
+}
+
+/* cuvs_index_sharded for a caller that holds only the index OID. */
+static bool
+cuvs_index_sharded_oid(Oid index_oid)
+{
+    Relation r = index_open(index_oid, AccessShareLock);
+    bool     sharded = cuvs_index_sharded(r);
+
+    index_close(r, AccessShareLock);
+    return sharded;
+}
+
+static void
+cuvs_refuse_sharded_write(Relation indexRel)
+{
+    const char *name = RelationGetRelationName(indexRel);
+
+    if (!cuvs_index_sharded(indexRel))
         return;
     ereport(ERROR,
             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
