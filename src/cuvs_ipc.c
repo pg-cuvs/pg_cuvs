@@ -2054,6 +2054,7 @@ cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t index
 
 /* The rebuild runs on the GPU while this waits, as a legacy COMPACT does. */
 #define PAGE_REBUILD_TIMEOUT_SEC 600
+int cuvs_ipc_page_rebuild_timeout_sec = PAGE_REBUILD_TIMEOUT_SEC;
 
 int
 cuvs_ipc_page_rebuild(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
@@ -2081,7 +2082,7 @@ cuvs_ipc_page_rebuild(const char *socket_path, uint32_t db_oid, uint32_t index_o
         send_all(sock, keep, (size_t) ((request->n_slots + 31) / 32) * sizeof(*keep)) == 0)
     {
         waiting = recv_all_interruptible_with_deadline(sock, &reply, sizeof(reply),
-                                                       PAGE_REBUILD_TIMEOUT_SEC, true);
+                                                       cuvs_ipc_page_rebuild_timeout_sec, true);
         if (waiting == 0)
         {
             remember_reply(&reply);

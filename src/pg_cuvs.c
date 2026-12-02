@@ -1528,6 +1528,10 @@ _PG_init(void)
                             "Pause this many page-format rebuild attempts before publication.",
                             NULL, &cuvs_test_rebuild_race, 0, 0, 2, PGC_SUSET,
                             GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+    DefineCustomIntVariable("cuvs.test_page_rebuild_timeout_s",
+                            "Seconds a page-format rebuild worker waits for the daemon (0: default).",
+                            NULL, &cuvs_test_page_rebuild_timeout_s, 0, 0, 600, PGC_SUSET,
+                            GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 #endif
 #endif
 #endif

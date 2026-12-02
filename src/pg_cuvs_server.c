@@ -22982,6 +22982,48 @@ page_rebuild_source_locked(const CuvsCmdFrame *cmd, const CuvsPageRebuildRequest
  * checkpointed under its own base nonce before the reply. PG names it only
  * after publishing the new base, and REBUILD_RESULT retires the old graphs.
  */
+/* A rebuild worker that was cancelled or timed out has closed its socket. It
+ * never learns the new graph's nonce, so no REBUILD_RESULT can free it. */
+static bool
+page_rebuild_requester_gone(int client_fd)
+{
+    char byte;
+    ssize_t n = recv(client_fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+/* Free a registered rebuild whose reply could not be delivered. PG never
+ * published its base, so every graph of that base is unpublished. */
+static void
+discard_undelivered_rebuild(const CuvsCmdFrame *cmd, uint64_t system_identifier,
+                            uint64_t index_nonce, uint64_t base_nonce)
+{
+    uint32_t retired = 0;
+
+    pthread_mutex_lock(&g_index_mutex);
+    for (PageCagraGraph **link = &g_page_graphs; *link;)
+    {
+        PageCagraGraph *entry = *link;
+
+        if (entry->system_identifier == system_identifier && entry->db_oid == cmd->db_oid &&
+            entry->index_oid == cmd->index_oid && entry->index_nonce == index_nonce &&
+            entry->base_nonce == base_nonce)
+        {
+            *link = entry->next;
+            --g_n_page_graphs;
+            retire_page_graph_locked(entry, true);
+            ++retired;
+        }
+        else
+            link = &entry->next;
+    }
+    pthread_mutex_unlock(&g_index_mutex);
+    release_retired_fold_graphs();
+    LOG_INFO("[page_rebuild] db=%u index=%u nonce=%016llx reply not delivered, retired=%u\n",
+             cmd->db_oid, cmd->index_oid, (unsigned long long) base_nonce, retired);
+}
+
 static void
 handle_page_rebuild(int client_fd, const CuvsCmdFrame *cmd)
 {
@@ -23122,6 +23164,9 @@ handle_page_rebuild(int client_fd, const CuvsCmdFrame *cmd)
                      cmd->db_oid, cmd->index_oid, (unsigned long long) nonce);
     }
 
+#ifdef CUVS_TEST_HOOKS
+    page_overlay_test_gate("CUVS_TEST_PAGE_REBUILD_REGISTER_FIFO");
+#endif
     rebuilt = calloc(1, sizeof(*rebuilt));
     pthread_mutex_lock(&g_index_mutex);
     release_build_vram(needed, device);
@@ -23129,6 +23174,16 @@ handle_page_rebuild(int client_fd, const CuvsCmdFrame *cmd)
     if (!rebuilt || source.entry->fold_retired || g_n_indexes + g_n_page_graphs >= g_max_indexes)
     {
         pthread_mutex_unlock(&g_index_mutex);
+        reply.status = CUVS_STATUS_NOT_FOUND;
+        goto done;
+    }
+    /* Checked under g_index_mutex: the worker closes its socket before it
+     * returns, so a result it sends later finds this graph registered. */
+    if (page_rebuild_requester_gone(client_fd))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        LOG_INFO("[page_rebuild] db=%u index=%u gpu=%d requester gone, graph freed unpublished\n",
+                 cmd->db_oid, cmd->index_oid, device);
         reply.status = CUVS_STATUS_NOT_FOUND;
         goto done;
     }
@@ -23175,8 +23230,13 @@ done:
     free(rebuilt);
     page_graph_fold_unpin(&source);
     free(keep);
-    if (send_all(client_fd, &reply, sizeof(reply)) == 0 && reply.status == CUVS_STATUS_OK)
-        (void) send_all(client_fd, &out, sizeof(out));
+    if (send_all(client_fd, &reply, sizeof(reply)) != 0 ||
+        (reply.status == CUVS_STATUS_OK && send_all(client_fd, &out, sizeof(out)) != 0))
+    {
+        if (reply.status == CUVS_STATUS_OK && out.graph_nonce)
+            discard_undelivered_rebuild(cmd, request.system_identifier, request.index_nonce,
+                                        out.graph_nonce);
+    }
     release_retired_page_overlays();
 }
 

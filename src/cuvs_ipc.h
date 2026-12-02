@@ -665,6 +665,8 @@ typedef struct CuvsPageSweepRequest
 } CuvsPageSweepRequest;
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
+/* Seconds a rebuild request waits for the daemon (600). Tests may lower it. */
+extern int cuvs_ipc_page_rebuild_timeout_sec;
 int cuvs_ipc_page_rebuild(const char *socket_path, uint32_t db_oid, uint32_t index_oid,
     uint32_t dim, uint32_t metric, uint32_t degree, uint32_t intermediate,
     const CuvsPageRebuildRequest *request, const uint32_t *keep, CuvsPageRebuildReply *reply);

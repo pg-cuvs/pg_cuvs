@@ -46,6 +46,7 @@ typedef struct CuvsFoldWorkerScope
     bool fold_now;
     bool rebuild;      /* compaction rebuild instead of a fold step */
     int race_pauses;   /* test hook: rebuild attempts to pause before publication */
+    int rebuild_timeout_s; /* test hook: rebuild IPC wait, 0 keeps the default */
 } CuvsFoldWorkerScope;
 
 /* The report segment. The outcome stays first, where fold steps read it. */
@@ -407,8 +408,12 @@ cuvs_cagra_fold_worker_main(Datum arg)
                 }
 #ifdef CUVS_CAGRA_FOLD_ENABLED
                 else if (scope.rebuild)
+                {
+                    if (scope.rebuild_timeout_s > 0)
+                        cuvs_ipc_page_rebuild_timeout_sec = scope.rebuild_timeout_s;
                     outcome = rebuild_index(index, system_identifier, boot_id, scope.index_nonce,
                                             scope.race_pauses, (CuvsFoldWorkerShared *) report);
+                }
                 else
                     outcome = fold_supply_index(index, system_identifier, boot_id, scope.index_nonce,
                                                 scope.fold_now);
@@ -1055,6 +1060,7 @@ cuvs_cagra_register_recovery_launcher(void)
 bool cuvs_test_fold_single_step = false;
 bool cuvs_test_page_rebuild = true;
 int cuvs_test_rebuild_race = 0;
+int cuvs_test_page_rebuild_timeout_s = 0;
 #endif
 
 /* Launch one worker step for this index and return its outcome. A rebuild
@@ -1083,7 +1089,10 @@ run_fold_step(Relation index, uint64 index_nonce, bool fold_now, bool rebuild,
                                  .rebuild = rebuild};
 #ifdef CUVS_TEST_HOOKS
     if (rebuild)
+    {
         scope.race_pauses = cuvs_test_rebuild_race;
+        scope.rebuild_timeout_s = cuvs_test_page_rebuild_timeout_s;
+    }
 #endif
     memcpy(worker.bgw_extra, &scope, sizeof(scope));
     if (!RegisterDynamicBackgroundWorker(&worker, &handle))

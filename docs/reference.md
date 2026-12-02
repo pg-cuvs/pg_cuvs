@@ -812,7 +812,11 @@ graph as below even when there is nothing to compact. A rebuild uses the fold
 admission rule: it never evicts another index, and it needs VRAM for the new
 graph while the old graph stays resident. If VACUUM, a fold or another
 rebuild changes the index while the daemon builds, the result is discarded
-and the rebuild is retried once. In `pg_cuvs_compact`, a `NOTICE` reports a
+and the rebuild is retried once. When the rebuild worker is cancelled, or stops
+waiting for the daemon (600 seconds), before the daemon's reply reaches it,
+the daemon frees the new graph instead of keeping it unpublished. A worker
+cancelled after the reply reached its socket but before it read the reply
+still leaves that graph in daemon VRAM until the daemon restarts. In `pg_cuvs_compact`, a `NOTICE` reports a
 rebuild that could not run (busy index, changed index, GPU memory,
 unavailable graph, worker slots); call `pg_cuvs_compact` again or let the next
 VACUUM compact the index. VACUUM logs these at `DEBUG1`, as it ignores a

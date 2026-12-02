@@ -175,6 +175,7 @@ void cuvs_cagra_run_fold_worker(Relation index);
 extern bool cuvs_test_fold_single_step;
 extern bool cuvs_test_page_rebuild;
 extern int cuvs_test_rebuild_race;
+extern int cuvs_test_page_rebuild_timeout_s;
 #endif
 void cuvs_cagra_register_recovery_launcher(void);
 const char *cuvs_cagra_recovery_options(Relation index, int *degree,
