@@ -639,6 +639,7 @@ typedef struct CuvsPageRebuildResult
 /* After a page-format rebuild that built no graph commits: the daemon frees the graphs it holds for the index under any other
  * index nonce (memory only; the files and the empty-build marker stay). An older daemon answers it as an unknown op. */
 #define CUVS_OP_RECLAIM_PAGE_GRAPHS 81
+#define CUVS_OP_PAGE_MANUAL 82
 
 typedef struct CuvsPageReclaimRequest
 {
@@ -1891,3 +1892,6 @@ int cuvs_ipc_reclaim_set(const char *socket_path, const char *name,
 /* Text op: on OK *text is malloc'd (NUL-terminated, caller frees). */
 int cuvs_ipc_text(const char *socket_path, uint32_t op, char **text,
                   size_t *len);
+int cuvs_ipc_page_manual(const char *socket_path, uint32_t op, uint32_t db_oid,
+                         uint32_t index_oid, const CuvsPageSearchRequest *request,
+                         char *msg, size_t msglen);

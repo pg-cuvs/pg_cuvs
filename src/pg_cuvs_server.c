@@ -650,6 +650,7 @@ typedef struct PageCagraGraph
     CuvsPageOverlay overlay;
     PageCagraRetiredBoot *retired_boots;
     uint32_t fold_pins;
+    bool user_pinned;
     bool fold_retired;
     bool search_invalidated;
     uint32_t ancestor_until_xid;
@@ -1373,7 +1374,7 @@ page_evicted_before(const PageCagraGraph *candidate, const PageCagraGraph *previ
 static bool
 page_graph_reclaimable(const PageCagraGraph *entry)
 {
-    return !entry->fold_pins && !entry->fold_candidate;
+    return !entry->user_pinned && !entry->fold_pins && !entry->fold_candidate;
 }
 
 static bool
@@ -18174,6 +18175,84 @@ static const char *k_unload_warning =
     "unloaded; warning: delta or tombstone file present, GPU path switches to "
     "CPU replan until REINDEX";
 
+static size_t
+page_pin_bytes(const PageCagraGraph *page)
+{
+    return page->bytes + page->bf_bytes[0] + page->bf_bytes[1];
+}
+
+/* The registry lock protects the shared legacy and page pin charge. */
+static bool
+pin_budget_allows_locked(int dev, size_t extra)
+{
+    size_t limit = budget_eff_bytes(dev) / 100 * g_reclaim.pin_max_pct;
+
+    if (!extra || !budget_eff_bytes(dev))
+        return true;
+    if (extra > limit)
+        return false;
+    limit -= extra;
+    for (int i = 0; i < g_n_indexes; ++i)
+        if (g_indexes[i].valid && g_indexes[i].pinned)
+        {
+            size_t bytes = entry_bytes_on(&g_indexes[i], dev);
+            if (bytes > limit)
+                return false;
+            limit -= bytes;
+        }
+    for (const PageCagraGraph *page = g_page_graphs; page; page = page->next)
+        if (page->gpu == dev && page->user_pinned)
+        {
+            size_t bytes = page_pin_bytes(page);
+            if (bytes > limit)
+                return false;
+            limit -= bytes;
+        }
+    return true;
+}
+
+static void
+handle_page_manual(int client_fd, const CuvsCmdFrame *cmd)
+{
+    CuvsPageSearchRequest request;
+    const char *message = "not resident";
+    int status = CUVS_STATUS_OK;
+
+    if (recv_all(client_fd, &request, sizeof(request)) != 0 ||
+        request.length != sizeof(request) ||
+        (cmd->k != CUVS_OP_PIN && cmd->k != CUVS_OP_UNPIN))
+    {
+        reply_msg(client_fd, CUVS_STATUS_ERROR, "invalid page cache request");
+        return;
+    }
+    pthread_mutex_lock(&g_index_mutex);
+    PageCagraGraph *graph = find_page_graph(cmd, &request);
+    if (cmd->k == CUVS_OP_UNPIN)
+    {
+        if (graph)
+        {
+            message = graph->user_pinned ? "unpinned" : "not pinned";
+            graph->user_pinned = false;
+        }
+    }
+    else if (!graph || graph->fold_retired || graph->search_invalidated)
+        status = CUVS_STATUS_NOT_FOUND;
+    else if (graph->user_pinned)
+        message = "already pinned";
+    else if (!pin_budget_allows_locked(graph->gpu, page_pin_bytes(graph)))
+    {
+        status = CUVS_STATUS_ERROR;
+        message = "pin limit: page graph would exceed --pin-max-pct";
+    }
+    else
+    {
+        graph->user_pinned = true;
+        message = "pinned";
+    }
+    pthread_mutex_unlock(&g_index_mutex);
+    reply_msg(client_fd, status, "%s", message);
+}
+
 static void
 handle_manual(int client_fd, const CuvsCmdFrame *cmd)
 {
@@ -18187,6 +18266,14 @@ handle_manual(int client_fd, const CuvsCmdFrame *cmd)
         case CUVS_OP_UNLOAD_PAGE_LEGACY:
         {
             bool page_busy = false;
+            if (cmd->op == CUVS_OP_UNLOAD_PAGE_LEGACY)
+                for (const PageCagraGraph *page = g_page_graphs; page; page = page->next)
+                    if (page->db_oid == db && page->index_oid == idx && page->user_pinned)
+                    {
+                        pthread_mutex_unlock(&g_index_mutex);
+                        reply_msg(client_fd, CUVS_STATUS_ERROR, "pinned: run pg_cuvs_unpin first");
+                        return;
+                    }
             int page_released = cmd->op == CUVS_OP_UNLOAD_PAGE_LEGACY ?
                 unload_page_graphs_locked(db, idx, &page_busy) : 0;
 
@@ -18283,13 +18370,7 @@ handle_manual(int client_fd, const CuvsCmdFrame *cmd)
             {
                 int dev = usable_gpu(i);
                 size_t mine = entry_bytes_on(e, dev);
-                size_t beff = budget_eff_bytes(dev), pinned = 0;
-                if (mine == 0 || beff == 0)
-                    continue;
-                for (int j = 0; j < g_n_indexes; j++)
-                    if (g_indexes[j].valid && g_indexes[j].pinned)
-                        pinned += entry_bytes_on(&g_indexes[j], dev);
-                if (pinned + mine > beff / 100 * g_reclaim.pin_max_pct)
+                if (!pin_budget_allows_locked(dev, mine))
                 {
                     pthread_mutex_unlock(&g_index_mutex);
                     reply_msg(client_fd, CUVS_STATUS_ERROR,
@@ -18489,18 +18570,20 @@ static void
 page_status_row(TextBuf *b, const PageCagraGraph *page)
 {
     const CuvsEvictParams params = evict_params_now();
-    CuvsEvictCand candidate = {.last_use = page->last_search, .hits = page->hits};
+    CuvsEvictCand candidate = {.last_use = page->last_search, .hits = page->hits,
+                               .pinned = page->user_pinned};
     int64_t protect_until = page->last_search ? page->last_search +
         cuvs_evict_protect_s(page->hits, params.t_min_s, params.bonus_s, params.hits_cap) : 0;
     int eligible = cuvs_evict_eligible(&candidate, time(NULL), &params);
 
     /* Keep the v6 columns. A page graph has no legacy warmup state; report
      * the incarnation there so the resident generations can be distinguished. */
-    tb_printf(b, "%u\t%u\tresident\tpage_cagra\t%d\t%zu\t%lld\t%lld\t%u\t0\t0\t%lld\t%d"
+    tb_printf(b, "%u\t%u\tresident\tpage_cagra\t%d\t%zu\t%lld\t%lld\t%u\t%d\t0\t%lld\t%d"
                  "\tnone\t1\t0\tincarnation:%016llx\t0\t0\t\t-1\t0\t1\n",
               page->db_oid, page->index_oid, page->gpu,
               page->bytes + page->bf_bytes[0] + page->bf_bytes[1],
               (long long) page->last_search, (long long) page->loaded_at, page->hits,
+              page->user_pinned,
               (long long) protect_until, eligible, (unsigned long long) page->index_nonce);
 }
 
@@ -18633,6 +18716,16 @@ handle_memory_status(int client_fd)
             n_res++;
             if (e->pinned) { pinned += on; n_pin++; }
         }
+        for (const PageCagraGraph *page = g_page_graphs; page; page = page->next)
+            if (page->gpu == dev)
+            {
+                ++n_res;
+                if (page->user_pinned)
+                {
+                    pinned += page_pin_bytes(page);
+                    ++n_pin;
+                }
+            }
         for (int r = 0; r < CUVS_EVICT__COUNT; r++)
             total_ev += g_evict_by_reason[dev][r];
         cuvs_format_free_src(&g_reclaim_f[dev], fsrc, sizeof(fsrc));
@@ -23683,6 +23776,9 @@ connection_thread(void *arg)
             handle_search_bf_transient(client_fd, &cmd);
             break;
         case CUVS_OP_UNLOAD:
+        case CUVS_OP_PAGE_MANUAL:
+            handle_page_manual(client_fd, &cmd);
+            break;
         case CUVS_OP_UNLOAD_PAGE_LEGACY:
         case CUVS_OP_LOAD:
         case CUVS_OP_PIN:

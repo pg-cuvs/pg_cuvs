@@ -11899,6 +11899,8 @@ cuvs_manual_rel(FunctionCallInfo fcinfo, uint32 op)
     Relation target = index_open(relid, NoLock);
     if (cuvs_relation_is_page_cagra(target))
     {
+        bool loaded = false;
+
         if (target->rd_createSubid != InvalidSubTransactionId ||
             target->rd_newRelfilelocatorSubid != InvalidSubTransactionId)
             ereport(ERROR,
@@ -11906,10 +11908,8 @@ cuvs_manual_rel(FunctionCallInfo fcinfo, uint32 op)
                      errmsg("cannot manage the graph before the page-format build commits"),
                      errhint("Run the operation after committing the index build.")));
 #ifdef CUVS_CAGRA_FOLD_ENABLED
-        if (op == CUVS_OP_LOAD)
+        if (op == CUVS_OP_LOAD || op == CUVS_OP_PIN)
         {
-            bool loaded;
-
             if (RecoveryInProgress() || !target->rd_index->indisvalid ||
                 !target->rd_index->indisready || !target->rd_index->indislive)
                 ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -11920,10 +11920,32 @@ cuvs_manual_rel(FunctionCallInfo fcinfo, uint32 op)
                 ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                                 errmsg("could not load the committed page-format graph")));
             }
-            index_close(target, AccessShareLock);
-            PG_RETURN_TEXT_P(cstring_to_text(loaded ? "loaded" : "already resident"));
+            if (op == CUVS_OP_LOAD)
+            {
+                index_close(target, AccessShareLock);
+                PG_RETURN_TEXT_P(cstring_to_text(loaded ? "loaded" : "already resident"));
+            }
         }
 #endif
+        if (op == CUVS_OP_PIN || op == CUVS_OP_UNPIN)
+        {
+            CuvsCagraMeta meta;
+
+            if (!cuvs_cagra_read_meta(target, &meta))
+                ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                errmsg("could not read the page-format graph identity")));
+            CuvsPageSearchRequest request = {
+                .length = sizeof(request), .system_identifier = GetSystemIdentifier(),
+                .index_nonce = meta.index_nonce, .base_nonce = meta.base_nonce,
+                .graph_nonce = meta.graph_nonce, .n_slots = meta.n_slots, .folded = meta.folded,
+            };
+            rc = cuvs_ipc_page_manual(cuvs_socket_path, op, MyDatabaseId, relid,
+                                      &request, msg, sizeof(msg));
+            index_close(target, AccessShareLock);
+            if (rc == CUVS_STATUS_OK && loaded && strcmp(msg, "pinned") == 0)
+                PG_RETURN_TEXT_P(cstring_to_text("loaded and pinned"));
+            return cuvs_manual_result(rc, msg);
+        }
         if (op != CUVS_OP_UNLOAD && op != CUVS_OP_UNPIN)
             cuvs_require_legacy_operation(target);
         if (op == CUVS_OP_UNLOAD)

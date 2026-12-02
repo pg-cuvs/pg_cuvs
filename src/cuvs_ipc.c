@@ -4503,8 +4503,8 @@ cuvs_ipc_build_hnsw_file_idle(const char *socket_path, int vectors_fd,
  * I3-B: manual cache ops, reclaim parameter change, text status ops.
  * ---------------------------------------------------------------- */
 static int
-ipc_header_only(const char *socket_path, CuvsCmdFrame *cmd, char *msg,
-                size_t msglen)
+ipc_manual_reply(const char *socket_path, CuvsCmdFrame *cmd, const void *request,
+                 size_t request_len, char *msg, size_t msglen)
 {
     CuvsReplyHeader hdr;
     int rc = CUVS_STATUS_ERROR;
@@ -4516,7 +4516,9 @@ ipc_header_only(const char *socket_path, CuvsCmdFrame *cmd, char *msg,
         msg[0] = '\0';
     if (sock < 0)
         return CUVS_STATUS_UNAVAILABLE;
-    if (send_cmd(sock, cmd) == 0 && recv_all(sock, &hdr, sizeof(hdr)) == 0)
+    if (send_cmd(sock, cmd) == 0 &&
+        (!request_len || send_all(sock, request, request_len) == 0) &&
+        recv_all(sock, &hdr, sizeof(hdr)) == 0)
     {
         remember_reply(&hdr);
         rc = (int) hdr.status;
@@ -4539,7 +4541,17 @@ cuvs_ipc_manual(const char *socket_path, uint32_t op, uint32_t db_oid,
     cmd.op = op;
     cmd.db_oid = db_oid;
     cmd.index_oid = index_oid;
-    return ipc_header_only(socket_path, &cmd, msg, msglen);
+    return ipc_manual_reply(socket_path, &cmd, NULL, 0, msg, msglen);
+}
+
+int
+cuvs_ipc_page_manual(const char *socket_path, uint32_t op, uint32_t db_oid,
+                     uint32_t index_oid, const CuvsPageSearchRequest *request,
+                     char *msg, size_t msglen)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_PAGE_MANUAL, .db_oid = db_oid, .index_oid = index_oid,
+                       .k = op};
+    return ipc_manual_reply(socket_path, &cmd, request, sizeof(*request), msg, msglen);
 }
 
 int
@@ -4558,7 +4570,7 @@ cuvs_ipc_reclaim_set(const char *socket_path, const char *name,
     }
     snprintf(cmd.shm_key, sizeof(cmd.shm_key), "%s", name);
     snprintf(cmd.filter_shm_key, sizeof(cmd.filter_shm_key), "%s", value);
-    return ipc_header_only(socket_path, &cmd, msg, msglen);
+    return ipc_manual_reply(socket_path, &cmd, NULL, 0, msg, msglen);
 }
 
 int
