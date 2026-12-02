@@ -388,12 +388,40 @@ cuvs_brute_force_search(const float *corpus_vecs, const float *query_vec,
     return 0;
 }
 
+/* Text of the last failed shim search on this thread (cuvs_last_search_error). */
+static __thread char g_shim_search_error[200];
+const char *cuvs_last_search_error(void) { return g_shim_search_error; }
+
+/* Test double, CUVS_SHIM_SEARCH_FAIL=error|oom: every CAGRA and brute-force search
+ * fails the way a CUDA kernel error (1) or a GPU out-of-memory (CUVS_SEARCH_FAILED_OOM)
+ * does on a GPU, so the daemon's and the backend's report of each can be checked
+ * without a GPU. Unset: no effect. */
+static int
+shim_search_fault(void)
+{
+    const char *f = getenv("CUVS_SHIM_SEARCH_FAIL");
+
+    g_shim_search_error[0] = '\0';
+    if (!f || !*f)
+        return 0;
+    if (strcmp(f, "oom") == 0) {
+        snprintf(g_shim_search_error, sizeof g_shim_search_error,
+                 "std::bad_alloc: out_of_memory (CUVS_SHIM_SEARCH_FAIL)");
+        return CUVS_SEARCH_FAILED_OOM;
+    }
+    snprintf(g_shim_search_error, sizeof g_shim_search_error,
+             "cudaErrorInvalidValue:invalid argument (CUVS_SHIM_SEARCH_FAIL)");
+    return 1;
+}
+
 int
 cuvs_bf_search(CuvsBfIndex index, const float *query_vec, int dim, int top_k,
                CuvsSearchResult *results, int device_id)
 {
     (void)device_id;
     ShimIndex *ix = (ShimIndex *)index;
+    int fault = shim_search_fault();
+    if (fault) return fault;
     if (!ix) return 1;
     if (dim != ix->dim) return 2;
     shim_topk(ix, query_vec, dim, top_k, NULL, 0, results);
@@ -433,7 +461,14 @@ cuvs_cagra_search(CuvsCagraIndex index, const float *query_vec, int dim,
                   uint32_t itopk_size, uint32_t search_width)
 {
     (void)itopk_size; (void)search_width;
-    if (shim_cagra_too_many(index, top_k)) return 1;
+    int fault = shim_search_fault();
+    if (fault) return fault;
+    if (shim_cagra_too_many(index, top_k)) {
+        snprintf(g_shim_search_error, sizeof g_shim_search_error,
+                 "refused: a CAGRA search returns at most %d results, %d asked",
+                 CUVS_CAGRA_MAX_K, top_k);
+        return 1;
+    }
     return cuvs_bf_search((CuvsBfIndex)index, query_vec, dim, top_k, results, device_id);
 }
 

@@ -165,6 +165,31 @@ cuvs_parse_rmm_pool_mb(const char *value, uint32_t *mb_out)
     return 0;
 }
 
+void
+cuvs_condense_search_error(const char *what, char *out, size_t outlen)
+{
+    const char *reason = what ? strstr(what, "Reason=") : NULL;
+    const char *file   = what ? strstr(what, "file=") : NULL;
+    const char *line   = what ? strstr(what, "line=") : NULL;
+    const char *fend   = file ? strchr(file, ' ') : NULL;
+
+    if (!outlen)
+        return;
+    if (reason && file && line && fend)
+    {
+        const char *base = file + 5;
+        for (const char *q = base; q < fend; q++)
+            if (*q == '/')
+                base = q + 1;
+        snprintf(out, outlen, "%.*s at %.*s:%.*s",
+                 (int) strcspn(reason + 7, "\n"), reason + 7,
+                 (int) (fend - base), base,
+                 (int) strcspn(line + 5, ": \n"), line + 5);
+    }
+    else
+        snprintf(out, outlen, "%s", what ? what : "");
+}
+
 int
 cuvs_parse_rmm_pool_percent(const char *value, uint32_t *percent_out)
 {
@@ -266,6 +291,7 @@ cuvs_status_str(int status)
         case CUVS_STATUS_OK:           return "ok";
         case CUVS_STATUS_ERROR:        return "error";
         case CUVS_STATUS_OOM_FALLBACK: return "oom_fallback";
+        case CUVS_STATUS_GPU_SEARCH_FAILED: return "gpu_search_failed";
         case CUVS_STATUS_NOT_FOUND:    return "not_found";
         case CUVS_STATUS_UNAVAILABLE:  return "unavailable";
         case CUVS_STATUS_BUILD_FAILED:   return "build_failed";
@@ -1493,8 +1519,9 @@ cuvs_circuit_reason_is_transient(int status, int reason)
         case CUVS_ADMISSION_PHYS:
             return 1;
         case CUVS_ADMISSION_NONE:
-            /* No reason code: only the VRAM-shortage status is known transient. */
-            return status == CUVS_STATUS_OOM_FALLBACK;
+            /* No reason code: the VRAM-shortage status, and a GPU search failure
+             * that the daemon reported as that status before it had its own. */
+            return status == CUVS_STATUS_OOM_FALLBACK || status == CUVS_STATUS_GPU_SEARCH_FAILED;
         default:
             return 0;               /* AR0 and unlisted reasons */
     }

@@ -753,6 +753,11 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
  * every slot as a graph row with its own vector (recovery proxy or
  * placeholder rows), and the request did not set CUVS_PAGE_EXPORT_PREFIX_OK. */
 #define CUVS_STATUS_PAGE_GRAPH_PARTIAL 32
+/* A GPU search (CAGRA or brute force, one index or one shard) failed for a reason
+ * other than GPU memory, for example a CUDA kernel launch error; hdr.error says which
+ * search and why. Until this status the daemon replied OOM_FALLBACK, which the backend
+ * reports as "GPU VRAM exhausted". The backend's breaker treats it as OOM_FALLBACK. */
+#define CUVS_STATUS_GPU_SEARCH_FAILED 33
 /* EXPORT_PAGE_HNSW_FILE: the head has no build-time hnswlib file, or the
  * file no longer matches the identity, size and CRC-32 its build recorded. */
 #define CUVS_STATUS_PAGE_HNSW_FILE_ABSENT 29
@@ -925,6 +930,8 @@ _Static_assert(sizeof(CuvsPageReclaimRequest) == 16, "page reclaim wire size");
  * the next IPC call on the same thread. */
 const char *cuvs_ipc_last_err_out(void);
 const char *cuvs_ipc_last_notice_out(void);
+/* hdr.error of the last reply on this thread ("" if none). */
+const char *cuvs_ipc_last_error(void);
 
 /* The bytes an hnsw route decision used, for the status-13 DETAIL (v5 C5:
  * he hb ge gb rp rl). pool_used = RMM pool used_bytes at the decision (0

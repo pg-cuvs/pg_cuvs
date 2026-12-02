@@ -49,6 +49,14 @@ exists for 0.9.0.
 
 ### Fixed
 
+- A GPU search that failed for a reason other than GPU memory was reported as SQLSTATE 53200
+  "GPU VRAM exhausted" with the hint to REINDEX or lower `cuvs.k`, which does not help: the daemon
+  replied `OOM_FALLBACK` to every failed CAGRA, brute-force or shard search. On an 8x A100 host a
+  4-shard index failed every search with a CUDA kernel launch error (`search_multi_cta.cuh:241`,
+  invalid argument) while its build had used 44.5 GiB of a 75.3 GiB limit. The daemon now returns
+  `GPU_SEARCH_FAILED` for such a failure, and the backend raises SQLSTATE 38000 with the failed search
+  and its reason in DETAIL. An out-of-memory search failure is still 53200; the breaker treats both
+  alike. Covered by `make installcheck-search-fail` (CPU shim, `CUVS_SHIM_SEARCH_FAIL`).
 - `pg_cuvs_batch_search` and `cuvs_filtered_knn` now apply row-level security to the rows they return. A caller subject to a policy receives only rows visible to that caller, with exact ranking used when the GPU candidate list cannot prove the result; calls that must read the table do not evaluate index expressions or predicates as the table owner. The experimental filtered and transient brute-force CustomScans are not offered when row-level security applies. The exact-pass chunk size is controlled by `cuvs.rls_exact_chunk_keys` (SUSET, default 1048576).
 - The GPU statistics functions and views now filter per-index rows by table SELECT privilege and row-level security visibility. Daemon-wide cache/memory statistics are visible to superusers and members of `pg_monitor` or `pg_read_all_stats`; the four statistics views are granted to PUBLIC while the functions enforce the row filter.
 - `pg_cuvs_reset_circuit` now requires ownership of the index or superuser privileges instead of being callable by every role.

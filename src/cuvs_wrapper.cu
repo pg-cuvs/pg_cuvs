@@ -224,6 +224,17 @@ static std::atomic<int> g_inject_extend_oom{0};
  * process-wide flag a concurrent build on another thread could clear or set
  * it between this build and its read. */
 static thread_local int g_last_build_oom = 0;
+/* Reason of the last failed cuvs_cagra_search / cuvs_bf_search on this thread
+ * (cuvs_last_search_error), without the function name: the daemon adds which search
+ * failed. Thread-local: shard searches run on their own threads. */
+static thread_local char g_last_search_error[200] = "";
+static void
+set_search_error(const char *where, const char *what)
+{
+    /* The reply field is 128 bytes: keep the reason of a RAFT CUDA error, not its path. The log gets the whole text. */
+    cuvs_condense_search_error(what, g_last_search_error, sizeof g_last_search_error);
+    fprintf(stderr, "[%s] %s\n", where, what);
+}
 static thread_local int64_t g_last_build_failed_bytes = -1;
 /* I3 (C5 ATT): the built index did not hold all rows of its dataset. */
 static thread_local int g_last_build_att = 0;
@@ -1515,6 +1526,7 @@ cuvs_bf_search(
     CuvsSearchResult *results,
     int               device_id)
 {
+    g_last_search_error[0] = '\0';
     if (!index)
         return 1;
 
@@ -1538,8 +1550,10 @@ cuvs_bf_search(
         raft::device_resources &res = _pr.get();
 
         SearchHostIo<int64_t> io(res, device_id, dim, bk, 0, impl->precision == 1);
-        if (!io)
+        if (!io) {
+            set_search_error("cuvs_bf_search", "pinned host staging buffer unavailable");
             return 1;
+        }
 
         auto d_indices   = raft::make_device_matrix<int64_t, int64_t>(res, 1, bk);
         auto d_distances = raft::make_device_matrix<float,   int64_t>(res, 1, bk);
@@ -1573,12 +1587,16 @@ cuvs_bf_search(
         }
         pad_results(results, bk, top_k, impl->metric);
         return 0;
+    } catch (const std::bad_alloc &e) {
+        set_search_error("cuvs_bf_search", e.what());
+        _pr.poison();
+        return CUVS_SEARCH_FAILED_OOM;
     } catch (const std::exception &e) {
-        fprintf(stderr, "[cuvs_bf_search] exception: %s\n", e.what());
+        set_search_error("cuvs_bf_search", e.what());
         _pr.poison();
         return 1;
     } catch (...) {
-        fprintf(stderr, "[cuvs_bf_search] unknown exception\n");
+        set_search_error("cuvs_bf_search", "unknown exception");
         _pr.poison();
         return 1;
     }
@@ -2022,6 +2040,7 @@ cuvs_cagra_search(
     uint32_t         itopk_size,
     uint32_t         search_width)
 {
+    g_last_search_error[0] = '\0';
     if (!index)
         return 1;
 
@@ -2056,8 +2075,10 @@ cuvs_cagra_search(
         raft::device_resources &res = _pr.get();
 
         SearchHostIo<uint32_t> io(res, device_id, dim, bk);
-        if (!io)
+        if (!io) {
+            set_search_error("cuvs_cagra_search", "pinned host staging buffer unavailable");
             return 1;
+        }
 
         auto d_queries = raft::make_device_matrix<float, int64_t>(res, (int64_t)1, (int64_t)dim);
         io.upload_query(d_queries.data_handle(), query_vec);
@@ -2069,8 +2090,10 @@ cuvs_cagra_search(
          * a GPU the daemon was seen to abort in a later cudaFree after such an exception (RTX A6000, CUDA 12.4, cuVS 26.04,
          * the same on 0.9.3 main). Refuse the request here, with the same status, before cuVS is called. */
         if (bk > CUVS_CAGRA_MAX_K) {
-            fprintf(stderr, "[cuvs_cagra_search] refused: a CAGRA search returns at most %d results, %d asked\n",
-                    CUVS_CAGRA_MAX_K, bk);
+            char why[96];
+            snprintf(why, sizeof why, "refused: a CAGRA search returns at most %d results, %d asked",
+                     CUVS_CAGRA_MAX_K, bk);
+            set_search_error("cuvs_cagra_search", why);
             return 1;
         }
         cuvs::neighbors::cagra::search_params sparams;
@@ -2096,12 +2119,16 @@ cuvs_cagra_search(
         }
         pad_results(results, bk, top_k, impl->metric);
         return 0;
+    } catch (const std::bad_alloc &e) {
+        set_search_error("cuvs_cagra_search", e.what());
+        _pr.poison();
+        return CUVS_SEARCH_FAILED_OOM;
     } catch (const std::exception &e) {
-        fprintf(stderr, "[cuvs_cagra_search] exception: %s\n", e.what());
+        set_search_error("cuvs_cagra_search", e.what());
         _pr.poison();
         return 1;
     } catch (...) {
-        fprintf(stderr, "[cuvs_cagra_search] unknown exception\n");
+        set_search_error("cuvs_cagra_search", "unknown exception");
         _pr.poison();
         return 1;
     }
@@ -4348,4 +4375,10 @@ cuvs_hnsw_reap_workdirs(const char *root)
         return -1;
     }
     return removed;
+}
+
+extern "C" const char *
+cuvs_last_search_error(void)
+{
+    return g_last_search_error;
 }
