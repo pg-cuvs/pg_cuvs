@@ -2,7 +2,7 @@
 """Local disk plan of a source-less pg_cuvs_hnsw build on a live backend.
 
 Requires the installed extension and daemon binary (the CPU shim is enough:
-only the route forecast, op 40, is used before the refusal), a running
+the route forecast (op 40) estimates disk, and the shim rejects GPU builds), a running
 PostgreSQL, a superuser session, and passwordless sudo to mount a small tmpfs
 (make test-hnsw-disk-plan-live). It starts its own daemon on a private socket
 so the budgets left by earlier tests cannot decide the route first.
@@ -11,7 +11,9 @@ Checks:
   refuse   a 1 MiB index tablespace refuses 5000 spooled rows with SQLSTATE
            53100 after the scan, with or without table statistics
   counts   stale statistics, partial predicates and NULL inputs leave enough
-           space for the smaller spool; an empty partial index succeeds
+           space for the smaller spool; partial indexes skip the pre-scan
+           forecast, still refuse a large spool, and create an empty index
+           without a forecast or build request
   fits     into the default tablespace the plan does not refuse and the
            build reaches the daemon (the CPU shim then refuses the GPU build)
   ace      build_algo = 'ace' announces the plan before the build:
@@ -53,18 +55,19 @@ def setup(sql_text):
     return result.stdout.strip()
 
 
-def daemon_rows(log, offset, phase, n):
-    return any(f'[hnsw_route] phase={phase} ' in line and f' rows={n} ' in line
+def daemon_rows(log, offset, phase, n=None):
+    return any(f'[hnsw_route] phase={phase} ' in line and (n is None or f' rows={n} ' in line)
                for line in log.read_text()[offset:].splitlines())
 
 
-def check_small_spool(name, use_daemon, log, index_sql, rows):
+def check_small_spool(name, use_daemon, log, index_sql, rows, *, expect_prespool=True):
     offset = len(log.read_text())
     result = sql(use_daemon + index_sql)
+    prespool_matches = (daemon_rows(log, offset, 'prespool', 5000) if expect_prespool
+                        else not daemon_rows(log, offset, 'prespool'))
     check(f'{name}:actual_rows_reach_build',
           result.returncode == 0 and '53100' not in result.stderr and
-          daemon_rows(log, offset, 'prespool', 5000) and
-          daemon_rows(log, offset, 'postscan', rows) and
+          prespool_matches and daemon_rows(log, offset, 'postscan', rows) and
           daemon_rows(log, offset, 'build', rows), result.stderr)
 
 
@@ -186,17 +189,26 @@ def run(use_daemon, mountpoint, log):
 
         check_small_spool('partial', use_daemon, log,
                           f'CREATE INDEX {REL}_partial ON {REL} USING pg_cuvs_hnsw (v vector_l2_ops) '
-                          f'TABLESPACE {SPACE} WHERE id <= 4;\n', 4)
+                          f'TABLESPACE {SPACE} WHERE id <= 4;\n', 4, expect_prespool=False)
+        offset = len(log.read_text())
+        r = sql(use_daemon
+                + f'CREATE INDEX {REL}_partial_large ON {REL} USING pg_cuvs_hnsw (v vector_l2_ops) '
+                  f'TABLESPACE {SPACE} WHERE id <= 4900;\n')
+        check('partial_large:refuses_with_actual_rows',
+              'ERROR:  53100:' in r.stderr and 'from 4900 spooled rows' in r.stderr and
+              'no GPU work was started' in r.stderr and
+              not daemon_rows(log, offset, 'prespool') and
+              daemon_rows(log, offset, 'postscan', 4900) and
+              not daemon_rows(log, offset, 'build'), r.stderr)
         offset = len(log.read_text())
         r = sql(use_daemon
                 + f'CREATE INDEX {REL}_empty ON {REL} USING pg_cuvs_hnsw (v vector_l2_ops) '
                   f'TABLESPACE {SPACE} WHERE id < 0;\n'
                   f"SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('{REL}_empty');\n")
-        check('partial_empty:creates_index_without_postscan_or_build',
+        check('partial_empty:creates_index_without_forecast_or_build',
               r.returncode == 0 and 'ERROR' not in r.stderr and r.stdout.strip() == 't' and
-              daemon_rows(log, offset, 'prespool', 5000) and
-              '[hnsw_route] phase=postscan ' not in log.read_text()[offset:] and
-              build_event not in log.read_text()[offset:], r.stderr)
+              not daemon_rows(log, offset, 'prespool') and not daemon_rows(log, offset, 'postscan') and
+              not daemon_rows(log, offset, 'build'), r.stderr)
 
         setup(f'CREATE TABLE {REL}_nullable WITH (autovacuum_enabled = false) AS '
               f'SELECT CASE WHEN id <= 4 THEN v ELSE NULL END::vector(16) AS v FROM {REL};\n'
