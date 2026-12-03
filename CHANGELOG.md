@@ -10,6 +10,20 @@ exists for 0.9.0.
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-03
+
+CAGRA defaults to PostgreSQL page storage, with exact recovery for incomplete legacy searches.
+
+### Upgrade notes
+
+- Existing legacy CAGRA indexes, including sharded indexes, retain their storage
+  format and remain readable. New single-GPU CAGRA indexes use PostgreSQL page
+  storage by default. Creating a new sharded CAGRA index requires a legacy-only
+  build (`CUVS_PAGE_FORMAT=0`); that build cannot open page-format indexes.
+- A binary downgrade alone does not make page-format indexes readable by a
+  legacy-only build. Keep a page-capable build available for recovery and plan
+  the downgrade before creating page-format indexes.
+
 ### Changed
 
 - New single-GPU CAGRA indexes use page storage and PostgreSQL WAL by default.
@@ -108,6 +122,11 @@ exists for 0.9.0.
   as `CuvsCagraOptions.graph_degree` and blocked GPU scans whenever `n_lists > 224`.
 
 ### Fixed
+
+- Legacy CAGRA search falls back to exact search when the ANN path returns
+  fewer usable candidates than the index can supply. Normal padding for small
+  indexes does not trigger this fallback. Other queries in a batch retain
+  their GPU results, and sharded diagnostics are bounded.
 
 - A GPU search that failed for a reason other than GPU memory was reported as SQLSTATE 53200
   "GPU VRAM exhausted" with the hint to REINDEX or lower `cuvs.k`, which does not help: the daemon
