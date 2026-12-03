@@ -38,7 +38,43 @@ SELECT count(*) FROM (SELECT id FROM lk_t ORDER BY v <-> '[0.5,0.2,0.3,0]' LIMIT
 RESET enable_seqscan;
 RESET cuvs.k;
 
--- 3. rows added since the build, and the index unloaded:
+-- 3. Normal padding on a legacy partial index is admissible for a SELECT grantee.
+DO $$
+DECLARE
+  n bigint;
+BEGIN
+  IF pg_relation_size('lk_idx', 'main') > 0 THEN
+    RETURN;
+  END IF;
+  CREATE ROLE lk_reader;
+  CREATE TABLE lk_small AS SELECT * FROM lk_t WHERE id <= 32;
+  CREATE INDEX lk_partial ON lk_small USING cagra (v vector_l2_ops) WHERE id <= 16;
+  ANALYZE lk_small;
+  GRANT SELECT ON lk_small TO lk_reader;
+  SET LOCAL ROLE lk_reader;
+  SELECT count(*) INTO n FROM pg_cuvs_batch_search('lk_small', ARRAY['[0.5,0.2,0.3,0]'::vector], 1024);
+  IF n <> 16 THEN
+    RAISE EXCEPTION 'normal partial batch padding returned % rows', n;
+  END IF;
+  SET LOCAL cuvs.k = 1024;
+  SET LOCAL cuvs.cagra_batch_wait_us = 0;
+  SET LOCAL enable_seqscan = off;
+  SELECT count(*) INTO n FROM (
+    SELECT id FROM lk_small WHERE id <= 16
+      ORDER BY v <-> '[0.5,0.2,0.3,0]' LIMIT 1024
+  ) s;
+  IF n <> 16 OR pg_cuvs_last_search_index() IS DISTINCT FROM 'lk_partial'::regclass::oid THEN
+    RAISE EXCEPTION 'normal partial index scan padding returned % rows', n;
+  END IF;
+  RESET ROLE;
+  IF EXISTS (SELECT FROM pg_stat_gpu_fallback
+             WHERE index_oid = 'lk_partial'::regclass AND last_reason = 'cagra_short_fill') THEN
+    RAISE EXCEPTION 'normal padding was counted as a short search';
+  END IF;
+  DROP TABLE lk_small;
+  DROP ROLE lk_reader;
+END $$;
+-- 4. rows added since the build, and the index unloaded:
 --    legacy: the .vectors sidecar is stale so no brute-force answer is possible (55000 with hint).
 --    page format: exact heap fallback answers all 2000 rows without depending on a .vectors sidecar.
 INSERT INTO lk_t SELECT 3000 + g, ARRAY[g / 3000.0, 0.5, 0.5, 0]::vector FROM generate_series(1, 20) g;

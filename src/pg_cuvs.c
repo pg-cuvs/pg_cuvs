@@ -6056,9 +6056,10 @@ page_tid_cmp(const void *a, const void *b)
 /* A SELECT in the caller's snapshot supplies the visible TID and index
  * expression. Keep policy and expression evaluation in the SQL executor. */
 static int
-cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries,
-                     int nq, int k, uint64 *filter, uint32 nfilter,
-                     uint64 *tids, float *dists, bool filter_implies_predicate)
+cuvs_cagra_sql_exact_selected(Oid index_oid, uint32 metric, int dim, const float *queries,
+                             int nq, int k, uint64 *filter, uint32 nfilter,
+                             uint64 *tids, float *dists, bool filter_implies_predicate,
+                             const int *selected)
 {
     Relation index = index_open(index_oid, AccessShareLock);
     Oid heap_oid = IndexGetRelation(index_oid, false);
@@ -6109,7 +6110,13 @@ cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries
         if (expected_dim > 0 && dim != expected_dim)
             cuvs_require_vector_dimension(index, heap, NULL, expected_dim, dim);
     }
-    memset(tids, 0, (size_t) nq * k * sizeof(*tids));
+    if (selected)
+    {
+        for (int q = 0; q < nq; q++)
+            memset(tids + (size_t) selected[q] * k, 0, k * sizeof(*tids));
+    }
+    else
+        memset(tids, 0, (size_t) nq * k * sizeof(*tids));
     if (filter)
         qsort(filter, nfilter, sizeof(*filter), page_tid_cmp);
     if (SPI_connect() != SPI_OK_CONNECT)
@@ -6153,9 +6160,10 @@ cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries
                 cuvs_require_vector_dimension(index, heap, NULL, dim, (int) vec->dim);
             for (int q = 0; q < nq; ++q)
             {
-                float dist = cuvs_cpu_distance(metric, queries + (size_t) q * dim, vec->x, dim);
-                uint64 *tt = tids + (size_t) q * k;
-                float *dd = dists + (size_t) q * k;
+                int row = selected ? selected[q] : q;
+                float dist = cuvs_cpu_distance(metric, queries + (size_t) row * dim, vec->x, dim);
+                uint64 *tt = tids + (size_t) row * k;
+                float *dd = dists + (size_t) row * k;
                 int at = counts[q];
 
                 if (!isfinite(dist))
@@ -6189,6 +6197,16 @@ cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries
     index_close(index, AccessShareLock);
     return first_count;
 }
+
+static int
+cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries,
+                     int nq, int k, uint64 *filter, uint32 nfilter,
+                     uint64_t *tids, float *dists, bool filter_implies_predicate)
+{
+    return cuvs_cagra_sql_exact_selected(index_oid, metric, dim, queries, nq, k,
+                                         filter, nfilter, tids, dists, filter_implies_predicate, NULL);
+}
+
 
 /* qsort_arg comparator: order candidates nearest-first. arg = &metric. */
 static int
@@ -8326,6 +8344,9 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
             &latency_us,
             &delta_merged);
 
+        bool ann_short = rc == CUVS_STATUS_OK &&
+            strcmp(cuvs_ipc_last_error(), CUVS_LEGACY_ANN_SHORT) == 0;
+
         /* 3S: the reply wait was aborted by a pending cancel / statement_timeout.
          * Not a GPU failure — don't touch the circuit breaker; raise the actual
          * interrupt now that the IPC socket/shm are cleaned up. */
@@ -8505,8 +8526,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
 
         /* A successful legacy ANN dispatch may still run out of candidates.
          * Rank the visible rows again rather than append to the short list. */
-        if (!exact_cpu && cuvs_search_mode == 0 && k <= CUVS_CAGRA_MAX_K &&
-            ss->n_results < cuvs_k)
+        if (ann_short && ss->n_results < cuvs_k)
         {
             ss->n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1,
                                                  cuvs_k, NULL, 0, ss->tids, ss->distances, false);
@@ -11036,18 +11056,13 @@ cuvs_legacy_batch_fill(Oid index_oid, uint32 metric, const float *queries, int n
     int *short_queries = NULL;
     int nshort = 0;
 
-    if (stride < (uint32) k)
-    {
-        cuvs_cagra_sql_exact(index_oid, metric, dim, queries, nq, k, NULL, 0,
-                             tids, dists, false);
-        return true;
-    }
-
+    /* The daemon caps stride at the indexed population. Padding is a
+     * short search only if it occurs inside that dispatch width. */
     for (int q = 0; q < nq; q++)
     {
-        const uint64 *row = tids + (size_t) q * k;
+        const uint64 *row = tids + (size_t) q * stride;
 
-        for (int j = 0; j < k; j++)
+        for (uint32 j = 0; j < stride; j++)
         {
             if (row[j] == 0)
             {
@@ -11061,32 +11076,22 @@ cuvs_legacy_batch_fill(Oid index_oid, uint32 metric, const float *queries, int n
     if (!nshort)
         return false;
 
-    if (nshort == nq)
-        cuvs_cagra_sql_exact(index_oid, metric, dim, queries, nq, k, NULL, 0,
-                             tids, dists, false);
-    else
+    /* The buffers already have Q*k capacity. Widen their stride in place
+     * from the end before exact search rewrites only the short rows. */
+    if (stride < (uint32) k)
     {
-        float *subset = palloc((size_t) nshort * dim * sizeof(*subset));
-        uint64 *filled_tids = palloc((size_t) nshort * k * sizeof(*filled_tids));
-        float *filled_dists = palloc0((size_t) nshort * k * sizeof(*filled_dists));
-
-        for (int i = 0; i < nshort; i++)
-            memcpy(subset + (size_t) i * dim, queries + (size_t) short_queries[i] * dim,
-                   dim * sizeof(*subset));
-        cuvs_cagra_sql_exact(index_oid, metric, dim, subset, nshort, k, NULL, 0,
-                             filled_tids, filled_dists, false);
-        for (int i = 0; i < nshort; i++)
+        for (int q = nq - 1; q >= 0; q--)
         {
-            size_t target = (size_t) short_queries[i] * k;
-            size_t source = (size_t) i * k;
+            size_t from = (size_t) q * stride;
+            size_t to = (size_t) q * k;
 
-            memcpy(tids + target, filled_tids + source, k * sizeof(*tids));
-            memcpy(dists + target, filled_dists + source, k * sizeof(*dists));
+            memmove(tids + to, tids + from, stride * sizeof(*tids));
+            memmove(dists + to, dists + from, stride * sizeof(*dists));
+            memset(tids + to + stride, 0, (k - stride) * sizeof(*tids));
         }
-        pfree(filled_dists);
-        pfree(filled_tids);
-        pfree(subset);
     }
+    cuvs_cagra_sql_exact_selected(index_oid, metric, dim, queries, nshort, k, NULL, 0,
+                                  tids, dists, false, short_queries);
     pfree(short_queries);
     return true;
 }
