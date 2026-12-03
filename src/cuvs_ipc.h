@@ -642,6 +642,8 @@ typedef struct CuvsPageRebuildResult
 #define CUVS_OP_RECLAIM_PAGE_GRAPHS 81
 #define CUVS_OP_PAGE_MANUAL 82
 #define CUVS_OP_PAGE_PIN_PUBLICATION 83
+/* D-07(a): Train IVF-Flat centroids and list assignments on GPU for pgvector export. */
+#define CUVS_OP_TRAIN_IVF_FLAT 84
 
 typedef struct CuvsPageReclaimRequest
 {
@@ -1743,6 +1745,20 @@ int cuvs_ipc_build_ivfpq(
     uint32_t        n_lists,
     uint32_t        pq_bits,
     uint32_t        pq_dim
+);
+
+/* D-07(a): Train IVF-Flat clusters on the daemon and return centroids + labels.
+ * centers_out: [n_lists * dim] float32; labels_out: [n_vecs] uint32_t. */
+int cuvs_ipc_train_ivfflat(
+    const char *socket_path,
+    const float *vecs,
+    int64_t      n_vecs,
+    int          dim,
+    uint32_t     metric,
+    uint32_t     n_lists,
+    int          binary_mode,
+    float       *centers_out,
+    uint32_t    *labels_out
 );
 
 /* 3P: IVF-PQ search. */

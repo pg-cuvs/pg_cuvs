@@ -1,0 +1,58 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_insert s2_check s1_rollback s2_check
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO ivf_mvcc VALUES (999, '[0,0,0,0]');
+step s2_check: 
+    SELECT count(*) AS sees_999
+    FROM (
+        SELECT id FROM ivf_mvcc ORDER BY v <-> '[0,0,0,0]'::vector(4) LIMIT 3
+    ) sub
+    WHERE id = 999;
+
+sees_999
+--------
+       0
+(1 row)
+
+step s1_rollback: ROLLBACK;
+step s2_check: 
+    SELECT count(*) AS sees_999
+    FROM (
+        SELECT id FROM ivf_mvcc ORDER BY v <-> '[0,0,0,0]'::vector(4) LIMIT 3
+    ) sub
+    WHERE id = 999;
+
+sees_999
+--------
+       0
+(1 row)
+
+
+starting permutation: s1_begin s1_insert s2_check s1_commit s2_top1
+step s1_begin: BEGIN;
+step s1_insert: INSERT INTO ivf_mvcc VALUES (999, '[0,0,0,0]');
+step s2_check: 
+    SELECT count(*) AS sees_999
+    FROM (
+        SELECT id FROM ivf_mvcc ORDER BY v <-> '[0,0,0,0]'::vector(4) LIMIT 3
+    ) sub
+    WHERE id = 999;
+
+sees_999
+--------
+       0
+(1 row)
+
+step s1_commit: COMMIT;
+step s2_top1: 
+    SELECT id AS top1_id
+    FROM ivf_mvcc
+    ORDER BY v <-> '[0,0,0,0]'::vector(4)
+    LIMIT 1;
+
+top1_id
+-------
+    999
+(1 row)
+

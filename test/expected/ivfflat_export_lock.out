@@ -1,0 +1,19 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_build s2_insert s1_commit s2_top1
+step s1_begin: BEGIN;
+step s1_build: DO $$ BEGIN PERFORM pg_cuvs_build_ivfflat('ivf_lock'::regclass, 'v', 'ivf_lock_idx', 4, 'vector_l2_ops'); END $$;
+step s2_insert: INSERT INTO ivf_lock VALUES (999, '[0,0,0,0]'); <waiting ...>
+step s1_commit: COMMIT;
+step s2_insert: <... completed>
+step s2_top1: 
+    SELECT id AS top1_id
+    FROM ivf_lock
+    ORDER BY v <-> '[0,0,0,0]'::vector(4)
+    LIMIT 1;
+
+top1_id
+-------
+    999
+(1 row)
+

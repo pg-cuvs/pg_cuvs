@@ -726,6 +726,133 @@ cuvs_ivfpq_deserialize_fd(int fd, int device_id)
 void cuvs_ivfpq_free(CuvsIvfPqIndex index, int device_id)
 { (void)device_id; shim_free((ShimIndex *)index); }
 
+int
+cuvs_ivfflat_train(const float *vecs, int64_t n_vecs, int dim,
+                   uint32_t metric, uint32_t n_lists, int binary_mode,
+                   int device_id, float *centers_out, uint32_t *labels_out)
+{
+    (void) device_id;
+    if (!vecs || !centers_out || !labels_out || n_vecs <= 0 || dim <= 0 ||
+        n_lists == 0 || (int64_t) n_lists > n_vecs)
+        return -1;
+
+    /* Deterministic initial centroids: evenly spaced rows. */
+    for (uint32_t c = 0; c < n_lists; c++) {
+        int64_t row = ((int64_t) c * n_vecs) / (int64_t) n_lists;
+        memcpy(centers_out + (size_t) c * (size_t) dim,
+               vecs + (size_t) row * (size_t) dim,
+               (size_t) dim * sizeof(float));
+        if (binary_mode) {
+            for (int j = 0; j < dim; j++) {
+                float *p = centers_out + (size_t) c * (size_t) dim + j;
+                *p = (*p > 0.5f) ? 1.0f : 0.0f;
+            }
+        }
+    }
+
+    double *sums = calloc((size_t) n_lists * (size_t) dim, sizeof(double));
+    uint64_t *counts = calloc(n_lists, sizeof(uint64_t));
+    if (!sums || !counts) {
+        free(sums);
+        free(counts);
+        return -1;
+    }
+
+    uint32_t eff_metric = binary_mode ? CUVS_METRIC_L2 : metric;
+    for (int iter = 0; iter < 10; iter++) {
+        int changed = 0;
+        memset(sums, 0, (size_t) n_lists * (size_t) dim * sizeof(double));
+        memset(counts, 0, (size_t) n_lists * sizeof(uint64_t));
+
+        for (int64_t r = 0; r < n_vecs; r++) {
+            const float *v = vecs + (size_t) r * (size_t) dim;
+            uint32_t best = 0;
+            float best_d = 1e30f;
+            for (uint32_t c = 0; c < n_lists; c++) {
+                const float *ctr = centers_out + (size_t) c * (size_t) dim;
+                float d = 0.0f;
+                if (eff_metric == CUVS_METRIC_IP) {
+                    float dot = 0.0f;
+                    for (int j = 0; j < dim; j++)
+                        dot += v[j] * ctr[j];
+                    d = -dot;
+                } else {
+                    for (int j = 0; j < dim; j++) {
+                        float diff = v[j] - ctr[j];
+                        d += diff * diff;
+                    }
+                }
+                if (d < best_d) {
+                    best_d = d;
+                    best = c;
+                }
+            }
+            if (iter == 0 || labels_out[r] != best)
+                changed = 1;
+            labels_out[r] = best;
+            counts[best]++;
+            double *s = sums + (size_t) best * (size_t) dim;
+            for (int j = 0; j < dim; j++)
+                s[j] += (double) v[j];
+        }
+
+        for (uint32_t c = 0; c < n_lists; c++) {
+            if (counts[c] == 0)
+                continue;
+            float *ctr = centers_out + (size_t) c * (size_t) dim;
+            const double *s = sums + (size_t) c * (size_t) dim;
+            double inv = 1.0 / (double) counts[c];
+            for (int j = 0; j < dim; j++) {
+                float val = (float) (s[j] * inv);
+                ctr[j] = binary_mode ? ((val > 0.5f) ? 1.0f : 0.0f) : val;
+            }
+            if (!binary_mode && eff_metric == CUVS_METRIC_COSINE) {
+                double n2 = 0.0;
+                for (int j = 0; j < dim; j++)
+                    n2 += (double) ctr[j] * (double) ctr[j];
+                if (n2 > 0.0) {
+                    float invn = (float) (1.0 / sqrt(n2));
+                    for (int j = 0; j < dim; j++)
+                        ctr[j] *= invn;
+                }
+            }
+        }
+        if (!changed)
+            break;
+    }
+
+    /* Final assignment pass against the finalized centroids (exact B2 for bit). */
+    for (int64_t r = 0; r < n_vecs; r++) {
+        const float *v = vecs + (size_t) r * (size_t) dim;
+        uint32_t best = 0;
+        float best_d = 1e30f;
+        for (uint32_t c = 0; c < n_lists; c++) {
+            const float *ctr = centers_out + (size_t) c * (size_t) dim;
+            float d = 0.0f;
+            if (eff_metric == CUVS_METRIC_IP) {
+                float dot = 0.0f;
+                for (int j = 0; j < dim; j++)
+                    dot += v[j] * ctr[j];
+                d = -dot;
+            } else {
+                for (int j = 0; j < dim; j++) {
+                    float diff = v[j] - ctr[j];
+                    d += diff * diff;
+                }
+            }
+            if (d < best_d) {
+                best_d = d;
+                best = c;
+            }
+        }
+        labels_out[r] = best;
+    }
+
+    free(sums);
+    free(counts);
+    return 0;
+}
+
 /* ======================================================================== */
 /* CPU HNSW (Phase 3I-1) — exact kNN over the same host copy                 */
 /* ======================================================================== */
