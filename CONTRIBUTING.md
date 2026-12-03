@@ -49,7 +49,7 @@ Contributions and collaboration inquiries are welcome.
 
 | Branch | Role | How it changes |
 |---|---|---|
-| `main` | Integration branch. Carries the version in development. | Pull request only; the CI jobs that run (`CI scope`, `Unit tests (CPU)`, `Tier 1 — CPU shim (installcheck)`, `CAGRA page format (CPU shim)`) must pass. Squash merge only; the head branch is deleted after the merge. No force-push, no deletion. |
+| `main` | Integration branch. Carries the version in development. | Pull request only; the CI jobs that run (`CI scope`, `Unit tests (CPU)`, `Tier 1 — CPU shim (installcheck)`, `Tier 1 — CPU shim (installcheck) — page format off`, `CAGRA page format (CPU shim)`) must pass. Squash merge only; the head branch is deleted after the merge. No force-push, no deletion. |
 | `release/vX.Y.Z` | Stabilization branch of one release, cut from `main`. | Pull request only, same checks. Receives fixes that are already on `main` (below), no features and no SQL script changes (a hotfix branch adds the scripts of its own version, see Hotfixes). Kept after the tag. |
 | `vX.Y.Z` (tag) | The released commit. | Annotated tag on the last commit of `release/vX.Y.Z`, pushed after the last pull request into that branch has merged. Moved or deleted only while its release is unpublished (checklist step 8), never afterwards. |
 | topic branches | One change each. | Branch from `main`; delete after the merge. |

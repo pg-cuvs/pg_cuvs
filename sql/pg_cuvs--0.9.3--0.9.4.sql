@@ -77,3 +77,14 @@ GRANT SELECT ON pg_stat_gpu_search, pg_stat_gpu_cache, pg_stat_gpu_fallback, pg_
 -- else: the function returns no row (not an error) to any other role, as pg_cuvs_gpu_cache_stats does. EXECUTE
 -- was granted to pg_monitor only, so a pg_read_all_stats member got "permission denied".
 GRANT EXECUTE ON FUNCTION pg_cuvs_memory_status() TO PUBLIC;
+
+COMMENT ON VIEW pg_stat_gpu_search IS
+  'GPU CAGRA per-index search stats: counts, fallbacks/errors, and '
+  'approximate p50/p95/p99 latency. Counters reset on index rebuild or '
+  'daemon restart; empty while the daemon is down. prefilter_fallback_count '
+  '(#133/ADR-083) counts 3O->gpu_bf_prefilter retries triggered by a short-fill '
+  'collapse detection (anti-correlated filter) -- watch it against '
+  'search_count to see an index "quietly went slow" on a hostile filter shape. '
+  'cagra_batch_count (#160) counts legacy CAGRA micro-batch dispatches. '
+  'Page-format resident CAGRA batches are recorded as [page_resident_batch] '
+  'in the daemon log.';

@@ -128,12 +128,24 @@ else
 CUVS_SDK_PLAN_NOTE = @echo "pg_cuvs: CUVS_SDK_SOURCE_INCLUDE is not set: the ACE effective partition count guarantee is OFF; the HNSW receipt will record the requested count (set CUVS_SDK_SOURCE_INCLUDE to the patched SDK cpp/src to turn it on)"
 endif
 
-# β3a GPU objects are opt-in. CPU and disabled native builds provide the
-# same unavailable C entry point without including SDK source or CUDA.
-PGCUVS_BETA3A_GPU_FOLD ?= 0
+# Page-format CAGRA and its native GPU fold are the default build. A native
+# fold build needs the matching SDK headers (CUVS_BETA3A_SDK_SOURCE). Set
+# CUVS_PAGE_FORMAT=0 for the legacy-only build, or PGCUVS_BETA3A_GPU_FOLD=0 to
+# keep page format without the GPU fold. CPU shim builds never fold natively and
+# provide the same unavailable C entry point without SDK source or CUDA.
+CUVS_PAGE_FORMAT ?= 1
+PGCUVS_BETA3A_GPU_FOLD ?= 1
 CUVS_BETA3A_SDK_SOURCE ?= $(CUVS_SDK_SOURCE_INCLUDE)
 CUVS_FOLD_NATIVE = 0
 CUVS_FOLD_OBJ = src/cuvs_cagra_fold_unavailable.o
+# The bare `export` below passes every variable to nested makes. Clear the
+# native fold settings here so a CPU shim build started from a fold build
+# (test-page-format) does not inherit them.
+CUVS_FOLD_CPPFLAGS =
+CUVS_FOLD_PRODUCT_CPPFLAGS =
+CUVS_FOLD_LINK =
+CUVS_FOLD_SO_LINK =
+SERVER_PAGE_GPU_OBJ =
 
 # ---- CI Tier 1: CPU-reference shim (no CUDA/cuVS) -------------------------
 # `make PGCUVS_CPU_SHIM=1` swaps the nvcc-built cuVS wrapper for a pure-C CPU
@@ -142,6 +154,7 @@ CUVS_FOLD_OBJ = src/cuvs_cagra_fold_unavailable.o
 # (ADR-067). cuvs_wrapper.h is the single GPU boundary, so nothing else changes.
 ifdef PGCUVS_CPU_SHIM
 WRAPPER_OBJ      = src/cuvs_wrapper_shim_cpu.o $(CUVS_FOLD_OBJ)
+CUVS_SDK_PLAN_LINK =
 CUVS_SO_LINK     = -lm
 CUVS_SERVER_LINK = -lm
 CUVS_LOGGER_LINK =
@@ -151,7 +164,7 @@ CUVS_FOLD_NATIVE = 1
 CUVS_FOLD_OBJ = src/cuvs_cagra_fold_sdk.o
 CUVS_FOLD_CPPFLAGS = -DPGCUVS_BETA3A_GPU_FOLD
 CUVS_FOLD_PRODUCT_CPPFLAGS = -DCUVS_CAGRA_FOLD_ENABLED
-CUVS_FOLD_LINK = -fopenmp
+CUVS_FOLD_LINK = $(if $(CUVS_SDK_PLAN_LINK),,-fopenmp)
 CUVS_FOLD_SO_LINK = -lrmm
 endif
 WRAPPER_OBJ      = src/cuvs_wrapper.o $(CUVS_FOLD_OBJ)
@@ -357,7 +370,8 @@ $(SERVER_BIN): src/pg_cuvs_server.o src/cuvs_ipc_server.o src/cuvs_util_server.o
 server: $(SERVER_BIN)
 
 install-server: server
-	install -m 755 $(SERVER_BIN) $(shell $(PG_CONFIG) --bindir)/
+	install -d "$(DESTDIR)$(shell $(PG_CONFIG) --bindir)"
+	install -m 755 $(SERVER_BIN) "$(DESTDIR)$(shell $(PG_CONFIG) --bindir)/"
 
 .PHONY: server install-server
 
@@ -1238,7 +1252,7 @@ installcheck-search-fail-%: $(SERVER_BIN)
 	psql -X -q -d postgres -c "DROP DATABASE IF EXISTS regression_search_fail" -c "CREATE DATABASE regression_search_fail" \
 		-c "ALTER DATABASE regression_search_fail SET cuvs.socket_path = '$$SF_SOCK'" \
 		-c "ALTER DATABASE regression_search_fail SET cuvs.index_dir = '$$SF_IDX'"; \
-	$(pg_regress_installcheck) $(REGRESS_OPTS) --use-existing --dbname=regression_search_fail search_fail_$*
+	$(pg_regress_installcheck) $(REGRESS_OPTS) --use-existing --dbname=regression_search_fail $(if $(filter 1,$(CUVS_PAGE_FORMAT)),search_fail_page,search_fail_$*)
 
 .PHONY: installcheck-isolation installcheck-tier1 installcheck-fault installcheck-shortlist installcheck-search-fail
 
@@ -1265,6 +1279,8 @@ benchmark:
 -include .env.gpu
 -include gpu.conf
 export
+# A nested or historical Makefile computes its own fold objects and flags.
+unexport CUVS_FOLD_CPPFLAGS CUVS_FOLD_PRODUCT_CPPFLAGS CUVS_FOLD_LINK CUVS_FOLD_SO_LINK SERVER_PAGE_GPU_OBJ
 
 # On GCP the external IP is ephemeral (reassigned on every stop/start), so
 # the configured VM_SSH_HOST goes stale and the CURRENT IP has to come from gcloud.

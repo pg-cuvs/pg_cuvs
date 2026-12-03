@@ -78,7 +78,7 @@ jobs:
           make
           sudo -E make install
           make server
-          sudo make install-server
+          sudo -E make install-server
 
       - name: Restart services
         run: |

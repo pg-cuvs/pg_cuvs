@@ -36,7 +36,10 @@ with tempfile.TemporaryDirectory(prefix='fix202-') as tmp:
     root=Path(__file__).resolve().parents[1]
     client=Path(tmp)/'mark-stale'
     subprocess.run(['cc','-I'+str(root/'src'),str(root/'test/stale_mark_client.c'),'-o',str(client)],check=True)
-    for am in ['cagra', 'flat', 'ivfpq']:
+    # The tombstone/STALE circuit is specific to legacy CAGRA. The CI
+    # legacy build exercises it, including the cached-plan transition.
+    legacy_cagra = sql("SELECT current_setting('cuvs.page_resident_search', true) IS NULL").stdout.strip() == 't'
+    for am in (['cagra', 'flat', 'ivfpq'] if legacy_cagra else ['flat', 'ivfpq']):
         table = 'fix202_'+am
         idx = table+'_idx'
         n=100000 if am=='cagra' else (5000 if am=='ivfpq' else 1000)

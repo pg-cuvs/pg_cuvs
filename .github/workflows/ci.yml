@@ -132,7 +132,19 @@ jobs:
 # control flow) — all GPU-kernel-independent. Approximate-recall regression and
 # real VRAM behavior are Tier 2 only. See design/ci-strategy.md (ADR-067).
   tier1-shim:
-    name: Tier 1 — CPU shim (installcheck)
+    # The default build has page format on and keeps the required check name.
+    # The legacy-only build stays covered by a second entry.
+    name: Tier 1 — CPU shim (installcheck)${{ matrix.name_suffix }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name_suffix: ''
+            make_flags: ''
+          - name_suffix: ' — page format off'
+            make_flags: 'CUVS_PAGE_FORMAT=0'
+    env:
+      PAGE_MAKE_FLAGS: ${{ matrix.make_flags }}
     needs: scope
     # Skipped only for a documentation-only pull request (job 0). !cancelled()
     # keeps the job running when the scope job failed.
@@ -150,9 +162,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-tier1-${{ github.sha }}
+          key: ccache-tier1${{ matrix.make_flags && '-page-off' || '' }}-${{ github.sha }}
           restore-keys: |
-            ccache-tier1-
+            ccache-tier1${{ matrix.make_flags && '-page-off' || '' }}-
 
       - name: Install PostgreSQL 16 + pgvector
         run: |
@@ -176,8 +188,8 @@ jobs:
           export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache/ext"
           ccache --max-size=400M >/dev/null
           ccache -z >/dev/null
-          make CC="ccache gcc" PGCUVS_CPU_SHIM=1 2>&1 | tee -a /tmp/build.log
-          sudo env "PATH=$PATH" make PGCUVS_CPU_SHIM=1 install
+          make $PAGE_MAKE_FLAGS CC="ccache gcc" PGCUVS_CPU_SHIM=1 2>&1 | tee -a /tmp/build.log
+          sudo env "PATH=$PATH" make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 install
           echo "--- ccache stats: extension ---"; ccache -s
 
           # Daemon built with AddressSanitizer (ADR-070: capture the Bug #3 OOM
@@ -186,10 +198,10 @@ jobs:
           export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache/asan"
           ccache --max-size=400M >/dev/null
           ccache -z >/dev/null
-          make CC="ccache gcc" PGCUVS_CPU_SHIM=1 server \
+          make $PAGE_MAKE_FLAGS CC="ccache gcc" PGCUVS_CPU_SHIM=1 server \
             EXTRA_SERVER_CFLAGS="-fsanitize=address -fno-omit-frame-pointer -O1" \
             EXTRA_SERVER_LDFLAGS="-fsanitize=address" 2>&1 | tee -a /tmp/build.log
-          sudo env "PATH=$PATH" make install-server
+          sudo env "PATH=$PATH" make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 install-server
           echo "--- ccache stats: daemon (ASAN) ---"; ccache -s
 
           # Prove the shim .so has no GPU runtime dependency.
@@ -228,7 +240,11 @@ jobs:
           PGCONF=/etc/postgresql/16/main/postgresql.conf
           echo "shared_preload_libraries = 'pg_cuvs'" | sudo tee -a "$PGCONF"
           echo "cuvs.index_dir = '/tmp/cuvs_indexes'" | sudo tee -a "$PGCONF"
-          sudo mkdir -p /tmp/cuvs_indexes && sudo chmod 0777 /tmp/cuvs_indexes
+          # Page-format BUILD accepts only a root owned by the daemon user, which
+          # runs as the runner below. Mode 0777 keeps legacy writes by postgres.
+          # build_identity also exercises a per-index root.
+          mkdir -p /tmp/cuvs_indexes /tmp/cuvs_bi4
+          chmod 0777 /tmp/cuvs_indexes /tmp/cuvs_bi4
           sudo pg_ctlcluster 16 main start
           sudo -u postgres createuser -s "$USER" || true
           # ASAN: report to the daemon log; detect_leaks off (daemon holds memory
@@ -242,14 +258,16 @@ jobs:
           cat /tmp/shim_daemon.log || true
 
       - name: Regression suite (Tier-1 subset + isolation)
+        env:
+          PGCUVS_CPU_SHIM: "1"
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           # Tier-1 subset: REGRESS minus GPU-graph tests (see Makefile
           # REGRESS_TIER2_ONLY: CAGRA->pgvector HNSW graph export, a real-GPU concern).
-          make installcheck-tier1 || { echo "===== regression.diffs ====="; cat test/regression.diffs; false; }
-          make installcheck-isolation || { echo "===== isolation diffs ====="; cat test/output_iso/regression.diffs 2>/dev/null; cat test/regression.diffs 2>/dev/null; false; }
-          make installcheck-shortlist || { echo "===== short candidate lists: regression.diffs ====="; cat test/regression.diffs; false; }
-          make installcheck-search-fail || { echo "===== GPU search failures: regression.diffs ====="; cat test/regression.diffs; false; }
+          make $PAGE_MAKE_FLAGS installcheck-tier1 || { echo "===== regression.diffs ====="; cat test/regression.diffs; false; }
+          make $PAGE_MAKE_FLAGS installcheck-isolation || { echo "===== isolation diffs ====="; cat test/output_iso/regression.diffs 2>/dev/null; cat test/regression.diffs 2>/dev/null; false; }
+          make $PAGE_MAKE_FLAGS installcheck-shortlist || { echo "===== short candidate lists: regression.diffs ====="; cat test/regression.diffs; false; }
+          make $PAGE_MAKE_FLAGS installcheck-search-fail || { echo "===== GPU search failures: regression.diffs ====="; cat test/regression.diffs; false; }
 
       - name: Linux source and mutation checks
         timeout-minutes: 35
@@ -268,7 +286,7 @@ jobs:
         timeout-minutes: 15
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
-          make test-hnsw-ace-quality-mutations
+          make $PAGE_MAKE_FLAGS test-hnsw-ace-quality-mutations
 
       # #124: build_oom/build_multi_oom/build_oom_evict_to_fit/extend_cuda_oom
       # (REGRESS_FAULT, excluded from REGRESS_TIER1 above) call
@@ -285,12 +303,14 @@ jobs:
           export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache/fault"
           ccache --max-size=400M >/dev/null
           ccache -z >/dev/null
-          make CC="ccache gcc" PGCUVS_CPU_SHIM=1 installcheck-fault \
+          make $PAGE_MAKE_FLAGS CC="ccache gcc" PGCUVS_CPU_SHIM=1 installcheck-fault \
             || { echo "===== fault regression.diffs ====="; cat test/regression.diffs; \
                  echo "===== fault daemon log ====="; cat /tmp/pg_cuvs_fault_daemon.log 2>/dev/null; false; }
           echo "--- ccache stats: fault daemon ---"; ccache -s
 
-      - name: MAX_INDEXES soft-LRU evict/reload (tiny-cap shim daemon)
+      # Page eviction and manual LOAD have their own page-format checks.
+      - name: Legacy MAX_INDEXES soft-LRU evict/reload (tiny-cap shim daemon)
+        if: matrix.make_flags == 'CUVS_PAGE_FORMAT=0'
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           # Dedicated --max-indexes 4 shim daemon: build 10 tenant indexes (> cap),
@@ -299,7 +319,9 @@ jobs:
           # #45's soft-LRU churn deterministically. Installed server = shim (no CUDA).
           bash infra/scripts/tests/max-indexes-scale.sh
 
-      - name: CAGRA graph too wide for the search (shim daemon acting as a wide graph)
+      # Page builds check the persisted width in cagra_graph_degree.
+      - name: Legacy CAGRA width errors (shim daemon acting as a wide graph)
+        if: matrix.make_flags == 'CUVS_PAGE_FORMAT=0'
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           # Dedicated shim daemon with CUVS_SHIM_GRAPH_DEGREE=256 and CUVS_SHIM_SM_COUNT=1: exact CPU fallback,
@@ -307,7 +329,7 @@ jobs:
           bash infra/scripts/tests/graph-degree-shim.sh
 
       - name: Concurrent RMM pending-quota admission (CPU)
-        run: make PGCUVS_CPU_SHIM=1 test-rmm-pending
+        run: make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 test-rmm-pending
 
       # test-hnsw-converter holds the unit fixtures of the HNSW page writers, the
       # node-location table and the source-less import (hnsw_export.c). It is not
@@ -316,7 +338,7 @@ jobs:
       - name: HNSW converter fixtures (CPU)
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
-          make test-hnsw-converter
+          make $PAGE_MAKE_FLAGS test-hnsw-converter
 
       # Explicit exact scans (cuvs.hnsw_exact_scan=on) on the shim cluster: result
       # equality with Seq Scan + Sort, row-level security and partition shapes,
@@ -326,7 +348,7 @@ jobs:
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           psql -d postgres -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_cuvs;"
-          make test-hnsw-exact-pg HNSW_EXACT_USER="$USER" HNSW_EXACT_DATADIR=/var/lib/postgresql/16/main
+          make $PAGE_MAKE_FLAGS test-hnsw-exact-pg HNSW_EXACT_USER="$USER" HNSW_EXACT_DATADIR=/var/lib/postgresql/16/main
 
       # The benchmark harness decides which index a published number describes
       # (ownership keys, reloptions checks, the 3I build-NOTICE parser, --resume
@@ -344,7 +366,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: shim-regression-diffs
+          name: shim-regression-diffs${{ matrix.make_flags && '-page-off' || '' }}
           path: |
             test/regression.diffs
             test/*.diffs
@@ -384,7 +406,7 @@ jobs:
           test -S "$stale_test_dir/socket"
           chmod 0666 "$stale_test_dir/socket"
           export PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c cuvs.socket_path=$stale_test_dir/socket -c cuvs.index_dir=$stale_test_dir/indexes"
-          make test-stale-interim || { cat "$stale_test_dir/daemon.log"; exit 1; }
+          make $PAGE_MAKE_FLAGS test-stale-interim || { cat "$stale_test_dir/daemon.log"; exit 1; }
 
       - name: K3 HNSW input digest (live backend, fake daemon)
         timeout-minutes: 10
@@ -395,7 +417,7 @@ jobs:
         if: ${{ !cancelled() && steps.shim-setup.outcome == 'success' }}
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
-          make test-k3-digest
+          make $PAGE_MAKE_FLAGS test-k3-digest
 
       - name: pg_cuvs_hnsw build progress view (live backend, fake daemon)
         timeout-minutes: 10
@@ -405,7 +427,7 @@ jobs:
         if: ${{ !cancelled() && steps.shim-setup.outcome == 'success' }}
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
-          make test-hnsw-progress
+          make $PAGE_MAKE_FLAGS test-hnsw-progress
 
       - name: pg_cuvs_hnsw local disk plan (live backend, 1 MiB tmpfs tablespace)
         timeout-minutes: 10
@@ -416,7 +438,7 @@ jobs:
         if: ${{ !cancelled() && steps.shim-setup.outcome == 'success' }}
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
-          make test-hnsw-disk-plan-live
+          make $PAGE_MAKE_FLAGS test-hnsw-disk-plan-live
 
   page-format:
     name: CAGRA page format (CPU shim)

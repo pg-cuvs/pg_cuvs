@@ -8,7 +8,8 @@ own dependencies, so a GPU build that does not name -lrapids_logger fails to lin
 branch, so the build without the planner (the point of an optional planner) could not link.
 Checked by expanding the Makefile's SHLIB_LINK and SERVER_LDFLAGS (no compiler, no GPU):
   GPU build, no source, with source, and with hand-written CUVS_SO_LINK / CUVS_SERVER_LINK:
-  -lrapids_logger exactly once in each; -fopenmp only with the source; CPU shim: never.
+  -lrapids_logger exactly once in each; -fopenmp exactly once with native folding or
+  the planner source, and absent when both are disabled. CPU shim: neither.
 Planted defects in a copy of the Makefile must fail.
 """
 from pathlib import Path
@@ -38,21 +39,30 @@ def check(makefile_text):
     def logger(out, n, label):
         for k in ('SHLIB', 'SERVER'):
             assert out[k].split().count('-lrapids_logger') == n, '%s:%s:%s' % (label, k, out[k])
-    gpu = links(makefile_text)
-    logger(gpu, 1, 'GPU_NO_SOURCE_LINKS_LOGGER')
-    assert '-fopenmp' not in gpu['SHLIB'].split() and '-fopenmp' not in gpu['SERVER'].split(), 'NO_OPENMP_WITHOUT_SOURCE'
-    src = links(makefile_text, 'CUVS_SDK_SOURCE_INCLUDE=/nonexistent/cpp/src')
-    logger(src, 1, 'GPU_WITH_SOURCE_LOGGER_ONCE')
-    assert '-fopenmp' in src['SHLIB'].split() and '-fopenmp' in src['SERVER'].split(), 'OPENMP_WITH_SOURCE'
+    for flags, openmp in (
+        ((), 1),
+        (('CUVS_SDK_SOURCE_INCLUDE=/nonexistent/cpp/src',), 1),
+        (('PGCUVS_BETA3A_GPU_FOLD=0',), 0),
+        (('PGCUVS_BETA3A_GPU_FOLD=0', 'CUVS_SDK_SOURCE_INCLUDE=/nonexistent/cpp/src'), 1),
+        (('CUVS_PAGE_FORMAT=0',), 0),
+    ):
+        gpu = links(makefile_text, *flags)
+        logger(gpu, 1, 'GPU_LINKS_LOGGER')
+        for kind, line in gpu.items():
+            assert line.split().count('-fopenmp') == openmp, ('GPU_OPENMP_COUNT', flags, kind, line)
     hand = links(makefile_text, 'CUVS_SO_LINK=-L/x -lcuvs', 'CUVS_SERVER_LINK=-L/x -lcuvs -lrmm')
     logger(hand, 1, 'HAND_WRITTEN_OVERRIDES_KEEP_LOGGER')
     for extra in ([], ['CUVS_SDK_SOURCE_INCLUDE=/nonexistent/cpp/src']):
         shim = links(makefile_text, 'PGCUVS_CPU_SHIM=1', *extra)
         logger(shim, 0, 'SHIM_NEVER_LINKS_LOGGER')
-        assert '-lcuvs' not in shim['SHLIB'] and '-lcuvs' not in shim['SERVER'], 'SHIM_HAS_NO_CUVS'
+        for kind, line in shim.items():
+            assert '-lcuvs' not in line.split(), ('SHIM_HAS_NO_CUVS', kind, line)
+            assert '-fopenmp' not in line.split(), ('SHIM_HAS_NO_OPENMP', kind, line)
 
 
 MUTANTS = [
+    ('openmp_in_both_paths',
+     'CUVS_FOLD_LINK = $(if $(CUVS_SDK_PLAN_LINK),,-fopenmp)\n', 'CUVS_FOLD_LINK = -fopenmp\n'),
     ('logger_back_inside_plan_link',
      'CUVS_SDK_PLAN_LINK = -fopenmp\n', 'CUVS_SDK_PLAN_LINK = -fopenmp -lrapids_logger\n'),
     ('logger_not_in_extension_link',
