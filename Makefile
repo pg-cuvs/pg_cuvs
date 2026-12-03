@@ -11,7 +11,7 @@
 
 # ---- PGXS configuration -------------------------------------------------
 EXTENSION      = pg_cuvs
-EXTVERSION     = 0.9.4
+EXTVERSION     = 0.9.5
 DATA           = sql/pg_cuvs--0.1.0.sql \
                  sql/pg_cuvs--0.1.0--0.2.0.sql \
                  sql/pg_cuvs--0.2.0.sql \
@@ -41,7 +41,9 @@ DATA           = sql/pg_cuvs--0.1.0.sql \
                  sql/pg_cuvs--0.9.3.sql \
                  sql/pg_cuvs--0.9.3--0.9.4.sql \
                  sql/pg_cuvs--0.9.4--0.9.3.sql \
-                 sql/pg_cuvs--0.9.4.sql
+                 sql/pg_cuvs--0.9.4.sql \
+                 sql/pg_cuvs--0.9.4--0.9.5.sql \
+                 sql/pg_cuvs--0.9.5.sql
 MODULE_big     = pg_cuvs
 REGRESS        = smoke upgrade_path partial_preflight partial_preflight_hnsw cpu_fallback edge_cases cpu_hnsw_fallback build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing cover_insert_shift hnsw_insert_shift hnsw_layer_status hnsw_build_m hnsw_build_ef hnsw_source_conversion hnsw_source_maintenance hnsw_source_conversion_file pg_cuvs_hnsw metrics brute_force brute_force_after_extend brute_force_after_compact pg_cuvs_batch reloption_dir gc_orphans release_hardening pending_delta delta_recall build_params variable_dimension_build drop_subxact partition_prune filter_comparison prefilter_short_fill_guard ivfpq_smoke ivfpq_drop_release empty_build_stale build_identity build_identity_legacy build_identity_hnsw cagra_streaming cagra_dynbatch cagra_search_params cagra_graph_degree auto_compact extend_vram_fallback stream_bf_recall fallback_stat vram_accounting build_lock flat_smoke transient_bf hw_profile routing_golden routing_golden_measured multi_vector daemon_uid_owner unordered_scan null_query_vector build_cap_partial rmm_pool large_k_cagra rls_short_list rls_big_k rls_exact_ip rls_expr_index rls_expr_index_session rls_gpu_paths rls_exact_pass rls_exact_metrics rls_stats_visibility rls_reset_circuit admission_reject admission_reject_sharded compact_graph_degree compact_width_notice delta_cache_same_second delta_tail_merge shard_write_lock shard_unsupported ivfpq_unsupported
 REGRESS_OPTS   = --inputdir=test --outputdir=test
@@ -1936,7 +1938,7 @@ EXTRA_CLEAN += test-cover-format test-cover-format-san
 .PHONY: test-cover-format
 
 # Handler symbol versioning (decision V+D): SQL, C symbols and the downgrade script agree. No PostgreSQL.
-test-cover-symbols: test/unit/test_cover_symbols.py src/hnsw_export.c sql/pg_cuvs--0.9.4.sql sql/pg_cuvs--0.9.3--0.9.4.sql sql/pg_cuvs--0.9.4--0.9.3.sql
+test-cover-symbols: test/unit/test_cover_symbols.py src/hnsw_export.c $(wildcard sql/pg_cuvs--*.sql)
 	python3 test/unit/test_cover_symbols.py $(if $(wildcard pg_cuvs.so),--library pg_cuvs.so)
 
 .PHONY: test-cover-symbols
@@ -2083,7 +2085,8 @@ test-downgrade-mutations:
 
 # Explicit exact scans of pg_cuvs_hnsw on a real PostgreSQL 16 backend (CPU only, no
 # daemon). The four scripts need a disposable cluster that preloads pg_cuvs, with the
-# vector and pg_cuvs extensions created in HNSW_EXACT_DB; they create their own schemas
+# vector and pg_cuvs extensions created in HNSW_EXACT_DB; the legacy phase also
+# needs permission to create a disposable database. The scripts create their own schemas
 # and refuse to run unless the data directory matches HNSW_EXACT_DATADIR.
 #   make test-hnsw-exact-pg HNSW_EXACT_DATADIR=/var/lib/postgresql/16/main \
 #        HNSW_EXACT_SOCKET=/var/run/postgresql HNSW_EXACT_PORT=5432 HNSW_EXACT_USER=$$USER
@@ -2106,22 +2109,23 @@ test-hnsw-exact-pg:
 	        --expected-data-directory $(HNSW_EXACT_DATADIR) --pg-bin $$(pg_config --bindir) \
 	        || exit 1; \
 	done
-	# The same four scripts again on a cluster that went back to 0.9.3, whose access method handler is the older symbol: what a cluster that
-	# was not updated has (its indexes carry no cover descriptor). Each script reads the handler and expects what that handler gives. The
-	# cluster is put back to 0.9.4 at the end, also when a script fails.
+	# Exercise the shipped 0.9.4 -> 0.9.3 downgrade in its own database, then run
+	# the same four scripts against the older handler. Leave the caller's database
+	# at its original version, including when a script fails.
 	psql=$$(pg_config --bindir)/psql; \
-	conn="-X -h $(HNSW_EXACT_SOCKET) -p $(HNSW_EXACT_PORT) -U $(HNSW_EXACT_USER) -d $(HNSW_EXACT_DB)"; \
-	$$psql $$conn -c "ALTER EXTENSION pg_cuvs UPDATE TO '0.9.3'" || exit 1; \
-	run=$$(($$(date +%s) + 1)); rc=0; \
+	conn="-X -v ON_ERROR_STOP=1 -h $(HNSW_EXACT_SOCKET) -p $(HNSW_EXACT_PORT) -U $(HNSW_EXACT_USER)"; \
+	run=$$(date +%s); legacy_db=hx_legacy_$${run}_$$$$; \
+	$$psql $$conn -d $(HNSW_EXACT_DB) -c "CREATE DATABASE $$legacy_db TEMPLATE template0" || exit 1; \
+	trap '$$psql $$conn -d $(HNSW_EXACT_DB) -c "DROP DATABASE $$legacy_db" || exit 1' 0; \
+	$$psql $$conn -d $$legacy_db -c "CREATE EXTENSION vector; CREATE EXTENSION pg_cuvs VERSION '0.9.4'" \
+	    -c "ALTER EXTENSION pg_cuvs UPDATE TO '0.9.3'" || exit 1; \
 	for t in pg product_pg rls_pg protected_pg; do \
 	    python3 test/unit/test_hnsw_exact_$$t.py --output $(HNSW_EXACT_OUT)/older-$$t \
 	        --schema hx$${run}_$$t --socket $(HNSW_EXACT_SOCKET) --port $(HNSW_EXACT_PORT) \
-	        --user $(HNSW_EXACT_USER) --database $(HNSW_EXACT_DB) \
+	        --user $(HNSW_EXACT_USER) --database $$legacy_db \
 	        --expected-data-directory $(HNSW_EXACT_DATADIR) --pg-bin $$(pg_config --bindir) \
-	        || { rc=1; break; }; \
-	done; \
-	$$psql $$conn -c "ALTER EXTENSION pg_cuvs UPDATE TO '0.9.4'" || rc=1; \
-	exit $$rc
+	        || exit 1; \
+	done
 
 # Isolated native PostgreSQL CPU regression; server/dev binaries and psql needed.
 # It starts its own Unix-socket cluster and does not connect to an existing DB.
