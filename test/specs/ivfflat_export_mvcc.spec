@@ -20,7 +20,7 @@ setup
                ((g * 73) % 79)::real / 100.0 + 1.0
            ]::vector(4)
     FROM generate_series(1, 40) g;
-    SELECT pg_cuvs_build_ivfflat('ivf_mvcc'::regclass, 'v', 'ivf_mvcc_idx', 4, 'vector_l2_ops');
+    DO $$ BEGIN PERFORM pg_cuvs_build_ivfflat('ivf_mvcc'::regclass, 'v', 'ivf_mvcc_idx', 4, 'vector_l2_ops'); END $$;
 }
 
 teardown
