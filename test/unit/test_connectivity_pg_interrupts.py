@@ -66,11 +66,12 @@ class Session:
                 return out
             out.append(line)
 
-    def stderr_barrier(self, tag):
+    def stderr_barrier(self, tag, timeout=3):
         """psql writes NOTICEs to one ordered stderr stream: once this sentinel is read, every NOTICE
         the earlier statements raised is already in self.errors (stdout/stderr are separate threads)."""
-        self.ask(f"DO $$BEGIN RAISE NOTICE 'CONN203_BARRIER_{tag}'; END$$;")
-        assert self.wait_error(f"CONN203_BARRIER_{tag}", 3), "stderr barrier not seen"
+        marker = f"CONN203_BARRIER_{self.seq + 1}_{tag}_END"
+        self.ask(f"DO $$BEGIN RAISE NOTICE '{marker}'; END$$;")
+        assert self.wait_error(marker, timeout), f"stderr barrier not seen: {marker}"
 
     def close(self):
         if self.p.poll() is None:

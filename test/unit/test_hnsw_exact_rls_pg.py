@@ -61,8 +61,7 @@ def main():
         return len(actor.errors)
 
     def finish(tag, offset):
-        ask(actor, "DO $$BEGIN RAISE NOTICE 'RLS_END " + tag + "';END$$;")
-        assert actor.wait_error("RLS_END " + tag, 10), actor.errors
+        actor.stderr_barrier("rls_" + tag, timeout=10)
         return actor.errors[offset:]
 
     def plan_nodes(plan):
