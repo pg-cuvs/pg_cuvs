@@ -4043,7 +4043,7 @@ cuvs_ipc_train_ivfflat(
     if (shm_ptr == MAP_FAILED)
         goto cleanup;
     memcpy(shm_ptr, vecs, vec_bytes);
-    munmap(shm_ptr);
+    munmap(shm_ptr, vec_bytes);
     shm_ptr = MAP_FAILED;
 
     sock = uds_connect(socket_path);
