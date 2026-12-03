@@ -113,6 +113,7 @@ SELECT * FROM pg_cuvs_batch_search('pcb_test', ARRAY[]::vector[], 10);
 
 -- Dimension mismatch (4-dim query against an 8-dim index).
 SELECT * FROM pg_cuvs_batch_search('pcb_test', ARRAY['[1,2,3,4]']::vector[], 10);
+\echo :SQLSTATE
 
 -- No cagra index on the relation.
 CREATE TABLE pcb_noidx (id int, embedding vector(8));
