@@ -1938,7 +1938,7 @@ EXTRA_CLEAN += test-cover-format test-cover-format-san
 .PHONY: test-cover-format
 
 # Handler symbol versioning (decision V+D): SQL, C symbols and the downgrade script agree. No PostgreSQL.
-test-cover-symbols: test/unit/test_cover_symbols.py src/hnsw_export.c sql/pg_cuvs--0.9.4.sql sql/pg_cuvs--0.9.3--0.9.4.sql sql/pg_cuvs--0.9.4--0.9.3.sql
+test-cover-symbols: test/unit/test_cover_symbols.py src/hnsw_export.c $(wildcard sql/pg_cuvs--*.sql)
 	python3 test/unit/test_cover_symbols.py $(if $(wildcard pg_cuvs.so),--library pg_cuvs.so)
 
 .PHONY: test-cover-symbols
@@ -2085,7 +2085,8 @@ test-downgrade-mutations:
 
 # Explicit exact scans of pg_cuvs_hnsw on a real PostgreSQL 16 backend (CPU only, no
 # daemon). The four scripts need a disposable cluster that preloads pg_cuvs, with the
-# vector and pg_cuvs extensions created in HNSW_EXACT_DB; they create their own schemas
+# vector and pg_cuvs extensions created in HNSW_EXACT_DB; the legacy phase also
+# needs permission to create a disposable database. The scripts create their own schemas
 # and refuse to run unless the data directory matches HNSW_EXACT_DATADIR.
 #   make test-hnsw-exact-pg HNSW_EXACT_DATADIR=/var/lib/postgresql/16/main \
 #        HNSW_EXACT_SOCKET=/var/run/postgresql HNSW_EXACT_PORT=5432 HNSW_EXACT_USER=$$USER
@@ -2108,22 +2109,23 @@ test-hnsw-exact-pg:
 	        --expected-data-directory $(HNSW_EXACT_DATADIR) --pg-bin $$(pg_config --bindir) \
 	        || exit 1; \
 	done
-	# The same four scripts again on a cluster that went back to 0.9.3, whose access method handler is the older symbol: what a cluster that
-	# was not updated has (its indexes carry no cover descriptor). Each script reads the handler and expects what that handler gives. The
-	# cluster is put back to 0.9.4 at the end, also when a script fails.
+	# Exercise the shipped 0.9.4 -> 0.9.3 downgrade in its own database, then run
+	# the same four scripts against the older handler. Leave the caller's database
+	# at its original version, including when a script fails.
 	psql=$$(pg_config --bindir)/psql; \
-	conn="-X -h $(HNSW_EXACT_SOCKET) -p $(HNSW_EXACT_PORT) -U $(HNSW_EXACT_USER) -d $(HNSW_EXACT_DB)"; \
-	$$psql $$conn -c "ALTER EXTENSION pg_cuvs UPDATE TO '0.9.3'" || exit 1; \
-	run=$$(($$(date +%s) + 1)); rc=0; \
+	conn="-X -v ON_ERROR_STOP=1 -h $(HNSW_EXACT_SOCKET) -p $(HNSW_EXACT_PORT) -U $(HNSW_EXACT_USER)"; \
+	run=$$(date +%s); legacy_db=hx_legacy_$${run}_$$$$; \
+	$$psql $$conn -d $(HNSW_EXACT_DB) -c "CREATE DATABASE $$legacy_db TEMPLATE template0" || exit 1; \
+	trap '$$psql $$conn -d $(HNSW_EXACT_DB) -c "DROP DATABASE $$legacy_db" || exit 1' 0; \
+	$$psql $$conn -d $$legacy_db -c "CREATE EXTENSION vector; CREATE EXTENSION pg_cuvs VERSION '0.9.4'" \
+	    -c "ALTER EXTENSION pg_cuvs UPDATE TO '0.9.3'" || exit 1; \
 	for t in pg product_pg rls_pg protected_pg; do \
 	    python3 test/unit/test_hnsw_exact_$$t.py --output $(HNSW_EXACT_OUT)/older-$$t \
 	        --schema hx$${run}_$$t --socket $(HNSW_EXACT_SOCKET) --port $(HNSW_EXACT_PORT) \
-	        --user $(HNSW_EXACT_USER) --database $(HNSW_EXACT_DB) \
+	        --user $(HNSW_EXACT_USER) --database $$legacy_db \
 	        --expected-data-directory $(HNSW_EXACT_DATADIR) --pg-bin $$(pg_config --bindir) \
-	        || { rc=1; break; }; \
-	done; \
-	$$psql $$conn -c "ALTER EXTENSION pg_cuvs UPDATE TO '0.9.4'" || rc=1; \
-	exit $$rc
+	        || exit 1; \
+	done
 
 # Isolated native PostgreSQL CPU regression; server/dev binaries and psql needed.
 # It starts its own Unix-socket cluster and does not connect to an existing DB.

@@ -2,7 +2,7 @@
 """Source check for the handler symbol versioning of decision "V+D" (no PostgreSQL needed).
 
   * SQL up to 0.9.3 (base scripts and upgrade scripts) names the OLD C symbol pg_cuvs_hnsw_handler.
-  * The 0.9.4 base script and the 0.9.3 -> 0.9.4 script name the NEW symbol pg_cuvs_hnsw_handler_c1p.
+  * SQL targeting 0.9.4 or newer uses the NEW symbol pg_cuvs_hnsw_handler_c1p when it defines the handler.
   * The 0.9.4 -> 0.9.3 script invalidates first, then names the old symbol, then drops the function.
   * hnsw_export.c exports both symbols, and the old one asks for the routine without cover wrappers.
   * hnsw_store_connectivity (which resets pd_upper and so would drop a cover descriptor) is called only from the one
@@ -33,26 +33,20 @@ def check(files, c_source):
         if not m:
             continue
         frm, to = m.group(1), m.group(2)
-        if to is None:
-            want = NEW if frm == '0.9.4' else OLD
-        elif (frm, to) == ('0.9.3', '0.9.4'):
-            want = NEW
-        elif (frm, to) == ('0.9.4', '0.9.3'):
-            want = OLD
-        else:
-            want = OLD
+        target = tuple(map(int, (to or frm).split('.')))
+        want = NEW if target >= (0, 9, 4) else OLD
         for s in syms:
             if s != want:
                 bad.append(f'{name}: handler names {s}, expected {want}')
         if (frm, to) in (('0.9.3', '0.9.4'), ('0.9.4', '0.9.3')) and not syms:
             bad.append(f'{name}: no handler definition')
-        if to is None and frm == '0.9.4' and not syms:
+        if to is None and target >= (0, 9, 4) and not syms:
             bad.append(f'{name}: no handler definition')
     down = files.get('pg_cuvs--0.9.4--0.9.3.sql', '')
     i, j, k = (down.find(x) for x in ('SELECT pg_cuvs_cover_invalidate_all();', "'" + OLD + "'", 'DROP FUNCTION pg_cuvs_cover_invalidate_all();'))
     if not (0 <= i < j < k):
         bad.append('downgrade script: expected invalidate call, then old symbol, then DROP FUNCTION, in that order')
-    for name in ('pg_cuvs--0.9.4.sql', 'pg_cuvs--0.9.3--0.9.4.sql'):
+    for name in ('pg_cuvs--0.9.4.sql', 'pg_cuvs--0.9.5.sql', 'pg_cuvs--0.9.3--0.9.4.sql'):
         t = files.get(name, '')
         if 'REVOKE ALL ON FUNCTION pg_cuvs_cover_invalidate_all() FROM PUBLIC;' not in t:
             bad.append(f'{name}: the invalidation function is not revoked from PUBLIC')
@@ -99,6 +93,11 @@ def self_test(files, c_source):
         return f, c_source
     cases = {
         'base 0.9.4 on the old symbol': edit('pg_cuvs--0.9.4.sql', "'" + NEW + "'", "'" + OLD + "'"),
+        'base 0.9.5 on the old symbol': edit('pg_cuvs--0.9.5.sql', "'" + NEW + "'", "'" + OLD + "'"),
+        'upgrade to 0.9.5 on the old symbol': (
+            {**files, 'pg_cuvs--0.9.4--0.9.5.sql':
+                files['pg_cuvs--0.9.3--0.9.4.sql'].replace("'" + NEW + "'", "'" + OLD + "'")},
+            c_source),
         'upgrade on the old symbol': edit('pg_cuvs--0.9.3--0.9.4.sql', "'" + NEW + "'", "'" + OLD + "'"),
         'base 0.9.3 on the new symbol': edit('pg_cuvs--0.9.3.sql', "'" + OLD + "'", "'" + NEW + "'"),
         'downgrade on the new symbol': edit('pg_cuvs--0.9.4--0.9.3.sql', "'" + OLD + "'", "'" + NEW + "'"),
