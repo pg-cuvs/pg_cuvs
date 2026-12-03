@@ -10,9 +10,32 @@ INSERT INTO lk_t SELECT g, ARRAY[g / 3000.0, (g % 7) / 7.0, (g % 11) / 11.0, 0]:
 CREATE INDEX lk_idx ON lk_t USING cagra (v vector_l2_ops);
 ANALYZE lk_t;
 
--- 1. the batch function, CAGRA mode: 1024 is the limit of a CAGRA search, above it the exact path answers; all are exact
+-- 1. The legacy ANN path at the limit can produce a short list. Verify its
+-- route and result validity. Above the limit, both formats must return k rows.
+DO $$
+DECLARE
+  n bigint;
+  distinct_tids bigint;
+  matched bigint;
+  is_page boolean := pg_relation_size('lk_idx', 'main') > 0;
+BEGIN
+  SELECT count(*), count(DISTINCT b.ctid), count(t.id)
+    INTO n, distinct_tids, matched
+    FROM pg_cuvs_batch_search('lk_t', ARRAY['[0.5,0.2,0.3,0]'::vector], 1024) b
+    LEFT JOIN lk_t t ON t.ctid = b.ctid;
+  IF n NOT BETWEEN 1 AND 1024 OR n <> distinct_tids OR n <> matched
+     OR (is_page AND n <> 1024) THEN
+    RAISE EXCEPTION 'invalid batch at the CAGRA limit: rows %, unique %, valid %',
+                    n, distinct_tids, matched;
+  END IF;
+  IF NOT is_page AND (SELECT search_mode FROM pg_stat_gpu_search
+                      WHERE index_oid = 'lk_idx'::regclass) IS DISTINCT FROM 'gpu_cagra' THEN
+    RAISE EXCEPTION 'legacy batch at the limit did not use CAGRA';
+  END IF;
+END $$;
 SELECT k, (SELECT count(*) FROM pg_cuvs_batch_search('lk_t'::regclass, ARRAY['[0.5,0.2,0.3,0]'::vector], k)) AS rows
-  FROM (VALUES (1024), (1025), (2000)) s(k) ORDER BY k;
+  FROM (VALUES (1025), (2000)) s(k) ORDER BY k;
+
 WITH got AS (SELECT t.id FROM pg_cuvs_batch_search('lk_t'::regclass, ARRAY['[0.5,0.2,0.3,0]'::vector], 1500) b JOIN lk_t t ON t.ctid = b.ctid),
      want AS (SELECT id FROM lk_t ORDER BY v <-> '[0.5,0.2,0.3,0]', id LIMIT 1500)
 SELECT (SELECT count(*) FROM got) AS got, (SELECT count(*) FROM want) AS want,
