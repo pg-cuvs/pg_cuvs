@@ -3470,6 +3470,51 @@ cuvs_ivfpq_free(CuvsIvfPqIndex index, int device_id)
     }
 }
 
+__global__ static void
+ivfflat_pack_bits_kernel(const float *src, uint64_t *dst,
+                         int64_t n_rows, int dim, int n_words)
+{
+    int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = n_rows * (int64_t) n_words;
+    if (idx >= total)
+        return;
+    int64_t row = idx / n_words;
+    int     w   = (int) (idx % n_words);
+    int     base = w * 64;
+    int     lim  = (base + 64 < dim) ? (base + 64) : dim;
+    const float *v = src + row * (int64_t) dim;
+    uint64_t word = 0;
+    for (int j = base; j < lim; j++) {
+        if (v[j] > 0.5f)
+            word |= (uint64_t) 1 << (j - base);
+    }
+    dst[idx] = word;
+}
+
+__global__ static void
+ivfflat_assign_hamming_kernel(const uint64_t *vec_bits, const uint64_t *ctr_bits,
+                              uint32_t *labels, int64_t n_vecs,
+                              uint32_t n_lists, int n_words)
+{
+    int64_t r = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= n_vecs)
+        return;
+    const uint64_t *v = vec_bits + r * (int64_t) n_words;
+    uint32_t best = 0;
+    uint32_t best_d = 0xFFFFFFFFu;
+    for (uint32_t c = 0; c < n_lists; c++) {
+        const uint64_t *ctr = ctr_bits + (int64_t) c * (int64_t) n_words;
+        uint32_t d = 0;
+        for (int w = 0; w < n_words; w++)
+            d += (uint32_t) __popcll(v[w] ^ ctr[w]);
+        if (d < best_d) {
+            best_d = d;
+            best = c;
+        }
+    }
+    labels[r] = best;
+}
+
 extern "C" int
 cuvs_ivfflat_train(const float *vecs, int64_t n_vecs, int dim,
                    uint32_t metric, uint32_t n_lists, int binary_mode,
@@ -3502,29 +3547,30 @@ cuvs_ivfflat_train(const float *vecs, int64_t n_vecs, int dim,
                    (size_t) n_lists * (size_t) dim, stream);
 
         if (binary_mode) {
+            /* Binarize centroids (> 0.5f) and reassign every vector on GPU
+             * via bit-packed Hamming distance (B2). */
+            int n_words = (dim + 63) / 64;
+            auto d_vec_bits = raft::make_device_vector<uint64_t, int64_t>(res, n_vecs * (int64_t) n_words);
+            auto d_ctr_bits = raft::make_device_vector<uint64_t, int64_t>(res, (int64_t) n_lists * (int64_t) n_words);
+            auto d_labels   = raft::make_device_vector<uint32_t, int64_t>(res, n_vecs);
+
+            const int blk = 256;
+            int64_t vec_grid = (n_vecs * (int64_t) n_words + blk - 1) / blk;
+            int64_t ctr_grid = ((int64_t) n_lists * (int64_t) n_words + blk - 1) / blk;
+            int64_t asg_grid = (n_vecs + blk - 1) / blk;
+
+            ivfflat_pack_bits_kernel<<<(unsigned int) vec_grid, blk, 0, stream>>>(
+                d_vecs.data_handle(), d_vec_bits.data_handle(), n_vecs, dim, n_words);
+            ivfflat_pack_bits_kernel<<<(unsigned int) ctr_grid, blk, 0, stream>>>(
+                idx.centers().data_handle(), d_ctr_bits.data_handle(), (int64_t) n_lists, dim, n_words);
+            ivfflat_assign_hamming_kernel<<<(unsigned int) asg_grid, blk, 0, stream>>>(
+                d_vec_bits.data_handle(), d_ctr_bits.data_handle(), d_labels.data_handle(),
+                n_vecs, n_lists, n_words);
+
+            raft::copy(labels_out, d_labels.data_handle(), (size_t) n_vecs, stream);
             raft::resource::sync_stream(res);
             for (size_t i = 0; i < (size_t) n_lists * (size_t) dim; i++)
                 centers_out[i] = (centers_out[i] > 0.5f) ? 1.0f : 0.0f;
-
-            /* Reassign every vector to its nearest binarized centroid (B2). */
-            for (int64_t r = 0; r < n_vecs; r++) {
-                const float *v = vecs + (size_t) r * (size_t) dim;
-                uint32_t best = 0;
-                float best_d = 1e30f;
-                for (uint32_t c = 0; c < n_lists; c++) {
-                    const float *ctr = centers_out + (size_t) c * (size_t) dim;
-                    float d = 0.0f;
-                    for (int j = 0; j < dim; j++) {
-                        float diff = v[j] - ctr[j];
-                        d += diff * diff;
-                    }
-                    if (d < best_d) {
-                        best_d = d;
-                        best = c;
-                    }
-                }
-                labels_out[r] = best;
-            }
             return 0;
         }
 
