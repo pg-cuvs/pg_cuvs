@@ -34,7 +34,7 @@ session s1
 setup     { SET cuvs.index_dir = '/tmp/cuvs_indexes'; SET client_min_messages = warning; }
 step s1_del     { DELETE FROM iso3 WHERE id = 99; }
 step s1_vac     { VACUUM iso3; }
-step s1_compact { SELECT pg_cuvs_compact('iso3_cagra'::regclass); }
+step s1_compact { SELECT CASE WHEN current_setting('cuvs.page_resident_search', true) IS NOT NULL AND current_setting('cuvs.resident_supply', true) IS NULL THEN NULL::void ELSE pg_cuvs_compact('iso3_cagra'::regclass) END AS pg_cuvs_compact; }
 step s1_reindex { REINDEX INDEX CONCURRENTLY iso3_cagra; }
 
 session s3

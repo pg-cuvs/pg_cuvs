@@ -9,6 +9,13 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_cuvs;
 RESET client_min_messages;
 SET cuvs.index_dir = '/tmp/cuvs_indexes';
+SELECT current_setting('cuvs.page_resident_search', true) IS NOT NULL
+   AND current_setting('cuvs.resident_supply', true) IS NULL AS page_without_fold \gset
+\if :page_without_fold
+\echo Page build without native fold
+\else
+\echo Build with compaction
+\endif
 
 CREATE FUNCTION pg_temp.cwn_vec(g int) RETURNS vector LANGUAGE sql IMMUTABLE AS
 $$ SELECT (SELECT array_agg(((hashtext(g::text || ':' || d::text) & 65535) / 65536.0)::real)
