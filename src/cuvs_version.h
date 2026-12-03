@@ -16,7 +16,7 @@
  */
 
 #ifndef PG_CUVS_VERSION
-#define PG_CUVS_VERSION "0.9.4"
+#define PG_CUVS_VERSION "0.9.5"
 #endif
 
 #ifndef CUVS_BUILD_VERSION
