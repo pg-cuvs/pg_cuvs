@@ -9,10 +9,10 @@
 --   Axis 4 (Single-session pgvector DML): INSERT / UPDATE / DELETE + VACUUM
 --           immediately visible through the converted ivfflat index.
 
+SET client_min_messages = warning;
+
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_cuvs;
-
-SET client_min_messages = warning;
 
 -- Helper: assert Index Scan is used on the named index.
 CREATE FUNCTION _ivf_uses_index(q text, idx_name text) RETURNS boolean
