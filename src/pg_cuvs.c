@@ -11093,6 +11093,9 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
         uint32_t metric   = cuvs_index_metric(indexRel);
 #ifdef CUVS_PAGE_FORMAT
         bool page_format = cuvs_cagra_has_pages(indexRel);
+        CuvsCagraMeta page_meta;
+        uint32 page_dim = page_format && cuvs_cagra_read_meta(indexRel, &page_meta)
+            ? page_meta.dim : 0;
 
         index_close(indexRel, page_format ? NoLock : AccessShareLock);
 #else
@@ -11157,6 +11160,9 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
 #ifdef CUVS_PAGE_FORMAT
             if (page_format)
             {
+                if (page_dim != 0 && dim != page_dim)
+                    cuvs_rls_rc_error(CUVS_STATUS_DIM_MISMATCH, index_oid, dim,
+                                      "pg_cuvs_batch_search");
                 /* Page-format rows are resolved through PostgreSQL either way; use that path for
                  * a caller row-level security applies to as well. The legacy IPC path cannot
                  * answer such an index. */
