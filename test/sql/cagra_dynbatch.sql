@@ -31,6 +31,7 @@ CREATE EXTENSION IF NOT EXISTS pg_cuvs;
 RESET client_min_messages;
 
 SET cuvs.index_dir = '/tmp/cuvs_indexes';
+SELECT current_setting('cuvs.page_resident_search', true) IS NOT NULL AS page_build \gset
 
 -- Deterministic 200-vector, 8-dim corpus (same generator as brute_force.sql).
 CREATE TABLE cdb_test (id int, embedding vector(8));
@@ -78,7 +79,10 @@ CREATE TEMP TABLE cdb_batched AS
     ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]' LIMIT 10;
 
 -- The batch worker served at least one coalesced dispatch.
-SELECT s.cagra_batch_count - m.c >= 1 AS on_routes_through_worker
+-- The SQL counter covers legacy dispatches. Page batching is checked in resident_overlay.py.
+SELECT CASE WHEN :'page_build'::boolean THEN s.cagra_batch_count = m.c
+             AND pg_cuvs_last_search_index() = s.index_oid
+            ELSE s.cagra_batch_count > m.c END AS format_route_ok
 FROM pg_stat_gpu_search s, cdb_mark m WHERE s.index_name = 'cdb_idx';
 
 -- A batch of one returns exactly what the immediate path returned.

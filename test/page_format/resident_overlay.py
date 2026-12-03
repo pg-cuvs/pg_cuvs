@@ -815,7 +815,8 @@ def pinned_fold(cluster, trace):
     held_fold(cluster, trace, user_pin=True)
 
 
-def resident_batch(cluster, trace, *, brute_force=False):
+def resident_batch(cluster, trace, *, brute_force=False, with_pending=False):
+    with_pending = with_pending or brute_force
     log = cluster.logs / "daemon-resident.log"
 
     def prepare(reader, label, x, ids):
@@ -847,7 +848,7 @@ def resident_batch(cluster, trace, *, brute_force=False):
         old_snapshot = begin(old)
         writer.sql(f"DELETE FROM {TABLE} WHERE id = 1")
         fresh_ids = [2, 3, 4]
-        if brute_force:
+        if with_pending:
             insert(writer, BASE_ROWS + 1, 1.125)
             fresh_ids = [BASE_ROWS + 1, 2, 3]
         new_snapshot = begin(new)
@@ -856,7 +857,7 @@ def resident_batch(cluster, trace, *, brute_force=False):
         check_heap_visibility(new, 1, False)
         physical = state(writer)
         require(physical["n_slots"] == BASE_ROWS and physical["folded"] == 0
-                and physical["tail"] == int(brute_force),
+                and physical["tail"] == int(with_pending),
                 f"unexpected base graph or pending extent: {physical}")
         if brute_force:
             before = counters(writer)
@@ -902,11 +903,16 @@ def resident_batch(cluster, trace, *, brute_force=False):
                 expect(all(reply["graph_nonce"] == physical["graph_nonce"] for reply in replies)
                        and f"graph_nonce={physical['graph_nonce']} " in events[0],
                        "different snapshots did not batch on the same graph generation")
-                expect(replies[0]["candidate_windows"] == 1 and replies[1]["candidate_windows"] > 1,
-                       "fresh invisible base row did not require its own continuation")
+                if not with_pending:
+                    expect(replies[0]["candidate_windows"] == 1 and replies[1]["candidate_windows"] > 1,
+                           "fresh invisible base row did not require its own continuation")
                 emit(gate="two-snapshot-resident-batch", dispatches=events, snapshots=[old_snapshot, new_snapshot])
                 return
         raise Invalid("both readers were correct but never coalesced in the same resident dispatch")
+
+
+def resident_batch_pending(cluster, trace):
+    resident_batch(cluster, trace, with_pending=True)
 
 
 def resident_bf_batch(cluster, trace):
@@ -926,6 +932,7 @@ CASES = {
     "capacity": capacity,
     "mvcc": mvcc,
     "batch": resident_batch,
+    "batch-pending": resident_batch_pending,
     "bf-batch": resident_bf_batch,
 }
 
@@ -952,9 +959,9 @@ def main():
         name, value = setting.split("=")
         settings[name] = value
 
-    if args.case in ("batch", "bf-batch", "held-fold", "pinned-fold"):
+    if args.case in ("batch", "batch-pending", "bf-batch", "held-fold", "pinned-fold"):
         settings["cuvs.page_resident_search"] = "on"
-    if args.case in ("held-fold", "pinned-fold"):
+    if args.case in ("batch-pending", "held-fold", "pinned-fold"):
         settings["cuvs.resident_supply"] = "off"
     trace = args.trace or args.case not in ("rank-red", "cold-boundary")
     logs = args.logs.resolve()
@@ -983,7 +990,7 @@ def main():
                 try:
                     setup(cluster, settings, nearest_base=args.case == "rank-red",
                           base_rows=4352 if args.case in ("base-filter", "base-filter-hold") else BASE_ROWS,
-                          base_x="i" if args.case in ("batch", "bf-batch") else None)
+                          base_x="i" if args.case in ("batch", "batch-pending", "bf-batch") else None)
                     if phase:
                         fold(cluster, trace, daemon, phase)
                     else:

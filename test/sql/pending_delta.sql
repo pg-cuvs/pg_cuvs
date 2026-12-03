@@ -118,7 +118,10 @@ FROM pg_stat_gpu_search WHERE index_oid = 'pd_gpu_cagra'::regclass;
 SELECT cagra_batch_count AS pd_batched FROM pg_stat_gpu_search WHERE index_oid = 'pd_gpu_cagra'::regclass \gset
 SET cuvs.cagra_batch_wait_us = 200;
 SELECT ARRAY(SELECT id FROM pd_gpu ORDER BY embedding <-> '[102,0,0,0]'::vector LIMIT 5) AS cpu_batch_top5;
-SELECT cagra_batch_count > :pd_batched AS went_through_batch_worker
+-- The SQL counter covers legacy dispatches. Page batching is checked in resident_overlay.py.
+SELECT CASE WHEN :'page_build'::boolean THEN cagra_batch_count = :pd_batched
+             AND pg_cuvs_last_search_index() = index_oid
+            ELSE cagra_batch_count > :pd_batched END AS format_route_ok
 FROM pg_stat_gpu_search WHERE index_oid = 'pd_gpu_cagra'::regclass;
 SELECT delta_merged_count = :pd_merged AS cpu_no_gpu_merge,
        delta_search_mode = CASE WHEN :'page_build'::boolean THEN 'none' ELSE 'cpu' END AS delta_mode_reported
