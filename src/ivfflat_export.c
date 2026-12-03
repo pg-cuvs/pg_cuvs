@@ -666,11 +666,20 @@ pg_cuvs_build_ivfflat(PG_FUNCTION_ARGS)
                             list_sz, max_page_space)));
     }
 
-    int effective_lists = (st.n_rows == 0) ? 0 : (lists > st.n_rows ? (int) st.n_rows : lists);
+    int effective_lists = (st.n_rows == 0)
+                              ? ((dim > 0) ? lists : 0)
+                              : (lists > st.n_rows ? (int) st.n_rows : lists);
     float    *centers = NULL;
     uint32_t *labels  = NULL;
 
-    if (st.n_rows > 0)
+    if (st.n_rows == 0 && effective_lists > 0)
+    {
+        /* Empty typed table: pgvector expects list pages starting at Block 1
+         * with zero-filled centers and one entry page per list so later
+         * INSERTs succeed without reindexing. */
+        centers = MemoryContextAllocZero(scan_cxt, (size_t) effective_lists * (size_t) dim * sizeof(float));
+    }
+    else if (st.n_rows > 0)
     {
         if (!cuvs_socket_path || cuvs_socket_path[0] == '\0')
             ereport(ERROR,
@@ -760,7 +769,9 @@ pg_cuvs_build_ivfflat(PG_FUNCTION_ARGS)
         /* 3. Counting-sort row indices by list id for 1-pass entry page writing. */
         int64_t *list_counts = MemoryContextAllocZero(scan_cxt, (size_t) effective_lists * sizeof(int64_t));
         int64_t *list_offs   = MemoryContextAlloc(scan_cxt, (size_t) (effective_lists + 1) * sizeof(int64_t));
-        int64_t *order       = MemoryContextAllocHuge(scan_cxt, (size_t) st.n_rows * sizeof(int64_t));
+        int64_t *order       = (st.n_rows > 0)
+                                   ? MemoryContextAllocHuge(scan_cxt, (size_t) st.n_rows * sizeof(int64_t))
+                                   : NULL;
 
         for (int64_t r = 0; r < st.n_rows; r++)
         {
@@ -841,6 +852,13 @@ pg_cuvs_build_ivfflat(PG_FUNCTION_ARGS)
             }
             ivf_commit_page(index_rel, lbuf, use_wal);
         }
+    }
+    else
+    {
+        /* Untyped empty table (dim == 0): emit empty Block 1 list page. */
+        Page   page;
+        Buffer buf = ivf_new_page(index_rel, &page);
+        ivf_commit_page(index_rel, buf, use_wal);
     }
 
     MemoryContextDelete(scan_cxt);

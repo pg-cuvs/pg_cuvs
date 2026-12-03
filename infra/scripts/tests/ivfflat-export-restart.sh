@@ -119,7 +119,7 @@ SQL
 )"
     echo "   [$phase] $out"
     for key in vec hv bit_col bit_expr; do
-        echo "$out" | grep -qx "${key}=t" || { echo "FAIL [$phase]: ${key} mismatch"; exit 1; }
+        echo "$out" | grep -qx "${key}=true" || { echo "FAIL [$phase]: ${key} mismatch"; exit 1; }
     done
 }
 
