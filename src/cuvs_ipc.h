@@ -880,6 +880,9 @@ typedef struct CuvsPartialDesc {
  *
  * Fixed header is followed by n_results × CuvsResult entries.
  * ---------------------------------------------------------------- */
+/* SEARCH success can mark a short legacy CAGRA dispatch in error[].
+ * Older clients use status and ignore this field on a successful reply. */
+#define CUVS_LEGACY_ANN_SHORT "cagra_short_fill"
 typedef struct CuvsReplyHeader {
     uint32_t status;        /* CUVS_STATUS_* */
     uint32_t n_results;

@@ -1183,13 +1183,13 @@ installcheck-fault: server-test
 
 # ---- Short candidate lists (CPU shim) ------------------------------------
 # A CAGRA search is approximate: on a GPU it can return fewer results than asked although the index holds more, and the
-# candidate rounds of the row-level-security calls must not take such a list for "the index has nothing more".
+# ordinary searches and the row-level-security candidate rounds must handle that short result.
 # The shim returns every result, so these tests run against a dedicated shim daemon that cuts each CAGRA
-# batch list to SHORTLIST_AT_MOST results (CUVS_SHIM_CAGRA_RETURN_AT_MOST), on its own socket and index directory,
+# list to SHORTLIST_AT_MOST results (CUVS_SHIM_CAGRA_RETURN_AT_MOST), on its own socket and index directory,
 # which the tests are pointed to by settings of their database (pg_regress is run with --use-existing: a database it creates
 # itself would lose them, and it does not pass PGOPTIONS on). The same results are expected as from the normal daemon.
 SHORTLIST_AT_MOST  = 20
-REGRESS_SHORTLIST  = rls_short_list rls_gpu_paths rls_exact_pass rls_exact_metrics rls_stats_visibility
+REGRESS_SHORTLIST  = rls_short_list rls_gpu_paths rls_exact_pass rls_exact_metrics rls_stats_visibility large_k_cagra
 .PHONY: installcheck-isolation installcheck-isolation-gpu installcheck-tier1 installcheck-fault
 
 installcheck-shortlist: $(SERVER_BIN)

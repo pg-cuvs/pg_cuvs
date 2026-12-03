@@ -1822,6 +1822,7 @@ typedef struct CuvsBatchRequest {
     int          n_out;        /* results written by the worker */
     int          status;       /* CUVS_STATUS_* set by the worker */
     int          delta_merged; /* #160: 1 if the worker folded the .delta in */
+    bool         ann_short;    /* successful short CAGRA result */
     uint32_t     latency_us;   /* #160: dispatch wall-clock, for the reply header */
     int          done;         /* 0 = pending, 1 = worker finished this request */
 } CuvsBatchRequest;
@@ -8464,6 +8465,57 @@ delta_finish_candidates(const DeltaTail *tail, const float *query,
 }
 
 /* Map base result IDs, dropping GPU padding. */
+#define CUVS_SHORT_ID_SAMPLES 8
+typedef struct CuvsShortIds
+{
+    int count;
+    struct { int query, shard, slot; int64_t id; } ids[CUVS_SHORT_ID_SAMPLES];
+} CuvsShortIds;
+
+static void
+remember_short_id(CuvsShortIds *sample, int query, int shard, int slot, int64_t id)
+{
+    if (sample->count < CUVS_SHORT_ID_SAMPLES)
+    {
+        int pos = sample->count++;
+        sample->ids[pos].query = query;
+        sample->ids[pos].shard = shard;
+        sample->ids[pos].slot = slot;
+        sample->ids[pos].id = id;
+    }
+}
+
+static void
+collect_short_ids(CuvsShortIds *sample, const IndexEntry *e, const CuvsSearchResult *raw,
+                  int k, int query)
+{
+    for (int i = 0; i < k && sample->count < CUVS_SHORT_ID_SAMPLES; i++)
+    {
+        int64_t id = raw[i].item_id;
+
+        if (id < 0 || id >= e->n_vecs || e->tids[id] == 0)
+            remember_short_id(sample, query, -1, i, id);
+    }
+}
+
+static void
+log_legacy_cagra_short(const IndexEntry *e, const CuvsShortIds *sample, int expected,
+                       int min_valid, int nshort)
+{
+    char raw_ids[CUVS_SHORT_ID_SAMPLES * 56] = "";
+    size_t used = 0;
+
+    if (!nshort)
+        return;
+    for (int i = 0; i < sample->count; i++)
+        used += (size_t) snprintf(raw_ids + used, sizeof(raw_ids) - used, "%s%d/%d/%d:%lld",
+                                  i ? "," : "", sample->ids[i].query, sample->ids[i].shard,
+                                  sample->ids[i].slot, (long long) sample->ids[i].id);
+    LOG_WARN("[cagra_short_fill] db=%u idx=%u requested=%d min_valid=%d short_queries=%d "
+             "raw_query_shard_slot_ids=%s\n",
+             e->db_oid, e->index_oid, expected, min_valid, nshort, raw_ids);
+}
+
 static int
 cagra_finish_one(const IndexEntry *e, const CuvsSearchResult *base, int k, CuvsResult *out)
 {
@@ -8471,7 +8523,7 @@ cagra_finish_one(const IndexEntry *e, const CuvsSearchResult *base, int k, CuvsR
     for (int i = 0; i < k; i++)
     {
         int64_t id = base[i].item_id;
-        if (id < 0 || id >= e->n_vecs)
+        if (id < 0 || id >= e->n_vecs || e->tids[id] == 0)
             continue;
         out[n++] = (CuvsResult) {.tid = e->tids[id], .distance = base[i].distance};
     }
@@ -8483,15 +8535,16 @@ cagra_finish_one(const IndexEntry *e, const CuvsSearchResult *base, int k, CuvsR
 static int
 cagra_collect_candidates(const IndexEntry *e, const CuvsSearchResult *base, int k,
                          const CuvsSearchResult *draw, int n_dc,
-                         CuvsResult *out, CuvsResult **merge)
+                         CuvsResult *out, CuvsResult **merge, int *base_valid)
 {
     CuvsResult *cand = NULL;
     if (draw && n_dc > 0)
         cand = malloc((size_t) (k + n_dc + (e->n_delta - e->delta_n_indexed)) * sizeof(*cand));
     *merge = cand;
+    *base_valid = cagra_finish_one(e, base, k, cand ? cand : out);
     if (!cand)
-        return cagra_finish_one(e, base, k, out);
-    int n = cagra_finish_one(e, base, k, cand);
+        return *base_valid;
+    int n = *base_valid;
     for (int i = 0; i < n_dc; i++)
     {
         int64_t id = draw[i].item_id;
@@ -8776,7 +8829,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
                                       0, 0 /* CAGRA tuning is unused */ };
             CuvsResult   *rout = malloc((size_t) k * sizeof(CuvsResult));
             int           enqueued = 0;
-            CuvsBatchRequest req;
+            CuvsBatchRequest req = {0};
 
             pthread_mutex_unlock(&g_index_mutex);   /* release BEFORE taking g_batch_mtx */
 
@@ -9503,15 +9556,20 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
          * the snapshot tid_offset/n_vecs (stable per the invariant) and the
          * re-found entry's tids/n_vecs. */
         int n_total = 0;
+        CuvsShortIds short_ids = {0};
         for (int s = 0; s < sc; s++)
         {
             int64_t toff = args[s].tid_offset;
             for (int j = 0; j < args[s].sk; j++)
             {
                 int64_t id = args[s].out[j].item_id;
-                if (id < 0 || id >= args[s].shard_n_vecs) continue;
-                int64_t gid = toff + id;
-                if (gid < 0 || gid >= e->n_vecs) continue;
+                int64_t gid = (id < 0 || id >= args[s].shard_n_vecs) ? -1 : toff + id;
+                if (gid < 0 || gid >= e->n_vecs || e->tids[gid] == 0)
+                {
+                    if (!use_bf)
+                        remember_short_id(&short_ids, 0, s, j, id);
+                    continue;
+                }
                 cand[n_total].tid      = e->tids[gid];
                 cand[n_total].distance = args[s].out[j].distance;
                 n_total++;
@@ -9550,6 +9608,10 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         }
         /* The statistics go in before the merge, which runs without the lock. */
         int n_valid = delta_finish_count(&tail, n_total, k);
+        int expected = (int) (e->n_vecs < k ? e->n_vecs : k);
+        bool ann_short = short_ids.count > 0 && n_valid < expected;
+        if (ann_short)
+            log_legacy_cagra_short(e, &short_ids, expected, n_valid, 1);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         uint32_t latency_us = (uint32_t)(
             (t1.tv_sec - t0.tv_sec) * 1000000 +
@@ -9571,6 +9633,8 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         hdr.n_results    = (uint32_t) n_valid;
         hdr.latency_us   = latency_us;
         hdr.delta_merged = (uint32_t) delta_merged;
+        if (ann_short)
+            memcpy(hdr.error, CUVS_LEGACY_ANN_SHORT, sizeof(CUVS_LEGACY_ANN_SHORT));
         send_all(client_fd, &hdr, sizeof(hdr));
         if (n_valid > 0)
             send_all(client_fd, out, (size_t) n_valid * sizeof(CuvsResult));
@@ -9670,7 +9734,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
                                  cmd->delta_search_mode };
         CuvsResult      *rout = malloc((size_t) k * sizeof(CuvsResult));
         int              enqueued = 0;
-        CuvsBatchRequest req;
+        CuvsBatchRequest req = {0};
 
         pthread_mutex_unlock(&g_index_mutex);   /* release BEFORE taking g_batch_mtx */
 
@@ -9704,6 +9768,8 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
                 hdr.n_results    = (uint32_t) req.n_out;
                 hdr.latency_us   = req.latency_us;
                 hdr.delta_merged = (uint32_t) req.delta_merged;
+                if (req.ann_short)
+                    memcpy(hdr.error, CUVS_LEGACY_ANN_SHORT, sizeof(CUVS_LEGACY_ANN_SHORT));
                 send_all(client_fd, &hdr, sizeof(hdr));
                 if (req.n_out > 0)
                     send_all(client_fd, rout, (size_t) req.n_out * sizeof(CuvsResult));
@@ -9850,10 +9916,19 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         }
     }
     CuvsResult *cand;
-    int n_cand = cagra_collect_candidates(e, raw, k, draw, n_dc, results, &cand);
+    int base_valid;
+    int n_cand = cagra_collect_candidates(e, raw, k, draw, n_dc, results, &cand, &base_valid);
     int delta_merged = cand != NULL;
     DeltaTail tail = cand ? delta_tail_pin(e) : (DeltaTail) {0};
     int n_valid = cand ? delta_finish_count(&tail, n_cand, k) : n_cand;
+    int expected = (int) (e->n_vecs < k ? e->n_vecs : k);
+    bool ann_short = base_valid < expected && n_valid < k;
+    if (ann_short)
+    {
+        CuvsShortIds short_ids = {0};
+        collect_short_ids(&short_ids, e, raw, expected, 0);
+        log_legacy_cagra_short(e, &short_ids, expected, n_valid, 1);
+    }
 
     /* The statistics go in before the merge, which runs without the lock. */
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -9882,6 +9957,8 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
     hdr.n_results    = (uint32_t)n_valid;
     hdr.latency_us   = latency_us;
     hdr.delta_merged = (uint32_t)delta_merged;
+    if (ann_short)
+        memcpy(hdr.error, CUVS_LEGACY_ANN_SHORT, sizeof(CUVS_LEGACY_ANN_SHORT));
 
     send_all(client_fd, &hdr, sizeof(hdr));
     if (n_valid > 0)
@@ -10073,6 +10150,9 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
         send_error(client_fd, "malloc failed");
         return;
     }
+    CuvsShortIds short_ids = {0};
+    int short_queries = 0;
+    int min_valid = K;
     int ok = 1;
     int too_wide = 0;   /* a CAGRA search answered CUVS_SEARCH_FAILED_GRAPH_DEGREE (graph too wide): the reply is GRAPH_DEGREE, review R1 L2 */
 
@@ -10096,11 +10176,26 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
                 too_wide = !use_bf && ret == CUVS_SEARCH_FAILED_GRAPH_DEGREE;
             }
             else
-                for (size_t i = 0; i < (size_t) Q * (size_t) K; i++)
+                for (uint32_t q = 0; q < Q; q++)
                 {
-                    int64_t id = raw[i].item_id;
-                    out[i].tid      = (id < 0 || id >= e->n_vecs) ? 0 : e->tids[id];
-                    out[i].distance = raw[i].distance;
+                    size_t first = (size_t) q * K;
+                    int valid = 0;
+
+                    for (int j = 0; j < K; j++)
+                    {
+                        size_t i = first + j;
+                        int64_t id = raw[i].item_id;
+                        out[i].tid      = (id < 0 || id >= e->n_vecs) ? 0 : e->tids[id];
+                        out[i].distance = raw[i].distance;
+                        valid += out[i].tid != 0;
+                    }
+                    if (!use_bf && valid < K)
+                    {
+                        collect_short_ids(&short_ids, e, raw + first, K, (int) q);
+                        short_queries++;
+                        if (valid < min_valid)
+                            min_valid = valid;
+                    }
                 }
             free(raw);
         }
@@ -10124,6 +10219,7 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
             {
                 const float *query = queries + (size_t) q * dim;
                 int n_total = 0;
+                CuvsShortIds query_ids = {0};
                 for (int s = 0; s < sc; s++)
                 {
                     ShardEntry *sh = &e->shards[s];
@@ -10137,9 +10233,13 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
                     for (int j = 0; j < sk; j++)
                     {
                         int64_t id = sraw[j].item_id;
-                        if (id < 0 || id >= sh->n_vecs) continue;
-                        int64_t gid = sh->tid_offset + id;
-                        if (gid < 0 || gid >= e->n_vecs) continue;
+                        int64_t gid = (id < 0 || id >= sh->n_vecs) ? -1 : sh->tid_offset + id;
+                        if (gid < 0 || gid >= e->n_vecs || e->tids[gid] == 0)
+                        {
+                            if (!use_bf)
+                                remember_short_id(&query_ids, (int) q, s, j, id);
+                            continue;
+                        }
                         cand[n_total].tid      = e->tids[gid];
                         cand[n_total].distance = sraw[j].distance;
                         n_total++;
@@ -10148,6 +10248,15 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
                 if (!ok) break;
                 delta_sort_candidates(cand, n_total, e->metric);
                 int nv = (n_total < K) ? n_total : K;
+                if (!use_bf && nv < K && query_ids.count > 0)
+                {
+                    for (int i = 0; i < query_ids.count; i++)
+                        remember_short_id(&short_ids, query_ids.ids[i].query, query_ids.ids[i].shard,
+                                          query_ids.ids[i].slot, query_ids.ids[i].id);
+                    short_queries++;
+                    if (nv < min_valid)
+                        min_valid = nv;
+                }
                 for (int j = 0; j < K; j++)
                 {
                     if (j < nv)
@@ -10179,6 +10288,8 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
         send_all(client_fd, &hdr, sizeof(hdr));
         return;
     }
+
+    log_legacy_cagra_short(e, &short_ids, K, min_valid, short_queries);
 
     clock_gettime(CLOCK_MONOTONIC, &t1);
     uint32_t latency_us = (uint32_t) (
@@ -24557,6 +24668,7 @@ cagra_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
         }
     }
 
+    int base_valid[CUVS_BATCH_MAX];
     CuvsResult *merge[CUVS_BATCH_MAX];
     for (int i = 0; i < Q; i++)
     {
@@ -24565,14 +24677,30 @@ cagra_batch_run_group(CuvsBatchRequest **batch, const int *gid, int n, int g)
 
         r->n_out = cagra_collect_candidates(e, raw + (size_t) i * maxk, r->k,
                                             draw ? draw + (size_t) i * n_dc : NULL, di,
-                                            r->out, &merge[i]);
+                                            r->out, &merge[i], &base_valid[i]);
     }
 
     /* The statistics go in before the merges, which run without the lock. */
     DeltaTail tail = draw ? delta_tail_pin(e) : (DeltaTail) {0};
-    int merged = 0;
+    CuvsShortIds short_ids = {0};
+    int merged = 0, nshort = 0, min_valid = maxk;
     for (int i = 0; i < Q; i++)
+    {
+        CuvsBatchRequest *r = batch[idx[i]];
+        int expected = (int) (e->n_vecs < r->k ? e->n_vecs : r->k);
+        int valid = merge[i] ? delta_finish_count(&tail, r->n_out, r->k) : r->n_out;
+
         merged += merge[i] != NULL;
+        r->ann_short = base_valid[i] < expected && valid < r->k;
+        if (r->ann_short)
+        {
+            nshort++;
+            if (valid < min_valid)
+                min_valid = valid;
+            collect_short_ids(&short_ids, e, raw + (size_t) i * maxk, expected, i);
+        }
+    }
+    log_legacy_cagra_short(e, &short_ids, maxk, min_valid, nshort);
     e->delta_cpu_last = r0->key.delta_search_mode == CUVS_DELTA_SEARCH_CPU;
     for (int i = 0; i < Q; i++)
         record_search_stat(e, CUVS_STATUS_OK, latency_us, NULL);

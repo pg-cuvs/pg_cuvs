@@ -1140,7 +1140,8 @@ typedef enum CuvsFbReason
     CUVS_FB_PAGE_HOST_BUDGET, /* page-overlay daemon host budget exhausted */
     CUVS_FB_NOT_CURRENT,     /* the build is not for the index's current relfilenode (or has no record) */
     CUVS_FB_PAGE_NOT_LOADED, /* the daemon holds no graph of the page-format index (unloaded, evicted, or not yet recovered) */
-    CUVS_FB_GRAPH_DEGREE     /* graph_degree above the GPU-searchable multi-CTA width */
+    CUVS_FB_GRAPH_DEGREE,    /* graph_degree above the GPU-searchable multi-CTA width */
+    CUVS_FB_CAGRA_SHORT_FILL /* successful legacy CAGRA search with too few candidates */
 } CuvsFbReason;
 
 #define CUVS_FB_SLOTS 128    /* > MAX_INDEXES(64); lazy slots, never freed on DROP */
@@ -1204,6 +1205,7 @@ cuvs_fb_reason_name(int r)
         case CUVS_FB_NOT_CURRENT: return "not_current";
         case CUVS_FB_PAGE_NOT_LOADED: return "page_not_loaded";
         case CUVS_FB_GRAPH_DEGREE: return "graph_degree";
+        case CUVS_FB_CAGRA_SHORT_FILL: return "cagra_short_fill";
         default:                  return "none";
     }
 }
@@ -6054,9 +6056,10 @@ page_tid_cmp(const void *a, const void *b)
 /* A SELECT in the caller's snapshot supplies the visible TID and index
  * expression. Keep policy and expression evaluation in the SQL executor. */
 static int
-cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries,
-                     int nq, int k, uint64 *filter, uint32 nfilter,
-                     uint64 *tids, float *dists, bool filter_implies_predicate)
+cuvs_cagra_sql_exact_selected(Oid index_oid, uint32 metric, int dim, const float *queries,
+                             int nq, int k, uint64 *filter, uint32 nfilter,
+                             uint64 *tids, float *dists, bool filter_implies_predicate,
+                             const int *selected)
 {
     Relation index = index_open(index_oid, AccessShareLock);
     Oid heap_oid = IndexGetRelation(index_oid, false);
@@ -6107,7 +6110,13 @@ cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries
         if (expected_dim > 0 && dim != expected_dim)
             cuvs_require_vector_dimension(index, heap, NULL, expected_dim, dim);
     }
-    memset(tids, 0, (size_t) nq * k * sizeof(*tids));
+    if (selected)
+    {
+        for (int q = 0; q < nq; q++)
+            memset(tids + (size_t) selected[q] * k, 0, k * sizeof(*tids));
+    }
+    else
+        memset(tids, 0, (size_t) nq * k * sizeof(*tids));
     if (filter)
         qsort(filter, nfilter, sizeof(*filter), page_tid_cmp);
     if (SPI_connect() != SPI_OK_CONNECT)
@@ -6151,9 +6160,10 @@ cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries
                 cuvs_require_vector_dimension(index, heap, NULL, dim, (int) vec->dim);
             for (int q = 0; q < nq; ++q)
             {
-                float dist = cuvs_cpu_distance(metric, queries + (size_t) q * dim, vec->x, dim);
-                uint64 *tt = tids + (size_t) q * k;
-                float *dd = dists + (size_t) q * k;
+                int row = selected ? selected[q] : q;
+                float dist = cuvs_cpu_distance(metric, queries + (size_t) row * dim, vec->x, dim);
+                uint64 *tt = tids + (size_t) row * k;
+                float *dd = dists + (size_t) row * k;
                 int at = counts[q];
 
                 if (!isfinite(dist))
@@ -6187,6 +6197,16 @@ cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries
     index_close(index, AccessShareLock);
     return first_count;
 }
+
+static int
+cuvs_cagra_sql_exact(Oid index_oid, uint32 metric, int dim, const float *queries,
+                     int nq, int k, uint64 *filter, uint32 nfilter,
+                     uint64_t *tids, float *dists, bool filter_implies_predicate)
+{
+    return cuvs_cagra_sql_exact_selected(index_oid, metric, dim, queries, nq, k,
+                                         filter, nfilter, tids, dists, filter_implies_predicate, NULL);
+}
+
 
 /* qsort_arg comparator: order candidates nearest-first. arg = &metric. */
 static int
@@ -8324,6 +8344,9 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
             &latency_us,
             &delta_merged);
 
+        bool ann_short = rc == CUVS_STATUS_OK &&
+            strcmp(cuvs_ipc_last_error(), CUVS_LEGACY_ANN_SHORT) == 0;
+
         /* 3S: the reply wait was aborted by a pending cancel / statement_timeout.
          * Not a GPU failure — don't touch the circuit breaker; raise the actual
          * interrupt now that the IPC socket/shm are cleaned up. */
@@ -8500,6 +8523,15 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
         /* Phase 3A-4: filter dead TIDs via tombstones (snapshot-aware). */
         if (!exact_cpu && cuvs_max_delta_rows > 0)
             cuvs_apply_tombstones(ss, index_oid);
+
+        /* A successful legacy ANN dispatch may still run out of candidates.
+         * Rank the visible rows again rather than append to the short list. */
+        if (ann_short && ss->n_results < cuvs_k)
+        {
+            ss->n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1,
+                                                 cuvs_k, NULL, 0, ss->tids, ss->distances, false);
+            cuvs_fb_record(index_oid, CUVS_FB_CAGRA_SHORT_FILL);
+        }
 
         /* Record per-search stats for pg_cuvs_last_search_* and EXPLAIN. */
         cuvs_last_latency_us   = latency_us;
@@ -11015,6 +11047,55 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
     }
 }
 
+/* Keep the full ANN answers in a mixed batch. Rank all of its short queries
+ * in one heap pass, then replace their rows in the original query order. */
+static bool
+cuvs_legacy_batch_fill(Oid index_oid, uint32 metric, const float *queries, int nq,
+                       int dim, int k, uint32 stride, uint64 *tids, float *dists)
+{
+    int *short_queries = NULL;
+    int nshort = 0;
+
+    /* The daemon caps stride at the indexed population. Padding is a
+     * short search only if it occurs inside that dispatch width. */
+    for (int q = 0; q < nq; q++)
+    {
+        const uint64 *row = tids + (size_t) q * stride;
+
+        for (uint32 j = 0; j < stride; j++)
+        {
+            if (row[j] == 0)
+            {
+                if (!short_queries)
+                    short_queries = palloc(nq * sizeof(*short_queries));
+                short_queries[nshort++] = q;
+                break;
+            }
+        }
+    }
+    if (!nshort)
+        return false;
+
+    /* The buffers already have Q*k capacity. Widen their stride in place
+     * from the end before exact search rewrites only the short rows. */
+    if (stride < (uint32) k)
+    {
+        for (int q = nq - 1; q >= 0; q--)
+        {
+            size_t from = (size_t) q * stride;
+            size_t to = (size_t) q * k;
+
+            memmove(tids + to, tids + from, stride * sizeof(*tids));
+            memmove(dists + to, dists + from, stride * sizeof(*dists));
+            memset(tids + to + stride, 0, (k - stride) * sizeof(*tids));
+        }
+    }
+    cuvs_cagra_sql_exact_selected(index_oid, metric, dim, queries, nshort, k, NULL, 0,
+                                  tids, dists, false, short_queries);
+    pfree(short_queries);
+    return true;
+}
+
 /* ----------------------------------------------------------------
  * Phase 3M: pg_cuvs_batch_search(rel regclass, queries vector[], k int)
  *   RETURNS TABLE(query_idx int, ctid tid, distance float4)
@@ -11198,6 +11279,12 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
                     Kout = (uint32_t) k;
                     rc = CUVS_STATUS_OK;
                     cuvs_fb_record(index_oid, CUVS_FB_GRAPH_DEGREE);
+                }
+                else if (rc == CUVS_STATUS_OK && cuvs_search_mode == 0 && k <= CUVS_CAGRA_MAX_K &&
+                         cuvs_legacy_batch_fill(index_oid, metric, qbuf, Q, dim, k, Kout, tids, dists))
+                {
+                    Kout = (uint32_t) k;
+                    cuvs_fb_record(index_oid, CUVS_FB_CAGRA_SHORT_FILL);
                 }
             }
 

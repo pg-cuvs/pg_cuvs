@@ -1373,6 +1373,16 @@ an index does the same. Build such an index without `CONCURRENTLY` at a quiet ti
 > prototype measured 2.02 ms to 2.69 ms under the same workload. These comparisons
 > used a read-only workload with no HOT updates.
 >
+For a legacy CAGRA index, missing candidates within the width the index can
+supply can trigger an exact search of the visible rows for the affected
+`pg_cuvs_batch_search` query or ordinary index scan. The index scan uses
+`cuvs.k` as its target. A small index can supply its whole candidate list
+without reaching that target. The exact search applies the index predicate
+and existing permissions on index expressions. Other queries in a batch keep
+their GPU candidate lists. `pg_stat_gpu_fallback` reports `cagra_short_fill`
+when this fallback runs. The daemon logs one bounded sample of invalid raw
+IDs per dispatch with a short merged result.
+
 > With legacy CAGRA indexes (#243), both functions return the TID the index
 > holds. For a row updated by HOT (an UPDATE that changes no indexed
 > column and fits in the same heap page), that TID is the root of the HOT chain, not the
