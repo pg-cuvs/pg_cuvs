@@ -34,7 +34,9 @@
 #include "catalog/pg_extension.h"
 #include "catalog/pg_opclass.h"
 #include "catalog/pg_type.h"
+#include "catalog/storage.h"
 #include "commands/defrem.h"
+#include "commands/extension.h"
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "nodes/execnodes.h"
@@ -217,14 +219,20 @@ ivf_float_to_half(float f)
 static void
 ivf_check_pgvector_version(void)
 {
-    HeapTuple ext_tup = SearchSysCache1(EXTENSIONNAME, CStringGetDatum("vector"));
+    Oid ext_oid = get_extension_oid("vector", true);
+    if (!OidIsValid(ext_oid))
+        ereport(ERROR,
+                (errcode(ERRCODE_UNDEFINED_OBJECT),
+                 errmsg("pg_cuvs_build_ivfflat: pgvector extension \"vector\" is not installed")));
+
+    HeapTuple ext_tup = SearchSysCache1(EXTENSIONOID, ObjectIdGetDatum(ext_oid));
     if (!HeapTupleIsValid(ext_tup))
         ereport(ERROR,
                 (errcode(ERRCODE_UNDEFINED_OBJECT),
                  errmsg("pg_cuvs_build_ivfflat: pgvector extension \"vector\" is not installed")));
 
     bool isnull = false;
-    Datum vdatum = SysCacheGetAttr(EXTENSIONNAME, ext_tup,
+    Datum vdatum = SysCacheGetAttr(EXTENSIONOID, ext_tup,
                                    Anum_pg_extension_extversion, &isnull);
     if (isnull)
     {
