@@ -317,11 +317,9 @@ SERVER_LDFLAGS += $(EXTRA_SERVER_LDFLAGS)
 SERVER_ALL_OBJS = src/pg_cuvs_server.o src/cuvs_objstore_server.o \
                   src/cuvs_ipc_server.o src/cuvs_util_server.o \
                   src/cuvs_build_corpus_server.o \
-                  src/cuvs_server_ivfflat_server.o \
                   src/pg_cuvs_server_test.o src/cuvs_objstore_server_test.o \
                   src/cuvs_ipc_server_test.o src/cuvs_util_server_test.o \
                   src/cuvs_build_corpus_server_test.o \
-                  src/cuvs_server_ivfflat_server_test.o \
                   src/cuvs_page_overlay_server.o src/cuvs_page_overlay_server_test.o
 $(SERVER_ALL_OBJS): $(wildcard src/*.h)
 
@@ -368,10 +366,7 @@ src/cuvs_wrapper_shim_cpu.o: src/cuvs_wrapper_shim_cpu.c src/cuvs_wrapper.h src/
 src/cuvs_page_overlay_server.o: src/cuvs_page_overlay.c src/cuvs_page_overlay.h src/cuvs_ipc.h
 	$(CC) $(SERVER_CFLAGS) -c $< -o $@
 
-src/cuvs_server_ivfflat_server.o: src/cuvs_server_ivfflat.c src/cuvs_ipc.h src/cuvs_wrapper.h
-	$(CC) $(SERVER_CFLAGS) -c $< -o $@
-
-$(SERVER_BIN): src/pg_cuvs_server.o src/cuvs_ipc_server.o src/cuvs_util_server.o src/cuvs_objstore_server.o src/cuvs_build_corpus_server.o src/cuvs_cache_policy_server.o src/cuvs_peak_meter_server.o src/cuvs_hnsw_upper_server.o src/cuvs_page_overlay_server.o src/cuvs_server_ivfflat_server.o $(WRAPPER_OBJ) $(SERVER_PAGE_GPU_OBJ)
+$(SERVER_BIN): src/pg_cuvs_server.o src/cuvs_ipc_server.o src/cuvs_util_server.o src/cuvs_objstore_server.o src/cuvs_build_corpus_server.o src/cuvs_cache_policy_server.o src/cuvs_peak_meter_server.o src/cuvs_hnsw_upper_server.o src/cuvs_page_overlay_server.o $(WRAPPER_OBJ) $(SERVER_PAGE_GPU_OBJ)
 	$(CXX) -o $@ $^ $(SERVER_LDFLAGS)
 
 server: $(SERVER_BIN)
@@ -417,10 +412,7 @@ src/cuvs_hnsw_upper_server_test.o: src/cuvs_hnsw_upper.c src/cuvs_hnsw_upper.h
 src/cuvs_page_overlay_server_test.o: src/cuvs_page_overlay.c src/cuvs_page_overlay.h src/cuvs_ipc.h
 	$(CC) $(SERVER_TEST_CFLAGS) -c $< -o $@
 
-src/cuvs_server_ivfflat_server_test.o: src/cuvs_server_ivfflat.c src/cuvs_ipc.h src/cuvs_wrapper.h
-	$(CC) $(SERVER_TEST_CFLAGS) -c $< -o $@
-
-$(SERVER_TEST_BIN): src/pg_cuvs_server_test.o src/cuvs_ipc_server_test.o src/cuvs_util_server_test.o src/cuvs_objstore_server_test.o src/cuvs_build_corpus_server_test.o src/cuvs_cache_policy_server_test.o src/cuvs_peak_meter_server_test.o src/cuvs_hnsw_upper_server_test.o src/cuvs_page_overlay_server_test.o src/cuvs_server_ivfflat_server_test.o $(WRAPPER_OBJ) $(SERVER_PAGE_GPU_OBJ)
+$(SERVER_TEST_BIN): src/pg_cuvs_server_test.o src/cuvs_ipc_server_test.o src/cuvs_util_server_test.o src/cuvs_objstore_server_test.o src/cuvs_build_corpus_server_test.o src/cuvs_cache_policy_server_test.o src/cuvs_peak_meter_server_test.o src/cuvs_hnsw_upper_server_test.o src/cuvs_page_overlay_server_test.o $(WRAPPER_OBJ) $(SERVER_PAGE_GPU_OBJ)
 	$(CXX) -o $@ $^ $(SERVER_LDFLAGS)
 
 server-test: $(SERVER_TEST_BIN)

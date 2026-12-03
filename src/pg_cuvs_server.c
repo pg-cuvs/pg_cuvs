@@ -50,7 +50,8 @@
 #include "cuvs_hnsw_build_common.h"
 #include "cuvs_hnsw_upper.h"
 #include "cuvs_objstore.h"
-#include "cuvs_build_corpus.h"   /* ADR-057: cuvs_fd_recv (SCM_RIGHTS build payload) */
+#include "cuvs_build_corpus.h"
+#include "cuvs_server_ivfflat.c"   /* ADR-057: cuvs_fd_recv (SCM_RIGHTS build payload) */
 #include "cuvs_lw_policy.h"      /* I4 / ADR-088: large_workspace overflow policy */
 #include <curl/curl.h>
 
@@ -24346,10 +24347,7 @@ connection_thread(void *arg)
             handle_build_ivfpq(client_fd, &cmd);
             break;
         case CUVS_OP_TRAIN_IVF_FLAT:
-            {
-                extern void handle_train_ivfflat(int client_fd, const CuvsCmdFrame *cmd);
-                handle_train_ivfflat(client_fd, &cmd);
-            }
+            handle_train_ivfflat(client_fd, &cmd);
             break;
         case CUVS_OP_BUILD_FLAT:
             handle_build_flat(client_fd, &cmd);   /* ADR-073 */

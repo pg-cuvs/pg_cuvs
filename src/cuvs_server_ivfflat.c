@@ -29,7 +29,7 @@ send_train_error(int client_fd, uint32_t status, const char *msg)
     (void) cuvs_fd_send(client_fd, -1, &hdr, sizeof(hdr));
 }
 
-void
+static void
 handle_train_ivfflat(int client_fd, const CuvsCmdFrame *cmd)
 {
     int64_t  n_vecs = cmd->n_vecs;

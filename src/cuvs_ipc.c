@@ -4034,10 +4034,11 @@ cuvs_ipc_train_ivfflat(
     if (make_shm_key(shm_key, sizeof(shm_key)) != 0)
         return CUVS_STATUS_ERROR;
 
-    shm_fd = shm_open(shm_key, O_CREAT | O_EXCL | O_RDWR, 0600);
+    shm_fd = shm_open(shm_key, O_CREAT | O_EXCL | O_RDWR, 0644);
     if (shm_fd < 0)
         return CUVS_STATUS_ERROR;
-    if (ftruncate(shm_fd, (off_t) vec_bytes) != 0)
+    fchmod(shm_fd, 0644);
+    if ((errno = cuvs_shm_reserve(shm_fd, 0, vec_bytes, g_ipc_shm_err, sizeof(g_ipc_shm_err))) != 0)
         goto cleanup;
     shm_ptr = mmap(NULL, vec_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
     if (shm_ptr == MAP_FAILED)
