@@ -252,6 +252,33 @@ SELECT count(*) AS leftover_bad_indexes
 FROM pg_class
 WHERE relname IN ('ivf_bad_l1', 'ivf_bad_jaccard', 'ivf_bad_type', 'ivf_bad_lists');
 
+-- Expression constraints (CREATE INDEX parity: immutability incl. default args, no subquery/agg/syscol/clause injection)
+CREATE FUNCTION _ivf_volatile_bit(v vector) RETURNS bit(8)
+LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN binary_quantize(v)::bit(8); END $$;
+CREATE FUNCTION _ivf_stable_bit(v vector) RETURNS bit(8)
+LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN binary_quantize(v)::bit(8); END $$;
+CREATE FUNCTION _ivf_default_volatile_bit(v vector, r float8 DEFAULT random()) RETURNS bit(8)
+LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN binary_quantize(v)::bit(8); END $$;
+
+\set ON_ERROR_STOP off
+-- Independent parity check against PostgreSQL CREATE INDEX
+CREATE INDEX ivf_pg_bad_vol ON ivf_bit USING ivfflat ((_ivf_volatile_bit(v)) bit_hamming_ops) WITH (lists = 4);
+SELECT pg_cuvs_build_ivfflat('ivf_bit'::regclass, '_ivf_volatile_bit(v)', 'ivf_bad_vol', 4, 'bit_hamming_ops');
+SELECT pg_cuvs_build_ivfflat('ivf_bit'::regclass, '_ivf_stable_bit(v)', 'ivf_bad_stb', 4, 'bit_hamming_ops');
+SELECT pg_cuvs_build_ivfflat('ivf_bit'::regclass, '_ivf_default_volatile_bit(v)', 'ivf_bad_defvol', 4, 'bit_hamming_ops');
+SELECT pg_cuvs_build_ivfflat('ivf_bit'::regclass, '(SELECT b FROM ivf_bit LIMIT 1)', 'ivf_bad_subq', 4, 'bit_hamming_ops');
+SELECT pg_cuvs_build_ivfflat('ivf_bit'::regclass, 'max(b::text)::bit(8)', 'ivf_bad_agg', 4, 'bit_hamming_ops');
+SELECT pg_cuvs_build_ivfflat('ivf_bit'::regclass, 'lpad(ctid::text, 8, ''0'')::bit(8)', 'ivf_bad_sys', 4, 'bit_hamming_ops');
+SELECT pg_cuvs_build_ivfflat('ivf_bit'::regclass, 'ctid', 'ivf_bad_plain_sys', 4, 'bit_hamming_ops');
+SELECT pg_cuvs_build_ivfflat('ivf_bit'::regclass, 'b) FROM ivf_bit WHERE true --', 'ivf_bad_inj', 4, 'bit_hamming_ops');
+\set ON_ERROR_STOP on
+
+SELECT count(*) AS leftover_bad_expr_indexes
+FROM pg_class
+WHERE relname IN ('ivf_bad_vol', 'ivf_bad_stb', 'ivf_bad_defvol', 'ivf_bad_subq', 'ivf_bad_agg', 'ivf_bad_sys', 'ivf_bad_plain_sys', 'ivf_bad_inj');
+
+DROP FUNCTION _ivf_volatile_bit(vector), _ivf_stable_bit(vector), _ivf_default_volatile_bit(vector, float8);
+
 -- Non-owner refusal
 CREATE ROLE ivf_non_owner_role;
 GRANT USAGE ON SCHEMA public TO ivf_non_owner_role;

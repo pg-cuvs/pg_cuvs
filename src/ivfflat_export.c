@@ -43,7 +43,12 @@
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/parsenodes.h"
+#include "optimizer/optimizer.h"
 #include "parser/analyze.h"
+#include "parser/parse_collate.h"
+#include "parser/parse_expr.h"
+#include "parser/parse_node.h"
+#include "parser/parse_relation.h"
 #include "parser/parser.h"
 #include "storage/bufmgr.h"
 #include "storage/bufpage.h"
@@ -473,6 +478,27 @@ ivf_commit_page(Relation index, Buffer buf, bool use_wal)
 
 /* ---- Expression parsing helper for expression indexes (e.g. binary_quantize(v)::bit(768)) ---- */
 
+static bool
+ivf_expr_var_walker(Node *node, void *context)
+{
+    if (node == NULL)
+        return false;
+    if (IsA(node, Var))
+    {
+        Var *var = (Var *) node;
+        if (var->varno != 1 || var->varlevelsup != 0)
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_COLUMN_REFERENCE),
+                     errmsg("pg_cuvs_build_ivfflat: index expression may only reference columns of the target table")));
+        if (var->varattno <= 0)
+            ereport(ERROR,
+                    (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                     errmsg("index creation on system columns is not supported")));
+        return false;
+    }
+    return expression_tree_walker(node, ivf_expr_var_walker, context);
+}
+
 static Node *
 ivf_parse_index_expr(Relation heap_rel, const char *expr_text)
 {
@@ -480,8 +506,8 @@ ivf_parse_index_expr(Relation heap_rel, const char *expr_text)
     const char *rel = RelationGetRelationName(heap_rel);
     StringInfoData sql;
     initStringInfo(&sql);
-    appendStringInfo(&sql, "SELECT (%s) FROM %s.%s",
-                     expr_text, quote_identifier(nsp), quote_identifier(rel));
+    appendStringInfo(&sql, "CREATE INDEX _pg_cuvs_ivf_expr ON %s.%s ((%s))",
+                     quote_identifier(nsp), quote_identifier(rel), expr_text);
 
     List *parsetree_list = raw_parser(sql.data, RAW_PARSE_DEFAULT);
     if (list_length(parsetree_list) != 1)
@@ -490,15 +516,46 @@ ivf_parse_index_expr(Relation heap_rel, const char *expr_text)
                  errmsg("pg_cuvs_build_ivfflat: invalid index expression \"%s\"", expr_text)));
 
     RawStmt *raw = linitial_node(RawStmt, parsetree_list);
-    Query   *q = parse_analyze_fixedparams(raw, sql.data, NULL, 0, NULL);
-    if (list_length(q->targetList) != 1)
+    if (!IsA(raw->stmt, IndexStmt))
         ereport(ERROR,
                 (errcode(ERRCODE_SYNTAX_ERROR),
-                 errmsg("pg_cuvs_build_ivfflat: index expression must return a single column")));
+                 errmsg("pg_cuvs_build_ivfflat: invalid index expression \"%s\"", expr_text)));
 
-    TargetEntry *tle = linitial_node(TargetEntry, q->targetList);
+    IndexStmt *istmt = (IndexStmt *) raw->stmt;
+    if (list_length(istmt->indexParams) != 1 || istmt->whereClause != NULL)
+        ereport(ERROR,
+                (errcode(ERRCODE_SYNTAX_ERROR),
+                 errmsg("pg_cuvs_build_ivfflat: invalid index expression \"%s\"", expr_text)));
+
+    IndexElem *ielem = linitial_node(IndexElem, istmt->indexParams);
+    if (ielem->expr == NULL)
+        ereport(ERROR,
+                (errcode(ERRCODE_SYNTAX_ERROR),
+                 errmsg("pg_cuvs_build_ivfflat: invalid index expression \"%s\"", expr_text)));
+
+    ParseState *pstate = make_parsestate(NULL);
+    pstate->p_sourcetext = sql.data;
+    ParseNamespaceItem *nsitem = addRangeTableEntryForRelation(pstate, heap_rel,
+                                                               AccessShareLock,
+                                                               NULL, false, true);
+    addNSItemToQuery(pstate, nsitem, false, true, true);
+
+    /* Transform using PostgreSQL's own EXPR_KIND_INDEX_EXPRESSION rules
+     * (automatically rejects subqueries, aggregates, window functions, SRFs). */
+    Node *expr = transformExpr(pstate, ielem->expr, EXPR_KIND_INDEX_EXPRESSION);
+    assign_expr_collations(pstate, expr);
+    free_parsestate(pstate);
     pfree(sql.data);
-    return (Node *) copyObject(tle->expr);
+
+    /* Match PostgreSQL ComputeIndexAttrs: reject system columns and require
+     * immutability via contain_mutable_functions_after_planning only. */
+    ivf_expr_var_walker(expr, NULL);
+    if (contain_mutable_functions_after_planning((Expr *) expr))
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+                 errmsg("functions in index expression must be marked IMMUTABLE")));
+
+    return (Node *) copyObject(expr);
 }
 
 /* ---- Main SQL entry point ---- */
@@ -554,6 +611,11 @@ pg_cuvs_build_ivfflat(PG_FUNCTION_ARGS)
     int32 key_typmod = -1;
     Oid key_collation = InvalidOid;
     List *col_names = list_make1(makeString(pstrdup(col_or_expr)));
+
+    if (attnum < 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("index creation on system columns is not supported")));
 
     if (attnum != InvalidAttrNumber)
     {
@@ -863,8 +925,12 @@ pg_cuvs_build_ivfflat(PG_FUNCTION_ARGS)
 
     MemoryContextDelete(scan_cxt);
     CacheInvalidateRelcache(index_rel);
-    index_close(index_rel, AccessExclusiveLock);
-    table_close(heap_rel, ShareLock);
+    /* Retain ShareLock on heap_rel and AccessExclusiveLock on index_rel until
+     * transaction commit/abort, matching PostgreSQL DefineIndex, so concurrent
+     * writers cannot slip rows into the heap before the new index becomes
+     * visible in the catalog. */
+    index_close(index_rel, NoLock);
+    table_close(heap_rel, NoLock);
     CommandCounterIncrement();
 
     (void) nsp_oid;
