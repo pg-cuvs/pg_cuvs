@@ -4013,6 +4013,7 @@ cuvs_ipc_train_ivfflat(
     int  sock = -1;
     int  reply_fd = -1;
     int  rc = CUVS_STATUS_ERROR;
+    int  ro_in_fd = -1;
     size_t vec_bytes;
     size_t centers_bytes;
     size_t labels_bytes;
@@ -4034,10 +4035,14 @@ cuvs_ipc_train_ivfflat(
     if (make_shm_key(shm_key, sizeof(shm_key)) != 0)
         return CUVS_STATUS_ERROR;
 
-    shm_fd = shm_open(shm_key, O_CREAT | O_EXCL | O_RDWR, 0644);
+    shm_fd = shm_open(shm_key, O_CREAT | O_EXCL | O_RDWR, 0600);
     if (shm_fd < 0)
         return CUVS_STATUS_ERROR;
-    fchmod(shm_fd, 0644);
+    ro_in_fd = shm_open(shm_key, O_RDONLY, 0);
+    shm_unlink(shm_key);
+    if (ro_in_fd < 0)
+        goto cleanup;
+    fchmod(shm_fd, 0600);
     if ((errno = cuvs_shm_reserve(shm_fd, 0, vec_bytes, g_ipc_shm_err, sizeof(g_ipc_shm_err))) != 0)
         goto cleanup;
     shm_ptr = mmap(NULL, vec_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
@@ -4046,6 +4051,8 @@ cuvs_ipc_train_ivfflat(
     memcpy(shm_ptr, vecs, vec_bytes);
     munmap(shm_ptr, vec_bytes);
     shm_ptr = MAP_FAILED;
+    close(shm_fd);
+    shm_fd = -1;
 
     sock = uds_connect(socket_path);
     if (sock < 0) {
@@ -4061,10 +4068,17 @@ cuvs_ipc_train_ivfflat(
     cmd.metric       = metric;
     cmd.n_lists      = n_lists;
     cmd.search_width = binary_mode ? 1u : 0u;
-    strncpy(cmd.shm_key, shm_key, sizeof(cmd.shm_key) - 1);
 
     if (send_cmd(sock, &cmd) < 0)
         goto cleanup;
+
+    {
+        uint8_t fd_tag = 1;
+        if (cuvs_fd_send(sock, ro_in_fd, &fd_tag, sizeof(fd_tag)) < 0)
+            goto cleanup;
+    }
+    close(ro_in_fd);
+    ro_in_fd = -1;
 
     CuvsReplyHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -4098,10 +4112,10 @@ cleanup:
         munmap(shm_ptr, vec_bytes);
     if (sock >= 0)
         close(sock);
-    if (shm_fd >= 0) {
+    if (ro_in_fd >= 0)
+        close(ro_in_fd);
+    if (shm_fd >= 0)
         close(shm_fd);
-        shm_unlink(shm_key);
-    }
     return rc;
 }
 

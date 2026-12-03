@@ -53,9 +53,10 @@ handle_train_ivfflat(int client_fd, const CuvsCmdFrame *cmd)
     size_t labels_bytes = (size_t) n_vecs * sizeof(uint32_t);
     size_t reply_bytes = centers_bytes + labels_bytes;
 
-    int in_fd = shm_open(cmd->shm_key, O_RDONLY, 0);
-    if (in_fd < 0) {
-        send_train_error(client_fd, CUVS_STATUS_ERROR, "shm_open input failed");
+    uint8_t fd_tag = 0;
+    int in_fd = -1;
+    if (cuvs_fd_recv(client_fd, &fd_tag, sizeof(fd_tag), &in_fd) < 0 || in_fd < 0) {
+        send_train_error(client_fd, CUVS_STATUS_ERROR, "receive input shm fd failed");
         return;
     }
     struct stat st;
