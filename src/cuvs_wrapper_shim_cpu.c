@@ -462,6 +462,22 @@ static int shim_cagra_too_many(CuvsCagraIndex index, int top_k)
     return bk > CUVS_CAGRA_MAX_K;
 }
 
+/* A successful ANN dispatch can return a padded result short of k. */
+static void
+shim_cagra_short_fill(const ShimIndex *ix, int n_queries, int top_k, CuvsSearchResult *results)
+{
+    const char *cap = getenv("CUVS_SHIM_CAGRA_RETURN_AT_MOST");
+    int keep = cap ? atoi(cap) : 0;
+
+    if (keep <= 0 || keep >= top_k)
+        return;
+    for (int q = 0; q < n_queries; q++)
+        for (int j = keep; j < top_k; j++) {
+            results[(size_t) q * top_k + j].item_id = CUVS_PAD_ITEM_ID;
+            results[(size_t) q * top_k + j].distance = cuvs_pad_distance(ix->metric);
+        }
+}
+
 int
 cuvs_cagra_search(CuvsCagraIndex index, const float *query_vec, int dim,
                   int top_k, CuvsSearchResult *results, int device_id,
@@ -478,7 +494,10 @@ cuvs_cagra_search(CuvsCagraIndex index, const float *query_vec, int dim,
                  CUVS_CAGRA_MAX_K, top_k);
         return 1;
     }
-    return cuvs_bf_search((CuvsBfIndex)index, query_vec, dim, top_k, results, device_id);
+    int rc = cuvs_bf_search((CuvsBfIndex)index, query_vec, dim, top_k, results, device_id);
+    if (rc == 0)
+        shim_cagra_short_fill((const ShimIndex *) index, 1, top_k, results);
+    return rc;
 }
 
 int
@@ -564,24 +583,13 @@ int cuvs_cagra_search_batch(CuvsCagraIndex index, const float *queries,
                             uint32_t itopk_size, uint32_t search_width)
 {
     int rc;
-    const char *cap = getenv("CUVS_SHIM_CAGRA_RETURN_AT_MOST");
-
     (void)search_width;
     if (cuvs_cagra_unsearchable_degree(index, (uint32_t) n_queries, top_k, itopk_size, device_id))
         return CUVS_SEARCH_FAILED_GRAPH_DEGREE;
     if (shim_cagra_too_many(index, top_k)) return 1;   /* as the real CAGRA search: it cannot return more */
     rc = shim_search_batch((ShimIndex *)index, queries, n_queries, dim, top_k, results);
-    /* Test double: an approximate graph search may return fewer results than asked although the index holds more
-     * (seen on an RTX A6000); with this set, a query gets at most that many, the rest is padding. */
-    if (rc == 0 && cap && atoi(cap) > 0 && top_k > atoi(cap)) {
-        int keep = atoi(cap);
-        ShimIndex *ix = (ShimIndex *)index;
-        for (int q = 0; q < n_queries; q++)
-            for (int j = keep; j < top_k; j++) {
-                results[(size_t)q * top_k + j].item_id = CUVS_PAD_ITEM_ID;
-                results[(size_t)q * top_k + j].distance = cuvs_pad_distance(ix->metric);
-            }
-    }
+    if (rc == 0)
+        shim_cagra_short_fill((const ShimIndex *) index, n_queries, top_k, results);
     return rc;
 }
 

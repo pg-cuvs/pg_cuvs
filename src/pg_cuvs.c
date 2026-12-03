@@ -1140,7 +1140,8 @@ typedef enum CuvsFbReason
     CUVS_FB_PAGE_HOST_BUDGET, /* page-overlay daemon host budget exhausted */
     CUVS_FB_NOT_CURRENT,     /* the build is not for the index's current relfilenode (or has no record) */
     CUVS_FB_PAGE_NOT_LOADED, /* the daemon holds no graph of the page-format index (unloaded, evicted, or not yet recovered) */
-    CUVS_FB_GRAPH_DEGREE     /* graph_degree above the GPU-searchable multi-CTA width */
+    CUVS_FB_GRAPH_DEGREE,    /* graph_degree above the GPU-searchable multi-CTA width */
+    CUVS_FB_CAGRA_SHORT_FILL /* successful legacy CAGRA search with too few candidates */
 } CuvsFbReason;
 
 #define CUVS_FB_SLOTS 128    /* > MAX_INDEXES(64); lazy slots, never freed on DROP */
@@ -1204,6 +1205,7 @@ cuvs_fb_reason_name(int r)
         case CUVS_FB_NOT_CURRENT: return "not_current";
         case CUVS_FB_PAGE_NOT_LOADED: return "page_not_loaded";
         case CUVS_FB_GRAPH_DEGREE: return "graph_degree";
+        case CUVS_FB_CAGRA_SHORT_FILL: return "cagra_short_fill";
         default:                  return "none";
     }
 }
@@ -8501,6 +8503,16 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
         if (!exact_cpu && cuvs_max_delta_rows > 0)
             cuvs_apply_tombstones(ss, index_oid);
 
+        /* A successful legacy ANN dispatch may still run out of candidates.
+         * Rank the visible rows again rather than append to the short list. */
+        if (!exact_cpu && cuvs_search_mode == 0 && k <= CUVS_CAGRA_MAX_K &&
+            ss->n_results < cuvs_k)
+        {
+            ss->n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1,
+                                                 cuvs_k, NULL, 0, ss->tids, ss->distances, false);
+            cuvs_fb_record(index_oid, CUVS_FB_CAGRA_SHORT_FILL);
+        }
+
         /* Record per-search stats for pg_cuvs_last_search_* and EXPLAIN. */
         cuvs_last_latency_us   = latency_us;
         cuvs_last_n_results    = ss->n_results;
@@ -11015,6 +11027,70 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
     }
 }
 
+/* Keep the full ANN answers in a mixed batch. Rank all of its short queries
+ * in one heap pass, then replace their rows in the original query order. */
+static bool
+cuvs_legacy_batch_fill(Oid index_oid, uint32 metric, const float *queries, int nq,
+                       int dim, int k, uint32 stride, uint64 *tids, float *dists)
+{
+    int *short_queries = NULL;
+    int nshort = 0;
+
+    if (stride < (uint32) k)
+    {
+        cuvs_cagra_sql_exact(index_oid, metric, dim, queries, nq, k, NULL, 0,
+                             tids, dists, false);
+        return true;
+    }
+
+    for (int q = 0; q < nq; q++)
+    {
+        const uint64 *row = tids + (size_t) q * k;
+
+        for (int j = 0; j < k; j++)
+        {
+            if (row[j] == 0)
+            {
+                if (!short_queries)
+                    short_queries = palloc(nq * sizeof(*short_queries));
+                short_queries[nshort++] = q;
+                break;
+            }
+        }
+    }
+    if (!nshort)
+        return false;
+
+    if (nshort == nq)
+        cuvs_cagra_sql_exact(index_oid, metric, dim, queries, nq, k, NULL, 0,
+                             tids, dists, false);
+    else
+    {
+        float *subset = palloc((size_t) nshort * dim * sizeof(*subset));
+        uint64 *filled_tids = palloc((size_t) nshort * k * sizeof(*filled_tids));
+        float *filled_dists = palloc0((size_t) nshort * k * sizeof(*filled_dists));
+
+        for (int i = 0; i < nshort; i++)
+            memcpy(subset + (size_t) i * dim, queries + (size_t) short_queries[i] * dim,
+                   dim * sizeof(*subset));
+        cuvs_cagra_sql_exact(index_oid, metric, dim, subset, nshort, k, NULL, 0,
+                             filled_tids, filled_dists, false);
+        for (int i = 0; i < nshort; i++)
+        {
+            size_t target = (size_t) short_queries[i] * k;
+            size_t source = (size_t) i * k;
+
+            memcpy(tids + target, filled_tids + source, k * sizeof(*tids));
+            memcpy(dists + target, filled_dists + source, k * sizeof(*dists));
+        }
+        pfree(filled_dists);
+        pfree(filled_tids);
+        pfree(subset);
+    }
+    pfree(short_queries);
+    return true;
+}
+
 /* ----------------------------------------------------------------
  * Phase 3M: pg_cuvs_batch_search(rel regclass, queries vector[], k int)
  *   RETURNS TABLE(query_idx int, ctid tid, distance float4)
@@ -11198,6 +11274,12 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
                     Kout = (uint32_t) k;
                     rc = CUVS_STATUS_OK;
                     cuvs_fb_record(index_oid, CUVS_FB_GRAPH_DEGREE);
+                }
+                else if (rc == CUVS_STATUS_OK && cuvs_search_mode == 0 && k <= CUVS_CAGRA_MAX_K &&
+                         cuvs_legacy_batch_fill(index_oid, metric, qbuf, Q, dim, k, Kout, tids, dists))
+                {
+                    Kout = (uint32_t) k;
+                    cuvs_fb_record(index_oid, CUVS_FB_CAGRA_SHORT_FILL);
                 }
             }
 

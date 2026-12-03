@@ -8464,6 +8464,36 @@ delta_finish_candidates(const DeltaTail *tail, const float *query,
 }
 
 /* Map base result IDs, dropping GPU padding. */
+/* Log a bounded sample of the unusable raw cuVS IDs before releasing the
+ * batch buffer. Padding beyond the indexed row count is expected. */
+static void
+log_legacy_cagra_short(const IndexEntry *e, const CuvsSearchResult *raw,
+                       int k, int valid, int64_t rows, int64_t offset, int query, int shard)
+{
+    char sample[8 * 40];
+    size_t used = 0;
+    int logged = 0;
+    int expected = (int) (rows < k ? rows : k);
+
+    if (valid >= expected)
+        return;
+    sample[0] = '\0';
+    for (int i = 0; i < k && logged < 8; i++)
+    {
+        int64_t id = raw[i].item_id;
+
+        if (id >= 0 && id < rows && offset + id >= 0 && offset + id < e->n_vecs &&
+            e->tids[offset + id])
+            continue;
+        used += (size_t) snprintf(sample + used, sizeof(sample) - used,
+                                  "%s%d:%lld", logged ? "," : "", i, (long long) id);
+        logged++;
+    }
+    LOG_WARN("[cagra_short_fill] db=%u idx=%u query=%d shard=%d requested=%d valid=%d "
+             "raw_invalid_slot_ids=%s\n",
+             e->db_oid, e->index_oid, query, shard, k, valid, sample);
+}
+
 static int
 cagra_finish_one(const IndexEntry *e, const CuvsSearchResult *base, int k, CuvsResult *out)
 {
@@ -8471,10 +8501,11 @@ cagra_finish_one(const IndexEntry *e, const CuvsSearchResult *base, int k, CuvsR
     for (int i = 0; i < k; i++)
     {
         int64_t id = base[i].item_id;
-        if (id < 0 || id >= e->n_vecs)
+        if (id < 0 || id >= e->n_vecs || e->tids[id] == 0)
             continue;
         out[n++] = (CuvsResult) {.tid = e->tids[id], .distance = base[i].distance};
     }
+    log_legacy_cagra_short(e, base, k, n, e->n_vecs, 0, 0, -1);
     return n;
 }
 
@@ -9506,16 +9537,20 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         for (int s = 0; s < sc; s++)
         {
             int64_t toff = args[s].tid_offset;
+            int before = n_total;
             for (int j = 0; j < args[s].sk; j++)
             {
                 int64_t id = args[s].out[j].item_id;
                 if (id < 0 || id >= args[s].shard_n_vecs) continue;
                 int64_t gid = toff + id;
-                if (gid < 0 || gid >= e->n_vecs) continue;
+                if (gid < 0 || gid >= e->n_vecs || e->tids[gid] == 0) continue;
                 cand[n_total].tid      = e->tids[gid];
                 cand[n_total].distance = args[s].out[j].distance;
                 n_total++;
             }
+            if (!use_bf)
+                log_legacy_cagra_short(e, args[s].out, args[s].sk, n_total - before,
+                                       args[s].shard_n_vecs, toff, 0, s);
             free(args[s].out);
         }
         free(args); free(threads);
@@ -10096,11 +10131,21 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
                 too_wide = !use_bf && ret == CUVS_SEARCH_FAILED_GRAPH_DEGREE;
             }
             else
-                for (size_t i = 0; i < (size_t) Q * (size_t) K; i++)
+                for (uint32_t q = 0; q < Q; q++)
                 {
-                    int64_t id = raw[i].item_id;
-                    out[i].tid      = (id < 0 || id >= e->n_vecs) ? 0 : e->tids[id];
-                    out[i].distance = raw[i].distance;
+                    size_t first = (size_t) q * K;
+                    int valid = 0;
+
+                    for (int j = 0; j < K; j++)
+                    {
+                        size_t i = first + j;
+                        int64_t id = raw[i].item_id;
+                        out[i].tid      = (id < 0 || id >= e->n_vecs) ? 0 : e->tids[id];
+                        out[i].distance = raw[i].distance;
+                        valid += out[i].tid != 0;
+                    }
+                    if (!use_bf)
+                        log_legacy_cagra_short(e, raw + first, K, valid, e->n_vecs, 0, (int) q, -1);
                 }
             free(raw);
         }
@@ -10134,16 +10179,20 @@ handle_search_batch(int client_fd, const CuvsCmdFrame *cmd)
                         : cuvs_cagra_search(sh->handle, query, dim, sk, sraw,
                                              sh->gpu_device_id, cmd->itopk_size, cmd->search_width);
                     if (ret != 0) { ok = 0; too_wide = !use_bf && ret == CUVS_SEARCH_FAILED_GRAPH_DEGREE; break; }
+                    int before = n_total;
                     for (int j = 0; j < sk; j++)
                     {
                         int64_t id = sraw[j].item_id;
                         if (id < 0 || id >= sh->n_vecs) continue;
                         int64_t gid = sh->tid_offset + id;
-                        if (gid < 0 || gid >= e->n_vecs) continue;
+                        if (gid < 0 || gid >= e->n_vecs || e->tids[gid] == 0) continue;
                         cand[n_total].tid      = e->tids[gid];
                         cand[n_total].distance = sraw[j].distance;
                         n_total++;
                     }
+                    if (!use_bf)
+                        log_legacy_cagra_short(e, sraw, sk, n_total - before,
+                                               sh->n_vecs, sh->tid_offset, (int) q, s);
                 }
                 if (!ok) break;
                 delta_sort_candidates(cand, n_total, e->metric);

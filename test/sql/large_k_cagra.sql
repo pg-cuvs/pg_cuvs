@@ -18,9 +18,22 @@ WITH got AS (SELECT t.id FROM pg_cuvs_batch_search('lk_t'::regclass, ARRAY['[0.5
 SELECT (SELECT count(*) FROM got) AS got, (SELECT count(*) FROM want) AS want,
        (SELECT count(*) FROM got JOIN want USING (id)) AS common;
 
--- 2. an index scan with cuvs.k above the limit
-SET cuvs.k = 2000;
+-- 2. an index scan at and above the CAGRA limit
+SET cuvs.k = 1024;
+SET cuvs.cagra_batch_wait_us = 0;
 SET enable_seqscan = off;
+DO $$
+DECLARE
+  n bigint;
+BEGIN
+  SELECT count(*) INTO n
+    FROM (SELECT id FROM lk_t ORDER BY v <-> '[0.5,0.2,0.3,0]' LIMIT 1024) s;
+  IF n <> 1024 OR pg_cuvs_last_search_index() IS DISTINCT FROM 'lk_idx'::regclass::oid THEN
+    RAISE EXCEPTION 'expected 1024 rows from a CAGRA index scan, got %', n;
+  END IF;
+END $$;
+RESET cuvs.cagra_batch_wait_us;
+SET cuvs.k = 2000;
 SELECT count(*) FROM (SELECT id FROM lk_t ORDER BY v <-> '[0.5,0.2,0.3,0]' LIMIT 1500) s;
 RESET enable_seqscan;
 RESET cuvs.k;
