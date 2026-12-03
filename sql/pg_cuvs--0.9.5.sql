@@ -1143,3 +1143,23 @@ GRANT SELECT ON pg_stat_gpu_search, pg_stat_gpu_cache, pg_stat_gpu_fallback, pg_
 -- else: the function returns no row (not an error) to any other role, as pg_cuvs_gpu_cache_stats does. EXECUTE
 -- was granted to pg_monitor only, so a pg_read_all_stats member got "permission denied".
 GRANT EXECUTE ON FUNCTION pg_cuvs_memory_status() TO PUBLIC;
+
+-- D-07a (WBS 2.1): GPU-accelerated IVF-Flat training exported directly into a
+-- standard pgvector ivfflat index. EXECUTE stays with PUBLIC; the C function
+-- enforces table ownership (object_ownercheck) before touching any catalog or
+-- daemon state.
+CREATE FUNCTION pg_cuvs_build_ivfflat(
+    table_oid   regclass,
+    col_or_expr text,
+    index_name  text,
+    lists       integer DEFAULT 100,
+    opclass     text DEFAULT 'vector_l2_ops'
+)
+RETURNS oid
+AS 'MODULE_PATHNAME', 'pg_cuvs_build_ivfflat'
+LANGUAGE C VOLATILE STRICT;
+
+COMMENT ON FUNCTION pg_cuvs_build_ivfflat(regclass, text, text, integer, text) IS
+  'Build a standard pgvector ivfflat index using GPU IVF-Flat training. '
+  'Supports vector (l2/ip/cosine), halfvec (l2/ip/cosine), and bit (hamming, '
+  'column or expression) on verified pgvector 0.7/0.8 formats. Requires table ownership.';

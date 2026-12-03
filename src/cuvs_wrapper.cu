@@ -28,6 +28,7 @@
 #include "cuvs_hnsw_nn_upper_contract.h"
 #include "cuvs_hnsw_nn_center.h"
 #include <cuvs/neighbors/hnsw.hpp>   /* Phase 3I-1: CPU HNSW fallback */
+#include <cuvs/neighbors/ivf_flat.hpp> /* D-07(a): GPU IVF-Flat training for pgvector export */
 #include <cuvs/neighbors/ivf_pq.hpp> /* 3P: IVF-PQ index */
 #include <cuvs/neighbors/nn_descent.hpp> /* has_enough_device_memory (CAGRA AUTO kNN choice) */
 #include <thrust/execution_policy.h>
@@ -3466,6 +3467,95 @@ cuvs_ivfpq_free(CuvsIvfPqIndex index, int device_id)
         if (cudaSetDevice(device_id) != cudaSuccess)
             fprintf(stderr, "[cuvs_ivfpq_free] cudaSetDevice(%d) failed\n", device_id);
         delete static_cast<CuvsIvfPqIndexImpl *>(index);
+    }
+}
+
+extern "C" int
+cuvs_ivfflat_train(const float *vecs, int64_t n_vecs, int dim,
+                   uint32_t metric, uint32_t n_lists, int binary_mode,
+                   int device_id, float *centers_out, uint32_t *labels_out)
+{
+    if (!vecs || !centers_out || !labels_out || n_vecs <= 0 || dim <= 0 ||
+        n_lists == 0 || (int64_t) n_lists > n_vecs)
+        return -1;
+
+    PooledRes _pr(device_id);
+    try {
+        raft::device_resources &res = _pr.get();
+        auto stream = raft::resource::get_cuda_stream(res);
+
+        auto d_vecs = raft::make_device_matrix<float, int64_t>(res, n_vecs, dim);
+        raft::copy(d_vecs.data_handle(), vecs, (size_t) n_vecs * (size_t) dim, stream);
+
+        cuvs::neighbors::ivf_flat::index_params params;
+        params.n_lists = n_lists;
+        params.metric = binary_mode ? cuvs::distance::DistanceType::L2Expanded
+                                    : to_cuvs_metric(metric);
+        params.kmeans_n_iters = 20;
+        params.kmeans_trainset_fraction = binary_mode ? 0.50 : 0.10;
+        params.add_data_on_build = true;
+
+        auto idx = cuvs::neighbors::ivf_flat::build(
+            res, params, raft::make_const_mdspan(d_vecs.view()));
+
+        raft::copy(centers_out, idx.centers().data_handle(),
+                   (size_t) n_lists * (size_t) dim, stream);
+
+        if (binary_mode) {
+            raft::resource::sync_stream(res);
+            for (size_t i = 0; i < (size_t) n_lists * (size_t) dim; i++)
+                centers_out[i] = (centers_out[i] > 0.5f) ? 1.0f : 0.0f;
+
+            /* Reassign every vector to its nearest binarized centroid (B2). */
+            for (int64_t r = 0; r < n_vecs; r++) {
+                const float *v = vecs + (size_t) r * (size_t) dim;
+                uint32_t best = 0;
+                float best_d = 1e30f;
+                for (uint32_t c = 0; c < n_lists; c++) {
+                    const float *ctr = centers_out + (size_t) c * (size_t) dim;
+                    float d = 0.0f;
+                    for (int j = 0; j < dim; j++) {
+                        float diff = v[j] - ctr[j];
+                        d += diff * diff;
+                    }
+                    if (d < best_d) {
+                        best_d = d;
+                        best = c;
+                    }
+                }
+                labels_out[r] = best;
+            }
+            return 0;
+        }
+
+        std::vector<uint32_t> h_sizes(n_lists, 0);
+        std::vector<int64_t *> h_ind_ptrs(n_lists, nullptr);
+        raft::copy(h_sizes.data(), idx.list_sizes().data_handle(), n_lists, stream);
+        raft::copy(h_ind_ptrs.data(), idx.inds_ptrs().data_handle(), n_lists, stream);
+        raft::resource::sync_stream(res);
+
+        memset(labels_out, 0, (size_t) n_vecs * sizeof(uint32_t));
+        std::vector<int64_t> h_ids;
+        for (uint32_t l = 0; l < n_lists; l++) {
+            uint32_t sz = h_sizes[l];
+            if (sz == 0 || !h_ind_ptrs[l])
+                continue;
+            h_ids.resize(sz);
+            raft::copy(h_ids.data(), h_ind_ptrs[l], sz, stream);
+            raft::resource::sync_stream(res);
+            for (uint32_t j = 0; j < sz; j++) {
+                int64_t row = h_ids[j];
+                if (row >= 0 && row < n_vecs)
+                    labels_out[row] = l;
+            }
+        }
+        return 0;
+    } catch (const std::exception &e) {
+        fprintf(stderr, "[cuvs_ivfflat_train] exception: %s\n", e.what());
+        return -1;
+    } catch (...) {
+        fprintf(stderr, "[cuvs_ivfflat_train] unknown exception\n");
+        return -1;
     }
 }
 

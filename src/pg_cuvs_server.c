@@ -24345,6 +24345,12 @@ connection_thread(void *arg)
         case CUVS_OP_BUILD_IVFPQ:
             handle_build_ivfpq(client_fd, &cmd);
             break;
+        case CUVS_OP_TRAIN_IVF_FLAT:
+            {
+                extern void handle_train_ivfflat(int client_fd, const CuvsCmdFrame *cmd);
+                handle_train_ivfflat(client_fd, &cmd);
+            }
+            break;
         case CUVS_OP_BUILD_FLAT:
             handle_build_flat(client_fd, &cmd);   /* ADR-073 */
             break;

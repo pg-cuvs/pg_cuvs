@@ -402,6 +402,21 @@ CuvsIvfPqIndex cuvs_ivfpq_deserialize_fd(int fd, int device_id);
 void           cuvs_ivfpq_free(CuvsIvfPqIndex index, int device_id);
 
 /*
+ * D-07(a): Train IVF-Flat clusters (centroids + per-row list assignments) for
+ * exporting a pgvector IVFFlat index.
+ *   vecs        : [n_vecs][dim] float32 (normalized for cosine; {0.0,1.0} for bit)
+ *   n_lists     : number of clusters (1 <= n_lists <= n_vecs)
+ *   binary_mode : non-zero rounds centroids (> 0.5 ? 1 : 0) and reassigns by Hamming/L2
+ *   centers_out : caller buffer [n_lists * dim] float32
+ *   labels_out  : caller buffer [n_vecs] uint32_t (each in 0..n_lists-1)
+ * Returns 0 on success, -1 on error.
+ */
+int            cuvs_ivfflat_train(const float *vecs, int64_t n_vecs, int dim,
+                                   uint32_t metric, uint32_t n_lists,
+                                   int binary_mode, int device_id,
+                                   float *centers_out, uint32_t *labels_out);
+
+/*
  * Phase 3M: batched search — n_queries queries in one GPU dispatch.
  * queries is [n_queries][dim] row-major; results is [n_queries][top_k] row-major
  * (results[q*top_k + j] = j-th neighbor of query q). cuVS cagra/brute_force
