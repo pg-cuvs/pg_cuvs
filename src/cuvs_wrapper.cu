@@ -3490,7 +3490,7 @@ cuvs_ivfflat_train(const float *vecs, int64_t n_vecs, int dim,
         cuvs::neighbors::ivf_flat::index_params params;
         params.n_lists = n_lists;
         params.metric = binary_mode ? cuvs::distance::DistanceType::L2Expanded
-                                    : to_cuvs_metric(metric);
+                                    : cuvs_distance_type(metric);
         params.kmeans_n_iters = 20;
         params.kmeans_trainset_fraction = binary_mode ? 0.50 : 0.10;
         params.add_data_on_build = true;
