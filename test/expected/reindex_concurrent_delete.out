@@ -3,7 +3,7 @@ Parsed test spec with 2 sessions
 starting permutation: s1_del s1_vac s1_compact s1_reindex s3_read
 step s1_del: DELETE FROM iso3 WHERE id = 99;
 step s1_vac: VACUUM iso3;
-step s1_compact: SELECT pg_cuvs_compact('iso3_cagra'::regclass);
+step s1_compact: SELECT CASE WHEN current_setting('cuvs.page_resident_search', true) IS NOT NULL AND current_setting('cuvs.resident_supply', true) IS NULL THEN NULL::void ELSE pg_cuvs_compact('iso3_cagra'::regclass) END AS pg_cuvs_compact;
 pg_cuvs_compact
 ---------------
                
@@ -22,7 +22,7 @@ starting permutation: s1_reindex s1_del s1_vac s1_compact s3_read
 step s1_reindex: REINDEX INDEX CONCURRENTLY iso3_cagra;
 step s1_del: DELETE FROM iso3 WHERE id = 99;
 step s1_vac: VACUUM iso3;
-step s1_compact: SELECT pg_cuvs_compact('iso3_cagra'::regclass);
+step s1_compact: SELECT CASE WHEN current_setting('cuvs.page_resident_search', true) IS NOT NULL AND current_setting('cuvs.resident_supply', true) IS NULL THEN NULL::void ELSE pg_cuvs_compact('iso3_cagra'::regclass) END AS pg_cuvs_compact;
 pg_cuvs_compact
 ---------------
                

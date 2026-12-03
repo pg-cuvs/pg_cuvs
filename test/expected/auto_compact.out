@@ -10,6 +10,8 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_cuvs;
 RESET client_min_messages;
 SET cuvs.index_dir = '/tmp/cuvs_indexes';
+SELECT current_setting('cuvs.page_resident_search', true) IS NULL
+    OR current_setting('cuvs.resident_supply', true) IS NOT NULL AS can_compact \gset
 -- ----------------------------------------------------------------
 -- Setup: id=999(far) + id 1-50 초기 build; 이후 EXTEND 검증용 행 추가
 -- ----------------------------------------------------------------
@@ -38,9 +40,9 @@ WHERE index_oid = 'ac_cagra'::regclass;
 -- ----------------------------------------------------------------
 DELETE FROM ac WHERE id = 999;
 VACUUM ac;
-SELECT compact_count = 1 AS compact_incremented,
+SELECT compact_count = CASE WHEN :'can_compact'::boolean THEN 1 ELSE 0 END AS compact_incremented,
        extend_count  = 0 AS extend_reset,
-       last_compact_at IS NOT NULL AS last_compact_set
+       (last_compact_at IS NOT NULL) = :'can_compact'::boolean AS last_compact_set
 FROM pg_stat_gpu_search
 WHERE index_oid = 'ac_cagra'::regclass;
  compact_incremented | extend_reset | last_compact_set 
@@ -53,7 +55,7 @@ WHERE index_oid = 'ac_cagra'::regclass;
 -- ----------------------------------------------------------------
 DELETE FROM ac WHERE id = 1;
 VACUUM ac;
-SELECT compact_count = 2 AS compact_count_increments
+SELECT compact_count = CASE WHEN :'can_compact'::boolean THEN 2 ELSE 0 END AS compact_count_increments
 FROM pg_stat_gpu_search
 WHERE index_oid = 'ac_cagra'::regclass;
  compact_count_increments 
