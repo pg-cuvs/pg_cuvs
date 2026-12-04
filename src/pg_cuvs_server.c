@@ -1561,6 +1561,11 @@ static uint64_t g_cache_persist_fail[CUVS_MAX_GPUS];
  * still accounts for the build's VRAM. Mutated under g_index_mutex. */
 static size_t   g_pending_build_vram[CUVS_MAX_GPUS];
 static size_t   g_page_bf_claim[CUVS_MAX_GPUS];
+/* The HNSW wrapper has a route budget, not a measured allocation.
+ * Serialize competing allocators without charging that budget as bytes. */
+static bool g_hnsw_build_active;
+static unsigned g_hnsw_exclusive_commands;
+static pthread_cond_t g_hnsw_finished = PTHREAD_COND_INITIALIZER;
 static unsigned g_page_bf_waiters[CUVS_MAX_GPUS];
 static pthread_cond_t g_page_bf_finished = PTHREAD_COND_INITIALIZER;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -1906,12 +1911,35 @@ static void entry_detach(IndexEntry *e, IndexEntry *old);
 static void registry_remove(IndexEntry *e);
 static uint32_t delta_gpu_of(const IndexEntry *e);
 
+static bool
+wait_hnsw_build_locked(int client_fd)
+{
+    while (g_hnsw_build_active && !g_shutdown)
+    {
+        struct pollfd peer = {.fd = client_fd};
+        struct timespec wake;
+        if (client_fd >= 0 && poll(&peer, 1, 0) > 0 &&
+            (peer.revents & (POLLHUP | POLLERR | POLLNVAL)))
+            return false;
+        clock_gettime(CLOCK_REALTIME, &wake);
+        wake.tv_nsec += 100000000;
+        if (wake.tv_nsec >= 1000000000)
+        {
+            wake.tv_nsec -= 1000000000;
+            ++wake.tv_sec;
+        }
+        pthread_cond_timedwait(&g_hnsw_finished, &g_index_mutex, &wake);
+    }
+    return !g_shutdown;
+}
+
 /* Returns with g_index_mutex held. Recheck after a concurrent publication
  * without performing a filesystem lookup under that lock. */
 static bool
 lock_warmup_registry(const WarmupJob *job)
 {
     pthread_mutex_lock(&g_index_mutex);
+    if (!wait_hnsw_build_locked(-1)) return false;
     while (!job->from_cache_miss)
     {
         uint64_t epoch = g_page_deferral_epoch;
@@ -1920,6 +1948,7 @@ lock_warmup_registry(const WarmupJob *job)
         pthread_mutex_unlock(&g_index_mutex);
         deferred = page_legacy_deferred(job->db_oid, job->index_oid);
         pthread_mutex_lock(&g_index_mutex);
+        if (!wait_hnsw_build_locked(-1)) return false;
         if (epoch == g_page_deferral_epoch)
             return !deferred;
     }
@@ -18007,7 +18036,7 @@ hnsw_test_phase(void *arg, const char *phase)
 static int
 hnsw_gpu_work_pending(void *unused)
 {
-    int busy = g_unlocked_gpu_jobs != 0;
+    int busy = g_unlocked_gpu_jobs != 0 || g_hnsw_build_active || g_hnsw_exclusive_commands;
     (void)unused;
     for (int gpu = 0; gpu < CUVS_MAX_GPUS; gpu++)
     {
@@ -18289,6 +18318,7 @@ handle_build_hnsw_file(int client_fd, const CuvsCmdFrame *cmd)
     if (wait_rc)
         goto cancelled;
     locked = 1;
+    if (g_shutdown) goto cancelled;
     reply.error[0] = '\0';
     params.host_budget = hnsw_host_headroom(request.host_budget, reply.error, sizeof(reply.error));
     int device = usable_gpu(0);
@@ -18380,6 +18410,8 @@ retry_hnsw_gpu_budget:
             goto done;
     }
     (void)fstat(vectors_fd, &st);
+    g_hnsw_build_active = true;
+    pthread_mutex_unlock(&g_index_mutex);
     LOG_INFO("[hnsw_job] job=%s phase=start mono_us=%llu rows=%llu dim=%u input_dev=%llu input_ino=%llu\n",
         workdir, (unsigned long long)cuvs_hnsw_monotonic_us(),
         (unsigned long long)params.n_vecs, params.dim,
@@ -18398,7 +18430,11 @@ retry_hnsw_gpu_budget:
                 while (cuvs_hnsw_monotonic_us() < until)
                 {
                     struct pollfd owner = {.fd = owner_fd, .events = POLLIN};
-                    if (cuvs_hnsw_owner_cancelled(owner_fd)) goto cancelled;
+                    if (cuvs_hnsw_owner_cancelled(owner_fd))
+                    {
+                        reply.status = CUVS_STATUS_CANCELED;
+                        goto release_hnsw_owner;
+                    }
                     (void)poll(&owner, 1, 100);
                 }
             }
@@ -18412,6 +18448,12 @@ retry_hnsw_gpu_budget:
 #endif
     reply.status = cuvs_hnsw_build_file(vectors_fd, owner_fd, &params, workdir,
         device, &result_fd, reply.error, sizeof(reply.error));
+#ifdef CUVS_TEST_HOOKS
+release_hnsw_owner:
+#endif
+    pthread_mutex_lock(&g_index_mutex);
+    g_hnsw_build_active = false;
+    pthread_cond_broadcast(&g_hnsw_finished);
     /* [hnsw_route] and the receipt must name the same route (Q4-6 (iii)),
      * except a recorded kNN-graph fallback: auto decided resident IVF-PQ,
      * cuVS rejected its kNN graph, the wrapper built ACE-disk. */
@@ -19292,6 +19334,7 @@ static int      g_reclaim_last_quiet_skips[CUVS_MAX_GPUS];
 static void
 reclaim_gpu(int dev, time_t now)
 {
+    if (g_hnsw_build_active) return;
     size_t beff = budget_eff_bytes(dev);
     int64_t window_s = (int64_t)g_reclaim.window_min * 60;
     cuvs_reclaim_free_target(&g_admit_log, dev, (int64_t)now, window_s, beff,
@@ -19509,7 +19552,7 @@ page_bf_claim_locked(PageCagraGraph *graph, uint32_t precision, PageBfBuild *bui
     uint64_t now = cuvs_hnsw_monotonic_us();
     size_t limit, used, resident, peak;
 
-    if (g_shutdown || g_unlocked_gpu_jobs || g_pending_build_vram[gpu] || g_page_bf_waiters[gpu] ||
+    if (g_shutdown || g_hnsw_build_active || g_unlocked_gpu_jobs || g_pending_build_vram[gpu] || g_page_bf_waiters[gpu] ||
         now < graph->bf_retry_after[precision] || graph->n_slots > SIZE_MAX / row_bytes)
         return;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -20477,7 +20520,7 @@ page_fold_run(int device)
 retry_admission:
 #endif
     pthread_mutex_lock(&g_index_mutex);
-    if (g_pending_build_vram[device] || g_unlocked_gpu_jobs || page_fold_should_yield(&device))
+    if (g_hnsw_build_active || g_pending_build_vram[device] || g_unlocked_gpu_jobs || page_fold_should_yield(&device))
         goto defer;
 #ifdef CUVS_PAGE_OVERLAY_GPU
     if (g_page_gpu_fold_waiting[device] &&
@@ -24041,6 +24084,24 @@ handle_page_rebuild_result(int client_fd, const CuvsCmdFrame *cmd)
 }
 #endif
 
+/* Only an already resident, ordinary CAGRA read can share the HNSW
+ * execution interval. Loads, cache construction and registry changes wait
+ * before their first lookup, then run their original admission checks. */
+static bool
+hnsw_command_needs_exclusion_locked(const CuvsCmdFrame *cmd)
+{
+    if (cmd->op == CUVS_OP_BUILD_HNSW_FILE)
+        return false;
+    if (cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT && !cmd->search_mode && !cmd->use_cpu_hnsw)
+    {
+        for (PageCagraGraph *graph = g_page_graphs; graph; graph = graph->next)
+            if (graph->db_oid == cmd->db_oid && graph->index_oid == cmd->index_oid &&
+                !graph->fold_retired && !graph->search_invalidated && graph->handle)
+                return false;
+    }
+    return true;
+}
+
 static void *
 connection_thread(void *arg)
 {
@@ -24130,17 +24191,25 @@ connection_thread(void *arg)
         }
     }
 
-#ifdef CUVS_PAGE_FORMAT
     pthread_mutex_lock(&g_index_mutex);
-    if (g_shutdown)
+    bool exclusive = hnsw_command_needs_exclusion_locked(&cmd);
+#ifdef CUVS_TEST_HOOKS
+    if (exclusive && g_hnsw_build_active)
+        LOG_INFO("[hnsw_admission_test] queued op=%u db=%u idx=%u\n",
+                 cmd.op, cmd.db_oid, cmd.index_oid);
+#endif
+    if (g_shutdown || (exclusive && !wait_hnsw_build_locked(client_fd)))
     {
         pthread_mutex_unlock(&g_index_mutex);
         close(client_fd);
         return NULL;
     }
+    if (exclusive)
+        ++g_hnsw_exclusive_commands;
+#ifdef CUVS_PAGE_FORMAT
     ++g_shutdown_commands;
-    pthread_mutex_unlock(&g_index_mutex);
 #endif
+    pthread_mutex_unlock(&g_index_mutex);
 
     LOG_DEBUG("pg_cuvs_server: received cmd op=%u db=%u idx=%u dim=%u n_vecs=%lld shm=%s\n",
             cmd.op, cmd.db_oid, cmd.index_oid, cmd.dim, (long long)cmd.n_vecs, cmd.shm_key);
@@ -24424,11 +24493,13 @@ connection_thread(void *arg)
 #endif
     release_retired_fold_graphs();
     release_retired_page_overlays();
-#ifdef CUVS_PAGE_FORMAT
     pthread_mutex_lock(&g_index_mutex);
+    if (exclusive)
+        --g_hnsw_exclusive_commands;
+#ifdef CUVS_PAGE_FORMAT
     --g_shutdown_commands;
-    pthread_mutex_unlock(&g_index_mutex);
 #endif
+    pthread_mutex_unlock(&g_index_mutex);
     close(client_fd);
     return NULL;
 }
@@ -25001,6 +25072,14 @@ graceful_shutdown(void)
     if (deadline)
     {
         shutdown_lock(&g_index_mutex, deadline, "index registry before save");
+        /* Before HNSW dropped the registry lock for its native call, the
+         * initial save waited on that call using the longer save deadline. */
+        while (g_hnsw_build_active)
+        {
+            pthread_mutex_unlock(&g_index_mutex);
+            shutdown_wait(deadline, "HNSW file build before save", 1);
+            shutdown_lock(&g_index_mutex, deadline, "index registry before save");
+        }
         save_shutdown_indexes_locked(true);
         pthread_mutex_unlock(&g_index_mutex);
         deadline = shutdown_deadline(SHUTDOWN_OWNER_SECONDS);
@@ -25045,6 +25124,14 @@ graceful_shutdown(void)
     /* A slow join does not consume the GPU owners' drain window. */
     deadline = shutdown_deadline(SHUTDOWN_OWNER_SECONDS);
     shutdown_lock(&g_index_mutex, deadline, "index registry lock");
+    /* Legacy-only shutdown previously waited without a deadline on the
+     * mutex held by this wrapper. Keep that lifetime guarantee. */
+    while (!deadline && g_hnsw_build_active)
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        (void) poll(NULL, 0, 10);
+        pthread_mutex_lock(&g_index_mutex);
+    }
     if (deadline)
     {
         drain_shutdown_gpu_owners_locked(&g_page_recovery_owners, "page_recovery", deadline);
