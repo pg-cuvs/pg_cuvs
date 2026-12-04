@@ -1565,6 +1565,15 @@ static size_t   g_page_bf_claim[CUVS_MAX_GPUS];
  * Serialize competing allocators without charging that budget as bytes. */
 static bool g_hnsw_build_active;
 static unsigned g_hnsw_exclusive_commands;
+/* Requests admitted but not yet at the first registry lookup. No resource
+ * pointer has been acquired. Inspect and unlink only under g_index_mutex. */
+typedef struct AdmittedLegacySearch {
+    struct AdmittedLegacySearch *next, **previous;
+    uint32_t db_oid, index_oid;
+} AdmittedLegacySearch;
+static AdmittedLegacySearch *g_admitted_legacy_searches;
+static _Thread_local AdmittedLegacySearch *t_entering_search;
+
 static const IndexEntry *g_saving_victim;
 typedef struct EvictionPlan {
     const CuvsEvictCand *candidates;
@@ -6252,11 +6261,11 @@ admission_cache_totals(int dev, AdmissionCacheTotals *out)
 /* Preserve the locked path when another already-admitted command or an
  * active warmup job can hold an entry or change the admission plan. */
 static bool
-can_save_with_readers_locked(void)
+can_save_with_readers_locked(bool shutdown_save, unsigned allowed_commands)
 {
-    if (g_shutdown || g_saving_victim || g_hnsw_build_active || g_active_warmup_jobs ||
+    if ((!shutdown_save && g_shutdown) || g_saving_victim || g_hnsw_build_active || g_active_warmup_jobs ||
         g_unlocked_gpu_jobs || g_page_bf_owners || g_page_recovery_owners ||
-        g_hnsw_exclusive_commands != (unsigned)t_exclusive_command)
+        g_hnsw_exclusive_commands != allowed_commands)
         return false;
     for (int d = 0; d < CUVS_MAX_GPUS; ++d)
     {
@@ -6270,16 +6279,35 @@ can_save_with_readers_locked(void)
     return true;
 }
 
+static bool
+shutdown_readers_independent_locked(const IndexEntry *victim)
+{
+    unsigned count = 0;
+
+    if (!entry_is_cagra_single(victim))
+        return false;
+    for (AdmittedLegacySearch *r = g_admitted_legacy_searches; r; r = r->next)
+    {
+        IndexEntry *reader = find_index(r->db_oid, r->index_oid);
+        if (!reader || reader == victim || !entry_is_cagra_single(reader))
+            return false;
+        ++count;
+    }
+    return count && count == g_shutdown_commands && can_save_with_readers_locked(true, count);
+}
+
 /* The caller holds the registry mutex on entry and return. A successful
  * file publish must be finalized on the live entry, never on the copy. */
 static int
-save_eviction_victim(IndexEntry **victim, CuvsRequester rq, const EvictionPlan *remaining)
+save_legacy_entry(IndexEntry **victim, CuvsRequester rq, const EvictionPlan *remaining, bool shutdown_save)
 {
     IndexEntry *e = *victim;
     IndexEntry snapshot;
     /* Never expose an allocator-sensitive admission decision to concurrent readers. */
     bool share = (t_exclusive_command || rq == CUVS_RQ_RECLAIM) &&
-        (!remaining || remaining->permit_reads) && !e->inflight && can_save_with_readers_locked();
+        (!remaining || remaining->permit_reads) && !e->inflight && can_save_with_readers_locked(false, (unsigned)t_exclusive_command);
+    if (shutdown_save)
+        share = !e->inflight && shutdown_readers_independent_locked(e);
 #ifdef CUVS_PAGE_FORMAT
     if (remaining && remaining->count && g_shutdown_commands > (unsigned)t_exclusive_command)
         share = false;
@@ -6299,7 +6327,7 @@ save_eviction_victim(IndexEntry **victim, CuvsRequester rq, const EvictionPlan *
         LOG_INFO("[dirty_eviction_test] saving db=%u idx=%u remaining=%d unlocked=%d\n",
                  share ? snapshot.db_oid : e->db_oid, share ? snapshot.index_oid : e->index_oid,
                  remaining ? remaining->count : 0, share);
-    page_overlay_test_gate("CUVS_TEST_DIRTY_EVICT_SAVE_FIFO");
+    page_overlay_test_gate(shutdown_save ? "CUVS_TEST_DIRTY_SHUTDOWN_SAVE_FIFO" : "CUVS_TEST_DIRTY_EVICT_SAVE_FIFO");
 #endif
     int rc = save_index_files(share ? &snapshot : e);
     if (share)
@@ -6376,7 +6404,7 @@ evict_entry(IndexEntry *e, int device_id, CuvsEvictReason why, int self_replace,
         if (save_legacy && !e->file_current)
         {
             uint64_t t0 = mono_us();
-            int src = save_eviction_victim(&e, rq, remaining);
+            int src = save_legacy_entry(&e, rq, remaining, false);
             saved_ms = (mono_us() - t0) / 1000u;
             if (src != 0) {
                 LOG_ERROR("[evict] save_index FAILED for %u/%u on GPU %u; skipping victim "
@@ -8755,6 +8783,14 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
     clock_gettime(CLOCK_MONOTONIC, &t0);
 
 #ifdef CUVS_TEST_HOOKS
+    page_overlay_test_gate("CUVS_TEST_ADMITTED_LEGACY_SEARCH_FIFO");
+    if (getenv("CUVS_TEST_ADMITTED_LEGACY_SEARCH_FIFO") && g_shutdown)
+    {
+        int rc = pthread_mutex_trylock(&g_index_mutex);
+        if (rc == 0)
+            pthread_mutex_unlock(&g_index_mutex);
+        LOG_INFO("[shutdown_search_test] index=%u registry_busy=%d\n", cmd->index_oid, rc == EBUSY);
+    }
     delta_test_pause("request");
     /* 3S test seam: delay the reply (before taking the index lock so other
      * searches are unaffected) to exercise backend cancel + daemon disconnect. */
@@ -8771,6 +8807,14 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
 
     pthread_mutex_lock(&g_index_mutex);
 
+    if (t_entering_search)
+    {
+        AdmittedLegacySearch *read = t_entering_search;
+        *read->previous = read->next;
+        if (read->next)
+            read->next->previous = read->previous;
+        t_entering_search = NULL;
+    }
     IndexEntry *e = find_index(cmd->db_oid, cmd->index_oid);
     if (e)
     {
@@ -24337,6 +24381,17 @@ connection_thread(void *arg)
         close(client_fd);
         return NULL;
     }
+    AdmittedLegacySearch read = {0};
+    if (cmd.op == CUVS_OP_SEARCH && !cmd.search_mode && !cmd.use_cpu_hnsw && !cmd.cagra_batch_wait_us &&
+        !cmd.n_filter_tids && cmd.delta_search_mode == CUVS_DELTA_SEARCH_CPU)
+    {
+        read = (AdmittedLegacySearch) {.next = g_admitted_legacy_searches,
+            .previous = &g_admitted_legacy_searches, .db_oid = cmd.db_oid, .index_oid = cmd.index_oid};
+        if (read.next)
+            read.next->previous = &read.next;
+        g_admitted_legacy_searches = &read;
+        t_entering_search = &read;
+    }
     t_exclusive_command = exclusive;
     if (exclusive)
         ++g_hnsw_exclusive_commands;
@@ -25181,7 +25236,14 @@ save_shutdown_indexes_locked(bool dirty_only)
         /* The registry lock excludes legacy writers. Unlocked readers only
          * read the graph, as during the final pass. */
         if (rc == 0)
-            rc = e->compact_save_pending ? save_pending_compact(e) : save_index(e);
+        {
+            if (e->compact_save_pending)
+                rc = save_pending_compact(e);
+            else if (dirty_only)
+                rc = save_legacy_entry(&e, CUVS_RQ_MANUAL, NULL, true);
+            else
+                rc = save_index(e);
+        }
         if (rc == 0) {
             saved++;
         } else {
