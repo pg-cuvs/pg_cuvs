@@ -186,13 +186,19 @@ if (not save_success.search(funcs.get("save_index", "")) or
     fail("CK-37 (a): save_index success does not set file_current")
 evict = funcs.get("evict_entry", "")
 guarded_save = re.search(r"(?P<guard>\bif\s*\(\s*save_legacy\s*&&\s*!\s*e->file_current\s*\))"
-                         r"\s*\{[^{}]*?\bint\s+\w+\s*=\s*save_index\s*\(\s*e\s*\)\s*;", evict)
-save_call = re.compile(r"\b(?:save_index|save_index_files|save_pending_compact)\s*\(")
+                         r"\s*\{[^{}]*?\bint\s+\w+\s*=\s*save_eviction_victim\s*\(\s*&e\s*,\s*rq\s*,\s*last_victim\s*\)\s*;", evict)
+save_call = re.compile(r"\b(?:save_index|save_index_files|save_pending_compact|save_eviction_victim)\s*\(")
 if not guarded_save:
     fail("CK-37 (a): expected one file_current save guard in evict_entry "
          "(save_legacy && !e->file_current)")
 if len(save_call.findall(evict)) != 1:
     fail("CK-37 (a): evict_entry must make exactly one guarded save_index call")
+
+save_victim = funcs.get("save_eviction_victim", "")
+if len(save_call.findall(save_victim)) != 1 or "save_index_files(" not in save_victim:
+    fail("CK-37 (a): the dirty eviction helper must publish the files once")
+if not re.search(r"if\s*\(rc == 0\)\s*finish_saved_index\(e\);", save_victim):
+    fail("CK-37 (a): the dirty eviction helper must finalize only a successful save")
 
 # Only persistence paths can gate a save on file_current. Check the entire
 # caller for reads, since an early return can bypass a later save_index call.

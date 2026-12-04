@@ -1,0 +1,151 @@
+"""Concurrent SQL during a dirty legacy CAGRA save, using the legacy extension."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import errno
+import json
+import os
+import signal
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+from resident_overlay import session
+from run import Cluster
+
+
+@contextmanager
+def saving(pg, logs, pool, fail):
+    fifo = pg.data.parent / "save.fifo"
+    os.mkfifo(fifo)
+    future = pool.submit(subprocess.run, [str(pg.env["PATH"].split(":")[0]) + "/psql",
+        "-XAt", "-v", "ON_ERROR_STOP=1", "-c", "SELECT pg_cuvs_unload('victim_idx')"],
+        env=pg.env, capture_output=True, text=True, timeout=25)
+    fd = None
+    deadline = time.monotonic() + 12
+    try:
+        while fd is None:
+            try:
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as err:
+                if err.errno != errno.ENXIO or future.done() or time.monotonic() >= deadline:
+                    raise RuntimeError("save did not enter its gate") from err
+                time.sleep(.005)
+        yield future
+    finally:
+        if fd is not None:
+            os.write(fd, b"x")
+            os.close(fd)
+        fifo.unlink()
+        result = future.result()
+        (logs / ("failed-unload.log" if fail else "unload.log")).write_text(result.stdout + result.stderr)
+        if fail:
+            assert result.returncode and "save failed" in result.stderr, result
+        else:
+            assert result.returncode == 0 and "unloaded" in result.stdout, result
+
+
+def run(args):
+    logs = args.logs.resolve()
+    logs.mkdir()
+    with tempfile.TemporaryDirectory(prefix="dirty-save-") as tmp:
+        pg = Cluster(Path(tmp)/"pg",args.bindir.resolve(),logs)
+        fifo = pg.data.parent / "save.fifo"
+        with (logs/"daemon.log").open("w") as log, subprocess.Popen(
+                [args.daemon.resolve(),"--socket",pg.socket,"--index-dir",pg.indexdir,"--gpu-devices","0",
+                 "--snapshot-uri","local-fixture", "--warmup-threads","2"],
+                env=pg.env | {"CUVS_TEST_DIRTY_EVICT_SAVE_FIFO":str(fifo)},
+                stdout=log, stderr=log) as daemon:
+            try:
+                pg.start()
+                with session(pg,"reader") as reader, ThreadPoolExecutor(max_workers=4) as pool:
+                    reader.sql("CREATE EXTENSION vector; CREATE EXTENSION pg_cuvs; "
+                               "SET cuvs.cagra_batch_wait_us=0; SET enable_seqscan=off")
+                    for name in ("mover","probe","victim"):
+                        reader.sql(f"CREATE TABLE {name} AS SELECT i id, ARRAY[i::real,1,2,3]::vector(4) v "
+                                   f"FROM generate_series(1,512) i; CREATE INDEX {name}_idx ON {name} "
+                                   "USING cagra(v vector_l2_ops)")
+                    assert "warmup: spawned 2 worker threads" in (logs/"daemon.log").read_text()
+                    reader.sql("INSERT INTO victim VALUES (513,'[513,1,2,3]')")
+                    query = "SELECT id FROM probe ORDER BY v <-> '[200,1,2,3]' LIMIT 1"
+                    route = "SELECT pg_cuvs_last_search_index()='probe_idx'::regclass::oid"
+                    assert reader.sql(query) == "200" and reader.sql(route) == "t"
+                    def other(sql):
+                        with session(pg, "competing") as client:
+                            return client.sql(sql)
+
+                    def await_queued(oid, offset):
+                        until = time.monotonic() + 5
+                        while time.monotonic() < until:
+                            lines = (logs/"daemon.log").read_text()[offset:].splitlines()
+                            if any("[dirty_eviction_test] queued" in line and line.endswith("idx="+oid)
+                                   for line in lines):
+                                return
+                            time.sleep(.005)
+                        raise RuntimeError(f"command did not queue on index {oid}")
+
+                    mover = reader.sql("SELECT 'mover_idx'::regclass::oid")
+                    victim = reader.sql("SELECT 'victim_idx'::regclass::oid")
+                    ids = reader.sql("SELECT (SELECT oid FROM pg_database WHERE datname=current_database())"
+                                     "||'_'||'victim_idx'::regclass::oid")
+                    bad_path = pg.indexdir / (ids + ".tids.tmp")
+                    if args.shutdown:
+                        with saving(pg,logs,pool,False) as unload:
+                            assert pool.submit(reader.sql,query).result(timeout=2) == "200"
+                            daemon.send_signal(signal.SIGTERM)
+                            deadline = time.monotonic()+5
+                            while "SIGTERM received" not in (logs/"daemon.log").read_text():
+                                if time.monotonic() >= deadline:
+                                    raise RuntimeError("shutdown did not start")
+                                time.sleep(.005)
+                            assert not unload.done()
+                        assert daemon.wait(timeout=15) == 0
+                        trace = (logs/"daemon.log").read_text()
+                        assert trace.index("SIGTERM received") < trace.index("[evict] op=MANUAL")
+                        assert trace.index("[evict] op=MANUAL") < trace.index("shutdown complete")
+                        return
+                    for fail in (True,False):
+                        if fail:
+                            bad_path.mkdir()
+                        offset = (logs/"daemon.log").stat().st_size
+                        with saving(pg,logs,pool,fail) as unload:
+                            observe = pool.submit(reader.sql,query)
+                            answer = observe.result(timeout=2)
+                            assert answer == "200" and reader.sql(route) == "t" and not unload.done()
+                            if fail:
+                                move = pool.submit(other, "SELECT pg_cuvs_unload('mover_idx')")
+                                update = pool.submit(other, "INSERT INTO victim VALUES (514,'[514,1,2,3]')")
+                                await_queued(mover, offset)
+                                await_queued(victim, offset)
+                                assert not move.done() and not update.done()
+                            else:
+                                reload = pool.submit(other, "SELECT pg_cuvs_load('victim_idx')")
+                                await_queued(victim, offset)
+                                assert not reload.done()
+                        if fail:
+                            bad_path.rmdir()
+                            assert move.result(timeout=5) == "unloaded"
+                            update.result(timeout=5)
+                        else:
+                            assert reload.result(timeout=5) == "loaded"
+                        loaded = reader.sql("SELECT pg_cuvs_load('victim_idx')")
+                        assert loaded == "already resident", loaded
+                        answer = reader.sql("SELECT id FROM victim ORDER BY v <-> '[514,1,2,3]' LIMIT 1")
+                        assert answer == "514" and reader.sql("SELECT pg_cuvs_last_search_index()="
+                                "'victim_idx'::regclass::oid") == "t"
+                        with (logs/"checks.jsonl").open("a") as out:
+                            print(json.dumps(dict(failed_save=fail,independent=200,loaded=loaded,victim=answer)),file=out)
+            finally:
+                pg.stop()
+                if daemon.poll() is None:
+                    daemon.terminate()
+                daemon.wait(timeout=30)
+
+
+if __name__ == "__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    for arg in ("bindir","daemon","logs"):
+        parser.add_argument(arg,type=Path)
+    parser.add_argument("--shutdown",action="store_true")
+    run(parser.parse_args())

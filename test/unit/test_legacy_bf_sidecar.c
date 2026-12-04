@@ -229,7 +229,7 @@ reused_tid_after_reload(void)
 
     int persist_failed = 0;
     pthread_mutex_lock(&g_index_mutex);
-    (void) evict_entry(e, 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, &persist_failed, true);
+    (void) evict_entry(e, 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, &persist_failed, true, false);
     assert(!persist_failed && find_index(db, idx) == NULL);
     assert(load_index(db, idx, CUVS_RQ_LOAD) == 0);
     pthread_mutex_unlock(&g_index_mutex);
@@ -294,7 +294,7 @@ reload_from_disk(void)
 {
     pthread_mutex_lock(&g_index_mutex);
     (void) evict_entry(find_index(db, idx), 0, CUVS_EVICT_MANUAL_UNLOAD, 0,
-                       CUVS_RQ_MANUAL, NULL, false);
+                       CUVS_RQ_MANUAL, NULL, false, false);
     assert(find_index(db, idx) == NULL);
     assert(load_index(db, idx, CUVS_RQ_LOAD) == 0);
     pthread_mutex_unlock(&g_index_mutex);
@@ -369,7 +369,7 @@ rebuild_crash_after_base_sync(void)
 
     /* A crash at this checkpoint leaves the old pair record and the new
      * graph. Verify both vector retirement and the fail-closed reload. */
-    (void) evict_entry(e, 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, NULL, false);
+    (void) evict_entry(e, 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, NULL, false, false);
     assert(load_index(db, idx, CUVS_RQ_LOAD) != 0 && !find_index(db, idx));
     stale_file_path(path, sizeof(path), g_index_dir, db, idx);
     assert(access(path, F_OK) == 0);
@@ -431,7 +431,7 @@ compact_save_retry(FixtureFault save_fault)
     assert(e->handle == retained && e->n_extended == 0);
     int persist_failed = 0;
     assert(evict_entry(e, 0, CUVS_EVICT_MANUAL_UNLOAD, 0,
-                       CUVS_RQ_MANUAL, &persist_failed, true) == 0);
+                       CUVS_RQ_MANUAL, &persist_failed, true, false) == 0);
     assert(persist_failed && find_index(db, idx) == e);
     assert(save_index(e) != 0);
     graph_renamed = false;
@@ -754,7 +754,7 @@ main(int argc, char **argv)
     else
         return 2;
 
-    (void) evict_entry(find_index(db, idx), 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, NULL, false);
+    (void) evict_entry(find_index(db, idx), 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, NULL, false, false);
     free(g_indexes);
     char path[512];
     index_file_path(path, sizeof(path), dir, db, idx);
