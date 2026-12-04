@@ -803,47 +803,47 @@ def check_restored_placeholder_shortage(cluster):
 
 
 
+def verify_partial_retry(cluster, reader, label, probe, expected, gpu, *, revalidation_failed=False):
+    nearest = f"""
+        SELECT id FROM recovery_rows
+        WHERE active ORDER BY {EXPR} <-> '[{probe},1,2,3]' LIMIT 1
+    """
+    reader.sql("""
+        CREATE FUNCTION pg_temp.recovery_route(oid, boolean) RETURNS jsonb
+        AS '$libdir/pg_cuvs', 'pg_cuvs_test_page_exact_stats' LANGUAGE C STRICT;
+        SELECT pg_temp.recovery_route('recovery_cagra'::regclass, true)
+    """)
+    result = reader.sql(f"""
+        SET ROLE recovery_owner;
+        SET enable_seqscan=off;
+        SET cuvs.k=1;
+        {nearest};
+        SELECT coalesce(pg_cuvs_last_search_k()::text, 'exact');
+        RESET ROLE
+    """).splitlines()
+    stats = json.loads(reader.sql("SELECT pg_temp.recovery_route('recovery_cagra'::regclass, false)"))
+    oracle = reader.sql(f"""
+        SET ROLE recovery_owner;
+        SET enable_seqscan=on;
+        SET enable_indexscan=off;
+        SET enable_bitmapscan=off;
+        {nearest};
+        RESET ROLE
+    """)
+    (cluster.logs / f"{label}.json").write_text(json.dumps({
+        "answer": result, "heap": oracle, "stats": stats,
+    }, indent=2) + "\n")
+    if oracle != str(expected) or result != [oracle, "1" if gpu else "exact"]:
+        raise RuntimeError(f"{label}: expected {'GPU' if gpu else 'exact'} {expected}, got {result!r}")
+    if (stats["cursor_status"], stats["overlay_retries"],
+            stats["overlay_revalidation_failures"], stats["exact_entries"]) != (
+                PAGE_GRAPH_PARTIAL, 1, int(revalidation_failed), int(not gpu)):
+        raise RuntimeError(f"{label}: did not observe the expected partial retry route: {stats!r}")
+
+
 def check_partial_before_fold(cluster, binary):
     """A partial ancestor needs exact results for readers predating the fold."""
     from resident_overlay import session
-
-    nearest = f"""
-        SELECT id FROM recovery_rows
-        WHERE active ORDER BY {EXPR} <-> '[640,1,2,3]' LIMIT 1
-    """
-
-    def verify(reader, label, expected, gpu):
-        reader.sql("""
-            CREATE FUNCTION pg_temp.recovery_route(oid, boolean) RETURNS jsonb
-            AS '$libdir/pg_cuvs', 'pg_cuvs_test_page_exact_stats' LANGUAGE C STRICT;
-            SELECT pg_temp.recovery_route('recovery_cagra'::regclass, true)
-        """)
-        result = reader.sql(f"""
-            SET ROLE recovery_owner;
-            SET enable_seqscan=off;
-            SET cuvs.k=1;
-            {nearest};
-            SELECT coalesce(pg_cuvs_last_search_k()::text, 'exact');
-            RESET ROLE
-        """).splitlines()
-        stats = json.loads(reader.sql("SELECT pg_temp.recovery_route('recovery_cagra'::regclass, false)"))
-        oracle = reader.sql(f"""
-            SET ROLE recovery_owner;
-            SET enable_seqscan=on;
-            SET enable_indexscan=off;
-            SET enable_bitmapscan=off;
-            {nearest};
-            RESET ROLE
-        """)
-        (cluster.logs / f"{label}.json").write_text(json.dumps({
-            "answer": result, "heap": oracle, "stats": stats,
-        }, indent=2) + "\n")
-        if oracle != str(expected) or result != [oracle, "1" if gpu else "exact"]:
-            raise RuntimeError(f"{label}: expected {'GPU' if gpu else 'exact'} {expected}, got {result!r}")
-        if (stats["cursor_status"], stats["overlay_retries"],
-                stats["overlay_revalidation_failures"], stats["exact_entries"]) != (
-                    PAGE_GRAPH_PARTIAL, 1, int(not gpu), int(not gpu)):
-            raise RuntimeError(f"{label}: did not observe the partial retry and snapshot guard: {stats!r}")
 
     cluster.start()
     try:
@@ -862,13 +862,48 @@ def check_partial_before_fold(cluster, binary):
                     raise RuntimeError("pre-fold reader did not establish an MVCC snapshot")
                 (cluster.logs / "pre-fold-snapshot.txt").write_text(snapshot + "\n")
                 fold(cluster, 513, 640)
-                verify(old, "pre-fold-reader", 512, False)
+                verify_partial_retry(cluster, old, "pre-fold-reader", 640, 512, False, revalidation_failed=True)
                 with session(cluster, "post-fold-reader") as fresh:
-                    verify(fresh, "post-fold-reader", 640, True)
+                    verify_partial_retry(cluster, fresh, "post-fold-reader", 640, 640, True)
                 old.sql("ROLLBACK")
     finally:
         cluster.stop()
 
+
+
+def check_proxy_delete_underfill(cluster, binary):
+    """A proxy-only graph can rank an unvacuumed, invisible nearest row."""
+    from resident_overlay import session
+
+    cluster.start()
+    try:
+        saved = cluster.data.parent / "proxy-base-checkpoint"
+        with recovery_daemon(cluster, binary, "proxy-underfill-build"):
+            setup(cluster)
+            base = base_artifact_dir(cluster)
+            shutil.copytree(base, saved)
+            fold(cluster, 513, 640)
+            current = head(cluster)
+        base.parent.rename(cluster.data.parent / "proxy-underfill-checkpoints")
+        base.parent.mkdir()
+        shutil.copytree(saved, base)
+
+        with recovery_daemon(cluster, binary, "proxy-underfill-restart"):
+            log = cluster.logs / "daemon-proxy-underfill-restart.log"
+            wait_for(lambda: "mode=proxy graph_rows=512 slots=640 placeholders=0" in log.read_text(),
+                     "did not recover a proxy-only graph")
+            with session(cluster, "proxy-before-delete") as reader:
+                verify_partial_retry(cluster, reader, "proxy-before-delete", 500.25, 500, True)
+            execute(cluster, "proxy-delete-nearest", "DELETE FROM recovery_rows WHERE id=500;")
+            raw = fold_raw_page(cluster, "postgres", 0, "recovery_cagra")
+            if head(cluster) != current or struct.unpack_from("=Q", raw, 104)[0]:
+                raise RuntimeError("DELETE unexpectedly changed the published head or dead-slot count")
+            with session(cluster, "proxy-after-delete") as reader:
+                reader.sql("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT pg_current_snapshot()")
+                verify_partial_retry(cluster, reader, "proxy-after-delete", 500.25, 501, False)
+                reader.sql("ROLLBACK")
+    finally:
+        cluster.stop()
 
 
 def check_saved_placeholders(cluster, binary):
@@ -1055,7 +1090,8 @@ if __name__ == "__main__":
                                  "shutdown-checkpoint-timeout", "shutdown-drop",
                                  "corrupt", "manifest", "foreign", "absent", "off",
                                  "reconcile", "cancel-vacuum", "delete-visibility", "root-return",
-                                 "saved-placeholders", "partial-before-fold", "retire-pressure", "reconcile-move",
+                                 "saved-placeholders", "partial-before-fold", "proxy-delete-underfill",
+                                 "retire-pressure", "reconcile-move",
                                  "manifest-fields", "manifest-truncated", "manifest-v1", *SAVE_CRASH_PHASES),
                         required=True)
     parser.add_argument("--logs", type=Path, required=True)
@@ -1084,6 +1120,8 @@ if __name__ == "__main__":
             check_saved_placeholders(cluster, binary)
         elif args.case == "partial-before-fold":
             check_partial_before_fold(cluster, binary)
+        elif args.case == "proxy-delete-underfill":
+            check_proxy_delete_underfill(cluster, binary)
         elif args.case == "retire-pressure":
             check_retire_under_budget(cluster, binary)
         elif args.case == "reconcile-move":

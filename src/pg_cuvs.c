@@ -8103,7 +8103,11 @@ page_start_search(IndexScanDesc scan, CuvsScanState *ss)
         if (rc == CUVS_STATUS_OK)
         {
             ss->page_results = palloc(k * sizeof(*ss->page_results));
-            if (page_resolve_overlay(scan, ss, &meta, &request, ss->page_blocks, false, results, count))
+            /* A partial recovery's shortlist can spend its last position
+             * on a tuple deleted before VACUUM counted its slot. Retry exact
+             * before returning any of the incomplete results. */
+            if (page_resolve_overlay(scan, ss, &meta, &request, ss->page_blocks, false, results, count) &&
+                (!retry_overlay || ss->n_results >= cuvs_k))
                 ss->page_heap_tids = true;
             else
             {
