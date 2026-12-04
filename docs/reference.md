@@ -275,24 +275,26 @@ the recovered graph against its PostgreSQL snapshot. If the snapshot cannot
 use that graph or too few candidates remain visible after the retry, the
 backend uses exact search for that snapshot.
 
-For a legacy CAGRA index on a PostgreSQL heap, an ANN candidate can refer
-to a row version that the current statement cannot see. For an index scan
-with one distance ordering and no index scan keys, the backend can switch
-to exact ranking before returning its first row if too few visible candidates
-remain. This refill supports tables without row-level security, built-in
-partial-index predicates, and expression indexes queried by the table owner.
-Visibility filtering can still leave fewer than `cuvs.k` rows outside those
-conditions. SQL filters applied after the scan can further reduce the row count.
+A legacy CAGRA scan can refill a shortlist when some of its candidates are
+invisible to the statement snapshot. PostgreSQL can also refill after applying
+the query filters when the plan uses a single legacy Index Scan, one distance
+ordering, and a positive constant LIMIT up to `cuvs.k`. This includes eligible
+queries on partial and expression indexes and tables with row-level security,
+including queries through views. When enough filtered candidates remain, the
+executor returns them. When too few remain, it can use a sequential scan and
+sort planned with the same permissions and executed in the same snapshot.
+It makes that choice before returning the first row.
 
-A daemon candidate request can precede exact refill. The last requested
-candidate count and index OID alone do not identify which path returned
-the final rows.
-For a diagnostic run of a legacy index scan, enable `cuvs.debug` in the
-query's session and inspect the CAGRA scan NOTICE. The `source` field
-reports `heap_exact` when the backend uses exact ranking and
-`daemon_candidates` when it returns candidates from the daemon. On an
-exact refill, `n` can describe the shortlist before refill. Record the SQL
-result itself to count the rows the client received.
+A generic prepared plan with `ORDER BY embedding <-> $1 LIMIT 10` can qualify.
+A generic plan with `LIMIT $2`, or a query with OFFSET, WITH TIES, row locking,
+or volatile expressions, falls outside this executor fallback. Such queries
+can return fewer rows than requested.
+
+To identify the return path of a diagnostic execution, enable `cuvs.debug` in
+the same session and inspect the CAGRA scan NOTICE. The values `source=heap_exact`
+and `source=daemon_candidates` identify exact ranking and the candidate path,
+respectively. Either can follow a daemon request. Count the returned rows in the
+SQL result. When the source field is absent, the return path is unknown.
 
 ---
 
