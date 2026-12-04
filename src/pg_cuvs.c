@@ -49,6 +49,7 @@
 #include "storage/dsm.h"           /* on_dsm_detach: partial cleanup when a parallel build is abandoned */
 #include "port/atomics.h"         /* pg_atomic_*: partial names published across the parallel DSM */
 #include "utils/snapmgr.h"         /* SnapshotAny / RegisterSnapshot (§4A-2) */
+#include "utils/fmgroids.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"           /* relcache invalidation interface */
 #include "storage/sinval.h"          /* immediate nontransactional plan invalidation */
@@ -15239,6 +15240,7 @@ typedef struct CuvsShortFillState
     PlanState      *exact;
     Tuplestorestate *buffer;
     int             limit;
+    bool            prepared;
     bool            selected_exact;
 } CuvsShortFillState;
 
@@ -15260,46 +15262,77 @@ cuvs_short_fill_exec(CustomScanState *node)
     CuvsShortFillState *state = (CuvsShortFillState *) node;
     TupleTableSlot *output = node->ss.ss_ScanTupleSlot;
 
-    if (!state->buffer)
+    if (!state->prepared)
     {
         IndexScanState *previous = cuvs_short_fill_ann_scan;
         IndexScanState *scan = castNode(IndexScanState, outerPlanState(state->ann));
         IndexScan *plan = castNode(IndexScan, scan->ss.ps.plan);
+        int64 limit = state->limit;
+        bool no_limit = false;
         int count = 0;
-        MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
 
-        state->buffer = tuplestore_begin_heap(false, false, work_mem);
-        MemoryContextSwitchTo(old);
-        cuvs_short_fill_ann_scan = scan;
-        PG_TRY();
+        state->prepared = true;
+        if (limit == 0)
         {
-            while (count < state->limit)
-            {
-                TupleTableSlot *row = ExecProcNode(state->ann);
+            LimitState *ann_limit = castNode(LimitState, state->ann);
+            Datum value;
 
-                if (TupIsNull(row))
-                    break;
-                tuplestore_puttupleslot(state->buffer, row);
-                ++count;
+            /* The planner admits only an external integer parameter here. The
+             * original Limit nodes still enforce PostgreSQL's LIMIT semantics. */
+            value = ExecEvalExprSwitchContext(ann_limit->limitCount,
+                                             ann_limit->ps.ps_ExprContext, &no_limit);
+            if (!no_limit)
+            {
+                limit = DatumGetInt64(value);
+                if (limit <= 0)
+                    return ExecProcNode(state->ann);
             }
         }
-        PG_FINALLY();
+
+        /* An unbounded or over-budget request cannot be filled by one ANN scan.
+         * Let the native Limit stream it, without buffering or dispatching ANN. */
+        state->selected_exact = no_limit || limit > cuvs_k;
+        if (!state->selected_exact)
         {
-            cuvs_short_fill_ann_scan = previous;
+            MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+
+            state->buffer = tuplestore_begin_heap(false, false, work_mem);
+            MemoryContextSwitchTo(old);
+            cuvs_short_fill_ann_scan = scan;
+            PG_TRY();
+            {
+                while (count < limit)
+                {
+                    TupleTableSlot *row = ExecProcNode(state->ann);
+
+                    if (TupIsNull(row))
+                        break;
+                    tuplestore_puttupleslot(state->buffer, row);
+                    ++count;
+                }
+            }
+            PG_FINALLY();
+            {
+                cuvs_short_fill_ann_scan = previous;
+            }
+            PG_END_TRY();
+            state->selected_exact = count < limit;
+            tuplestore_rescan(state->buffer);
         }
-        PG_END_TRY();
-        state->selected_exact = count < state->limit;
+
         if (state->selected_exact)
             cuvs_fb_record(plan->indexid, CUVS_FB_CAGRA_SHORT_FILL);
         if (cuvs_debug)
             ereport(NOTICE,
-                    (errmsg("pg_cuvs: cagra scan oid=%u limit=%d n=%d source=%s",
-                            plan->indexid, state->limit, count,
+                    (errmsg("pg_cuvs: cagra scan oid=%u limit=%s n=%d source=%s",
+                            plan->indexid,
+                            no_limit ? "ALL" : psprintf(INT64_FORMAT, limit), count,
                             state->selected_exact ? "heap_exact" : "daemon_candidates")));
-        tuplestore_rescan(state->buffer);
     }
     if (state->selected_exact)
         return ExecProcNode(state->exact);
+    if (!state->buffer)
+        return ExecProcNode(state->ann);
     ExecClearTuple(output);
     if (!tuplestore_gettupleslot(state->buffer, true, false, output))
         return NULL;
@@ -15327,6 +15360,8 @@ cuvs_short_fill_rescan(CustomScanState *node)
     if (state->buffer)
         tuplestore_end(state->buffer);
     state->buffer = NULL;
+    state->prepared = false;
+    state->selected_exact = false;
     ExecReScan(state->ann);
     ExecReScan(state->exact);
 }
@@ -15336,7 +15371,7 @@ cuvs_short_fill_explain(CustomScanState *node, List *ancestors, ExplainState *ex
 {
     CuvsShortFillState *state = (CuvsShortFillState *) node;
 
-    if (explain->analyze && state->buffer)
+    if (explain->analyze && (state->buffer || state->selected_exact))
         ExplainPropertyText("Result Source",
                             state->selected_exact ? "native exact" : "index scan",
                             explain);
@@ -15397,6 +15432,23 @@ cuvs_short_fill_simple_plan(PlannedStmt *stmt)
         IsA(stmt->planTree, Limit);
 }
 
+static bool
+cuvs_short_fill_external_limit(Node *expr)
+{
+    if (IsA(expr, FuncExpr))
+    {
+        FuncExpr *cast = castNode(FuncExpr, expr);
+
+        /* Parse analysis widens smallint and integer LIMIT parameters to bigint. */
+        if ((cast->funcid != F_INT8_INT2 && cast->funcid != F_INT8_INT4) ||
+            list_length(cast->args) != 1)
+            return false;
+        expr = linitial(cast->args);
+    }
+    return IsA(expr, Param) &&
+        castNode(Param, expr)->paramkind == PARAM_EXTERN;
+}
+
 static PlannedStmt *
 cuvs_short_fill_attach(Query *original, const char *sql, int cursor_options,
                        ParamListInfo params, PlannedStmt *ann)
@@ -15406,7 +15458,7 @@ cuvs_short_fill_attach(Query *original, const char *sql, int cursor_options,
     Relation index;
     Relation heap;
     bool eligible;
-    int64 count;
+    int64 count = 0;
     PlannedStmt *exact;
     Plan *sort;
     CustomScan *wrapper;
@@ -15419,13 +15471,19 @@ cuvs_short_fill_attach(Query *original, const char *sql, int cursor_options,
         return ann;
     limit = castNode(Limit, ann->planTree);
     if (limit->limitOffset || limit->limitOption != LIMIT_OPTION_COUNT ||
-        !IsA(limit->limitCount, Const) || !IsA(outerPlan(limit), IndexScan))
+        !IsA(outerPlan(limit), IndexScan))
         return ann;
-    if (castNode(Const, limit->limitCount)->constisnull ||
-        castNode(Const, limit->limitCount)->consttype != INT8OID)
-        return ann;
-    count = DatumGetInt64(castNode(Const, limit->limitCount)->constvalue);
-    if (count < 1 || count > cuvs_k)
+    if (IsA(limit->limitCount, Const))
+    {
+        Const *value = castNode(Const, limit->limitCount);
+
+        if (value->constisnull || value->consttype != INT8OID)
+            return ann;
+        count = DatumGetInt64(value->constvalue);
+        if (count < 1 || count > cuvs_k)
+            return ann;
+    }
+    else if (!cuvs_short_fill_external_limit(limit->limitCount))
         return ann;
 
     scan = castNode(IndexScan, outerPlan(limit));

@@ -278,17 +278,20 @@ backend uses exact search for that snapshot.
 A legacy CAGRA scan can refill a shortlist when some of its candidates are
 invisible to the statement snapshot. PostgreSQL can also refill after applying
 the query filters when the plan uses a single legacy Index Scan, one distance
-ordering, and a positive constant LIMIT up to `cuvs.k`. This includes eligible
+ordering, and an eligible LIMIT. This includes eligible
 queries on partial and expression indexes and tables with row-level security,
 including queries through views. When enough filtered candidates remain, the
 executor returns them. When too few remain, it can use a sequential scan and
 sort planned with the same permissions and executed in the same snapshot.
 It makes that choice before returning the first row.
 
-A generic prepared plan with `ORDER BY embedding <-> $1 LIMIT 10` can qualify.
-A generic plan with `LIMIT $2`, or a query with OFFSET, WITH TIES, row locking,
-or volatile expressions, falls outside this executor fallback. Such queries
-can return fewer rows than requested.
+Both a positive constant LIMIT up to `cuvs.k` and a generic prepared plan
+with an integer LIMIT parameter can qualify. For example, use
+`ORDER BY embedding <-> $1 LIMIT $2`. The executor reads the bound LIMIT on
+each execution. A positive value up to `cuvs.k` tries ANN first. A NULL or
+larger value uses the native plan directly. Zero returns no rows and a
+negative LIMIT raises the PostgreSQL error. OFFSET, WITH TIES, row locking,
+and volatile expressions fall outside this executor fallback.
 
 To identify the return path of a diagnostic execution, enable `cuvs.debug` in
 the same session and inspect the CAGRA scan NOTICE. The values `source=heap_exact`
