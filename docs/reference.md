@@ -275,6 +275,19 @@ the recovered graph against its PostgreSQL snapshot. If the snapshot cannot
 use that graph or too few candidates remain visible after the retry, the
 backend uses exact search for that snapshot.
 
+For a legacy CAGRA index on a PostgreSQL heap, an ANN candidate can refer
+to a row version that the current statement cannot see. For an index scan
+with one distance ordering and no index scan keys, the backend can switch
+to exact ranking before returning its first row if too few visible candidates
+remain. This refill supports tables without row-level security, built-in
+partial-index predicates, and expression indexes queried by the table owner.
+Visibility filtering can still leave fewer than `cuvs.k` rows outside those
+conditions. SQL filters applied after the scan can further reduce the row count.
+
+A daemon candidate request can precede exact refill. The last requested
+candidate count and index OID alone do not identify which path returned
+the final rows.
+
 ---
 
 ## 3. GUC reference
