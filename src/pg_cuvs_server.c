@@ -1576,6 +1576,17 @@ typedef struct AdmittedLegacySearch {
 static AdmittedLegacySearch *g_admitted_legacy_searches;
 static _Thread_local AdmittedLegacySearch *t_entering_search;
 
+/* An opted-in CPU proof holds a live registry generation across dispatch.
+ * Native warm search has no proven complete allocation bound yet. */
+typedef struct LegacyWarmLease
+{
+    uint32_t db_oid, index_oid;
+    uint64_t generation;
+    struct LegacyWarmLease *next;
+} LegacyWarmLease;
+static LegacyWarmLease *g_legacy_warm_leases;
+static _Thread_local LegacyWarmLease *t_legacy_warm_lease;
+
 static const IndexEntry *g_saving_victim;
 /* A single pressure-selected graph was written, but remains resident until
  * fresh allocator observations authorize its removal. */
@@ -1945,9 +1956,19 @@ static uint32_t delta_gpu_of(const IndexEntry *e);
 static bool independent_save_reader_locked(const CuvsCmdFrame *cmd);
 
 static bool
+legacy_warm_has_lease_locked(const CuvsCmdFrame *cmd)
+{
+    if (cmd)
+        for (LegacyWarmLease *lease = g_legacy_warm_leases; lease; lease = lease->next)
+            if (lease->db_oid == cmd->db_oid && lease->index_oid == cmd->index_oid)
+                return true;
+    return false;
+}
+
+static bool
 wait_registry_owner_locked(int client_fd, const CuvsCmdFrame *cmd, bool exclusive)
 {
-    while (!g_shutdown && ((exclusive && g_hnsw_build_active) ||
+    while (!g_shutdown && ((exclusive && (g_hnsw_build_active || legacy_warm_has_lease_locked(cmd))) ||
            (g_saving_victim && (!cmd || !independent_save_reader_locked(cmd)))))
     {
         struct pollfd peer = {.fd = client_fd};
@@ -8876,6 +8897,14 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         t_entering_search = NULL;
     }
     IndexEntry *e = find_index(cmd->db_oid, cmd->index_oid);
+    if (t_legacy_warm_lease &&
+        (!e || !entry_is_cagra_single(e) || e->delta_residency != t_legacy_warm_lease->generation))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        send_error_code(client_fd, CUVS_STATUS_SEARCH_RETRY, "resident CAGRA generation changed");
+        return;                         /* This launch may never reload. */
+    }
+
     if (e)
     {
         cache_counter_bump(g_cache_hits, e);
@@ -24377,6 +24406,63 @@ reply_hnsw_cold_exact(int client_fd, const CuvsCmdFrame *cmd)
     (void) send_all(client_fd, &reply, sizeof(reply));
 }
 
+/* The CPU shim never allocates CUDA memory. The native wrapper still
+ * allocates per-search device matrices and can initialize SDK descriptors
+ * outside RMM. A resident handle alone cannot authorize that allocation. */
+static bool
+legacy_warm_backing_proven(void)
+{
+#if defined(PGCUVS_CPU_SHIM) && defined(CUVS_TEST_HOOKS)
+    const char *enabled = getenv("CUVS_TEST_LEGACY_WARM_LEASE");
+
+    return enabled && strcmp(enabled, "1") == 0;
+#else
+    return false;
+#endif
+}
+
+static bool
+legacy_warm_lease_locked(const CuvsCmdFrame *cmd, LegacyWarmLease *lease)
+{
+    IndexEntry *entry;
+
+    if (!legacy_warm_backing_proven() || !g_hnsw_build_active || g_shutdown || g_saving_victim ||
+        !g_hnsw_owner_db || !g_hnsw_owner_table || !cmd->db_oid || !cmd->table_oid ||
+        (cmd->db_oid == g_hnsw_owner_db && cmd->table_oid == g_hnsw_owner_table) ||
+        cmd->op != CUVS_OP_SEARCH || cmd->search_mode || cmd->use_cpu_hnsw ||
+        cmd->cagra_batch_wait_us || cmd->n_filter_tids ||
+        cmd->delta_search_mode != CUVS_DELTA_SEARCH_CPU ||
+        cmd->n_probes != CUVS_SEARCH_HNSW_COLD_EXACT)
+        return false;
+    entry = find_index(cmd->db_oid, cmd->index_oid);
+    if (!entry || !entry_is_cagra_single(entry) || !entry->tids || entry->stale ||
+        !entry_current(entry, cmd) || entry->dim != cmd->dim || entry->metric != cmd->metric)
+        return false;
+
+    *lease = (LegacyWarmLease) {.db_oid = cmd->db_oid, .index_oid = cmd->index_oid,
+        .generation = delta_residency(entry), .next = g_legacy_warm_leases};
+    ++entry->inflight;
+    g_legacy_warm_leases = lease;
+    return true;
+}
+
+static void
+legacy_warm_release_locked(LegacyWarmLease *lease)
+{
+    IndexEntry *entry = find_index(lease->db_oid, lease->index_oid);
+    LegacyWarmLease **link = &g_legacy_warm_leases;
+
+    while (*link && *link != lease)
+        link = &(*link)->next;
+    if (*link)
+    {
+        *link = lease->next;
+        if (entry && entry->delta_residency == lease->generation && entry->inflight > 0)
+            --entry->inflight;
+        pthread_cond_broadcast(&g_registry_owner_finished);
+    }
+}
+
 /* Only resident reads of another graph can enter during a dirty save. */
 static bool
 independent_save_reader_locked(const CuvsCmdFrame *cmd)
@@ -24502,6 +24588,10 @@ connection_thread(void *arg)
         close(client_fd);
         return NULL;
     }
+    LegacyWarmLease warm_lease = {0};
+    bool warm = exclusive && legacy_warm_lease_locked(&cmd, &warm_lease);
+    if (warm)
+        exclusive = false;
 #ifdef CUVS_TEST_HOOKS
     if (exclusive && g_hnsw_build_active)
         LOG_INFO("[hnsw_admission_test] queued op=%u db=%u idx=%u\n",
@@ -24513,10 +24603,14 @@ connection_thread(void *arg)
 #endif
     if (!wait_registry_owner_locked(client_fd, &cmd, exclusive))
     {
+        if (warm)
+            legacy_warm_release_locked(&warm_lease);
         pthread_mutex_unlock(&g_index_mutex);
         close(client_fd);
         return NULL;
     }
+    if (warm)
+        t_legacy_warm_lease = &warm_lease;
     AdmittedLegacySearch read = {0};
     if (cmd.op == CUVS_OP_SEARCH && !cmd.search_mode && !cmd.use_cpu_hnsw && !cmd.cagra_batch_wait_us &&
         !cmd.n_filter_tids && cmd.delta_search_mode == CUVS_DELTA_SEARCH_CPU)
@@ -24536,6 +24630,14 @@ connection_thread(void *arg)
 #endif
     pthread_mutex_unlock(&g_index_mutex);
 
+#ifdef CUVS_TEST_HOOKS
+    if (warm)
+    {
+        LOG_INFO("[hnsw_admission_test] warm-lease op=%u db=%u idx=%u\n",
+                 cmd.op, cmd.db_oid, cmd.index_oid);
+        page_overlay_test_gate("CUVS_TEST_LEGACY_WARM_LEASE_FIFO");
+    }
+#endif
     LOG_DEBUG("pg_cuvs_server: received cmd op=%u db=%u idx=%u dim=%u n_vecs=%lld shm=%s\n",
             cmd.op, cmd.db_oid, cmd.index_oid, cmd.dim, (long long)cmd.n_vecs, cmd.shm_key);
     fflush(stderr);
@@ -24821,6 +24923,11 @@ connection_thread(void *arg)
     pthread_mutex_lock(&g_index_mutex);
     if (exclusive)
         --g_hnsw_exclusive_commands;
+    if (warm)
+    {
+        t_legacy_warm_lease = NULL;
+        legacy_warm_release_locked(&warm_lease);
+    }
     t_exclusive_command = false;
 #ifdef CUVS_PAGE_FORMAT
     --g_shutdown_commands;
