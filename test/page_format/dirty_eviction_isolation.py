@@ -46,6 +46,73 @@ def saving(pg, logs, pool, fail):
             assert result.returncode == 0 and "unloaded" in result.stdout, result
 
 
+def automatic(pg, reader, pool, fifo, logs, query, route):
+    reader.sql("INSERT INTO mover VALUES (513,'[513,1,2,3]'); "
+               "SELECT pg_cuvs_pin('probe_idx'); SELECT pg_cuvs_set_vram_budget(300000)")
+    oids={reader.sql(f"SELECT '{name}_idx'::regclass::oid"):name for name in ("mover","victim")}
+    def search_future(name):
+        with session(pg,"future-victim") as client:
+            client.sql("SET enable_seqscan=off; SET cuvs.cagra_batch_wait_us=0")
+            answer = client.sql(f"SELECT id FROM {name} ORDER BY v <-> '[513,1,2,3]' LIMIT 1")
+            assert client.sql(f"SELECT pg_cuvs_last_search_index()='{name}_idx'::regclass::oid") == "t"
+            return answer
+    os.mkfifo(fifo)
+    try:
+        reader.sql("SELECT pg_cuvs_reclaim_set('reclaim-mode','usage')")
+        for ordinal in (1,2):
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.ENXIO or time.monotonic() >= deadline:
+                        raise RuntimeError(f"reclaim victim {ordinal} missing") from exc
+                    time.sleep(.005)
+            try:
+                # A reopened writer on the same FIFO can meet the previous reader.
+                # Replace its name before release so each handshake names one save.
+                fifo.unlink()
+                if ordinal == 1:
+                    os.mkfifo(fifo)
+                trace = (logs/"daemon.log").read_text()
+                saving_line = [line for line in trace.splitlines() if "[dirty_eviction_test] saving" in line][-1]
+                current = saving_line.split("idx=")[1].split()[0]
+                assert current in oids and "unlocked=1" in saving_line, saving_line
+                if ordinal == 1:
+                    next_oid, = oids.keys()-{current}
+                    queued = pool.submit(search_future,oids[next_oid])
+                    until = time.monotonic()+5
+                    while not any("[dirty_eviction_test] queued" in line and line.endswith("idx="+next_oid)
+                                  for line in (logs/"daemon.log").read_text().splitlines()):
+                        if time.monotonic()>=until:
+                            raise RuntimeError("next victim bypassed the selection")
+                        time.sleep(.005)
+                else:
+                    assert current == next_oid
+                assert not queued.done()
+                assert pool.submit(reader.sql,query).result(timeout=2) == "200"
+                assert reader.sql(route) == "t"
+                with (logs/"checks.jsonl").open("a") as out:
+                    print(json.dumps(dict(reclaim_victim=ordinal,index=oids[current],
+                                          independent=200,future_search_queued=not queued.done())),file=out)
+            except BaseException:
+                fifo.unlink(missing_ok=True)
+                raise
+            finally:
+                os.write(fd,b"x")
+                os.close(fd)
+        reader.sql("SELECT pg_cuvs_reclaim_set('reclaim-mode','off'); "
+                   "SELECT pg_cuvs_set_vram_budget(1073741824)")
+        assert queued.result(timeout=5) == "513"
+        for name in ("mover","victim"):
+            expected = "already resident" if name == oids[next_oid] else "loaded"
+            assert reader.sql(f"SELECT pg_cuvs_load('{name}_idx')") == expected
+            assert reader.sql(f"SELECT id FROM {name} ORDER BY v <-> '[513,1,2,3]' LIMIT 1") == "513"
+    finally:
+        fifo.unlink(missing_ok=True)
+
+
 def run(args):
     logs = args.logs.resolve()
     logs.mkdir()
@@ -54,7 +121,8 @@ def run(args):
         fifo = pg.data.parent / "save.fifo"
         with (logs/"daemon.log").open("w") as log, subprocess.Popen(
                 [args.daemon.resolve(),"--socket",pg.socket,"--index-dir",pg.indexdir,"--gpu-devices","0",
-                 "--snapshot-uri","local-fixture", "--warmup-threads","2"],
+                 "--reclaim-mode","off","--reclaim-tick-s","1",
+                 "--evict-min-idle-s","0","--evict-hit-bonus-s","0","--snapshot-uri","local-fixture", "--warmup-threads","2"],
                 env=pg.env | {"CUVS_TEST_DIRTY_EVICT_SAVE_FIFO":str(fifo)},
                 stdout=log, stderr=log) as daemon:
             try:
@@ -90,6 +158,9 @@ def run(args):
                     ids = reader.sql("SELECT (SELECT oid FROM pg_database WHERE datname=current_database())"
                                      "||'_'||'victim_idx'::regclass::oid")
                     bad_path = pg.indexdir / (ids + ".tids.tmp")
+                    if args.reclaim:
+                        automatic(pg, reader, pool, fifo, logs, query, route)
+                        return
                     if args.shutdown:
                         with saving(pg,logs,pool,False) as unload:
                             assert pool.submit(reader.sql,query).result(timeout=2) == "200"
@@ -147,5 +218,6 @@ if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     for arg in ("bindir","daemon","logs"):
         parser.add_argument(arg,type=Path)
+    parser.add_argument("--reclaim",action="store_true")
     parser.add_argument("--shutdown",action="store_true")
     run(parser.parse_args())

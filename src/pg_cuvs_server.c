@@ -1566,7 +1566,13 @@ static size_t   g_page_bf_claim[CUVS_MAX_GPUS];
 static bool g_hnsw_build_active;
 static unsigned g_hnsw_exclusive_commands;
 static const IndexEntry *g_saving_victim;
-static bool g_manual_save;
+typedef struct EvictionPlan {
+    const CuvsEvictCand *candidates;
+    const int *order;
+    int count;
+} EvictionPlan;
+static const EvictionPlan *g_remaining_victims;
+static bool g_save_allows_delta;
 static unsigned g_active_warmup_jobs; /* includes downloading into the index directory */
 static _Thread_local bool t_exclusive_command;
 static pthread_cond_t g_registry_owner_finished = PTHREAD_COND_INITIALIZER;
@@ -6266,21 +6272,33 @@ can_save_with_readers_locked(void)
 /* The caller holds the registry mutex on entry and return. A successful
  * file publish must be finalized on the live entry, never on the copy. */
 static int
-save_eviction_victim(IndexEntry **victim, CuvsRequester rq, bool last_victim)
+save_eviction_victim(IndexEntry **victim, CuvsRequester rq, const EvictionPlan *remaining)
 {
     IndexEntry *e = *victim;
     IndexEntry snapshot;
-    bool share = last_victim && !e->inflight && can_save_with_readers_locked();
+    /* Never expose a pre-summed admission decision to a competing allocator.
+     * Reclaim only reduces existing residency; re-read it after each save. */
+    bool share = (t_exclusive_command || rq == CUVS_RQ_RECLAIM) &&
+        (!remaining || rq == CUVS_RQ_RECLAIM) && !e->inflight && can_save_with_readers_locked();
+#ifdef CUVS_PAGE_FORMAT
+    if (remaining && g_shutdown_commands > (unsigned)t_exclusive_command)
+        share = false;
+#endif
 
     if (share)
     {
         snapshot = *e;
         ++e->inflight;
         g_saving_victim = &snapshot;
-        g_manual_save = rq == CUVS_RQ_MANUAL;
+        g_remaining_victims = remaining;
+        g_save_allows_delta = rq == CUVS_RQ_MANUAL || rq == CUVS_RQ_RECLAIM;
         pthread_mutex_unlock(&g_index_mutex);
     }
 #ifdef CUVS_TEST_HOOKS
+    if (getenv("CUVS_TEST_DIRTY_EVICT_SAVE_FIFO"))
+        LOG_INFO("[dirty_eviction_test] saving db=%u idx=%u remaining=%d unlocked=%d\n",
+                 share ? snapshot.db_oid : e->db_oid, share ? snapshot.index_oid : e->index_oid,
+                 remaining ? remaining->count : 0, share);
     page_overlay_test_gate("CUVS_TEST_DIRTY_EVICT_SAVE_FIFO");
 #endif
     int rc = save_index_files(share ? &snapshot : e);
@@ -6289,7 +6307,8 @@ save_eviction_victim(IndexEntry **victim, CuvsRequester rq, bool last_victim)
         pthread_mutex_lock(&g_index_mutex);
         e = find_index(snapshot.db_oid, snapshot.index_oid);
         g_saving_victim = NULL;
-        g_manual_save = false;
+        g_remaining_victims = NULL;
+        g_save_allows_delta = false;
         pthread_cond_broadcast(&g_registry_owner_finished);
         if (!e || e->handle != snapshot.handle || e->tids != snapshot.tids)
         {
@@ -6310,7 +6329,7 @@ save_eviction_victim(IndexEntry **victim, CuvsRequester rq, bool last_victim)
  * stays resident). Writes the [evict] line and the counters (EV-7). */
 static size_t
 evict_entry(IndexEntry *e, int device_id, CuvsEvictReason why, int self_replace,
-            CuvsRequester rq, int *persist_failed, bool save_legacy, bool last_victim)
+            CuvsRequester rq, int *persist_failed, bool save_legacy, const EvictionPlan *remaining)
 {
     CuvsEvictParams pp = evict_params_now();
     CuvsEvictCand   c = entry_cand(e, device_id);
@@ -6357,7 +6376,7 @@ evict_entry(IndexEntry *e, int device_id, CuvsEvictReason why, int self_replace,
         if (save_legacy && !e->file_current)
         {
             uint64_t t0 = mono_us();
-            int src = save_eviction_victim(&e, rq, last_victim);
+            int src = save_eviction_victim(&e, rq, remaining);
             saved_ms = (mono_us() - t0) / 1000u;
             if (src != 0) {
                 LOG_ERROR("[evict] save_index FAILED for %u/%u on GPU %u; skipping victim "
@@ -6566,7 +6585,8 @@ make_room(int device_id, CuvsRequester rq, uint64_t need, int slot_mode,
             CuvsEvictReason why = reasons[v];
             if (slot_mode && why != CUVS_EVICT_SOFT)
                 why = CUVS_EVICT_SLOT;
-            if (evict_entry(e, device_id, why, 0, rq, &pf, true, unit >= need) == 0 && pf)
+            EvictionPlan remaining = {cands, &victims[v + 1], pick_out->n_victims - v - 1};
+            if (evict_entry(e, device_id, why, 0, rq, &pf, true, unit >= need ? NULL : &remaining) == 0 && pf)
             {
                 /* Stop here and re-pick the remainder: victims not yet
                  * evicted stay candidates, and a re-pick that rejects leaves
@@ -7281,7 +7301,7 @@ admit_build_cagra(size_t needed, int device_id, uint32_t db_oid,
     }
     int pf = 0;
     size_t freed = evict_entry(old, device_id, CUVS_EVICT_ADMIT_BUILD, 1,
-                               CUVS_RQ_BUILD_CAGRA, &pf, true, true);
+                               CUVS_RQ_BUILD_CAGRA, &pf, true, NULL);
     if (pf)
     {
         g_last_admit_reason = reason;
@@ -18948,7 +18968,7 @@ handle_manual(int client_fd, const CuvsCmdFrame *cmd)
                        cuvs_entry_sidecar_kind(g_index_dir, db, idx) != CUVS_SIDECAR_NONE;
             int pf = 0;
             (void) evict_entry(e, entry_home_gpu(e), CUVS_EVICT_MANUAL_UNLOAD, 0,
-                               CUVS_RQ_MANUAL, &pf, save_legacy, true);
+                               CUVS_RQ_MANUAL, &pf, save_legacy, NULL);
             pthread_mutex_unlock(&g_index_mutex);
             if (pf)
                 reply_msg(client_fd, CUVS_STATUS_ERROR,
@@ -19466,11 +19486,12 @@ reclaim_gpu(int dev, time_t now)
             continue;
         }
         int pf = 0;
+        EvictionPlan remaining = {c, &order[j + 1], k - j - 1};
         size_t freed = evict_entry(e, dev, CUVS_EVICT_RECLAIM, 0, CUVS_RQ_RECLAIM, &pf, true,
-                                   j + 1 == k || !cuvs_reclaim_need_more(&g, trig, resident > v->bytes ? resident - v->bytes : 0));
-        if (pf)
-            continue;   /* persist failure: skip this victim (persist_failures) */
-        resident = freed > resident ? 0 : resident - freed;
+                                   remaining.count ? &remaining : NULL);
+        if (pf || !freed)
+            continue;
+        resident = resident_bytes(dev);
         evicted++;
     }
     free(c); free(order); free(keys);
@@ -24186,10 +24207,19 @@ independent_save_reader_locked(const CuvsCmdFrame *cmd)
     if ((cmd->db_oid == g_saving_victim->db_oid && cmd->index_oid == g_saving_victim->index_oid) ||
         cmd->search_mode || cmd->use_cpu_hnsw)
         return false;
+    if (g_remaining_victims)
+    {
+        for (int i = 0; i < g_remaining_victims->count; ++i)
+        {
+            const CuvsEvictCand *v = &g_remaining_victims->candidates[g_remaining_victims->order[i]];
+            if (v->db_oid == cmd->db_oid && v->index_oid == cmd->index_oid)
+                return false;
+        }
+    }
     if (cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT)
         return !hnsw_command_needs_exclusion_locked(cmd);
     if (cmd->op == CUVS_OP_SEARCH && !cmd->cagra_batch_wait_us && !cmd->n_filter_tids &&
-        (g_manual_save || cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU))
+        (g_save_allows_delta || cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU))
     {
         IndexEntry *reader = find_index(cmd->db_oid, cmd->index_oid);
         return reader && entry_is_cagra_single(reader);

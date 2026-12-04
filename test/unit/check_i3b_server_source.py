@@ -186,7 +186,7 @@ if (not save_success.search(funcs.get("save_index", "")) or
     fail("CK-37 (a): save_index success does not set file_current")
 evict = funcs.get("evict_entry", "")
 guarded_save = re.search(r"(?P<guard>\bif\s*\(\s*save_legacy\s*&&\s*!\s*e->file_current\s*\))"
-                         r"\s*\{[^{}]*?\bint\s+\w+\s*=\s*save_eviction_victim\s*\(\s*&e\s*,\s*rq\s*,\s*last_victim\s*\)\s*;", evict)
+                         r"\s*\{[^{}]*?\bint\s+\w+\s*=\s*save_eviction_victim\s*\(\s*&e\s*,\s*rq\s*,\s*remaining\s*\)\s*;", evict)
 save_call = re.compile(r"\b(?:save_index|save_index_files|save_pending_compact|save_eviction_victim)\s*\(")
 if not guarded_save:
     fail("CK-37 (a): expected one file_current save guard in evict_entry "
