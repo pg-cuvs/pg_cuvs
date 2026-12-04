@@ -1570,6 +1570,7 @@ typedef struct EvictionPlan {
     const CuvsEvictCand *candidates;
     const int *order;
     int count;
+    bool permit_reads;
 } EvictionPlan;
 static const EvictionPlan *g_remaining_victims;
 static bool g_save_allows_delta;
@@ -6276,12 +6277,11 @@ save_eviction_victim(IndexEntry **victim, CuvsRequester rq, const EvictionPlan *
 {
     IndexEntry *e = *victim;
     IndexEntry snapshot;
-    /* Never expose a pre-summed admission decision to a competing allocator.
-     * Reclaim only reduces existing residency; re-read it after each save. */
+    /* Never expose an allocator-sensitive admission decision to concurrent readers. */
     bool share = (t_exclusive_command || rq == CUVS_RQ_RECLAIM) &&
-        (!remaining || rq == CUVS_RQ_RECLAIM) && !e->inflight && can_save_with_readers_locked();
+        (!remaining || remaining->permit_reads) && !e->inflight && can_save_with_readers_locked();
 #ifdef CUVS_PAGE_FORMAT
-    if (remaining && g_shutdown_commands > (unsigned)t_exclusive_command)
+    if (remaining && remaining->count && g_shutdown_commands > (unsigned)t_exclusive_command)
         share = false;
 #endif
 
@@ -6462,7 +6462,7 @@ static size_t page_fold_reclaim_unoffered_locked(int device);
  */
 static int
 make_room(int device_id, CuvsRequester rq, uint64_t need, int slot_mode,
-          CuvsEvictPick *pick_out, bool allow_fold_candidates, bool preview)
+          CuvsEvictPick *pick_out, bool allow_fold_candidates, bool preview, bool permit_reads)
 {
     EvictSkip skip[64];
     int n_skip = 0;
@@ -6585,8 +6585,8 @@ make_room(int device_id, CuvsRequester rq, uint64_t need, int slot_mode,
             CuvsEvictReason why = reasons[v];
             if (slot_mode && why != CUVS_EVICT_SOFT)
                 why = CUVS_EVICT_SLOT;
-            EvictionPlan remaining = {cands, &victims[v + 1], pick_out->n_victims - v - 1};
-            if (evict_entry(e, device_id, why, 0, rq, &pf, true, unit >= need ? NULL : &remaining) == 0 && pf)
+            EvictionPlan remaining = {cands, &victims[v + 1], pick_out->n_victims - v - 1, permit_reads};
+            if (evict_entry(e, device_id, why, 0, rq, &pf, true, &remaining) == 0 && pf)
             {
                 /* Stop here and re-pick the remainder: victims not yet
                  * evicted stay candidates, and a re-pick that rejects leaves
@@ -6612,7 +6612,7 @@ make_slot(int device_id, CuvsRequester rq)
 {
     if (g_n_indexes < g_max_indexes)
         return 1;
-    (void) make_room(device_id, rq, 1, 1, NULL, false, false);
+    (void) make_room(device_id, rq, 1, 1, NULL, false, false, true);
     return g_n_indexes < g_max_indexes;
 }
 
@@ -6623,7 +6623,7 @@ static size_t
 evict_lru(int device_id, CuvsRequester rq)
 {
     size_t before = resident_bytes(device_id) + g_page_graph_bytes[device_id];
-    if (make_room(device_id, rq, 1, 0, NULL, false, false) != 0)
+    if (make_room(device_id, rq, 1, 0, NULL, false, false, false) != 0)
         return 0;
     size_t after = resident_bytes(device_id) + g_page_graph_bytes[device_id];
     return before > after ? before - after : 0;
@@ -6738,7 +6738,7 @@ pick_gpu_for_build(size_t needed, CuvsRequester rq)
             /* A child that cannot cover the shortfall alone can still fit
              * together with the victims already allowed by this request's
              * policy. Use the same pick as admission, without freeing here. */
-            if (make_room(dev, rq, shortfall, 0, NULL, true, true) != 0)
+            if (make_room(dev, rq, shortfall, 0, NULL, true, true, false) != 0)
                 continue;
             room = needed;
         }
@@ -7168,7 +7168,10 @@ retry_fold_reclaim:
     allow_fold_candidates = (!line || !line->self_res) &&
         (rq == CUVS_RQ_BUILD_CAGRA || rq == CUVS_RQ_BUILD_IVFPQ || rq == CUVS_RQ_BUILD_SHARD);
 #endif
-    if (need > 0 && make_room(device_id, rq, need, 0, &pk, allow_fold_candidates, false) != 0)
+    /* Read-only legacy searches cannot change the logical size of the
+     * chosen victims. Keep allocator-sensitive decisions under the mutex. */
+    bool logical_only = budget_short > 0 && phys_short == 0 && quota == 0;
+    if (need > 0 && make_room(device_id, rq, need, 0, &pk, allow_fold_candidates, false, logical_only) != 0)
     {
         g_last_admit_reason = pick_reason(&pk, phys_short > budget_short, pool_short);
         goto admission_rejected;
@@ -7300,8 +7303,9 @@ admit_build_cagra(size_t needed, int device_id, uint32_t db_oid,
         return -1;
     }
     int pf = 0;
+    EvictionPlan self = {.permit_reads = needed <= fr && !g_rmm_pool_limits[device_id]};
     size_t freed = evict_entry(old, device_id, CUVS_EVICT_ADMIT_BUILD, 1,
-                               CUVS_RQ_BUILD_CAGRA, &pf, true, NULL);
+                               CUVS_RQ_BUILD_CAGRA, &pf, true, &self);
     if (pf)
     {
         g_last_admit_reason = reason;
@@ -19486,7 +19490,7 @@ reclaim_gpu(int dev, time_t now)
             continue;
         }
         int pf = 0;
-        EvictionPlan remaining = {c, &order[j + 1], k - j - 1};
+        EvictionPlan remaining = {c, &order[j + 1], k - j - 1, true};
         size_t freed = evict_entry(e, dev, CUVS_EVICT_RECLAIM, 0, CUVS_RQ_RECLAIM, &pf, true,
                                    remaining.count ? &remaining : NULL);
         if (pf || !freed)
@@ -24217,7 +24221,7 @@ independent_save_reader_locked(const CuvsCmdFrame *cmd)
         }
     }
     if (cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT)
-        return !hnsw_command_needs_exclusion_locked(cmd);
+        return g_save_allows_delta && !hnsw_command_needs_exclusion_locked(cmd);
     if (cmd->op == CUVS_OP_SEARCH && !cmd->cagra_batch_wait_us && !cmd->n_filter_tids &&
         (g_save_allows_delta || cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU))
     {
@@ -24626,6 +24630,7 @@ connection_thread(void *arg)
     pthread_mutex_lock(&g_index_mutex);
     if (exclusive)
         --g_hnsw_exclusive_commands;
+    t_exclusive_command = false;
 #ifdef CUVS_PAGE_FORMAT
     --g_shutdown_commands;
 #endif
