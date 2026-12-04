@@ -49,11 +49,13 @@ def run(args):
                                 raise RuntimeError("did not enter build: " + (build.result().stderr if build.done() else "timeout"))
                             time.sleep(.01)
                         start_us = time.monotonic_ns() // 1000
+                        if args.load:
+                            assert reader.sql("SELECT pg_cuvs_load('probe_cagra')") == "loaded"
                         answer = reader.sql(query)
                         end_us = time.monotonic_ns() // 1000
                         used_index = reader.sql(route)
                         (logs / "search.json").write_text(json.dumps(dict(start_us=start_us, end_us=end_us,
-                            answer=answer, used_index=used_index, cold=args.cold, finish=args.finish)) + "\n")
+                            answer=answer, used_index=used_index, cold=args.cold, explicit_load=args.load, finish=args.finish)) + "\n")
                         assert answer == "200" and used_index == "t"
                         trace = daemon_log.read_text()
                         if args.cold:
@@ -95,8 +97,11 @@ if __name__ == "__main__":
     for arg in ("bindir", "daemon", "logs"):
         p.add_argument(arg, type=Path)
     p.add_argument("--cold", action="store_true", help="exercise legacy reload using a legacy-format extension")
+    p.add_argument("--load", action="store_true", help="explicitly load the evicted legacy index before search")
     p.add_argument("--finish", choices=("error", "cancel", "shutdown"), default="error")
     args = p.parse_args()
+    if args.load and not args.cold:
+        p.error("--load requires --cold")
     if args.cold and args.finish != "error":
         p.error("the cold reader completes after the builder returns")
     run(args)
