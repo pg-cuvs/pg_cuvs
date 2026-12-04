@@ -287,6 +287,12 @@ conditions. SQL filters applied after the scan can further reduce the row count.
 A daemon candidate request can precede exact refill. The last requested
 candidate count and index OID alone do not identify which path returned
 the final rows.
+For a diagnostic run of a legacy index scan, enable `cuvs.debug` in the
+query's session and inspect the CAGRA scan NOTICE. The `source` field
+reports `heap_exact` when the backend uses exact ranking and
+`daemon_candidates` when it returns candidates from the daemon. On an
+exact refill, `n` can describe the shortlist before refill. Record the SQL
+result itself to count the rows the client received.
 
 ---
 
