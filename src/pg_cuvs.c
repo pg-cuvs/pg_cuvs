@@ -49,6 +49,7 @@
 #include "storage/dsm.h"           /* on_dsm_detach: partial cleanup when a parallel build is abandoned */
 #include "port/atomics.h"         /* pg_atomic_*: partial names published across the parallel DSM */
 #include "utils/snapmgr.h"         /* SnapshotAny / RegisterSnapshot (§4A-2) */
+#include "utils/hsearch.h"
 #include "utils/inval.h"           /* relcache invalidation interface */
 #include "storage/sinval.h"          /* immediate nontransactional plan invalidation */
 #include "access/genam.h"          /* try_index_open (ADR-045 index_dir reloption) */
@@ -5985,8 +5986,8 @@ typedef struct CuvsScanState {
     int       cur;        /* next result to return */
     bool      searched;   /* cuvs_ipc_search already called */
     bool      page_format;
+    CuvsHnswExact *exact;
 #ifdef CUVS_PAGE_FORMAT
-    CuvsHnswExact *page_exact;
     CuvsCagraMeta *page_meta;
     CuvsResult *page_results;
     bool page_heap_tids;
@@ -6601,9 +6602,9 @@ cuvs_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
             ScanKey orderbys, int norderbys)
 {
     CuvsScanState *ss = (CuvsScanState *)scan->opaque;
+    cuvs_hnsw_exact_end(ss->exact);
+    ss->exact = NULL;
 #ifdef CUVS_PAGE_FORMAT
-    cuvs_hnsw_exact_end(ss->page_exact);
-    ss->page_exact = NULL;
     if (ss->page_meta) { pfree(ss->page_meta); ss->page_meta = NULL; }
     if (ss->page_results) { pfree(ss->page_results); ss->page_results = NULL; }
     ss->page_heap_tids = false;
@@ -8155,7 +8156,7 @@ page_start_exact(IndexScanDesc scan, CuvsScanState *ss)
     }
 #endif
     cuvs_last_n_results = -1;
-    ss->page_exact = cuvs_hnsw_exact_begin(scan);
+    ss->exact = cuvs_hnsw_exact_begin(scan);
 }
 
 static bool
@@ -8184,7 +8185,7 @@ page_gettuple(IndexScanDesc scan, CuvsScanState *ss)
             page_start_exact(scan, ss);
     }
 
-    if (!ss->page_exact)
+    if (!ss->exact)
     {
         while (ss->cur < ss->n_results && ss->page_returned < cuvs_k)
         {
@@ -8234,8 +8235,8 @@ page_gettuple(IndexScanDesc scan, CuvsScanState *ss)
         }
     }
 
-    if (!ss->page_exact || ss->page_returned >= cuvs_k ||
-        !cuvs_hnsw_exact_next(ss->page_exact, &scan->xs_heaptid,
+    if (!ss->exact || ss->page_returned >= cuvs_k ||
+        !cuvs_hnsw_exact_next(ss->exact, &scan->xs_heaptid,
                              &scan->xs_orderbyvals[0], &scan->xs_orderbynulls[0]))
         return false;
     ++ss->page_returned;
@@ -8271,6 +8272,57 @@ cuvs_report_daemon_not_current(Oid index_oid)
              : errdetail("The GPU build of the index is not the one for its current contents."),
              errhint("Run the statement again: it then answers from the table until REINDEX INDEX %s.",
                      name ? quote_identifier(name) : "<index>")));
+}
+
+/* Keep the daemon's ranked order and the index TID. Heap fetch follows
+ * HOT chains in this snapshot and can return a different, visible TID.
+ * Deduplicate on that visible identity before deciding if there are k rows. */
+static void
+cuvs_legacy_visible_candidates(IndexScanDesc scan, CuvsScanState *ss)
+{
+    Relation heap = scan->heapRelation;
+    BlockNumber blocks = RelationGetNumberOfBlocks(heap);
+    IndexFetchTableData *fetch = table_index_fetch_begin(heap);
+    TupleTableSlot *slot = table_slot_create(heap, NULL);
+    HASHCTL ctl = {
+        .keysize = sizeof(uint64_t),
+        .entrysize = sizeof(uint64_t),
+        .hcxt = CurrentMemoryContext,
+    };
+    HTAB *seen = hash_create("legacy CAGRA visible results", ss->n_results,
+                             &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+    int visible = 0;
+
+    for (int i = 0; i < ss->n_results; ++i)
+    {
+        uint32 block;
+        uint16 offset;
+        ItemPointerData tid;
+        bool again = false;
+        bool duplicate;
+        uint64_t key;
+
+        CHECK_FOR_INTERRUPTS();
+        cuvs_tid_decode(ss->tids[i], &block, &offset);
+        if (ss->tids[i] >> 48 || block >= blocks ||
+            !OffsetNumberIsValid(offset) || offset > MaxHeapTuplesPerPage)
+            continue;
+        ItemPointerSet(&tid, block, offset);
+        table_index_fetch_reset(fetch);
+        if (!table_index_fetch_tuple(fetch, &tid, scan->xs_snapshot, slot, &again, NULL))
+            continue;
+        key = cuvs_tid_encode(ItemPointerGetBlockNumber(&slot->tts_tid),
+                              ItemPointerGetOffsetNumber(&slot->tts_tid));
+        hash_search(seen, &key, HASH_ENTER, &duplicate);
+        if (duplicate)
+            continue;
+        ss->tids[visible] = ss->tids[i];
+        ss->distances[visible++] = ss->distances[i];
+    }
+    hash_destroy(seen);
+    table_index_fetch_end(fetch);
+    ExecDropSingleTupleTableSlot(slot);
+    ss->n_results = visible;
 }
 
 static bool
@@ -8558,12 +8610,31 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
         }
 
         /* Phase 3A-4: filter dead TIDs via tombstones (snapshot-aware). */
+        int before_filter = ss->n_results;
         if (!exact_cpu && cuvs_max_delta_rows > 0)
             cuvs_apply_tombstones(ss, index_oid);
 
-        /* A successful legacy ANN dispatch may still run out of candidates.
-         * Rank the visible rows again rather than append to the short list. */
-        if (ann_short && ss->n_results < cuvs_k)
+        bool heap_mvcc = scan->heapRelation && scan->xs_snapshot &&
+            IsMVCCSnapshot(scan->xs_snapshot) &&
+            RelationGetForm(scan->heapRelation)->relam == HEAP_TABLE_AM_OID;
+        if (!exact_cpu && heap_mvcc && ss->n_results > 0)
+            cuvs_legacy_visible_candidates(scan, ss);
+
+        /* Decide before handing any TID to the executor. An invisible result
+         * consumes a daemon slot, and appending exact rows later could break
+         * ORDER BY or let LIMIT stop before the actual nearest visible row. */
+        if (!exact_cpu && ss->n_results < cuvs_k &&
+            (ann_short || ss->n_results < before_filter) && heap_mvcc &&
+            scan->numberOfKeys == 0 && scan->numberOfOrderBys == 1 &&
+            !RelationGetForm(scan->heapRelation)->relrowsecurity &&
+            (RelationGetIndexExpressions(scan->indexRelation) == NIL ||
+             GetUserId() == scan->heapRelation->rd_rel->relowner) &&
+            cuvs_hnsw_exact_predicate_builtin(scan->indexRelation))
+        {
+            ss->exact = cuvs_hnsw_exact_begin(scan);
+            cuvs_fb_record(index_oid, CUVS_FB_CAGRA_SHORT_FILL);
+        }
+        else if (ann_short && ss->n_results < cuvs_k)
         {
             ss->n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1,
                                                  cuvs_k, NULL, 0, ss->tids, ss->distances, false);
@@ -8587,6 +8658,22 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
                             (uint32_t)index_oid, dim, mname,
                             k, ss->n_results, latency_us)));
         }
+    }
+
+    if (ss->exact)
+    {
+        bool found;
+
+        if (ss->cur >= cuvs_k)
+            return false;
+        scan->xs_recheck = false;
+        scan->xs_recheckorderby = false;
+        found = cuvs_hnsw_exact_next(ss->exact, &scan->xs_heaptid,
+                                    &scan->xs_orderbyvals[0], &scan->xs_orderbynulls[0]);
+        if (!found || scan->xs_orderbynulls[0])
+            return false;
+        ++ss->cur;
+        return true;
     }
 
     /* Iterate stored results */
@@ -8882,8 +8969,8 @@ static void
 cuvs_endscan(IndexScanDesc scan)
 {
     CuvsScanState *ss = (CuvsScanState *)scan->opaque;
+    cuvs_hnsw_exact_end(ss->exact);
 #ifdef CUVS_PAGE_FORMAT
-    cuvs_hnsw_exact_end(ss->page_exact);
     if (ss->page_meta) pfree(ss->page_meta);
     if (ss->page_results) pfree(ss->page_results);
 #endif
