@@ -22,11 +22,13 @@ size_t fixture_free(int device_id);
 #define cuvs_cagra_extend fixture_extend
 #define cuvs_vram_raw_free_bytes_on fixture_raw_free
 #endif
+#define cuvs_hnsw_build_file fixture_hnsw_build_file
 #define fopen fixture_fopen
 #define main pg_cuvs_server_program_main
 #include "../../src/pg_cuvs_server.c"
 #undef main
 #undef fopen
+#undef cuvs_hnsw_build_file
 #undef cuvs_rmm_pool_stats
 #undef cuvs_vram_physical_free_bytes_on
 #undef cuvs_vram_free_bytes_on
@@ -131,6 +133,38 @@ route_line(const char *log, const char *phase)
     char key[64];
     snprintf(key, sizeof(key), "[hnsw_route] phase=%s ", phase);
     return strstr(log, key);
+}
+
+extern int cuvs_hnsw_build_file(int, int, const CuvsHnswFileBuild *, const char *,
+                                int, int *, char *, size_t);
+static bool observe_hnsw_registry;
+static bool registry_available;
+static bool observed_owner;
+
+static void *
+read_registry_during_build(void *context)
+{
+    int device = *(int *)context;
+    if (pthread_mutex_trylock(&g_index_mutex) == 0)
+    {
+        registry_available = find_index(1, 9) != NULL;
+        observed_owner = g_hnsw_build_active && !g_pending_build_vram[device];
+        pthread_mutex_unlock(&g_index_mutex);
+    }
+    return NULL;
+}
+
+int
+fixture_hnsw_build_file(int vectors_fd, int owner_fd, const CuvsHnswFileBuild *params,
+                        const char *workdir, int device, int *out_fd, char *error, size_t len)
+{
+    if (observe_hnsw_registry)
+    {
+        pthread_t reader;
+        assert(pthread_create(&reader, NULL, read_registry_during_build, &device) == 0);
+        assert(pthread_join(reader, NULL) == 0);
+    }
+    return cuvs_hnsw_build_file(vectors_fd, owner_fd, params, workdir, device, out_fd, error, len);
 }
 
 static IndexEntry g_resident;
@@ -313,6 +347,20 @@ build(BuildCall *c, uint64_t rows, uint32_t algo, char *log, size_t cap)
     close(c->vectors_fd);
     close(s.listener);
     unlink(sock);
+}
+
+static void
+test_registry_during_hnsw(void)
+{
+    BuildCall call;
+    char log[8192];
+    reset(CUVS_HNSW_OVERFLOW_ERROR, 0);
+    observe_hnsw_registry = true;
+    build(&call, 512, CUVS_HNSW_ALGO_IVF_PQ, log, sizeof(log));
+    observe_hnsw_registry = false;
+    CHECK(strstr(call.error, "CPU shim unsupported") != NULL);
+    CHECK(registry_available && observed_owner);
+    CHECK(!g_hnsw_build_active && !g_pending_build_vram[0] && !g_pending_build_count[0]);
 }
 
 static void
@@ -1536,6 +1584,7 @@ main(int argc, char **argv)
         return 2;
     test_preflight_status13_bytes();
     test_preflight_disk_refusal();
+    test_registry_during_hnsw();
     test_build_status13_bytes();
     test_build_disk_refusal();
 #ifdef CUVS_CAGRA_FOLD_ENABLED
