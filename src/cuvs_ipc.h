@@ -768,7 +768,9 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
 
 /* Page-format HNSW export: the registered graph of that head does not hold
  * every slot as a graph row with its own vector (recovery proxy or
- * placeholder rows), and the request did not set CUVS_PAGE_EXPORT_PREFIX_OK. */
+ * placeholder rows), and the request did not set CUVS_PAGE_EXPORT_PREFIX_OK.
+ * SEARCH_PAGE_RESIDENT also uses this status when its window cannot carry
+ * that recovery state but the ordinary overlay may serve the graph. */
 #define CUVS_STATUS_PAGE_GRAPH_PARTIAL 32
 /* A GPU search (CAGRA or brute force, one index or one shard) failed for a reason
  * other than GPU memory, for example a CUDA kernel launch error; hdr.error says which

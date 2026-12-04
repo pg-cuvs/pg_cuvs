@@ -6696,6 +6696,8 @@ static struct
     Oid index_oid;
     uint64 scan_starts;
     uint64 exact_entries;
+    uint64 overlay_retries;
+    uint64 overlay_revalidation_failures;
     uint64 capacity_entries;
     bool capacity;
     bool valid;
@@ -6733,9 +6735,11 @@ pg_cuvs_test_page_exact_stats(PG_FUNCTION_ARGS)
     initStringInfo(&json);
     appendStringInfo(&json, "{\"scan_starts\":" UINT64_FORMAT ",\"exact_entries\":" UINT64_FORMAT
                      ",\"reasons\":{\"page_overlay_capacity\":" UINT64_FORMAT "},"
+                     "\"overlay_retries\":" UINT64_FORMAT ",\"overlay_revalidation_failures\":" UINT64_FORMAT ","
                      "\"cursor_status\":%d,\"candidate_windows\":%d,\"last_page_search\":",
                      page_resident_proof.scan_starts, page_resident_proof.exact_entries,
-                     page_resident_proof.capacity_entries, page_resident_proof.cursor_status,
+                     page_resident_proof.capacity_entries, page_resident_proof.overlay_retries,
+                     page_resident_proof.overlay_revalidation_failures, page_resident_proof.cursor_status,
                      page_resident_proof.windows);
     if (page_resident_proof.valid)
         appendStringInfo(&json,
@@ -7856,7 +7860,7 @@ done:
 static bool
 page_start_resident(IndexScanDesc scan, CuvsScanState *ss, const CuvsCagraMeta *meta,
                     const CuvsPageSearchRequest *request, const PgVector *query,
-                    int *search_k, uint32 *latency)
+                    int *search_k, uint32 *latency, bool *retry_overlay)
 {
     Oid oid = RelationGetRelid(scan->indexRelation);
     CuvsPageOverlayRequest overlay = {.base = *request, .boot_id = cuvs_cagra_pg_boot_id(),
@@ -7868,6 +7872,7 @@ page_start_resident(IndexScanDesc scan, CuvsScanState *ss, const CuvsCagraMeta *
     bool force_local = false;
     bool valid = false;
 
+    *retry_overlay = false;
     if (request->tail - request->folded > CUVS_PAGE_OVERLAY_MAX)
     {
 #ifdef CUVS_TEST_HOOKS
@@ -7925,6 +7930,11 @@ page_start_resident(IndexScanDesc scan, CuvsScanState *ss, const CuvsCagraMeta *
             CHECK_FOR_INTERRUPTS();
         if (rc == CUVS_STATUS_NOT_FOUND)
             cuvs_fb_record(oid, CUVS_FB_PAGE_NOT_LOADED);
+        if (rc == CUVS_STATUS_PAGE_GRAPH_PARTIAL)
+        {
+            *retry_overlay = true;
+            break;
+        }
         if (rc == CUVS_STATUS_OK)
         {
             PG_TRY();
@@ -7989,19 +7999,47 @@ page_start_search(IndexScanDesc scan, CuvsScanState *ss)
     CuvsPageSearchRequest request = {0};
     PgVector *query;
     uint32_t latency;
-    int rc, k;
+    int rc = CUVS_STATUS_NOT_FOUND, k;
+    bool resident = cuvs_page_resident_search;
+    bool retry_overlay = false;
 
     if (scan->numberOfOrderBys != 1 || !scan->orderByData ||
         (scan->orderByData[0].sk_flags & SK_ISNULL))
         return false;
     query = DatumGetPgVector(scan->orderByData[0].sk_argument);
     if (!page_search_request(index, scan->heapRelation, scan->xs_snapshot, query->dim,
-                             cuvs_page_resident_search,
+                             resident,
                              &meta, &ss->page_blocks, &request))
         return false;
     k = cuvs_k + (int) Min(meta.dead_slots, (uint64) cuvs_k);
+    if (resident)
+    {
+        if (page_start_resident(scan, ss, &meta, &request, query, &k, &latency, &retry_overlay))
+            rc = CUVS_STATUS_OK;
+        else if (retry_overlay)
+        {
+            /* Use the ordinary overlay's snapshot restrictions. A resident
+             * request may have selected an older physical head. */
+            resident = false;
+            request = (CuvsPageSearchRequest) {0};
+#ifdef CUVS_TEST_HOOKS
+            if (page_resident_proof.index_oid == RelationGetRelid(index))
+                ++page_resident_proof.overlay_retries;
+#endif
+            if (!page_search_request(index, scan->heapRelation, scan->xs_snapshot, query->dim,
+                                     false, &meta, &ss->page_blocks, &request))
+            {
+#ifdef CUVS_TEST_HOOKS
+                if (page_resident_proof.index_oid == RelationGetRelid(index))
+                    ++page_resident_proof.overlay_revalidation_failures;
+#endif
+                return false;
+            }
+            k = cuvs_k + (int) Min(meta.dead_slots, (uint64) cuvs_k);
+        }
+    }
 #ifdef CUVS_CAGRA_FOLD_ENABLED
-    if (request.folded != 0 && !cuvs_page_resident_search)
+    if (!resident && (request.folded != 0 || retry_overlay))
     {
         /* Known invalid slots consume places in the daemon's ranked list.
          * Ordinary MVCC invisibility is handled by the existing resolver. */
@@ -8011,14 +8049,9 @@ page_start_search(IndexScanDesc scan, CuvsScanState *ss)
     }
 #endif
 
-    bool base_only = request.tail == request.folded && request.folded == 0;
+    bool base_only = !retry_overlay && request.tail == request.folded && request.folded == 0;
 
-    if (cuvs_page_resident_search)
-    {
-        rc = page_start_resident(scan, ss, &meta, &request, query, &k, &latency)
-            ? CUVS_STATUS_OK : CUVS_STATUS_NOT_FOUND;
-    }
-    else if (base_only)
+    if (!resident && base_only)
     {
         ss->page_results = palloc(k * sizeof(*ss->page_results));
         rc = cuvs_ipc_search_pages(cuvs_socket_path, MyDatabaseId, RelationGetRelid(index),
@@ -8043,7 +8076,7 @@ page_start_search(IndexScanDesc scan, CuvsScanState *ss)
         }
 #endif
     }
-    if (!cuvs_page_resident_search && !base_only)
+    if (!resident && !base_only)
     {
         CuvsPageOverlayRequest overlay = {.base = request, .boot_id = cuvs_cagra_pg_boot_id(),
                                           .from = request.folded};

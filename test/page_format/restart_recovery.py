@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import errno
+import json
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,7 @@ from run import Cluster, fold_query, fold_raw_page
 EXPR = "(recovery_vector(v)::vector(4))"
 MANIFEST = struct.Struct("=9Q8IQ2I")
 MANIFEST_CRC = MANIFEST.size - 4
+PAGE_GRAPH_PARTIAL = 32
 SAVE_CRASH_PHASES = {
     "save-crash-before-staging": "before-staging-fsync",
     "save-crash-after-staging": "after-staging-fsync",
@@ -800,6 +802,75 @@ def check_restored_placeholder_shortage(cluster):
         raise RuntimeError(f"the restored placeholder guard did not switch to exact search: {records['route-after']!r}")
 
 
+
+def check_partial_before_fold(cluster, binary):
+    """A partial ancestor needs exact results for readers predating the fold."""
+    from resident_overlay import session
+
+    nearest = f"""
+        SELECT id FROM recovery_rows
+        WHERE active ORDER BY {EXPR} <-> '[640,1,2,3]' LIMIT 1
+    """
+
+    def verify(reader, label, expected, gpu):
+        reader.sql("""
+            CREATE FUNCTION pg_temp.recovery_route(oid, boolean) RETURNS jsonb
+            AS '$libdir/pg_cuvs', 'pg_cuvs_test_page_exact_stats' LANGUAGE C STRICT;
+            SELECT pg_temp.recovery_route('recovery_cagra'::regclass, true)
+        """)
+        result = reader.sql(f"""
+            SET ROLE recovery_owner;
+            SET enable_seqscan=off;
+            SET cuvs.k=1;
+            {nearest};
+            SELECT coalesce(pg_cuvs_last_search_k()::text, 'exact');
+            RESET ROLE
+        """).splitlines()
+        stats = json.loads(reader.sql("SELECT pg_temp.recovery_route('recovery_cagra'::regclass, false)"))
+        oracle = reader.sql(f"""
+            SET ROLE recovery_owner;
+            SET enable_seqscan=on;
+            SET enable_indexscan=off;
+            SET enable_bitmapscan=off;
+            {nearest};
+            RESET ROLE
+        """)
+        (cluster.logs / f"{label}.json").write_text(json.dumps({
+            "answer": result, "heap": oracle, "stats": stats,
+        }, indent=2) + "\n")
+        if oracle != str(expected) or result != [oracle, "1" if gpu else "exact"]:
+            raise RuntimeError(f"{label}: expected {'GPU' if gpu else 'exact'} {expected}, got {result!r}")
+        if (stats["cursor_status"], stats["overlay_retries"],
+                stats["overlay_revalidation_failures"], stats["exact_entries"]) != (
+                    PAGE_GRAPH_PARTIAL, 1, int(not gpu), int(not gpu)):
+            raise RuntimeError(f"{label}: did not observe the partial retry and snapshot guard: {stats!r}")
+
+    cluster.start()
+    try:
+        with recovery_daemon(cluster, binary, "partial-before-fold-build"):
+            setup(cluster)
+            artifact = base_artifact_dir(cluster)
+        artifact.rename(cluster.data.parent / "clean-partial-ancestor")
+        execute(cluster, "create-placeholder", "DELETE FROM recovery_rows WHERE id=20;")
+        with recovery_daemon(cluster, binary, "partial-before-fold-restart"):
+            log = cluster.logs / "daemon-partial-before-fold-restart.log"
+            wait_for(lambda: "mode=hydrate graph_rows=512 slots=512 placeholders=1" in log.read_text(),
+                     "did not recover a partial ancestor")
+            with session(cluster, "pre-fold-reader") as old:
+                snapshot = old.sql("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT pg_current_snapshot()")
+                if ":" not in snapshot:
+                    raise RuntimeError("pre-fold reader did not establish an MVCC snapshot")
+                (cluster.logs / "pre-fold-snapshot.txt").write_text(snapshot + "\n")
+                fold(cluster, 513, 640)
+                verify(old, "pre-fold-reader", 512, False)
+                with session(cluster, "post-fold-reader") as fresh:
+                    verify(fresh, "post-fold-reader", 640, True)
+                old.sql("ROLLBACK")
+    finally:
+        cluster.stop()
+
+
+
 def check_saved_placeholders(cluster, binary):
     cluster.start()
     try:
@@ -984,7 +1055,7 @@ if __name__ == "__main__":
                                  "shutdown-checkpoint-timeout", "shutdown-drop",
                                  "corrupt", "manifest", "foreign", "absent", "off",
                                  "reconcile", "cancel-vacuum", "delete-visibility", "root-return",
-                                 "saved-placeholders", "retire-pressure", "reconcile-move",
+                                 "saved-placeholders", "partial-before-fold", "retire-pressure", "reconcile-move",
                                  "manifest-fields", "manifest-truncated", "manifest-v1", *SAVE_CRASH_PHASES),
                         required=True)
     parser.add_argument("--logs", type=Path, required=True)
@@ -1011,6 +1082,8 @@ if __name__ == "__main__":
             check_root_return(cluster, binary)
         elif args.case == "saved-placeholders":
             check_saved_placeholders(cluster, binary)
+        elif args.case == "partial-before-fold":
+            check_partial_before_fold(cluster, binary)
         elif args.case == "retire-pressure":
             check_retire_under_budget(cluster, binary)
         elif args.case == "reconcile-move":
