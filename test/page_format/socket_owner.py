@@ -1,7 +1,5 @@
 """Exercise the shutdown paths of the real CPU-shim daemon."""
-import ctypes
 import os
-import signal
 import socket
 import subprocess
 import sys
@@ -36,10 +34,11 @@ def other_thread(pid):
 
 def terminate_via_thread(daemon):
     """SIGTERM delivered to a worker thread must still stop the accept loop."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    tgkill = 234  # x86_64
-    if libc.syscall(tgkill, daemon.pid, other_thread(daemon.pid), signal.SIGTERM) != 0:
-        raise OSError(ctypes.get_errno(), "tgkill failed")
+    with tempfile.TemporaryDirectory(prefix="pgcuvs-tgkill-") as tmp:
+        helper = Path(tmp) / "thread-sigterm"
+        subprocess.run(["cc", Path(__file__).with_name("thread_sigterm.c"), "-o", helper], check=True)
+        subprocess.run([helper, str(daemon.pid), str(other_thread(daemon.pid))], check=True)
+
 
 
 def run(binary, root, replace, via_thread=False):
