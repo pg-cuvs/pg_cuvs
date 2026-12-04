@@ -21528,13 +21528,13 @@ page_overlay_search_status(const CuvsCmdFrame *cmd, const CuvsPageOverlayRequest
     if (request->from > overlay->covered_upto)
         return CUVS_STATUS_PAGE_NEED;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
-    /* The resident window cannot carry a recovery slot suffix or its
-     * placeholder guard. Let its caller fall back through the exact path. */
-    if (cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT &&
-        (graph->proxy_rows || graph->recovery_placeholders))
-        return CUVS_STATUS_NOT_FOUND;
     if (graph->recovery_physical_dead > request->base.dead_slots)
         return CUVS_STATUS_NOT_FOUND;
+    /* The resident window cannot carry a recovery slot suffix or its
+     * placeholder guard. The ordinary overlay can serve this head. */
+    if (cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT &&
+        (graph->proxy_rows || graph->recovery_placeholders))
+        return CUVS_STATUS_PAGE_GRAPH_PARTIAL;
     if (graph->proxy_rows && cmd->search_mode == 1)
         return CUVS_STATUS_NO_VECTORS;
 #elif defined(CUVS_PAGE_FORMAT)

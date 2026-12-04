@@ -52,12 +52,12 @@ make test-page-format PG_CONFIG="$PG16_BIN/pg_config"
 
 ## Linux A100
 
-승인된 전용 시험 환경에 PG16, pgvector, cuVS 접기 SDK를 준비한다. 설치하는 확장과 데몬은 같은 소스에서 `CUVS_PAGE_FORMAT=1 PGCUVS_BETA3A_GPU_FOLD=1`로 빌드한다. FIFO·dry-run에는 `pg_cuvs_server_test`를 사용한다. 취소 VACUUM 셀은 `CUVS_TEST_HOOKS`를 켠 확장도 요구한다. `save-crash-*`는 자체 데몬을 ptrace할 수 있는 Linux `strace`(`-D -ff -yy` 지원)가 필요하다. 추적이 막히면 데몬 로그만으로 합격시키지 않는다. 각 명령에 고유한 로그 디렉터리를 준다. 셀마다 사설 PG 클러스터를 만든다.
+승인된 전용 시험 환경에 PG16, pgvector, cuVS 접기 SDK를 준비한다. 설치하는 확장과 데몬은 같은 소스에서 `CUVS_PAGE_FORMAT=1 PGCUVS_BETA3A_GPU_FOLD=1`로 빌드한다. FIFO·dry-run에는 `pg_cuvs_server_test`를 사용한다. 취소 VACUUM과 `partial-before-fold` 셀은 `CUVS_TEST_HOOKS`를 켠 확장도 요구한다. `save-crash-*`는 자체 데몬을 ptrace할 수 있는 Linux `strace`(`-D -ff -yy` 지원)가 필요하다. 추적이 막히면 데몬 로그만으로 합격시키지 않는다. 각 명령에 고유한 로그 디렉터리를 준다. 셀마다 사설 PG 클러스터를 만든다.
 
 ```sh
 for cell in shutdown-install shutdown-install-timeout shutdown-checkpoint-timeout shutdown-drop \
     normal proxy corrupt manifest foreign absent reconcile cancel-vacuum \
-    delete-visibility root-return saved-placeholders retire-pressure reconcile-move \
+    delete-visibility root-return saved-placeholders partial-before-fold retire-pressure reconcile-move \
     manifest-fields manifest-truncated manifest-v1 save-crash-before-staging \
     save-crash-after-staging save-crash-after-rename save-crash-rename-lost save-crash-after-parent; do
     python3 -B test/page_format/restart_recovery.py "$PG16_BIN" "$DAEMON_TEST" \
@@ -82,6 +82,8 @@ python3 -B test/page_format/restart_recovery.py "$PG16_OFF_BIN" "$DAEMON_OFF" \
 | `delete-visibility` | VACUUM 없이 DELETE한다. 기존 PG 스냅숏은 삭제 행을 GPU 경로에서 볼 수 있어야 하고, 그 스냅숏이 종료된 뒤에도 재수화와 GPU 검색이 완료돼야 한다. |
 | `root-return` | 체크포인트 원본 루트를 보존한 채 빈 루트를 같은 위치에 둔다. 상주 판이 그 루트에 다시 저장돼야 한다. |
 | `saved-placeholders` | 같은 boot에서 접기 판을 적재한 뒤 `k=8`의 GPU 결과 8개를 먼저 확인한다. 같은 세션에서 한 행만 보이도록 DELETE하고 PG 메타가 그대로인 상태에서 동일 질의를 다시 실행한다. 힙 오라클과 같은 행을 반환하고 `pg_cuvs_last_search_k()`와 `pg_cuvs_last_search_n_results()`가 모두 NULL이어야 한다. DELETE는 롤백한다. 새 boot는 힙에서 다시 증명해야 한다. |
+| `partial-before-fold` | 부분 그래프가 복구된 뒤 읽기 스냅숏을 잡고 다른 세션에서 새 행을 접는다. 이전 독자는 partial 응답 뒤 overlay를 재검증하고 exact로 512를 반환한다. 새 독자는 overlay의 GPU 경로로 640을 반환한다. 두 답을 각 세션의 힙 검색과 대조한다. |
+| `proxy-delete-underfill` | placeholder 없는 proxy 복구에서 VACUUM 전 최인접 행을 DELETE합니다. 같은 snapshot에서 힙 오라클과 비교해 삭제 전 GPU가 500을, 삭제 뒤 exact가 501을 반환하는지 확인합니다. 두 세션에서 부분 복구 응답과 재시도를 확인합니다. |
 | `retire-pressure` | 66 MiB·레지스트리 1칸에서 daemon을 유지한 채 PG를 재시작합니다. 예전 그래프의 pin을 붙든 동안 새 준비가 거절되고 pin을 놓으면 같은 예산에서 GPU가 재개돼야 합니다. |
 | `reconcile-move` | LIST 이후 디렉터리를 외부로 이동하고 같은 이름에 새 inode를 둡니다. 이전 승인과 비정규 이름은 회수 대상에서 빠져야 합니다. |
 | `manifest-fields`, `manifest-truncated`, `manifest-v1` | 다시 계산한 CRC가 있는 모순된 보호 필드, 잘린 길이, 보호 정보가 없는 이전 판의 네이티브 적재를 각각 거절합니다. |
