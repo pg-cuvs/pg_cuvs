@@ -1565,7 +1565,11 @@ static size_t   g_page_bf_claim[CUVS_MAX_GPUS];
  * Serialize competing allocators without charging that budget as bytes. */
 static bool g_hnsw_build_active;
 static unsigned g_hnsw_exclusive_commands;
-static pthread_cond_t g_hnsw_finished = PTHREAD_COND_INITIALIZER;
+static const IndexEntry *g_saving_victim;
+static bool g_manual_save;
+static unsigned g_active_warmup_jobs; /* includes downloading into the index directory */
+static _Thread_local bool t_exclusive_command;
+static pthread_cond_t g_registry_owner_finished = PTHREAD_COND_INITIALIZER;
 static unsigned g_page_bf_waiters[CUVS_MAX_GPUS];
 static pthread_cond_t g_page_bf_finished = PTHREAD_COND_INITIALIZER;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -1911,10 +1915,13 @@ static void entry_detach(IndexEntry *e, IndexEntry *old);
 static void registry_remove(IndexEntry *e);
 static uint32_t delta_gpu_of(const IndexEntry *e);
 
+static bool independent_save_reader_locked(const CuvsCmdFrame *cmd);
+
 static bool
-wait_hnsw_build_locked(int client_fd)
+wait_registry_owner_locked(int client_fd, const CuvsCmdFrame *cmd, bool exclusive)
 {
-    while (g_hnsw_build_active && !g_shutdown)
+    while (!g_shutdown && ((exclusive && g_hnsw_build_active) ||
+           (g_saving_victim && (!cmd || !independent_save_reader_locked(cmd)))))
     {
         struct pollfd peer = {.fd = client_fd};
         struct timespec wake;
@@ -1928,7 +1935,7 @@ wait_hnsw_build_locked(int client_fd)
             wake.tv_nsec -= 1000000000;
             ++wake.tv_sec;
         }
-        pthread_cond_timedwait(&g_hnsw_finished, &g_index_mutex, &wake);
+        pthread_cond_timedwait(&g_registry_owner_finished, &g_index_mutex, &wake);
     }
     return !g_shutdown;
 }
@@ -1939,7 +1946,7 @@ static bool
 lock_warmup_registry(const WarmupJob *job)
 {
     pthread_mutex_lock(&g_index_mutex);
-    if (!wait_hnsw_build_locked(-1)) return false;
+    if (!wait_registry_owner_locked(-1, NULL, true)) return false;
     while (!job->from_cache_miss)
     {
         uint64_t epoch = g_page_deferral_epoch;
@@ -1948,7 +1955,7 @@ lock_warmup_registry(const WarmupJob *job)
         pthread_mutex_unlock(&g_index_mutex);
         deferred = page_legacy_deferred(job->db_oid, job->index_oid);
         pthread_mutex_lock(&g_index_mutex);
-        if (!wait_hnsw_build_locked(-1)) return false;
+        if (!wait_registry_owner_locked(-1, NULL, true)) return false;
         if (epoch == g_page_deferral_epoch)
             return !deferred;
     }
@@ -1976,6 +1983,8 @@ warmup_worker_thread(void *arg)
                 break;
             }
         }
+        if (allowed)
+            ++g_active_warmup_jobs;
         pthread_mutex_unlock(&g_index_mutex);
         if (!allowed)
             continue;
@@ -2004,6 +2013,7 @@ warmup_worker_thread(void *arg)
                     break;
                 }
             }
+            --g_active_warmup_jobs;
             pthread_mutex_unlock(&g_index_mutex);
             continue;
         }
@@ -2027,6 +2037,7 @@ warmup_worker_thread(void *arg)
 
         if (!allowed)
         {
+            --g_active_warmup_jobs;
             pthread_mutex_unlock(&g_index_mutex);
             continue;
         }
@@ -2044,6 +2055,7 @@ warmup_worker_thread(void *arg)
                      job.db_oid, job.index_oid);
             if (target_ce)
                 target_ce->warmup_state = WARMUP_FAILED;
+            --g_active_warmup_jobs;
             pthread_mutex_unlock(&g_index_mutex);
             release_retired_page_overlays();
             continue;
@@ -2082,6 +2094,7 @@ warmup_worker_thread(void *arg)
             g_n_cold_indexes--;
         }
 
+        --g_active_warmup_jobs;
         pthread_mutex_unlock(&g_index_mutex);
         release_retired_page_overlays();
 
@@ -6229,12 +6242,75 @@ admission_cache_totals(int dev, AdmissionCacheTotals *out)
     }
 }
 
+/* Preserve the locked path when another already-admitted command or an
+ * active warmup job can hold an entry or change the admission plan. */
+static bool
+can_save_with_readers_locked(void)
+{
+    if (g_shutdown || g_saving_victim || g_hnsw_build_active || g_active_warmup_jobs ||
+        g_unlocked_gpu_jobs || g_page_bf_owners || g_page_recovery_owners ||
+        g_hnsw_exclusive_commands != (unsigned)t_exclusive_command)
+        return false;
+    for (int d = 0; d < CUVS_MAX_GPUS; ++d)
+    {
+        if (g_pending_build_count[d])
+            return false;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (g_fold_active[d])
+            return false;
+#endif
+    }
+    return true;
+}
+
+/* The caller holds the registry mutex on entry and return. A successful
+ * file publish must be finalized on the live entry, never on the copy. */
+static int
+save_eviction_victim(IndexEntry **victim, CuvsRequester rq, bool last_victim)
+{
+    IndexEntry *e = *victim;
+    IndexEntry snapshot;
+    bool share = last_victim && !e->inflight && can_save_with_readers_locked();
+
+    if (share)
+    {
+        snapshot = *e;
+        ++e->inflight;
+        g_saving_victim = &snapshot;
+        g_manual_save = rq == CUVS_RQ_MANUAL;
+        pthread_mutex_unlock(&g_index_mutex);
+    }
+#ifdef CUVS_TEST_HOOKS
+    page_overlay_test_gate("CUVS_TEST_DIRTY_EVICT_SAVE_FIFO");
+#endif
+    int rc = save_index_files(share ? &snapshot : e);
+    if (share)
+    {
+        pthread_mutex_lock(&g_index_mutex);
+        e = find_index(snapshot.db_oid, snapshot.index_oid);
+        g_saving_victim = NULL;
+        g_manual_save = false;
+        pthread_cond_broadcast(&g_registry_owner_finished);
+        if (!e || e->handle != snapshot.handle || e->tids != snapshot.tids)
+        {
+            LOG_ERROR("[evict] saved victim identity changed for %u/%u\n",
+                      snapshot.db_oid, snapshot.index_oid);
+            return -1;
+        }
+        --e->inflight;
+        *victim = e;
+    }
+    if (rc == 0)
+        finish_saved_index(e);
+    return rc;
+}
+
 /* Free `e` (index into g_indexes is compacted). Returns bytes freed on
  * device_id, or 0 with *persist_failed = 1 when its save failed (the entry
  * stays resident). Writes the [evict] line and the counters (EV-7). */
 static size_t
 evict_entry(IndexEntry *e, int device_id, CuvsEvictReason why, int self_replace,
-            CuvsRequester rq, int *persist_failed, bool save_legacy)
+            CuvsRequester rq, int *persist_failed, bool save_legacy, bool last_victim)
 {
     CuvsEvictParams pp = evict_params_now();
     CuvsEvictCand   c = entry_cand(e, device_id);
@@ -6281,7 +6357,7 @@ evict_entry(IndexEntry *e, int device_id, CuvsEvictReason why, int self_replace,
         if (save_legacy && !e->file_current)
         {
             uint64_t t0 = mono_us();
-            int src = save_index(e);
+            int src = save_eviction_victim(&e, rq, last_victim);
             saved_ms = (mono_us() - t0) / 1000u;
             if (src != 0) {
                 LOG_ERROR("[evict] save_index FAILED for %u/%u on GPU %u; skipping victim "
@@ -6490,7 +6566,7 @@ make_room(int device_id, CuvsRequester rq, uint64_t need, int slot_mode,
             CuvsEvictReason why = reasons[v];
             if (slot_mode && why != CUVS_EVICT_SOFT)
                 why = CUVS_EVICT_SLOT;
-            if (evict_entry(e, device_id, why, 0, rq, &pf, true) == 0 && pf)
+            if (evict_entry(e, device_id, why, 0, rq, &pf, true, unit >= need) == 0 && pf)
             {
                 /* Stop here and re-pick the remainder: victims not yet
                  * evicted stay candidates, and a re-pick that rejects leaves
@@ -7205,7 +7281,7 @@ admit_build_cagra(size_t needed, int device_id, uint32_t db_oid,
     }
     int pf = 0;
     size_t freed = evict_entry(old, device_id, CUVS_EVICT_ADMIT_BUILD, 1,
-                               CUVS_RQ_BUILD_CAGRA, &pf, true);
+                               CUVS_RQ_BUILD_CAGRA, &pf, true, true);
     if (pf)
     {
         g_last_admit_reason = reason;
@@ -18036,7 +18112,7 @@ hnsw_test_phase(void *arg, const char *phase)
 static int
 hnsw_gpu_work_pending(void *unused)
 {
-    int busy = g_unlocked_gpu_jobs != 0 || g_hnsw_build_active || g_hnsw_exclusive_commands;
+    int busy = g_unlocked_gpu_jobs != 0 || g_hnsw_build_active || g_saving_victim || g_hnsw_exclusive_commands;
     (void)unused;
     for (int gpu = 0; gpu < CUVS_MAX_GPUS; gpu++)
     {
@@ -18453,7 +18529,7 @@ release_hnsw_owner:
 #endif
     pthread_mutex_lock(&g_index_mutex);
     g_hnsw_build_active = false;
-    pthread_cond_broadcast(&g_hnsw_finished);
+    pthread_cond_broadcast(&g_registry_owner_finished);
     /* [hnsw_route] and the receipt must name the same route (Q4-6 (iii)),
      * except a recorded kNN-graph fallback: auto decided resident IVF-PQ,
      * cuVS rejected its kNN graph, the wrapper built ACE-disk. */
@@ -18872,7 +18948,7 @@ handle_manual(int client_fd, const CuvsCmdFrame *cmd)
                        cuvs_entry_sidecar_kind(g_index_dir, db, idx) != CUVS_SIDECAR_NONE;
             int pf = 0;
             (void) evict_entry(e, entry_home_gpu(e), CUVS_EVICT_MANUAL_UNLOAD, 0,
-                               CUVS_RQ_MANUAL, &pf, save_legacy);
+                               CUVS_RQ_MANUAL, &pf, save_legacy, true);
             pthread_mutex_unlock(&g_index_mutex);
             if (pf)
                 reply_msg(client_fd, CUVS_STATUS_ERROR,
@@ -19334,7 +19410,7 @@ static int      g_reclaim_last_quiet_skips[CUVS_MAX_GPUS];
 static void
 reclaim_gpu(int dev, time_t now)
 {
-    if (g_hnsw_build_active) return;
+    if (g_hnsw_build_active || g_saving_victim) return;
     size_t beff = budget_eff_bytes(dev);
     int64_t window_s = (int64_t)g_reclaim.window_min * 60;
     cuvs_reclaim_free_target(&g_admit_log, dev, (int64_t)now, window_s, beff,
@@ -19390,7 +19466,8 @@ reclaim_gpu(int dev, time_t now)
             continue;
         }
         int pf = 0;
-        size_t freed = evict_entry(e, dev, CUVS_EVICT_RECLAIM, 0, CUVS_RQ_RECLAIM, &pf, true);
+        size_t freed = evict_entry(e, dev, CUVS_EVICT_RECLAIM, 0, CUVS_RQ_RECLAIM, &pf, true,
+                                   j + 1 == k || !cuvs_reclaim_need_more(&g, trig, resident > v->bytes ? resident - v->bytes : 0));
         if (pf)
             continue;   /* persist failure: skip this victim (persist_failures) */
         resident = freed > resident ? 0 : resident - freed;
@@ -19552,7 +19629,7 @@ page_bf_claim_locked(PageCagraGraph *graph, uint32_t precision, PageBfBuild *bui
     uint64_t now = cuvs_hnsw_monotonic_us();
     size_t limit, used, resident, peak;
 
-    if (g_shutdown || g_hnsw_build_active || g_unlocked_gpu_jobs || g_pending_build_vram[gpu] || g_page_bf_waiters[gpu] ||
+    if (g_shutdown || g_hnsw_build_active || g_saving_victim || g_unlocked_gpu_jobs || g_pending_build_vram[gpu] || g_page_bf_waiters[gpu] ||
         now < graph->bf_retry_after[precision] || graph->n_slots > SIZE_MAX / row_bytes)
         return;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -20520,7 +20597,7 @@ page_fold_run(int device)
 retry_admission:
 #endif
     pthread_mutex_lock(&g_index_mutex);
-    if (g_hnsw_build_active || g_pending_build_vram[device] || g_unlocked_gpu_jobs || page_fold_should_yield(&device))
+    if (g_hnsw_build_active || g_saving_victim || g_pending_build_vram[device] || g_unlocked_gpu_jobs || page_fold_should_yield(&device))
         goto defer;
 #ifdef CUVS_PAGE_OVERLAY_GPU
     if (g_page_gpu_fold_waiting[device] &&
@@ -24102,6 +24179,24 @@ hnsw_command_needs_exclusion_locked(const CuvsCmdFrame *cmd)
     return true;
 }
 
+/* Only resident reads of another graph can enter during a dirty save. */
+static bool
+independent_save_reader_locked(const CuvsCmdFrame *cmd)
+{
+    if ((cmd->db_oid == g_saving_victim->db_oid && cmd->index_oid == g_saving_victim->index_oid) ||
+        cmd->search_mode || cmd->use_cpu_hnsw)
+        return false;
+    if (cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT)
+        return !hnsw_command_needs_exclusion_locked(cmd);
+    if (cmd->op == CUVS_OP_SEARCH && !cmd->cagra_batch_wait_us && !cmd->n_filter_tids &&
+        (g_manual_save || cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU))
+    {
+        IndexEntry *reader = find_index(cmd->db_oid, cmd->index_oid);
+        return reader && entry_is_cagra_single(reader);
+    }
+    return false;
+}
+
 static void *
 connection_thread(void *arg)
 {
@@ -24198,12 +24293,17 @@ connection_thread(void *arg)
         LOG_INFO("[hnsw_admission_test] queued op=%u db=%u idx=%u\n",
                  cmd.op, cmd.db_oid, cmd.index_oid);
 #endif
-    if (g_shutdown || (exclusive && !wait_hnsw_build_locked(client_fd)))
+#ifdef CUVS_TEST_HOOKS
+    if (g_saving_victim && !independent_save_reader_locked(&cmd))
+        LOG_INFO("[dirty_eviction_test] queued op=%u db=%u idx=%u\n", cmd.op, cmd.db_oid, cmd.index_oid);
+#endif
+    if (!wait_registry_owner_locked(client_fd, &cmd, exclusive))
     {
         pthread_mutex_unlock(&g_index_mutex);
         close(client_fd);
         return NULL;
     }
+    t_exclusive_command = exclusive;
     if (exclusive)
         ++g_hnsw_exclusive_commands;
 #ifdef CUVS_PAGE_FORMAT
@@ -25074,10 +25174,10 @@ graceful_shutdown(void)
         shutdown_lock(&g_index_mutex, deadline, "index registry before save");
         /* Before HNSW dropped the registry lock for its native call, the
          * initial save waited on that call using the longer save deadline. */
-        while (g_hnsw_build_active)
+        while (g_hnsw_build_active || g_saving_victim)
         {
             pthread_mutex_unlock(&g_index_mutex);
-            shutdown_wait(deadline, "HNSW file build before save", 1);
+            shutdown_wait(deadline, "registry owner before save", 1);
             shutdown_lock(&g_index_mutex, deadline, "index registry before save");
         }
         save_shutdown_indexes_locked(true);
@@ -25126,7 +25226,7 @@ graceful_shutdown(void)
     shutdown_lock(&g_index_mutex, deadline, "index registry lock");
     /* Legacy-only shutdown previously waited without a deadline on the
      * mutex held by this wrapper. Keep that lifetime guarantee. */
-    while (!deadline && g_hnsw_build_active)
+    while (!deadline && (g_hnsw_build_active || g_saving_victim))
     {
         pthread_mutex_unlock(&g_index_mutex);
         (void) poll(NULL, 0, 10);
