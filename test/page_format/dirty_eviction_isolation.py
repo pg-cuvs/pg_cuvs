@@ -198,6 +198,81 @@ def automatic(pg, reader, pool, fifo, logs, query, route, demand):
         fifo.unlink(missing_ok=True)
 
 
+def pressure_relief(pg, reader, pool, fifo, logs, query, route):
+    """Use a shim linked with pressure_sample.c; the loaded index needs 278528 bytes."""
+    reader.sql(
+        "CREATE TABLE demand AS SELECT i id, ARRAY[i::real,1,2,3]::vector(4) v "
+        "FROM generate_series(1,1024) i; CREATE INDEX demand_idx ON demand USING cagra(v vector_l2_ops)"
+    )
+    assert reader.sql("SELECT pg_cuvs_unload('demand_idx')") == "unloaded"
+    reader.sql(
+        "SELECT pg_cuvs_pin('probe_idx'); SELECT pg_cuvs_pin('mover_idx'); SET cuvs.delta_search=cpu"
+    )
+    sample = pg.data.parent / "free-bytes"
+    sample.write_text("200000")
+
+    def load():
+        with session(pg, "pressure-load") as client:
+            return client.sql("SELECT pg_cuvs_load('demand_idx')")
+
+    os.mkfifo(fifo)
+    try:
+        job = pool.submit(load)
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError as exc:
+                if job.done():
+                    raise RuntimeError(
+                        f"did not enter the pressure save: {job.result()}"
+                    )
+                if exc.errno != errno.ENXIO or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.005)
+        try:
+            assert pool.submit(reader.sql, query).result(timeout=2) == "200"
+            assert reader.sql(route) == "t" and not job.done()
+            replacement = sample.with_suffix(".next")
+            replacement.write_text("1073741824")
+            replacement.replace(sample)
+        finally:
+            fifo.unlink()
+            os.write(fd, b"x")
+            os.close(fd)
+        assert job.result(timeout=5) == "loaded"
+        assert reader.sql("SELECT pg_cuvs_load('victim_idx')") == "already resident"
+        for name, nearest in (("demand", 999), ("victim", 513)):
+            assert reader.sql(
+                f"SELECT id FROM {name} ORDER BY v <-> '[{nearest},1,2,3]' LIMIT 1"
+            ) == str(nearest)
+            assert (
+                reader.sql(
+                    f"SELECT pg_cuvs_last_search_index()='{name}_idx'::regclass::oid"
+                )
+                == "t"
+            )
+        trace = (logs / "daemon.log").read_text()
+        assert "[evict_prepare]" in trace and "[evict] op=LOAD " not in trace
+        (logs / "checks.jsonl").write_text(
+            json.dumps(
+                dict(
+                    available_before=200000,
+                    available_after=1073741824,
+                    retained="victim_idx",
+                    admitted="demand_idx",
+                    independent=200,
+                    victim=513,
+                    demand=999,
+                )
+            )
+            + "\n"
+        )
+    finally:
+        fifo.unlink(missing_ok=True)
+
+
 def self_replace(pg, reader, pool, fifo, logs, query, route):
     reader.sql("SET cuvs.delta_search=cpu; SELECT pg_cuvs_set_vram_budget(1800000)")
     os.mkfifo(fifo)
@@ -274,7 +349,11 @@ def run(args):
                     "--warmup-threads",
                     "2",
                 ],
-                env=pg.env | {"CUVS_TEST_DIRTY_EVICT_SAVE_FIFO": str(fifo)},
+                env=pg.env
+                | {
+                    "CUVS_TEST_DIRTY_EVICT_SAVE_FIFO": str(fifo),
+                    "ISOLATION_TEST_FREE_SAMPLE": str(pg.data.parent / "free-bytes"),
+                },
                 stdout=log,
                 stderr=log,
             ) as daemon,
@@ -335,6 +414,9 @@ def run(args):
                         ids + (".cagra" if args.partial else ".tids.tmp")
                     )
                     backup = pg.indexdir / (ids + ".fixture-backup")
+                    if args.pressure_relief:
+                        pressure_relief(pg, reader, pool, fifo, logs, query, route)
+                        return
                     if args.self_replace:
                         self_replace(pg, reader, pool, fifo, logs, query, route)
                         return
@@ -448,6 +530,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("bindir", "daemon", "logs"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument("--pressure-relief", action="store_true")
     parser.add_argument("--partial", action="store_true")
     parser.add_argument("--self-replace", action="store_true")
     parser.add_argument("--admission", action="store_true")
