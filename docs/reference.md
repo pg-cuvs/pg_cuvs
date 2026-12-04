@@ -246,6 +246,35 @@ memory`, with a DETAIL naming the search and its reason, e.g. `pg_cuvs_server: C
 this status every failed CAGRA, brute-force or shard search was reported as `53200` "GPU VRAM exhausted". The batch,
 filtered and page-format search paths still report their failures as before.
 
+### Observing searches during index maintenance
+
+When two sessions share a GPU, record the maintenance interval in the first
+session and query send and completion times in the second. Include a quiet
+control using the same queries. A query sent during a build can return after
+the build has finished. Count completions inside the maintenance interval
+separately from those crossing its end.
+
+For a CAGRA index, sample the following counters before and after the interval
+in the database containing the index (replace the example index name):
+
+```sql
+SELECT index_oid::regclass, resident, search_count, error_count, p99_latency_us
+FROM pg_stat_gpu_search
+WHERE index_oid = 'public.items_cagra_idx'::regclass;
+```
+
+The view reports per-index daemon statistics. A daemon restart or index rebuild
+resets the counters, and the view is empty while the daemon is down. Measure SQL
+latency at the client to include waiting before the daemon executes a search.
+To measure explicit reload latency, time the owner's
+`SELECT pg_cuvs_load('public.items_cagra_idx'::regclass)` call separately
+from the first search. Record whether the filesystem cache was warm or cold.
+
+After partial recovery of a page-format CAGRA index, a search rechecks
+the recovered graph against its PostgreSQL snapshot. If the snapshot cannot
+use that graph or too few candidates remain visible after the retry, the
+backend uses exact search for that snapshot.
+
 ---
 
 ## 3. GUC reference
