@@ -8632,12 +8632,14 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
             cuvs_hnsw_exact_predicate_builtin(scan->indexRelation))
         {
             ss->exact = cuvs_hnsw_exact_begin(scan);
+            exact_cpu = true;
             cuvs_fb_record(index_oid, CUVS_FB_CAGRA_SHORT_FILL);
         }
         else if (ann_short && ss->n_results < cuvs_k)
         {
             ss->n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1,
                                                  cuvs_k, NULL, 0, ss->tids, ss->distances, false);
+            exact_cpu = true;
             cuvs_fb_record(index_oid, CUVS_FB_CAGRA_SHORT_FILL);
         }
 
@@ -8654,9 +8656,10 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
             const char *mname = (metric < 3) ? metric_names[metric] : "?";
             ereport(NOTICE,
                     (errmsg("pg_cuvs: cagra scan oid=%u dim=%d metric=%s "
-                            "k=%d n=%d latency_us=%u",
+                            "k=%d n=%d latency_us=%u source=%s",
                             (uint32_t)index_oid, dim, mname,
-                            k, ss->n_results, latency_us)));
+                            k, ss->n_results, latency_us,
+                            exact_cpu ? "heap_exact" : "daemon_candidates")));
         }
     }
 
