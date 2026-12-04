@@ -1564,6 +1564,8 @@ static size_t   g_page_bf_claim[CUVS_MAX_GPUS];
 /* The HNSW wrapper has a route budget, not a measured allocation.
  * Serialize competing allocators without charging that budget as bytes. */
 static bool g_hnsw_build_active;
+static uint32_t g_hnsw_owner_db;
+static uint32_t g_hnsw_owner_table;
 static unsigned g_hnsw_exclusive_commands;
 /* Requests admitted but not yet at the first registry lookup. No resource
  * pointer has been acquired. Inspect and unlink only under g_index_mutex. */
@@ -18612,6 +18614,8 @@ retry_hnsw_gpu_budget:
             goto done;
     }
     (void)fstat(vectors_fd, &st);
+    g_hnsw_owner_db = cmd->db_oid;
+    g_hnsw_owner_table = cmd->table_oid;
     g_hnsw_build_active = true;
     pthread_mutex_unlock(&g_index_mutex);
     LOG_INFO("[hnsw_job] job=%s phase=start mono_us=%llu rows=%llu dim=%u input_dev=%llu input_ino=%llu\n",
@@ -18655,6 +18659,8 @@ release_hnsw_owner:
 #endif
     pthread_mutex_lock(&g_index_mutex);
     g_hnsw_build_active = false;
+    g_hnsw_owner_db = 0;
+    g_hnsw_owner_table = 0;
     pthread_cond_broadcast(&g_registry_owner_finished);
     /* [hnsw_route] and the receipt must name the same route (Q4-6 (iii)),
      * except a recorded kNN-graph fallback: auto decided resident IVF-PQ,
@@ -24306,6 +24312,71 @@ hnsw_command_needs_exclusion_locked(const CuvsCmdFrame *cmd)
     return true;
 }
 
+/* Caller holds the registry lock. Recognize only requests whose backend
+ * has an executor-owned native alternate. A warm entry, unknown build owner,
+ * same heap, or unrelated save keeps its original behavior. */
+static bool
+hnsw_cold_exact_locked(const CuvsCmdFrame *cmd, bool exclusive)
+{
+    if (!exclusive || !g_hnsw_build_active || g_shutdown || g_saving_victim ||
+        !g_hnsw_owner_db || !g_hnsw_owner_table || !cmd->db_oid || !cmd->table_oid ||
+        (cmd->db_oid == g_hnsw_owner_db && cmd->table_oid == g_hnsw_owner_table) ||
+        cmd->n_probes != CUVS_SEARCH_HNSW_COLD_EXACT ||
+        cmd->search_mode || cmd->use_cpu_hnsw || cmd->n_filter_tids)
+        return false;
+
+    if (cmd->op == CUVS_OP_SEARCH)
+        return !find_index(cmd->db_oid, cmd->index_oid);
+#ifdef CUVS_PAGE_FORMAT
+    if (cmd->op == CUVS_OP_SEARCH_PAGES || cmd->op == CUVS_OP_SEARCH_PAGE_OVERLAY ||
+        cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT)
+    {
+        for (PageCagraGraph *graph = g_page_graphs; graph; graph = graph->next)
+            if (graph->db_oid == cmd->db_oid && graph->index_oid == cmd->index_oid &&
+                !graph->fold_retired && !graph->search_invalidated && graph->handle)
+                return false;
+        return true;
+    }
+#endif
+    return false;
+}
+
+/* The frontend sends the page request immediately after the command header.
+ * Consume that fixed frame before closing the socket, or an unread request
+ * can reset the stream instead of delivering the exact reply. */
+static void
+reply_hnsw_cold_exact(int client_fd, const CuvsCmdFrame *cmd)
+{
+    CuvsReplyHeader reply = {.status = CUVS_STATUS_HNSW_COLD_EXACT};
+#ifdef CUVS_PAGE_FORMAT
+    if (cmd->op == CUVS_OP_SEARCH_PAGES)
+    {
+        CuvsPageSearchRequest request;
+
+        if (recv_all(client_fd, &request, sizeof(request)) != 0 ||
+            request.length != sizeof(request))
+            reply.status = CUVS_STATUS_ERROR;
+    }
+    else if (cmd->op == CUVS_OP_SEARCH_PAGE_OVERLAY || cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT)
+    {
+        CuvsPageOverlayRequest request;
+
+        if (receive_page_overlay(client_fd, cmd, &request) != CUVS_STATUS_OK)
+            reply.status = CUVS_STATUS_ERROR;
+    }
+#endif
+#ifdef CUVS_TEST_HOOKS
+    if (reply.status == CUVS_STATUS_HNSW_COLD_EXACT)
+        LOG_INFO("[hnsw_admission_test] cold-exact op=%u db=%u idx=%u\n",
+                 cmd->op, cmd->db_oid, cmd->index_oid);
+#else
+#ifndef CUVS_PAGE_FORMAT
+    (void) cmd;
+#endif
+#endif
+    (void) send_all(client_fd, &reply, sizeof(reply));
+}
+
 /* Only resident reads of another graph can enter during a dirty save. */
 static bool
 independent_save_reader_locked(const CuvsCmdFrame *cmd)
@@ -24424,6 +24495,13 @@ connection_thread(void *arg)
 
     pthread_mutex_lock(&g_index_mutex);
     bool exclusive = hnsw_command_needs_exclusion_locked(&cmd);
+    if (hnsw_cold_exact_locked(&cmd, exclusive))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        reply_hnsw_cold_exact(client_fd, &cmd);
+        close(client_fd);
+        return NULL;
+    }
 #ifdef CUVS_TEST_HOOKS
     if (exclusive && g_hnsw_build_active)
         LOG_INFO("[hnsw_admission_test] queued op=%u db=%u idx=%u\n",

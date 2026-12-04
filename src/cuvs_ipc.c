@@ -1431,9 +1431,12 @@ cuvs_ipc_search_page_overlay(const char *socket_path, uint32_t db_oid, uint32_t 
     const CuvsPageOverlayRequest *request, const float *queries, int nq, int dim, int k,
     uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
     uint32_t search_mode, uint32_t bf_precision, const CuvsPageSupplement *supplement,
-    CuvsPageOverlayResult *results, int *count, uint32_t *latency_us, CuvsPageProgress *progress)
+    CuvsPageOverlayResult *results, int *count, uint32_t *latency_us, CuvsPageProgress *progress, uint32_t cold_exact_table_oid)
 {
-    CuvsCmdFrame cmd = {.op = nq > 1 ? CUVS_OP_SEARCH_PAGE_OVERLAY_BATCH : CUVS_OP_SEARCH_PAGE_OVERLAY,
+    CuvsCmdFrame cmd = {
+        .n_probes = cold_exact_table_oid ? CUVS_SEARCH_HNSW_COLD_EXACT : 0,
+        .table_oid = cold_exact_table_oid,
+        .op = nq > 1 ? CUVS_OP_SEARCH_PAGE_OVERLAY_BATCH : CUVS_OP_SEARCH_PAGE_OVERLAY,
         .db_oid = db_oid, .index_oid = index_oid, .dim = (uint32_t) dim, .k = (uint32_t) k,
         .metric = metric, .itopk_size = itopk_size, .search_width = search_width,
         .n_vecs = nq, .search_mode = search_mode, .bf_precision = bf_precision,
@@ -1519,9 +1522,12 @@ cuvs_ipc_search_page_resident(const char *socket_path, uint32_t db_oid, uint32_t
     CuvsPageResidentCursor *cursor,
     CuvsPageOverlayResult *base_results, size_t base_capacity,
     CuvsPageOverlayResult *pending_results, size_t pending_capacity,
-    CuvsPageResidentWindow *window, uint32_t *latency_us, CuvsPageProgress *progress)
+    CuvsPageResidentWindow *window, uint32_t *latency_us, CuvsPageProgress *progress, uint32_t cold_exact_table_oid)
 {
-    CuvsCmdFrame cmd = {.op = CUVS_OP_SEARCH_PAGE_RESIDENT,
+    CuvsCmdFrame cmd = {
+        .n_probes = cold_exact_table_oid ? CUVS_SEARCH_HNSW_COLD_EXACT : 0,
+        .table_oid = cold_exact_table_oid,
+        .op = CUVS_OP_SEARCH_PAGE_RESIDENT,
         .db_oid = db_oid, .index_oid = index_oid, .dim = (uint32_t) dim, .k = (uint32_t) k,
         .metric = metric, .itopk_size = itopk_size, .search_width = search_width,
         .n_vecs = 1, .search_mode = search_mode, .bf_precision = bf_precision,
@@ -1624,7 +1630,7 @@ cuvs_ipc_search_pages_filtered(const char *socket_path, uint32_t db_oid, uint32_
     uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
     uint32_t search_mode, uint32_t bf_precision, uint32_t bf_batch_wait_us, uint32_t strategy,
     const uint32_t *excluded, uint32_t words,
-    CuvsResult *results, int *count, uint32_t *latency_us)
+    CuvsResult *results, int *count, uint32_t *latency_us, uint32_t cold_exact_table_oid)
 {
     char key[64] = "", filter_key[64] = "";
     int fd = -1, filter_fd = -1;
@@ -1633,7 +1639,10 @@ cuvs_ipc_search_pages_filtered(const char *socket_path, uint32_t db_oid, uint32_
     int canceled;
     int waiting;
     CuvsReplyHeader reply;
-    CuvsCmdFrame cmd = {.op = excluded ? CUVS_OP_SEARCH_PAGES_FILTERED :
+    CuvsCmdFrame cmd = {
+        .n_probes = cold_exact_table_oid ? CUVS_SEARCH_HNSW_COLD_EXACT : 0,
+        .table_oid = cold_exact_table_oid,
+        .op = excluded ? CUVS_OP_SEARCH_PAGES_FILTERED :
             nq > 1 ? CUVS_OP_SEARCH_PAGES_BATCH : CUVS_OP_SEARCH_PAGES,
         .db_oid = db_oid,
         .index_oid = index_oid, .dim = (uint32_t) dim, .k = (uint32_t) k,
@@ -1713,12 +1722,12 @@ cuvs_ipc_search_pages(const char *socket_path, uint32_t db_oid, uint32_t index_o
     uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
     uint32_t search_mode, uint32_t bf_precision, uint32_t bf_batch_wait_us,
     const uint32_t *excluded, uint32_t words,
-    CuvsResult *results, int *count, uint32_t *latency_us)
+    CuvsResult *results, int *count, uint32_t *latency_us, uint32_t cold_exact_table_oid)
 {
     return cuvs_ipc_search_pages_filtered(socket_path, db_oid, index_oid, request, queries,
         nq, dim, k, metric, itopk_size, search_width, use_cpu_hnsw, search_mode,
         bf_precision, bf_batch_wait_us, CUVS_PAGE_FILTER_BF, excluded, words, results, count,
-        latency_us);
+        latency_us, cold_exact_table_oid);
 }
 
 int
@@ -2161,6 +2170,7 @@ cuvs_ipc_search(
     float        *dist_out,
     int          *n_out,
     uint32_t     *latency_us_out,
+    uint32_t      cold_exact_table_oid,
     int          *delta_merged_out)
 {
     char shm_key[64] = "";   /* stays empty if make_shm_key fails */
@@ -2195,6 +2205,8 @@ cuvs_ipc_search(
     }
 
     CuvsCmdFrame cmd = {
+        .n_probes = cold_exact_table_oid ? CUVS_SEARCH_HNSW_COLD_EXACT : 0,
+        .table_oid = cold_exact_table_oid,
         .op              = CUVS_OP_SEARCH,
         .db_oid          = db_oid,
         .index_oid       = index_oid,
@@ -4523,7 +4535,7 @@ cuvs_ipc_build_hnsw_file(const char *socket_path, int vectors_fd,
     return cuvs_ipc_build_hnsw_file_idle(socket_path, vectors_fd, n_vecs, dim,
         metric, graph_degree, intermediate_degree, hierarchy, host_budget,
         build_algo, ef_construction, policy, budget, ace_readback, nn_readback, hnsw_fd,
-        error, error_len, NULL, NULL);
+        error, error_len, NULL, NULL, 0, 0);
 }
 
 /* Same request/reply as above. While idle work remains, the wait polls the
@@ -4538,7 +4550,7 @@ cuvs_ipc_build_hnsw_file_idle(const char *socket_path, int vectors_fd,
     CuvsHnswBudgetSnapshot *budget, CuvsHnswAceReadback *ace_readback,
     CuvsHnswNnReadback *nn_readback,
     int *hnsw_fd, char *error, size_t error_len,
-    CuvsIpcIdleWork idle, void *idle_arg)
+    CuvsIpcIdleWork idle, void *idle_arg, uint32_t db_oid, uint32_t table_oid)
 {
     int idle_more = idle != NULL;
     int sock = -1, owner[2] = {-1, -1}, result_fd = -1;
@@ -4565,6 +4577,8 @@ cuvs_ipc_build_hnsw_file_idle(const char *socket_path, int vectors_fd,
     fcntl(owner[0], F_SETFD, FD_CLOEXEC);
     fcntl(owner[1], F_SETFD, FD_CLOEXEC);
     cmd.op = CUVS_OP_BUILD_HNSW_FILE;
+    cmd.db_oid = db_oid;
+    cmd.table_oid = table_oid;
     cmd.n_vecs = (int64_t)n_vecs;
     cmd.dim = dim;
     cmd.metric = metric;

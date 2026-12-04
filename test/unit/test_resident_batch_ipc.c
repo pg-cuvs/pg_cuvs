@@ -51,7 +51,7 @@ send_resident(const struct sockaddr_un *addr, int listener, uint32_t search_mode
     assert(pthread_create(&worker, NULL, receive_once, &received) == 0);
     assert(cuvs_ipc_search_page_resident(addr->sun_path, 11, 12, &requested, query, 4, 2,
         CUVS_METRIC_L2, 128, 2, 0, search_mode, 0, cagra_wait, bf_wait, NULL, &cursor,
-        base, 2, pending, 2, &window, &latency, &progress) == CUVS_STATUS_NOT_FOUND);
+        base, 2, pending, 2, &window, &latency, &progress, false) == CUVS_STATUS_NOT_FOUND);
     assert(cursor.fd == -1 && pthread_join(worker, NULL) == 0);
     requested.base.length = sizeof(requested);
     assert(memcmp(&received.overlay, &requested, sizeof(requested)) == 0);

@@ -275,6 +275,14 @@ the recovered graph against its PostgreSQL snapshot. If the snapshot cannot
 use that graph or too few candidates remain visible after the retry, the
 backend uses exact search for that snapshot.
 
+During an HNSW file build on a different table, an eligible CAGRA SELECT can
+use its native exact plan when the target graph is cold. PostgreSQL must be
+able to prepare a sequential scan and sort with the same permissions and
+statement snapshot. The dispatcher returns a cold-search response before
+waiting for the HNSW owner. Resident searches retain their GPU path. Explicit
+`pg_cuvs_load` still performs a real load. The fallback is recorded as
+`hnsw_cold_exact`; it does not establish GPU reload or GPU search progress.
+
 A legacy CAGRA scan can refill a shortlist when some of its candidates are
 invisible to the statement snapshot. PostgreSQL can also refill after applying
 the query filters when the plan uses a single legacy Index Scan, one distance

@@ -294,7 +294,7 @@ int main(void) {
         idle_limit = k == 26 || k == 27 || k == 29 ? 1000000 : 100;
         assert(pthread_create(&t, 0, daemon_mock, 0) == 0);
         int rc = cuvs_ipc_build_hnsw_file_idle(path, fd, 100, 128, CUVS_METRIC_L2, 64, 128, 0, 1ULL << 30,
-            requested_algo(), 64, &p, &b, &a, NULL, &result, err, sizeof(err), idle_work, NULL);
+            requested_algo(), 64, &p, &b, &a, NULL, &result, err, sizeof(err), idle_work, NULL, 0, 0);
         if (k == 27) assert(rc == CUVS_STATUS_CANCELED && result == -1 && idle_calls == 5
                             && cuvs_ipc_hnsw_backend_cancelled() == 1);
         /* A daemon reply with status CANCELED is not a backend interrupt. */

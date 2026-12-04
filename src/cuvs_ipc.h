@@ -148,7 +148,7 @@ int cuvs_ipc_build_hnsw_file_idle(const char *socket_path, int vectors_fd,
     struct CuvsHnswBudgetSnapshot *budget, CuvsHnswAceReadback *ace_readback,
     CuvsHnswNnReadback *nn_readback,
     int *hnsw_fd, char *error, size_t error_len,
-    CuvsIpcIdleWork idle, void *idle_arg);
+    CuvsIpcIdleWork idle, void *idle_arg, uint32_t db_oid, uint32_t table_oid);
 #define CUVS_OP_SERVER_SETTINGS    24 /* read-only daemon startup settings */
 #define CUVS_OP_RMM_POOL_STATUS    25 /* quota and live pool counters */
 
@@ -379,7 +379,7 @@ int cuvs_ipc_search_page_overlay(const char *socket_path, uint32_t db_oid, uint3
     const CuvsPageOverlayRequest *request, const float *queries, int nq, int dim, int k,
     uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
     uint32_t search_mode, uint32_t bf_precision, const CuvsPageSupplement *supplement,
-    CuvsPageOverlayResult *results, int *count, uint32_t *latency_us, CuvsPageProgress *progress);
+    CuvsPageOverlayResult *results, int *count, uint32_t *latency_us, CuvsPageProgress *progress, uint32_t cold_exact_table_oid);
 
 /* Initialize cursor with .fd = -1. It owns the socket after a complete OK
  * reply. Capacities are counts of elements and must cover the requested
@@ -393,7 +393,7 @@ int cuvs_ipc_search_page_resident(const char *socket_path, uint32_t db_oid, uint
     CuvsPageResidentCursor *cursor,
     CuvsPageOverlayResult *base_results, size_t base_capacity,
     CuvsPageOverlayResult *pending_results, size_t pending_capacity,
-    CuvsPageResidentWindow *window, uint32_t *latency_us, CuvsPageProgress *progress);
+    CuvsPageResidentWindow *window, uint32_t *latency_us, CuvsPageProgress *progress, uint32_t cold_exact_table_oid);
 
 /* Pass the window from the previous OK reply. A positive base_k must exceed
  * the previous base_k and returns a replacement base list. A zero limit
@@ -777,6 +777,7 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
  * search and why. Until this status the daemon replied OOM_FALLBACK, which the backend
  * reports as "GPU VRAM exhausted". The backend's breaker treats it as OOM_FALLBACK. */
 #define CUVS_STATUS_GPU_SEARCH_FAILED 33
+#define CUVS_STATUS_HNSW_COLD_EXACT 34 /* opted-in SELECT should use its native exact plan */
 /* EXPORT_PAGE_HNSW_FILE: the head has no build-time hnswlib file, or the
  * file no longer matches the identity, size and CRC-32 its build recorded. */
 #define CUVS_STATUS_PAGE_HNSW_FILE_ABSENT 29
@@ -794,6 +795,8 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
 #define CUVS_DELTA_SEARCH_CPU  1u
 #define CUVS_DELTA_SEARCH_GPU  2u
 
+#define CUVS_SEARCH_HNSW_COLD_EXACT (UINT32_C(1) << 31) /* CAGRA SEARCH: n_probes flag */
+
 typedef struct CuvsCmdFrame {
     /* #77: must stay the first two fields — the daemon reads and validates them
      * before reading the rest of the frame. Stamped by send_cmd(). */
@@ -807,7 +810,7 @@ typedef struct CuvsCmdFrame {
     uint32_t dim;           /* vector dimension */
     int64_t  n_vecs;        /* BUILD: corpus size; SEARCH_BATCH: Q query count; SEARCH: unused */
     char     shm_key[64];   /* shm_open name for payload data */
-    uint32_t table_oid;     /* BUILD: heap relation OID (for manifest) */
+    uint32_t table_oid;     /* BUILD: heap OID; opted-in CAGRA SEARCH: heap for HNSW owner comparison */
     uint32_t relfilenode;   /* BUILD: heap relfilenode (heap compat identity, ADR-013) */
     uint32_t shard_count;   /* BUILD: Phase 3F; 0=auto (3G), 1=unsharded, >=2 = N shards */
     uint32_t shard_overfetch; /* SEARCH: Phase 3G; per-shard request k = k + this (recall slop) */
@@ -834,7 +837,7 @@ typedef struct CuvsCmdFrame {
     uint32_t n_lists;   /* BUILD_IVFPQ: IVF cluster count (0 = auto -> 1024) */
     uint32_t pq_bits;   /* BUILD_IVFPQ: bits per PQ code (0 = auto -> 8) */
     uint32_t pq_dim;    /* BUILD_IVFPQ: PQ subspace count (0 = auto -> ceil(dim/2)) */
-    uint32_t n_probes;  /* SEARCH_IVFPQ: IVF clusters to probe at query time */
+    uint32_t n_probes;  /* SEARCH_IVFPQ: clusters to probe; CAGRA SEARCH: CUVS_SEARCH_* flags */
     /* 3Q: EXTEND params */
     uint32_t max_chunk_size; /* EXTEND: 0 = auto (cagra::extend_params.max_chunk_size) */
     /* #160: CAGRA micro-batch window, the cagra-path twin of bf_batch_wait_us.
@@ -1051,7 +1054,7 @@ int cuvs_ipc_search_pages(const char *socket_path, uint32_t db_oid, uint32_t ind
     uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
     uint32_t search_mode, uint32_t bf_precision, uint32_t bf_batch_wait_us,
     const uint32_t *excluded, uint32_t words,
-    CuvsResult *results, int *count, uint32_t *latency_us);
+    CuvsResult *results, int *count, uint32_t *latency_us, uint32_t cold_exact_table_oid);
 
 /* SEARCH_PAGES_FILTERED carries the filter strategy in use_prefilter, chosen by the
  * backend from cuvs.stream_bf_selectivity_threshold and cuvs.filter_auto_threshold
@@ -1066,7 +1069,7 @@ int cuvs_ipc_search_pages_filtered(const char *socket_path, uint32_t db_oid, uin
     uint32_t metric, uint32_t itopk_size, uint32_t search_width, uint32_t use_cpu_hnsw,
     uint32_t search_mode, uint32_t bf_precision, uint32_t bf_batch_wait_us, uint32_t strategy,
     const uint32_t *excluded, uint32_t words,
-    CuvsResult *results, int *count, uint32_t *latency_us);
+    CuvsResult *results, int *count, uint32_t *latency_us, uint32_t cold_exact_table_oid);
 
 /* ----------------------------------------------------------------
  * STATS reply payload (CUVS_OP_STATUS).
@@ -1423,6 +1426,7 @@ int cuvs_ipc_search(
     float        *dist_out,
     int          *n_out,
     uint32_t     *latency_us_out,  /* daemon-reported wall-clock; 0 if unknown */
+    uint32_t      cold_exact_table_oid,
     int          *delta_merged_out /* OUT: 1 if daemon merged .delta (may be NULL) */
 );
 
