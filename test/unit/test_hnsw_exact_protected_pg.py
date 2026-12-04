@@ -40,7 +40,7 @@ def main():
     s = args.schema
     role = s + '_u'
     repo = Path(__file__).resolve().parents[2]
-    library = args.pg_bin.parent / 'lib' / 'pg_cuvs.so'
+    library = Path(subprocess.check_output([args.pg_bin / "pg_config", "--pkglibdir"], text=True).strip()) / 'pg_cuvs.so'
     sha = hashlib.sha256(library.read_bytes()).hexdigest()
     if args.expected_library_sha and sha != args.expected_library_sha:
         ap.error('installed pg_cuvs ELF differs from expected SHA')
