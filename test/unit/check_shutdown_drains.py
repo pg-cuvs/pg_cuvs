@@ -46,9 +46,9 @@ MUTATIONS = (
                   "        pthread_mutex_unlock")]),
     ("fails stop", [("            save_shutdown_indexes_locked(true);\n            shutdown_wait",
                      "            shutdown_wait")]),
-    ("unlocked readers", [("        if (rc == 0)\n            rc = e->compact_save_pending",
+    ("unlocked readers", [("        if (rc == 0)\n        {\n            if (e->compact_save_pending)",
                            "        if (dirty_only && e->inflight > 0)\n            continue;\n"
-                           "        if (rc == 0)\n            rc = e->compact_save_pending")]),
+                           "        if (rc == 0)\n        {\n            if (e->compact_save_pending)")]),
 )
 
 source = Path(sys.argv[1]).read_text()
