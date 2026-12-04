@@ -67,6 +67,7 @@
 #include "commands/tablespace.h"
 #include "common/cryptohash.h"
 #include "cuvs_hnsw_digest.h"
+#include "nodes/nodeFuncs.h"
 #include "nodes/pg_list.h"
 #include "nodes/value.h"
 #include "nodes/pathnodes.h"
@@ -581,6 +582,9 @@ cuvs_identity_oid(Oid index_oid)
 static object_access_hook_type prev_object_access_hook = NULL;
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL; /* ADR-063 */
 static planner_hook_type prev_planner_hook = NULL;
+/* Backend-local planner scope. Never changes execution GUCs or caller identity. */
+static bool cuvs_planning_short_fill_exact = false;
+static IndexScanState *cuvs_short_fill_ann_scan = NULL;
 static PlannedStmt *cuvs_more_planner(Query *parse, const char *query_string,
                                      int cursor_options, ParamListInfo bound_params);
 
@@ -3669,6 +3673,16 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 
     (void) root;
     (void) loop_count;
+
+    if (cuvs_planning_short_fill_exact)
+    {
+        *indexStartupCost = 1e15;
+        *indexTotalCost = 1e15;
+        *indexSelectivity = 1.0;
+        *indexCorrelation = 0.0;
+        *indexPages = 0.0;
+        return;
+    }
 
     /* #141: reject index paths with no ORDER BY. count(*) needs zero columns, so
      * the planner may satisfy it with an Index Only Scan over this index; the
@@ -8329,6 +8343,9 @@ static bool
 cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
 {
     CuvsScanState *ss = (CuvsScanState *)scan->opaque;
+    bool executor_short_fill = cuvs_short_fill_ann_scan &&
+        cuvs_short_fill_ann_scan->iss_ScanDesc == scan;
+
     (void)dir;
 
     if (ss->page_format)
@@ -8452,8 +8469,9 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
          * not be merged with the daemon's delta/tombstone sidecars below. */
         if (rc == CUVS_STATUS_GRAPH_DEGREE)
         {
-            ss->n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1, k,
-                                                 NULL, 0, ss->tids, ss->distances, false);
+            if (!executor_short_fill)
+                ss->n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1, k,
+                                                     NULL, 0, ss->tids, ss->distances, false);
             exact_cpu = true;
             rc = CUVS_STATUS_OK;
             cuvs_fb_record(index_oid, CUVS_FB_GRAPH_DEGREE);
@@ -8623,7 +8641,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
         /* Decide before handing any TID to the executor. An invisible result
          * consumes a daemon slot, and appending exact rows later could break
          * ORDER BY or let LIMIT stop before the actual nearest visible row. */
-        if (!exact_cpu && ss->n_results < cuvs_k &&
+        if (!executor_short_fill && !exact_cpu && ss->n_results < cuvs_k &&
             (ann_short || ss->n_results < before_filter) && heap_mvcc &&
             scan->numberOfKeys == 0 && scan->numberOfOrderBys == 1 &&
             !RelationGetForm(scan->heapRelation)->relrowsecurity &&
@@ -8635,7 +8653,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
             exact_cpu = true;
             cuvs_fb_record(index_oid, CUVS_FB_CAGRA_SHORT_FILL);
         }
-        else if (ann_short && ss->n_results < cuvs_k)
+        else if (!executor_short_fill && ann_short && ss->n_results < cuvs_k)
         {
             ss->n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1,
                                                  cuvs_k, NULL, 0, ss->tids, ss->distances, false);
@@ -8650,7 +8668,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
         cuvs_last_index_oid    = index_oid;
         cuvs_last_metric       = metric;
 
-        if (cuvs_debug)
+        if (cuvs_debug && !executor_short_fill)
         {
             static const char * const metric_names[] = {"l2", "cosine", "ip"};
             const char *mname = (metric < 3) ? metric_names[metric] : "?";
@@ -15208,12 +15226,300 @@ static const CustomScanMethods cuvs_more_scan_methods = {
     .CreateCustomScanState = cuvs_more_create_state,
 };
 
+/*
+ * The ordinary executor must evaluate permissions, security quals and SQL
+ * predicates before we can tell whether the ANN branch has filled its LIMIT.
+ * Both children run in the original EState. Buffer the ANN result until that
+ * decision; the independent native plan never sees a different snapshot.
+ */
+typedef struct CuvsShortFillState
+{
+    CustomScanState css;
+    PlanState      *ann;
+    PlanState      *exact;
+    Tuplestorestate *buffer;
+    int             limit;
+    bool            selected_exact;
+} CuvsShortFillState;
+
+static void
+cuvs_short_fill_begin(CustomScanState *node, EState *estate, int eflags)
+{
+    CuvsShortFillState *state = (CuvsShortFillState *) node;
+    CustomScan *plan = castNode(CustomScan, node->ss.ps.plan);
+
+    state->limit = intVal(linitial(plan->custom_private));
+    state->ann = ExecInitNode(linitial(plan->custom_plans), estate, eflags);
+    state->exact = ExecInitNode(lsecond(plan->custom_plans), estate, eflags);
+    node->custom_ps = list_make2(state->ann, state->exact);
+}
+
+static TupleTableSlot *
+cuvs_short_fill_exec(CustomScanState *node)
+{
+    CuvsShortFillState *state = (CuvsShortFillState *) node;
+    TupleTableSlot *output = node->ss.ss_ScanTupleSlot;
+
+    if (!state->buffer)
+    {
+        IndexScanState *previous = cuvs_short_fill_ann_scan;
+        IndexScanState *scan = castNode(IndexScanState, outerPlanState(state->ann));
+        IndexScan *plan = castNode(IndexScan, scan->ss.ps.plan);
+        int count = 0;
+        MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+
+        state->buffer = tuplestore_begin_heap(false, false, work_mem);
+        MemoryContextSwitchTo(old);
+        cuvs_short_fill_ann_scan = scan;
+        PG_TRY();
+        {
+            while (count < state->limit)
+            {
+                TupleTableSlot *row = ExecProcNode(state->ann);
+
+                if (TupIsNull(row))
+                    break;
+                tuplestore_puttupleslot(state->buffer, row);
+                ++count;
+            }
+        }
+        PG_FINALLY();
+        {
+            cuvs_short_fill_ann_scan = previous;
+        }
+        PG_END_TRY();
+        state->selected_exact = count < state->limit;
+        if (state->selected_exact)
+            cuvs_fb_record(plan->indexid, CUVS_FB_CAGRA_SHORT_FILL);
+        if (cuvs_debug)
+            ereport(NOTICE,
+                    (errmsg("pg_cuvs: cagra scan oid=%u limit=%d n=%d source=%s",
+                            plan->indexid, state->limit, count,
+                            state->selected_exact ? "heap_exact" : "daemon_candidates")));
+        tuplestore_rescan(state->buffer);
+    }
+    if (state->selected_exact)
+        return ExecProcNode(state->exact);
+    ExecClearTuple(output);
+    if (!tuplestore_gettupleslot(state->buffer, true, false, output))
+        return NULL;
+    return output;
+}
+
+static void
+cuvs_short_fill_end(CustomScanState *node)
+{
+    CuvsShortFillState *state = (CuvsShortFillState *) node;
+
+    ExecClearTuple(node->ss.ss_ScanTupleSlot);
+    if (state->buffer)
+        tuplestore_end(state->buffer);
+    ExecEndNode(state->ann);
+    ExecEndNode(state->exact);
+}
+
+static void
+cuvs_short_fill_rescan(CustomScanState *node)
+{
+    CuvsShortFillState *state = (CuvsShortFillState *) node;
+
+    ExecClearTuple(node->ss.ss_ScanTupleSlot);
+    if (state->buffer)
+        tuplestore_end(state->buffer);
+    state->buffer = NULL;
+    ExecReScan(state->ann);
+    ExecReScan(state->exact);
+}
+
+static void
+cuvs_short_fill_explain(CustomScanState *node, List *ancestors, ExplainState *explain)
+{
+    CuvsShortFillState *state = (CuvsShortFillState *) node;
+
+    if (explain->analyze && state->buffer)
+        ExplainPropertyText("Result Source",
+                            state->selected_exact ? "native exact" : "index scan",
+                            explain);
+}
+
+static const CustomExecMethods cuvs_short_fill_exec_methods = {
+    .CustomName = "CuvsShortFill",
+    .BeginCustomScan = cuvs_short_fill_begin,
+    .ExecCustomScan = cuvs_short_fill_exec,
+    .EndCustomScan = cuvs_short_fill_end,
+    .ReScanCustomScan = cuvs_short_fill_rescan,
+    .ExplainCustomScan = cuvs_short_fill_explain,
+};
+
+static Node *
+cuvs_short_fill_create(CustomScan *plan)
+{
+    CuvsShortFillState *state = palloc0(sizeof(*state));
+
+    NodeSetTag(state, T_CustomScanState);
+    state->css.methods = &cuvs_short_fill_exec_methods;
+    state->css.slotOps = &TTSOpsMinimalTuple;
+    return (Node *) state;
+}
+
+static const CustomScanMethods cuvs_short_fill_methods = {
+    .CustomName = "CuvsShortFill",
+    .CreateCustomScanState = cuvs_short_fill_create,
+};
+
+static bool
+cuvs_short_fill_repeatable(Query *query)
+{
+    ListCell *lc;
+
+    if (query->commandType != CMD_SELECT || query->hasModifyingCTE ||
+        query->rowMarks || query->hasSubLinks || query->hasTargetSRFs ||
+        contain_volatile_functions((Node *) query->targetList) ||
+        contain_volatile_functions((Node *) query->jointree->quals))
+        return false;
+    foreach(lc, query->rtable)
+    {
+        RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+        if (rte->tablesample ||
+            contain_volatile_functions((Node *) rte->securityQuals) ||
+            (rte->subquery && !cuvs_short_fill_repeatable(rte->subquery)))
+            return false;
+    }
+    return true;
+}
+
+static bool
+cuvs_short_fill_simple_plan(PlannedStmt *stmt)
+{
+    return !stmt->parallelModeNeeded && stmt->subplans == NIL &&
+        stmt->paramExecTypes == NIL && stmt->rowMarks == NIL &&
+        IsA(stmt->planTree, Limit);
+}
+
+static PlannedStmt *
+cuvs_short_fill_attach(Query *original, const char *sql, int cursor_options,
+                       ParamListInfo params, PlannedStmt *ann)
+{
+    Limit *limit;
+    IndexScan *scan;
+    Relation index;
+    Relation heap;
+    bool eligible;
+    int64 count;
+    PlannedStmt *exact;
+    Plan *sort;
+    CustomScan *wrapper;
+    ListCell *left;
+    ListCell *right;
+    int next_id;
+    Plan *child;
+
+    if (!original || !cuvs_short_fill_simple_plan(ann))
+        return ann;
+    limit = castNode(Limit, ann->planTree);
+    if (limit->limitOffset || limit->limitOption != LIMIT_OPTION_COUNT ||
+        !IsA(limit->limitCount, Const) || !IsA(outerPlan(limit), IndexScan))
+        return ann;
+    if (castNode(Const, limit->limitCount)->constisnull ||
+        castNode(Const, limit->limitCount)->consttype != INT8OID)
+        return ann;
+    count = DatumGetInt64(castNode(Const, limit->limitCount)->constvalue);
+    if (count < 1 || count > cuvs_k)
+        return ann;
+
+    scan = castNode(IndexScan, outerPlan(limit));
+    index = index_open(scan->indexid, NoLock);
+    heap = table_open(IndexGetRelation(scan->indexid, false), NoLock);
+    eligible = RelationGetForm(index)->relam == get_am_oid("cagra", true) &&
+        !cuvs_cagra_relation_cache(index)->page_format &&
+        scan->indexorderdir == ForwardScanDirection && list_length(scan->indexorderby) == 1 &&
+        (RelationGetForm(heap)->relrowsecurity ||
+         (RelationGetIndexExpressions(index) != NIL &&
+          GetUserId() != RelationGetForm(heap)->relowner) ||
+         !cuvs_hnsw_exact_predicate_builtin(index));
+    table_close(heap, NoLock);
+    index_close(index, NoLock);
+    if (!eligible || !cuvs_short_fill_repeatable(original))
+        return ann;
+
+    cursor_options &= ~CURSOR_OPT_PARALLEL_OK;
+    cuvs_planning_short_fill_exact = true;
+    PG_TRY();
+    {
+        exact = prev_planner_hook ? prev_planner_hook(original, sql, cursor_options, params) :
+            standard_planner(original, sql, cursor_options, params);
+    }
+    PG_FINALLY();
+    {
+        cuvs_planning_short_fill_exact = false;
+    }
+    PG_END_TRY();
+
+    /* Only attach a native sequential plan with the same executor range table
+     * and permission checks. Do not splice plans with independent Params. */
+    if (!cuvs_short_fill_simple_plan(exact) ||
+        !equal(ann->rtable, exact->rtable) ||
+#if PG_VERSION_NUM >= 160000
+        !equal(ann->permInfos, exact->permInfos) ||
+#endif
+        !equal(limit->limitCount, castNode(Limit, exact->planTree)->limitCount))
+        return ann;
+    sort = outerPlan(exact->planTree);
+    if (!IsA(sort, Sort) || !IsA(outerPlan(sort), SeqScan) ||
+        castNode(SeqScan, outerPlan(sort))->scan.scanrelid != scan->scan.scanrelid ||
+        list_length(ann->planTree->targetlist) != list_length(exact->planTree->targetlist))
+        return ann;
+    forboth(left, ann->planTree->targetlist, right, exact->planTree->targetlist)
+    {
+        TargetEntry *a = lfirst_node(TargetEntry, left);
+        TargetEntry *b = lfirst_node(TargetEntry, right);
+
+        if (a->resjunk != b->resjunk || exprType((Node *) a->expr) != exprType((Node *) b->expr) ||
+            exprTypmod((Node *) a->expr) != exprTypmod((Node *) b->expr) ||
+            exprCollation((Node *) a->expr) != exprCollation((Node *) b->expr))
+            return ann;
+    }
+
+    wrapper = makeNode(CustomScan);
+    wrapper->scan.plan.startup_cost = ann->planTree->startup_cost;
+    wrapper->scan.plan.total_cost = ann->planTree->total_cost;
+    wrapper->scan.plan.plan_rows = ann->planTree->plan_rows;
+    wrapper->scan.plan.plan_width = ann->planTree->plan_width;
+    next_id = Max(ann->planTree->plan_node_id, scan->scan.plan.plan_node_id) + 1;
+    wrapper->scan.plan.plan_node_id = next_id++;
+    for (child = exact->planTree; child; child = outerPlan(child))
+        child->plan_node_id = next_id++;
+    wrapper->custom_plans = list_make2(ann->planTree, exact->planTree);
+    wrapper->custom_scan_tlist = copyObject(ann->planTree->targetlist);
+    wrapper->scan.plan.targetlist = copyObject(ann->planTree->targetlist);
+    foreach(left, wrapper->scan.plan.targetlist)
+    {
+        TargetEntry *tle = lfirst_node(TargetEntry, left);
+        Node *expr = (Node *) tle->expr;
+
+        tle->expr = (Expr *) makeVar(INDEX_VAR, tle->resno, exprType(expr),
+                                     exprTypmod(expr), exprCollation(expr), 0);
+    }
+    wrapper->custom_private = list_make1(makeInteger((int) count));
+    wrapper->methods = &cuvs_short_fill_methods;
+    ann->relationOids = list_concat_unique_oid(ann->relationOids, exact->relationOids);
+    ann->invalItems = list_concat(ann->invalItems, exact->invalItems);
+    ann->dependsOnRole |= exact->dependsOnRole;
+    ann->transientPlan |= exact->transientPlan;
+    ann->planTree = &wrapper->scan.plan;
+    return ann;
+}
+
 static PlannedStmt *
 cuvs_more_planner(Query *parse, const char *query_string,
                   int cursor_options, ParamListInfo bound_params)
 {
     bool eligible = cuvs_search_more && cuvs_more_search_settings() && !bound_params &&
         !(cursor_options & CURSOR_OPT_SCROLL) && cuvs_more_query_shape(parse);
+    Query *original = enable_cuvs && !cuvs_planning_short_fill_exact &&
+        parse->commandType == CMD_SELECT && parse->limitCount && parse->sortClause &&
+        !(cursor_options & CURSOR_OPT_SCROLL) ? copyObject(parse) : NULL;
     PlannedStmt *stmt = prev_planner_hook ?
         prev_planner_hook(parse, query_string, cursor_options, bound_params) :
         standard_planner(parse, query_string, cursor_options, bound_params);
@@ -15227,6 +15533,7 @@ cuvs_more_planner(Query *parse, const char *query_string,
     Oid            vector_extension;
     CustomScan    *wrapper;
 
+    stmt = cuvs_short_fill_attach(original, query_string, cursor_options, bound_params, stmt);
     if (!eligible || stmt->parallelModeNeeded || stmt->subplans || stmt->rowMarks ||
         !IsA(stmt->planTree, Limit))
         return stmt;
@@ -15298,4 +15605,5 @@ cuvs_register_custom_scan(void)
     RegisterCustomScanMethods(&cuvs_filtered_scan_methods);
     RegisterCustomScanMethods(&cuvs_transient_bf_scan_methods);
     RegisterCustomScanMethods(&cuvs_more_scan_methods);
+    RegisterCustomScanMethods(&cuvs_short_fill_methods);
 }
