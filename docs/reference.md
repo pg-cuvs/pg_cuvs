@@ -304,10 +304,10 @@ compatible ordinary scan can prepare the replacement. The device budget
 includes each 128 KiB search arena. CUDA runtime metadata and other device
 allocations have their own costs.
 
-An HNSW request prevents new optional search preparations from starting. If
-an in-flight preparation has not drained after one second at the GPU
-admission gate, the HNSW attempt reports a retryable build error. The live
-CUDA work retains its buffers until completion.
+An HNSW request prevents new optional search preparations from starting.
+An in-flight preparation can yield after the CUDA work already submitted
+has finished. The build uses its normal cancellable admission wait and
+the preparation retains its buffers until CUDA completion.
 
 A legacy CAGRA scan can refill a shortlist when some of its candidates are
 invisible to the statement snapshot. PostgreSQL can also refill after applying

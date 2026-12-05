@@ -35,11 +35,13 @@
 
 CuvsCagraResidentSearchStatus
 cuvs_legacy_graph_prepare(CuvsCagraIndex index, int device, const CuvsLegacyGraphShape *shape,
-                          CuvsLegacyGraphSlot **out)
+                          CuvsExtraSearchStop should_yield, void *arg, CuvsLegacyGraphSlot **out)
 {
     (void) index;
     (void) device;
     (void) shape;
+    (void) should_yield;
+    (void) arg;
     *out = NULL;
     return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
 }

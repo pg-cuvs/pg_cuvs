@@ -18406,12 +18406,10 @@ hnsw_test_phase(void *arg, const char *phase)
 
 /* Called under g_index_mutex; never wait here while holding that lock. */
 static int
-hnsw_gpu_work_pending(void *arg)
+hnsw_gpu_work_pending(void *unused)
 {
     int busy = g_unlocked_gpu_jobs != 0 || g_hnsw_build_active || g_saving_victim || g_hnsw_exclusive_commands;
-    const uint64_t *prepare_deadline = arg;
-    if (g_legacy_graph_jobs && cuvs_hnsw_monotonic_us() >= *prepare_deadline)
-        return -1;
+    (void) unused;
     for (int gpu = 0; gpu < CUVS_MAX_GPUS; gpu++)
     {
         if (g_pending_build_vram[gpu]) busy = 1;
@@ -18674,12 +18672,10 @@ handle_build_hnsw_file(int client_fd, const CuvsCmdFrame *cmd)
     for (int i = 0; i < n_usable_gpus(); ++i)
         fold_waited |= __atomic_load_n(&g_fold_active[usable_gpu(i)], __ATOMIC_SEQ_CST);
 #endif
-    /* Optional graph capture must not make a mandatory build wait forever.
-     * Never enter HNSW with a live capture; refuse this attempt if it stalls. */
-    uint64_t prepare_deadline = cuvs_hnsw_monotonic_us() + UINT64_C(1000000);
+    /* Stop starting optional work and ask live preparations to yield at a
+     * safe CUDA boundary. Keep the normal cancellable admission wait. */
     __atomic_add_fetch(&g_hnsw_gpu_waiters, 1, __ATOMIC_SEQ_CST);
-    int wait_rc = cuvs_hnsw_wait_for_idle(&g_index_mutex, owner_fd, hnsw_gpu_work_pending,
-                                          &prepare_deadline);
+    int wait_rc = cuvs_hnsw_wait_for_idle(&g_index_mutex, owner_fd, hnsw_gpu_work_pending, NULL);
     __atomic_sub_fetch(&g_hnsw_gpu_waiters, 1, __ATOMIC_SEQ_CST);
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     for (int i = 0; i < n_usable_gpus(); ++i)
@@ -18695,13 +18691,6 @@ handle_build_hnsw_file(int client_fd, const CuvsCmdFrame *cmd)
                  (unsigned long long) finished);
     }
 #endif
-    if (wait_rc == -2)
-    {
-        reply.status = CUVS_STATUS_BUILD_FAILED;
-        snprintf(reply.error, sizeof(reply.error),
-                 "legacy search graph preparation did not drain before HNSW admission; retry later");
-        goto done;
-    }
     if (wait_rc)
         goto cancelled;
     locked = 1;
@@ -19407,17 +19396,27 @@ legacy_graph_settle_locked(const LegacyGraphPreparation *job, CuvsLegacyGraphSlo
     pthread_cond_broadcast(&g_registry_owner_finished);
 }
 
+static int
+legacy_graph_should_yield(void *arg)
+{
+    bool *yielded = arg;
+    *yielded = g_shutdown || __atomic_load_n(&g_hnsw_gpu_waiters, __ATOMIC_SEQ_CST);
+    return *yielded;
+}
+
 static void
 legacy_graph_capture(const LegacyGraphPreparation *job)
 {
     CuvsLegacyGraphSlot *slot = NULL;
+    bool yielded = false;
 #ifdef CUVS_TEST_HOOKS
     page_overlay_test_gate("CUVS_TEST_LEGACY_GRAPH_PREPARE_FIFO");
 #endif
-    if (!g_shutdown && !__atomic_load_n(&g_hnsw_gpu_waiters, __ATOMIC_SEQ_CST))
+    if (!legacy_graph_should_yield(&yielded))
     {
         CuvsCagraResidentSearchStatus status =
-            cuvs_legacy_graph_prepare(job->index, job->device, &job->shape, &slot);
+            cuvs_legacy_graph_prepare(job->index, job->device, &job->shape,
+                                      legacy_graph_should_yield, &yielded, &slot);
         if (status == CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED)
         {
             LOG_ERROR("[legacy_graph] CUDA completion unconfirmed during prepare db=%u index=%u\n",
@@ -19434,6 +19433,14 @@ legacy_graph_capture(const LegacyGraphPreparation *job)
             _Exit(EXIT_FAILURE);
         slot = NULL;
         pthread_mutex_lock(&g_index_mutex);
+    }
+    if (yielded)
+    {
+        IndexEntry *e = legacy_graph_owner_locked(job);
+        if (e && e->legacy_graph_identity == job->generation)
+            e->legacy_graph_attempt_generation = 0;
+        LOG_INFO("[legacy_graph] preparation yielded db=%u index=%u generation=%llu\n",
+                 job->db_oid, job->index_oid, (unsigned long long) job->generation);
     }
     legacy_graph_settle_locked(job, slot);
     pthread_mutex_unlock(&g_index_mutex);

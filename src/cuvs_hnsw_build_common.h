@@ -119,8 +119,7 @@ cuvs_hnsw_owner_cancelled(int fd)
     return errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
 }
 
-/* busy() runs under the registry lock. A negative result refuses admission
- * (-2), distinct from a disconnected owner (-1). Return with the lock held only after
+/* busy() runs under the registry lock. Return with the lock held only after
  * every previously admitted unlocked GPU scope has drained. A completing
  * query/build must be able to reacquire the lock while we wait. */
 static inline int
@@ -134,10 +133,8 @@ cuvs_hnsw_wait_for_idle(pthread_mutex_t *mutex, int owner_fd,
         rc = pthread_mutex_trylock(mutex);
         if (rc == 0)
         {
-            int state = busy(arg);
-            if (!state && !cuvs_hnsw_owner_cancelled(owner_fd)) return 0;
+            if (!busy(arg) && !cuvs_hnsw_owner_cancelled(owner_fd)) return 0;
             pthread_mutex_unlock(mutex);
-            if (state < 0) return cuvs_hnsw_owner_cancelled(owner_fd) ? -1 : -2;
         }
         else if (rc != EBUSY) return -1;
         struct pollfd owner;

@@ -349,7 +349,8 @@ typedef struct CuvsLegacyGraphSlot CuvsLegacyGraphSlot;
 /* Caller retains the owning index and serializes prepare/replay/free. If CUDA
  * completion is unconfirmed, the slot and its index must remain live. */
 CuvsCagraResidentSearchStatus cuvs_legacy_graph_prepare(
-    CuvsCagraIndex index, int device, const CuvsLegacyGraphShape *shape, CuvsLegacyGraphSlot **slot);
+    CuvsCagraIndex index, int device, const CuvsLegacyGraphShape *shape,
+    CuvsExtraSearchStop should_yield, void *arg, CuvsLegacyGraphSlot **slot);
 CuvsCagraResidentSearchStatus cuvs_legacy_graph_replay(
     CuvsLegacyGraphSlot *slot, const float *query, CuvsSearchResult *out);
 bool cuvs_legacy_graph_free(CuvsLegacyGraphSlot *slot);

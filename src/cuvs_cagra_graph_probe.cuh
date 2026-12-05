@@ -145,14 +145,18 @@ legacy_graph_shape(CuvsCagraIndex index, int device, const CuvsLegacyGraphShape 
  * synchronized upload and a completed trial replay with the same buffers. */
 static CuvsCagraResidentSearchStatus
 legacy_graph_prepare(CuvsCagraIndex index, int device, const CuvsLegacyGraphShape &shape,
-                     const float *initial_query, int mode, CuvsLegacyGraphSlot **out)
+                     const float *initial_query, int mode, CuvsExtraSearchStop should_yield,
+                     void *arg, CuvsLegacyGraphSlot **out)
 {
     *out = nullptr;
+    auto yielding = [&] { return should_yield && should_yield(arg); };
     if (!legacy_graph_shape(index, device, shape))
         return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
 
     std::unique_ptr<CuvsLegacyGraphSlot> slot;
     try {
+        if (yielding())
+            return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
         RAFT_CUDA_TRY(cudaSetDevice(device));
         slot = std::make_unique<CuvsLegacyGraphSlot>(device, shape);
         const auto s = slot->cuda_stream();
@@ -181,6 +185,8 @@ legacy_graph_prepare(CuvsCagraIndex index, int device, const CuvsLegacyGraphShap
                                         cudaMemcpyDeviceToHost, s));
             RAFT_CUDA_TRY(cudaStreamSynchronize(s));
         }
+        if (yielding())
+            return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
         cuvs::neighbors::cagra::search_params params;
         params.algo = cuvs::neighbors::cagra::search_algo::MULTI_CTA;
         params.itopk_size = cuvs_cagra_itopk_size(shape.itopk, shape.k);
@@ -199,6 +205,8 @@ legacy_graph_prepare(CuvsCagraIndex index, int device, const CuvsLegacyGraphShap
 
         enqueue();
         RAFT_CUDA_TRY(cudaStreamSynchronize(s));
+        if (yielding())
+            return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
         const std::vector<uint32_t> warm_ids(host.ids, host.ids + shape.k);
         const std::vector<float> warm_distances(host.distances, host.distances + shape.k);
         const size_t prewarm_used = arena.used();
@@ -225,6 +233,8 @@ legacy_graph_prepare(CuvsCagraIndex index, int device, const CuvsLegacyGraphShap
             return CUVS_CAGRA_RESIDENT_SEARCH_OK;
         }
         RAFT_CUDA_TRY(cudaStreamEndCapture(s, &slot->graph.graph));
+        if (yielding())
+            return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
         const auto nodes = inspect_legacy_graph_nodes(slot->graph.graph);
         if (mode == 2 && nodes == LegacyGraphNodes::allocation)
             return CUVS_CAGRA_RESIDENT_SEARCH_OK;
@@ -232,9 +242,16 @@ legacy_graph_prepare(CuvsCagraIndex index, int device, const CuvsLegacyGraphShap
             return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
 
         RAFT_CUDA_TRY(cudaGraphInstantiate(&slot->graph.executable, slot->graph.graph, 0));
+        if (yielding())
+            return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
         RAFT_CUDA_TRY(cudaGraphUpload(slot->graph.executable, s));
+        RAFT_CUDA_TRY(cudaStreamSynchronize(s));
+        if (yielding())
+            return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
         RAFT_CUDA_TRY(cudaGraphLaunch(slot->graph.executable, s));
         RAFT_CUDA_TRY(cudaStreamSynchronize(s));
+        if (yielding())
+            return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
         if (!std::equal(warm_ids.begin(), warm_ids.end(), host.ids) ||
             !std::equal(warm_distances.begin(), warm_distances.end(), host.distances))
             return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
@@ -262,9 +279,9 @@ legacy_graph_prepare(CuvsCagraIndex index, int device, const CuvsLegacyGraphShap
 
 extern "C" CuvsCagraResidentSearchStatus
 cuvs_legacy_graph_prepare(CuvsCagraIndex index, int device, const CuvsLegacyGraphShape *shape,
-                          CuvsLegacyGraphSlot **out)
+                          CuvsExtraSearchStop should_yield, void *arg, CuvsLegacyGraphSlot **out)
 {
-    return legacy_graph_prepare(index, device, *shape, nullptr, 0, out);
+    return legacy_graph_prepare(index, device, *shape, nullptr, 0, should_yield, arg, out);
 }
 
 extern "C" CuvsCagraResidentSearchStatus
@@ -311,7 +328,7 @@ cuvs_cagra_graph_probe(CuvsCagraIndex index, const float *queries, int dim,
     if (dim != static_cast<int>(shape.dim) || !legacy_graph_shape(index, device, shape))
         return 3;
     CuvsLegacyGraphSlot *slot = nullptr;
-    const auto prepared = legacy_graph_prepare(index, device, shape, queries, mode, &slot);
+    const auto prepared = legacy_graph_prepare(index, device, shape, queries, mode, nullptr, nullptr, &slot);
     if (prepared == CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED)
         std::_Exit(EXIT_FAILURE);
     if (prepared != CUVS_CAGRA_RESIDENT_SEARCH_OK || !slot)
