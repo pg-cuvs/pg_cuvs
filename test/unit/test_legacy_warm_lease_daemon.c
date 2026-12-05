@@ -5,11 +5,24 @@
 #undef main
 #include <assert.h>
 
+size_t
+cuvs_vram_free_bytes_on(int device)
+{
+    assert(device == 0);
+    return 1U << 30;
+}
+
+bool
+cuvs_legacy_graph_free(CuvsLegacyGraphSlot *slot)
+{
+    return slot != NULL;
+}
+
 int
 main(void)
 {
     uint64_t tid = 1;
-    IndexEntry registry[2] = {0};
+    IndexEntry registry[3] = {0};
     struct IndexEntry original = {
         .valid = 1, .db_oid = 1, .index_oid = 2,
         .index_rfn = 3, .heap_rfn = 4, .dim = 4, .metric = CUVS_METRIC_L2,
@@ -157,9 +170,53 @@ main(void)
     query.itopk_size = 256;
     query.delta_search_mode = CUVS_DELTA_SEARCH_AUTO;
     assert(!legacy_warm_lease_locked(&query, &lease));
+    setenv("CUVS_TEST_LEGACY_GRAPH_AUTO", "1", 1);
+    assert(legacy_warm_lease_locked(&query, &lease));
+    assert(lease.graph == g_indexes[1].legacy_graph);
+    legacy_warm_release_locked(&lease);
+    unsetenv("CUVS_TEST_LEGACY_GRAPH_AUTO");
     assert(entry_bytes_on(&g_indexes[1], 0) == CUVS_LEGACY_GRAPH_WIKI_BYTES);
+
+    g_hnsw_build_active = false;
+    setenv("CUVS_LEGACY_GRAPH_SLOT", "1", 1);
+    setenv("CUVS_LEGACY_GRAPH_PROFILE", "tenant", 1);
+    g_n_indexes = 3;
+    for (size_t i = 0; i < 3; ++i) {
+        g_indexes[i] = original;
+        g_indexes[i].index_oid += i;
+        g_indexes[i].dim = 768;
+        g_indexes[i].n_vecs = 2048;
+    }
+    LegacyGraphPreparation jobs[3];
+    query = read;
+    query.k = 1;
+    query.dim = 768;
+    assert(legacy_graph_reserve_locked(&g_indexes[0], &query, &jobs[0]));
+    assert(g_indexes[0].inflight == 1 && g_legacy_graph_jobs == 1);
+    assert(g_legacy_graph_reserved[0] == CUVS_LEGACY_GRAPH_WIKI_BYTES);
+    assert(legacy_graph_can_publish_locked(&jobs[0], &g_indexes[0]));
+    assert(!legacy_graph_preparation_blocks_locked(&query));
+    query.op = CUVS_OP_UNLOAD;
+    assert(legacy_graph_preparation_blocks_locked(&query));
+    query.op = CUVS_OP_SEARCH;
+    query.index_oid++;
+    assert(legacy_graph_reserve_locked(&g_indexes[1], &query, &jobs[1]));
+    query.index_oid++;
+    assert(!legacy_graph_reserve_locked(&g_indexes[2], &query, &jobs[2]));
+    assert(g_legacy_graph_reserved[0] == 2 * CUVS_LEGACY_GRAPH_WIKI_BYTES);
+
+    ++g_indexes[1].delta_residency;
+    assert(!legacy_graph_can_publish_locked(&jobs[1], &g_indexes[1]));
+    legacy_graph_settle_locked(&jobs[1], NULL);
+    assert(g_indexes[1].inflight == 0);
+    legacy_graph_settle_locked(&jobs[0], (CuvsLegacyGraphSlot *)&tid);
+    assert(g_legacy_graph_jobs == 0 && g_unlocked_gpu_jobs == 0 && !g_legacy_graph_reserved[0]);
+    assert(g_legacy_graph_slots[0] == 1 && g_indexes[0].inflight == 0);
+    assert(g_indexes[0].legacy_graph_generation == jobs[0].generation);
+    legacy_graph_release_locked(&g_indexes[0]);
+    assert(!g_legacy_graph_slots[0]);
     pthread_mutex_unlock(&g_index_mutex);
 
-    puts("PASS unproven backing, same heap, launch revocation, stale generation, disconnect, writer gate, native slot and shape guards");
+    puts("PASS lease guards, two reserved tenant slots, mutation gate, stale publish refusal and accounting recovery");
     return 0;
 }
