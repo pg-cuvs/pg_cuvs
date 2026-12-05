@@ -337,16 +337,19 @@ typedef enum {
     CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED
 } CuvsCagraResidentSearchStatus;
 
-#define CUVS_LEGACY_GRAPH_SLOT_BYTES (8u * 1024u * 1024u)
-#define CUVS_LEGACY_GRAPH_ROWS 512
-#define CUVS_LEGACY_GRAPH_DIM 4
-#define CUVS_LEGACY_GRAPH_K 1
+#define CUVS_LEGACY_GRAPH_PROBE_BYTES (8u * 1024u * 1024u)
+#define CUVS_LEGACY_GRAPH_WIKI_BYTES (128u * 1024u)
+typedef struct {
+    int64_t rows;
+    uint32_t dim, k, itopk, width, degree;
+    size_t backing_bytes;
+} CuvsLegacyGraphShape;
 typedef struct CuvsLegacyGraphSlot CuvsLegacyGraphSlot;
 
 /* Caller retains the owning index and serializes prepare/replay/free. If CUDA
  * completion is unconfirmed, the slot and its index must remain live. */
 CuvsCagraResidentSearchStatus cuvs_legacy_graph_prepare(
-    CuvsCagraIndex index, int device, CuvsLegacyGraphSlot **slot);
+    CuvsCagraIndex index, int device, const CuvsLegacyGraphShape *shape, CuvsLegacyGraphSlot **slot);
 CuvsCagraResidentSearchStatus cuvs_legacy_graph_replay(
     CuvsLegacyGraphSlot *slot, const float *query, CuvsSearchResult *out);
 bool cuvs_legacy_graph_free(CuvsLegacyGraphSlot *slot);

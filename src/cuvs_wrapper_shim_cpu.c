@@ -34,10 +34,12 @@
 #include "cuvs_wrapper.h"
 
 CuvsCagraResidentSearchStatus
-cuvs_legacy_graph_prepare(CuvsCagraIndex index, int device, CuvsLegacyGraphSlot **out)
+cuvs_legacy_graph_prepare(CuvsCagraIndex index, int device, const CuvsLegacyGraphShape *shape,
+                          CuvsLegacyGraphSlot **out)
 {
     (void) index;
     (void) device;
+    (void) shape;
     *out = NULL;
     return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
 }

@@ -335,6 +335,7 @@ typedef struct IndexEntry {
     CuvsCagraIndex  handle;       /* cuVS opaque index (unsharded only; NULL if sharded) */
     CuvsLegacyGraphSlot *legacy_graph;
     uint64_t        legacy_graph_generation;
+    CuvsLegacyGraphShape legacy_graph_shape;
     uint64_t       *tids;         /* global TID array [n_vecs] (shared by all shards) */
 
     /* Phase 3F multi-GPU sharding. shard_count <= 1 => unsharded: use `handle`
@@ -2240,7 +2241,7 @@ total_vram_used(int device_id)
              * same `needed`, so counting the latter would double-count. */
             total += e->vram_bytes + e->delta_vram_bytes + e->main_bf_vram_bytes;
             if (e->legacy_graph)
-                total += CUVS_LEGACY_GRAPH_SLOT_BYTES;
+                total += e->legacy_graph_shape.backing_bytes;
         }
     }
     /* ADR-070 Bug #2: include VRAM reserved by in-flight builds on this device
@@ -6192,7 +6193,7 @@ entry_bytes_on(const IndexEntry *e, int device_id)
     }
     if (e->gpu_device_id == (uint32_t)device_id)
         b = e->vram_bytes + e->delta_vram_bytes + e->main_bf_vram_bytes +
-            (e->legacy_graph ? CUVS_LEGACY_GRAPH_SLOT_BYTES : 0);
+            (e->legacy_graph ? e->legacy_graph_shape.backing_bytes : 0);
     return b;
 }
 
@@ -10183,9 +10184,10 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         ret = status == CUVS_CAGRA_RESIDENT_SEARCH_OK ? 0 : 1;
         if (ret)
             e->legacy_graph_generation = 0; /* Retire at the next LOAD or release. */
-        LOG_INFO("[legacy_graph] replay db=%u index=%u generation=%llu owner=%d status=%d\n",
+        LOG_INFO("[legacy_graph] replay db=%u index=%u generation=%llu owner=%d status=%d"
+                 " dim=%u k=%u itopk=%u width=%u\n",
                  e->db_oid, e->index_oid, (unsigned long long) e->delta_residency,
-                 g_hnsw_build_active, status);
+                 g_hnsw_build_active, status, cmd->dim, cmd->k, cmd->itopk_size, cmd->search_width);
     }
     else
         ret = cuvs_cagra_search(e->handle, query, (int)cmd->dim, k, raw,
@@ -19153,9 +19155,42 @@ legacy_graph_prepare_locked(IndexEntry *e)
     const char *enabled = getenv("CUVS_LEGACY_GRAPH_SLOT");
     if (!enabled || strcmp(enabled, "1") != 0 || g_shutdown || g_hnsw_build_active ||
         !e || !entry_is_cagra_single(e) || e->stale || e->inflight || e->pinned ||
-        e->dim != CUVS_LEGACY_GRAPH_DIM || e->metric != CUVS_METRIC_L2 ||
-        e->n_vecs != CUVS_LEGACY_GRAPH_ROWS || !e->index_rfn || !e->heap_rfn)
+        e->metric != CUVS_METRIC_L2 || !e->index_rfn || !e->heap_rfn)
         return;
+
+    static const struct {
+        const char *name;
+        CuvsLegacyGraphShape shape;
+    } profiles[] = {
+        {"probe", {512, 4, 1, 0, 0, 0, CUVS_LEGACY_GRAPH_PROBE_BYTES}},
+        {"overlap", {1000000, 768, 1, 0, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}},
+        {"top10", {1000000, 768, 10, 0, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}},
+        {"top10-256", {1000000, 768, 10, 256, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}},
+    };
+    const char *name = getenv("CUVS_LEGACY_GRAPH_PROFILE");
+    if (!name || !name[0])
+        name = e->dim == 4 ? "probe" : "overlap";
+    CuvsLegacyGraphShape shape = {0};
+    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); ++i)
+    {
+        if (strcmp(name, profiles[i].name) == 0)
+        {
+            shape = profiles[i].shape;
+            break;
+        }
+    }
+    if (shape.rows != e->n_vecs || shape.dim != e->dim || !shape.backing_bytes)
+        return;
+#ifdef CUVS_TEST_HOOKS
+    const char *cap = getenv("CUVS_TEST_LEGACY_GRAPH_BACKING_BYTES");
+    if (cap && cap[0])
+    {
+        char *end;
+        unsigned long long value = strtoull(cap, &end, 10);
+        if (!*end && value > 0 && value < shape.backing_bytes)
+            shape.backing_bytes = (size_t) value;
+    }
+#endif
     if (e->legacy_graph && e->legacy_graph_generation == e->delta_residency)
         return;
     legacy_graph_release_locked(e);
@@ -19163,7 +19198,7 @@ legacy_graph_prepare_locked(IndexEntry *e)
     if (device < 0 || device >= CUVS_MAX_GPUS || g_legacy_graph_slot_used[device])
         return;
     const size_t used = total_vram_used(device), budget = budget_eff_bytes(device);
-    const size_t slot_bytes = CUVS_LEGACY_GRAPH_SLOT_BYTES;
+    const size_t slot_bytes = shape.backing_bytes;
     if ((budget && (used >= budget || slot_bytes > budget - used)) ||
         gpu_free_vram_bytes(device) < slot_bytes)
     {
@@ -19173,7 +19208,7 @@ legacy_graph_prepare_locked(IndexEntry *e)
     }
 
     CuvsLegacyGraphSlot *slot = NULL;
-    CuvsCagraResidentSearchStatus status = cuvs_legacy_graph_prepare(e->handle, device, &slot);
+    CuvsCagraResidentSearchStatus status = cuvs_legacy_graph_prepare(e->handle, device, &shape, &slot);
     if (status == CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED)
     {
         LOG_ERROR("[legacy_graph] CUDA completion unconfirmed during prepare db=%u index=%u\n",
@@ -19184,10 +19219,12 @@ legacy_graph_prepare_locked(IndexEntry *e)
         return;
     g_legacy_graph_slot_used[device] = true;
     e->legacy_graph = slot;
+    e->legacy_graph_shape = shape;
     e->legacy_graph_generation = delta_residency(e);
-    LOG_INFO("[legacy_graph] ready db=%u index=%u generation=%llu gpu=%d bytes=%zu\n",
+    LOG_INFO("[legacy_graph] ready db=%u index=%u generation=%llu gpu=%d bytes=%zu"
+             " profile=%s dim=%u k=%u itopk=%u width=%u\n",
              e->db_oid, e->index_oid, (unsigned long long) e->legacy_graph_generation,
-             device, slot_bytes);
+             device, slot_bytes, name, shape.dim, shape.k, shape.itopk, shape.width);
 }
 
 static void
@@ -24576,11 +24613,12 @@ legacy_warm_lease_locked(const CuvsCmdFrame *cmd, LegacyWarmLease *lease)
         return false;
 
     CuvsLegacyGraphSlot *graph = NULL;
+    const CuvsLegacyGraphShape *shape = &entry->legacy_graph_shape;
     if (entry->legacy_graph && entry->legacy_graph_generation == entry->delta_residency &&
         cmd->heap_relfilenode == entry->heap_rfn && cmd->index_relfilenode == entry->index_rfn &&
-        cmd->dim == CUVS_LEGACY_GRAPH_DIM && entry->n_vecs == CUVS_LEGACY_GRAPH_ROWS &&
-        cmd->metric == CUVS_METRIC_L2 && cmd->k == CUVS_LEGACY_GRAPH_K &&
-        !cmd->itopk_size && !cmd->search_width && !entry->inflight)
+        cmd->dim == shape->dim && entry->n_vecs == shape->rows &&
+        cmd->metric == CUVS_METRIC_L2 && cmd->k == shape->k &&
+        cmd->itopk_size == shape->itopk && cmd->search_width == shape->width && !entry->inflight)
         graph = entry->legacy_graph;
     if (!graph && !legacy_warm_backing_proven())
         return false;
@@ -24740,8 +24778,8 @@ connection_thread(void *arg)
         exclusive = false;
 #ifdef CUVS_TEST_HOOKS
     if (exclusive && g_hnsw_build_active)
-        LOG_INFO("[hnsw_admission_test] queued op=%u db=%u idx=%u\n",
-                 cmd.op, cmd.db_oid, cmd.index_oid);
+        LOG_INFO("[hnsw_admission_test] queued op=%u db=%u idx=%u dim=%u k=%u itopk=%u width=%u\n",
+                 cmd.op, cmd.db_oid, cmd.index_oid, cmd.dim, cmd.k, cmd.itopk_size, cmd.search_width);
 #endif
 #ifdef CUVS_TEST_HOOKS
     if (g_saving_victim && !independent_save_reader_locked(&cmd))

@@ -112,11 +112,13 @@ main(void)
 
     unsetenv("CUVS_TEST_LEGACY_WARM_LEASE");
     g_indexes[1].inflight = 0;
-    g_indexes[1].n_vecs = CUVS_LEGACY_GRAPH_ROWS;
+    g_indexes[1].n_vecs = 512;
     g_indexes[1].legacy_graph = (CuvsLegacyGraphSlot *) &tid;
     g_indexes[1].legacy_graph_generation = g_indexes[1].delta_residency;
+    g_indexes[1].legacy_graph_shape =
+        (CuvsLegacyGraphShape) {512, 4, 1, 0, 0, 0, CUVS_LEGACY_GRAPH_PROBE_BYTES};
     query = read;
-    query.k = CUVS_LEGACY_GRAPH_K;
+    query.k = 1;
     assert(legacy_warm_lease_locked(&query, &lease));
     assert(lease.graph == g_indexes[1].legacy_graph && lease.generation != 0);
     LegacyWarmLease busy = {0};
@@ -136,9 +138,26 @@ main(void)
     query.itopk_size = 0;
     query.k = 2;
     assert(!legacy_warm_lease_locked(&query, &lease));
-    query.k = CUVS_LEGACY_GRAPH_K;
+    query.k = 1;
     query.heap_relfilenode++;
     assert(!legacy_warm_lease_locked(&query, &lease));
+
+    g_indexes[1].n_vecs = 1000000;
+    g_indexes[1].dim = 768;
+    g_indexes[1].legacy_graph_shape =
+        (CuvsLegacyGraphShape) {1000000, 768, 10, 256, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES};
+    query = read;
+    query.dim = 768;
+    query.k = 10;
+    query.itopk_size = 256;
+    assert(legacy_warm_lease_locked(&query, &lease));
+    legacy_warm_release_locked(&lease);
+    query.itopk_size = 0;
+    assert(!legacy_warm_lease_locked(&query, &lease));
+    query.itopk_size = 256;
+    query.delta_search_mode = CUVS_DELTA_SEARCH_AUTO;
+    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(entry_bytes_on(&g_indexes[1], 0) == CUVS_LEGACY_GRAPH_WIKI_BYTES);
     pthread_mutex_unlock(&g_index_mutex);
 
     puts("PASS unproven backing, same heap, launch revocation, stale generation, disconnect, writer gate, native slot and shape guards");
