@@ -41,13 +41,15 @@ SELECT id FROM pp WHERE tenant_id = 2
 ORDER BY v <-> '[0.9,0.1,0.5,0.3,0.7,0.2,0.8,0.4,0.6,0.15,0.85,0.35,0.65,0.25,0.75,0.45]'::vector(16)
 LIMIT 10;
 
--- 2. confinement: pruned query returns 10 rows, all from tenant 2 (wrong_tenant = 0).
+-- 2. confinement: pruned query returns 10 rows, all from tenant 2 (wrong_tenant = 0),
+-- and actually executes via the pruned child CAGRA index (not exact fallback).
 SELECT count(*) AS n, count(*) FILTER (WHERE tenant_id <> 2) AS wrong_tenant
 FROM (
   SELECT tenant_id FROM pp WHERE tenant_id = 2
   ORDER BY v <-> '[0.9,0.1,0.5,0.3,0.7,0.2,0.8,0.4,0.6,0.15,0.85,0.35,0.65,0.25,0.75,0.45]'::vector(16)
   LIMIT 10
 ) s;
+SELECT pg_cuvs_last_search_index() = 'pp_t2_cagra'::regclass AS used_pruned_cagra;
 
 -- 3. partial pruning: IN (2,3) -> Append/Merge over only t2,t3 (not t1,t4).
 EXPLAIN (COSTS OFF)

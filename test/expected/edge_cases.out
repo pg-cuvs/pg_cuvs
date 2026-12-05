@@ -449,27 +449,62 @@ ORDER BY index_name;
 -- Assert deterministic PLAN SHAPE only (COSTS OFF; never cost numbers).
 -- ============================================================================
 -- With seqscan disabled, the KNN order-by can only be served by the cagra
--- index scan -> the plan must use it.
+-- index scan -> CuvsShortFill wraps the primary GPU Index Scan and standby
+-- exact fallback, and execution must serve the answer via ec_cagra.
 SET enable_seqscan = off;
 EXPLAIN (COSTS OFF)
 SELECT id FROM ec ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 5;
-                      QUERY PLAN                       
--------------------------------------------------------
- Limit
-   ->  Index Scan using ec_cagra on ec
-         Order By: (embedding <-> '[1,0,0,0]'::vector)
-(3 rows)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Custom Scan (CuvsShortFill)
+   ->  Limit
+         ->  Index Scan using ec_cagra on ec
+               Order By: (embedding <-> '[1,0,0,0]'::vector)
+   ->  Limit
+         ->  Sort
+               Sort Key: ((embedding <-> '[1,0,0,0]'::vector))
+               ->  Seq Scan on ec
+(8 rows)
+
+SELECT id FROM ec ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 1;
+ id 
+----
+  1
+(1 row)
+
+SELECT pg_cuvs_last_search_index() = 'ec_cagra'::regclass AS used_cagra_default_k;
+ used_cagra_default_k 
+----------------------
+ t
+(1 row)
 
 -- A large cuvs.k must NOT flip the choice away from the GPU path.
 SET cuvs.k = 1000;
 EXPLAIN (COSTS OFF)
 SELECT id FROM ec ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 5;
-                      QUERY PLAN                       
--------------------------------------------------------
- Limit
-   ->  Index Scan using ec_cagra on ec
-         Order By: (embedding <-> '[1,0,0,0]'::vector)
-(3 rows)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Custom Scan (CuvsShortFill)
+   ->  Limit
+         ->  Index Scan using ec_cagra on ec
+               Order By: (embedding <-> '[1,0,0,0]'::vector)
+   ->  Limit
+         ->  Sort
+               Sort Key: ((embedding <-> '[1,0,0,0]'::vector))
+               ->  Seq Scan on ec
+(8 rows)
+
+SELECT id FROM ec ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 1;
+ id 
+----
+  1
+(1 row)
+
+SELECT pg_cuvs_last_search_index() = 'ec_cagra'::regclass AS used_cagra_large_k;
+ used_cagra_large_k 
+--------------------
+ t
+(1 row)
 
 RESET cuvs.k;
 RESET enable_seqscan;

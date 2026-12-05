@@ -46,6 +46,8 @@ SELECT reloptions FROM pg_class WHERE relname = 'rd_cagra';
 SET enable_seqscan = off;
 EXPLAIN (COSTS OFF)
 SELECT id FROM rd ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 5;
+SELECT id FROM rd ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 1;
+SELECT pg_cuvs_last_search_index() = 'rd_cagra'::regclass AS used_rd_cagra;
 RESET enable_seqscan;
 
 -- Cleanup.
