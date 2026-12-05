@@ -127,6 +127,7 @@ main(void)
     g_indexes[1].inflight = 0;
     g_indexes[1].n_vecs = 512;
     g_indexes[1].legacy_graph = (CuvsLegacyGraphSlot *) &tid;
+    g_indexes[1].legacy_graph_identity = g_indexes[1].delta_residency;
     g_indexes[1].legacy_graph_generation = g_indexes[1].delta_residency;
     g_indexes[1].legacy_graph_shape =
         (CuvsLegacyGraphShape) {512, 4, 1, 0, 0, 0, CUVS_LEGACY_GRAPH_PROBE_BYTES};
@@ -213,10 +214,34 @@ main(void)
     assert(g_legacy_graph_jobs == 0 && g_unlocked_gpu_jobs == 0 && !g_legacy_graph_reserved[0]);
     assert(g_legacy_graph_slots[0] == 1 && g_indexes[0].inflight == 0);
     assert(g_indexes[0].legacy_graph_generation == jobs[0].generation);
-    legacy_graph_release_locked(&g_indexes[0]);
+    uint64_t resident = g_indexes[0].delta_residency;
+    uint64_t graph_generation = jobs[0].generation;
+    legacy_graph_retire_mutation_locked(&g_indexes[0]);
     assert(!g_legacy_graph_slots[0]);
+    ++g_indexes[0].n_vecs;
+    query = read;
+    query.k = 1;
+    query.dim = 768;
+    assert(legacy_graph_reserve_locked(&g_indexes[0], &query, &jobs[2]));
+    assert(jobs[2].shape.rows == 2049 && jobs[2].generation > graph_generation);
+    assert(jobs[2].residency == resident && g_indexes[0].delta_residency == resident);
+    assert(!legacy_graph_can_publish_locked(&jobs[0], &g_indexes[0]));
+    assert(legacy_graph_can_publish_locked(&jobs[2], &g_indexes[0]));
+    legacy_graph_settle_locked(&jobs[2], NULL);
+    legacy_graph_retire_mutation_locked(&g_indexes[0]);
+    g_indexes[0].n_vecs = 32769;
+    assert(!legacy_graph_reserve_locked(&g_indexes[0], &query, &jobs[2]));
+
+    setenv("CUVS_LEGACY_GRAPH_PROFILE", "overlap", 1);
+    g_indexes[0].n_vecs = 1000001;
+    assert(legacy_graph_reserve_locked(&g_indexes[0], &query, &jobs[2]));
+    assert(jobs[2].shape.rows == 1000001);
+    legacy_graph_settle_locked(&jobs[2], NULL);
+    legacy_graph_retire_mutation_locked(&g_indexes[0]);
+    g_indexes[0].n_vecs = 1048577;
+    assert(!legacy_graph_reserve_locked(&g_indexes[0], &query, &jobs[2]));
     pthread_mutex_unlock(&g_index_mutex);
 
-    puts("PASS lease guards, two reserved tenant slots, mutation gate, stale publish refusal and accounting recovery");
+    puts("PASS lease guards, two slots, post-EXTEND graph reprepare, planning bounds and unchanged delta identity");
     return 0;
 }
