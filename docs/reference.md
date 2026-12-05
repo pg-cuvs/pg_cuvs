@@ -283,6 +283,32 @@ waiting for the HNSW owner. Resident searches retain their GPU path. Explicit
 `pg_cuvs_load` still performs a real load. The fallback is recorded as
 `hnsw_cold_exact`; it does not establish GPU reload or GPU search progress.
 
+On a CUDA daemon, a successful ordinary legacy CAGRA scan can prepare a
+reusable search on its current resident graph. During a file build on an
+unrelated heap, a compatible single-query scan can replay the prepared search
+and return candidates through the usual SQL visibility checks. The daemon
+uses the actual wire candidate count, including any tombstone overfetch.
+
+| Legacy CAGRA configuration | Supported request settings |
+|---|---|
+| Plain L2, dimension 768, graph degree 64, 2,048–32,768 rows | k=1, itopk=0, width=0 |
+| Plain L2, dimension 768, graph degree 64, 1,000,000–1,048,576 rows | k=1 or 10 with itopk=0, or k=10 with itopk=256. Width=0 |
+
+The supported requests use CPU delta or AUTO when the delta sidecar is absent
+and there is no resident delta cache. AUTO with pending or cached delta, GPU
+delta, same-heap work, filters, batching, and requests outside the table use
+the existing admission path. An active owner can also delay a request when
+its prepared search is missing, busy, or tied to an older graph generation.
+EXTEND and other graph replacements discard the old preparation, and a
+compatible ordinary scan can prepare the replacement. The device budget
+includes each 128 KiB search arena. CUDA runtime metadata and other device
+allocations have their own costs.
+
+An HNSW request prevents new optional search preparations from starting. If
+an in-flight preparation has not drained after one second at the GPU
+admission gate, the HNSW attempt reports a retryable build error. The live
+CUDA work retains its buffers until completion.
+
 A legacy CAGRA scan can refill a shortlist when some of its candidates are
 invisible to the statement snapshot. PostgreSQL can also refill after applying
 the query filters when the plan uses a single legacy Index Scan, one distance
