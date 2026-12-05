@@ -6,6 +6,7 @@ extern "C" {
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <math.h>
 
 #include "cuvs_ipc.h"   /* CUVS_METRIC_* (PG-free, CUDA-free defines) */
@@ -335,6 +336,20 @@ typedef enum {
     CUVS_CAGRA_RESIDENT_SEARCH_FAILED,
     CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED
 } CuvsCagraResidentSearchStatus;
+
+#define CUVS_LEGACY_GRAPH_SLOT_BYTES (8u * 1024u * 1024u)
+#define CUVS_LEGACY_GRAPH_ROWS 512
+#define CUVS_LEGACY_GRAPH_DIM 4
+#define CUVS_LEGACY_GRAPH_K 1
+typedef struct CuvsLegacyGraphSlot CuvsLegacyGraphSlot;
+
+/* Caller retains the owning index and serializes prepare/replay/free. If CUDA
+ * completion is unconfirmed, the slot and its index must remain live. */
+CuvsCagraResidentSearchStatus cuvs_legacy_graph_prepare(
+    CuvsCagraIndex index, int device, CuvsLegacyGraphSlot **slot);
+CuvsCagraResidentSearchStatus cuvs_legacy_graph_replay(
+    CuvsLegacyGraphSlot *slot, const float *query, CuvsSearchResult *out);
+bool cuvs_legacy_graph_free(CuvsLegacyGraphSlot *slot);
 
 /* Caller retains the pinned graph and input until completion is confirmed.
  * CUDA_UNCONFIRMED requires the daemon to terminate without releasing them. */

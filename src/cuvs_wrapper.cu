@@ -2175,6 +2175,8 @@ cuvs_cagra_search(
     }
 }
 
+#include "cuvs_cagra_graph_probe.cuh"
+
 /* Keep both staging and device allocations live across exception handling. */
 struct ResidentCagraBatchStorage {
     std::optional<PooledRes> resources;

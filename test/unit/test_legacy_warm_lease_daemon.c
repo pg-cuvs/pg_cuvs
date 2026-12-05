@@ -61,6 +61,25 @@ main(void)
 
     assert(legacy_warm_lease_locked(&read, &lease));
     assert(g_indexes[0].inflight == 1 && lease.generation != 0);
+    int peer[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, peer) == 0);
+    assert(legacy_warm_launch_status_locked(&lease, &g_indexes[0], peer[0]) ==
+           CUVS_STATUS_OK);
+    unsetenv("CUVS_TEST_LEGACY_WARM_LEASE");
+    assert(legacy_warm_launch_status_locked(&lease, &g_indexes[0], peer[0]) ==
+           CUVS_STATUS_SEARCH_RETRY);
+    setenv("CUVS_TEST_LEGACY_WARM_LEASE", "1", 1);
+    assert(legacy_warm_launch_status_locked(&lease, NULL, peer[0]) ==
+           CUVS_STATUS_SEARCH_RETRY);
+    IndexEntry successor = g_indexes[0];
+    successor.delta_residency++;
+    assert(legacy_warm_launch_status_locked(&lease, &successor, peer[0]) ==
+           CUVS_STATUS_SEARCH_RETRY);
+    assert(close(peer[1]) == 0);
+    assert(legacy_warm_launch_status_locked(&lease, &g_indexes[0], peer[0]) ==
+           CUVS_STATUS_CANCELED);
+    assert(close(peer[0]) == 0);
+    assert(g_indexes[0].inflight == 1);
 
     /* Owner release may precede the end of the reader. All same-target
      * exclusive dispatcher paths still see the lease in that interval. */
@@ -84,8 +103,44 @@ main(void)
     assert(legacy_warm_has_lease_locked(&read));
     legacy_warm_release_locked(&lease);
     assert(!legacy_warm_has_lease_locked(&read) && g_indexes[1].inflight == 0);
+
+    g_hnsw_build_active = true;
+    assert(legacy_warm_lease_locked(&read, &lease));
+    g_indexes[1].delta_residency++;
+    legacy_warm_release_locked(&lease);
+    assert(!legacy_warm_has_lease_locked(&read) && g_indexes[1].inflight == 1);
+
+    unsetenv("CUVS_TEST_LEGACY_WARM_LEASE");
+    g_indexes[1].inflight = 0;
+    g_indexes[1].n_vecs = CUVS_LEGACY_GRAPH_ROWS;
+    g_indexes[1].legacy_graph = (CuvsLegacyGraphSlot *) &tid;
+    g_indexes[1].legacy_graph_generation = g_indexes[1].delta_residency;
+    query = read;
+    query.k = CUVS_LEGACY_GRAPH_K;
+    assert(legacy_warm_lease_locked(&query, &lease));
+    assert(lease.graph == g_indexes[1].legacy_graph && lease.generation != 0);
+    LegacyWarmLease busy = {0};
+    assert(!legacy_warm_lease_locked(&query, &busy));
+    assert(legacy_warm_launch_status_locked(&lease, &g_indexes[1], -1) == CUVS_STATUS_OK);
+    g_indexes[1].legacy_graph_generation = 0;
+    assert(legacy_warm_launch_status_locked(&lease, &g_indexes[1], -1) ==
+           CUVS_STATUS_SEARCH_RETRY);
+    legacy_warm_release_locked(&lease);
+    assert(!legacy_warm_lease_locked(&query, &lease));
+    g_indexes[1].legacy_graph_generation = g_indexes[1].delta_residency;
+    query.search_width = 2;
+    assert(!legacy_warm_lease_locked(&query, &lease));
+    query.search_width = 0;
+    query.itopk_size = 64;
+    assert(!legacy_warm_lease_locked(&query, &lease));
+    query.itopk_size = 0;
+    query.k = 2;
+    assert(!legacy_warm_lease_locked(&query, &lease));
+    query.k = CUVS_LEGACY_GRAPH_K;
+    query.heap_relfilenode++;
+    assert(!legacy_warm_lease_locked(&query, &lease));
     pthread_mutex_unlock(&g_index_mutex);
 
-    puts("PASS native-unproven control, request exclusions, UNLOAD/DROP/BUILD gate, registry movement");
+    puts("PASS unproven backing, same heap, launch revocation, stale generation, disconnect, writer gate, native slot and shape guards");
     return 0;
 }

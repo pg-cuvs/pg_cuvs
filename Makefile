@@ -221,7 +221,7 @@ endif
 
 src/cuvs_wrapper.o: src/cuvs_wrapper.cu src/cuvs_wrapper.h src/cuvs_hnsw_sdk_plan.cuh \
                     src/cuvs_hnsw_nn_sdk_params.cuh src/cuvs_hnsw_nn_precision.h src/cuvs_hnsw_nn_capacity.h src/cuvs_hnsw_nn_upper_contract.h src/cuvs_hnsw_nn_center.h \
-                    src/cuvs_failed_allocation.hpp src/cuvs_rmm_failure_resource.hpp src/cuvs_search_staging.hpp \
+                    src/cuvs_failed_allocation.hpp src/cuvs_rmm_failure_resource.hpp src/cuvs_search_staging.hpp src/cuvs_cagra_graph_probe.cuh \
                     src/cuvs_cagra_fold.h src/cuvs_cagra_fold_capacity.h src/cuvs_cagra_fold_sdk.hpp \
                     src/cuvs_page_overlay_gpu_rmm.hpp src/.cuvs-fold-mode
 	$(CUVS_SDK_PLAN_NOTE)
@@ -716,6 +716,20 @@ test-gpu-wrapper-i3: test/gpu/test_wrapper_i3.c src/cuvs_wrapper.o $(CUVS_FOLD_O
 	$(CC) -std=gnu11 -Wall -Wextra -I src -c $< -o $@.o
 	$(CXX) -o $@ $@.o $(filter %.o,$^) $(SHLIB_LINK) -lpthread -lm
 	./$@
+
+# Standalone legacy-only probe against the real wrapper and pinned SDK.
+src/cuvs_wrapper_graph_probe.o: src/cuvs_wrapper.cu src/cuvs_cagra_graph_probe.cuh $(wildcard src/*.h) src/.cuvs-fold-mode
+	$(CUVS_SDK_PLAN_NOTE)
+	$(NVCC) $(NVCC_FLAGS) $(CUVS_SDK_PLAN_FLAGS) -DPGCUVS_CAGRA_GRAPH_PROBE -I$(CUVS_INCLUDE) -I$(CUVS_RAPIDS_INCLUDE) -I./src -c $< -o $@
+ifneq ($(strip $(CUVS_SDK_SOURCE_INCLUDE)),)
+src/cuvs_wrapper_graph_probe.o: | verify-hnsw-sdk-plan
+endif
+
+test-gpu-cagra-graph-probe: test/gpu/test_cagra_graph_probe.c src/cuvs_wrapper_graph_probe.o src/cuvs_cagra_fold_unavailable.o src/cuvs_util_server.o src/cuvs_peak_meter_server.o
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -I src -c $< -o $@.o
+	$(CXX) -o $@ $@.o $(filter %.o,$^) $(SERVER_LDFLAGS) -lm
+
+EXTRA_CLEAN += test-gpu-cagra-graph-probe test-gpu-cagra-graph-probe.o src/cuvs_wrapper_graph_probe.o
 
 # GPU-only: a failed request must not destroy the pooled stream that buffers
 # of an index built on the same slot still refer to. Run after `make all server`.

@@ -333,6 +333,8 @@ typedef struct IndexEntry {
                                     * build (cmd->graph_degree, 0 => default 64). Not
                                     * persisted: cold reload falls back to 64. */
     CuvsCagraIndex  handle;       /* cuVS opaque index (unsharded only; NULL if sharded) */
+    CuvsLegacyGraphSlot *legacy_graph;
+    uint64_t        legacy_graph_generation;
     uint64_t       *tids;         /* global TID array [n_vecs] (shared by all shards) */
 
     /* Phase 3F multi-GPU sharding. shard_count <= 1 => unsharded: use `handle`
@@ -1560,6 +1562,8 @@ static uint64_t g_cache_persist_fail[CUVS_MAX_GPUS];
  * g_indexes, so total_vram_used() adds this so concurrent admission/eviction
  * still accounts for the build's VRAM. Mutated under g_index_mutex. */
 static size_t   g_pending_build_vram[CUVS_MAX_GPUS];
+/* One prepared legacy graph per device. Registry mutex protects ownership. */
+static bool     g_legacy_graph_slot_used[CUVS_MAX_GPUS];
 static size_t   g_page_bf_claim[CUVS_MAX_GPUS];
 /* The HNSW wrapper has a route budget, not a measured allocation.
  * Serialize competing allocators without charging that budget as bytes. */
@@ -1582,6 +1586,7 @@ typedef struct LegacyWarmLease
 {
     uint32_t db_oid, index_oid;
     uint64_t generation;
+    CuvsLegacyGraphSlot *graph;
     struct LegacyWarmLease *next;
 } LegacyWarmLease;
 static LegacyWarmLease *g_legacy_warm_leases;
@@ -1966,15 +1971,22 @@ legacy_warm_has_lease_locked(const CuvsCmdFrame *cmd)
 }
 
 static bool
+registry_peer_disconnected(int client_fd)
+{
+    struct pollfd peer = {.fd = client_fd};
+
+    return client_fd >= 0 && poll(&peer, 1, 0) > 0 &&
+           (peer.revents & (POLLHUP | POLLERR | POLLNVAL));
+}
+
+static bool
 wait_registry_owner_locked(int client_fd, const CuvsCmdFrame *cmd, bool exclusive)
 {
     while (!g_shutdown && ((exclusive && (g_hnsw_build_active || legacy_warm_has_lease_locked(cmd))) ||
            (g_saving_victim && (!cmd || !independent_save_reader_locked(cmd)))))
     {
-        struct pollfd peer = {.fd = client_fd};
         struct timespec wake;
-        if (client_fd >= 0 && poll(&peer, 1, 0) > 0 &&
-            (peer.revents & (POLLHUP | POLLERR | POLLNVAL)))
+        if (registry_peer_disconnected(client_fd))
             return false;
         clock_gettime(CLOCK_REALTIME, &wake);
         wake.tv_nsec += 100000000;
@@ -2227,6 +2239,8 @@ total_vram_used(int device_id)
              * an IVF-PQ entry sets both vram_bytes and ivfpq_vram_bytes to the
              * same `needed`, so counting the latter would double-count. */
             total += e->vram_bytes + e->delta_vram_bytes + e->main_bf_vram_bytes;
+            if (e->legacy_graph)
+                total += CUVS_LEGACY_GRAPH_SLOT_BYTES;
         }
     }
     /* ADR-070 Bug #2: include VRAM reserved by in-flight builds on this device
@@ -6177,7 +6191,8 @@ entry_bytes_on(const IndexEntry *e, int device_id)
         return b;
     }
     if (e->gpu_device_id == (uint32_t)device_id)
-        b = e->vram_bytes + e->delta_vram_bytes + e->main_bf_vram_bytes;
+        b = e->vram_bytes + e->delta_vram_bytes + e->main_bf_vram_bytes +
+            (e->legacy_graph ? CUVS_LEGACY_GRAPH_SLOT_BYTES : 0);
     return b;
 }
 
@@ -8857,6 +8872,24 @@ send_graph_degree_refusal(int client_fd, IndexEntry *e, int degree)
     send_all(client_fd, &hdr, sizeof(hdr));
 }
 
+static bool legacy_warm_backing_proven(void);
+
+static int
+legacy_warm_launch_status_locked(const LegacyWarmLease *lease,
+                                 const IndexEntry *entry, int client_fd)
+{
+    if (registry_peer_disconnected(client_fd))
+        return CUVS_STATUS_CANCELED;
+    if (!entry || !entry_is_cagra_single(entry) ||
+        entry->delta_residency != lease->generation)
+        return CUVS_STATUS_SEARCH_RETRY;
+    if (lease->graph ?
+        (lease->graph != entry->legacy_graph || entry->legacy_graph_generation != lease->generation) :
+        !legacy_warm_backing_proven())
+        return CUVS_STATUS_SEARCH_RETRY;
+    return CUVS_STATUS_OK;
+}
+
 static void
 handle_search(int client_fd, const CuvsCmdFrame *cmd)
 {
@@ -8897,12 +8930,16 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         t_entering_search = NULL;
     }
     IndexEntry *e = find_index(cmd->db_oid, cmd->index_oid);
-    if (t_legacy_warm_lease &&
-        (!e || !entry_is_cagra_single(e) || e->delta_residency != t_legacy_warm_lease->generation))
+    if (t_legacy_warm_lease)
     {
-        pthread_mutex_unlock(&g_index_mutex);
-        send_error_code(client_fd, CUVS_STATUS_SEARCH_RETRY, "resident CAGRA generation changed");
-        return;                         /* This launch may never reload. */
+        int status = legacy_warm_launch_status_locked(t_legacy_warm_lease, e, client_fd);
+        if (status != CUVS_STATUS_OK)
+        {
+            pthread_mutex_unlock(&g_index_mutex);
+            if (status != CUVS_STATUS_CANCELED)
+                send_error_code(client_fd, status, "resident CAGRA lease no longer valid");
+            return;
+        }
     }
 
     if (e)
@@ -10079,6 +10116,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
 
     /* The immediate path is a CAGRA search of this one query. A coalesced search (above) is judged by the worker for
      * the size of its group: a group of twice the GPU's SMs or more is answered by the single-CTA kernel (review R1 M1). */
+    if (!t_legacy_warm_lease || !t_legacy_warm_lease->graph)
     {
         int wide = cagra_unsearchable_degree(e, 1, k, cmd->itopk_size);
         if (wide)
@@ -10117,9 +10155,40 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         return;
     }
 
-    LOG_DEBUG("[handle_search] calling cuvs_cagra_search k=%d dim=%u...\n",
-            k, cmd->dim);
-    int ret = cuvs_cagra_search(e->handle, query, (int)cmd->dim, k, raw,
+    if (t_legacy_warm_lease)
+    {
+        int status = legacy_warm_launch_status_locked(t_legacy_warm_lease, e, client_fd);
+        if (status != CUVS_STATUS_OK)
+        {
+            free(raw);
+            munmap(query, vec_bytes);
+            pthread_mutex_unlock(&g_index_mutex);
+            if (status != CUVS_STATUS_CANCELED)
+                send_error_code(client_fd, status, "resident CAGRA lease no longer valid");
+            return;
+        }
+    }
+
+    int ret;
+    if (t_legacy_warm_lease && t_legacy_warm_lease->graph)
+    {
+        CuvsCagraResidentSearchStatus status =
+            cuvs_legacy_graph_replay(t_legacy_warm_lease->graph, query, raw);
+        if (status == CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED)
+        {
+            LOG_ERROR("[legacy_graph] CUDA completion unconfirmed db=%u index=%u\n",
+                      e->db_oid, e->index_oid);
+            _Exit(EXIT_FAILURE); /* Keep the graph and its inputs pinned. */
+        }
+        ret = status == CUVS_CAGRA_RESIDENT_SEARCH_OK ? 0 : 1;
+        if (ret)
+            e->legacy_graph_generation = 0; /* Retire at the next LOAD or release. */
+        LOG_INFO("[legacy_graph] replay db=%u index=%u generation=%llu owner=%d status=%d\n",
+                 e->db_oid, e->index_oid, (unsigned long long) e->delta_residency,
+                 g_hnsw_build_active, status);
+    }
+    else
+        ret = cuvs_cagra_search(e->handle, query, (int)cmd->dim, k, raw,
                                 e->gpu_device_id, cmd->itopk_size, cmd->search_width);
     LOG_DEBUG("[handle_search] cuvs_cagra_search rc=%d\n", ret);
 
@@ -10857,11 +10926,30 @@ free_index_shards(IndexEntry *e)
  * matters: the delta and main BF caches live on delta_gpu_of(e), which reads shards[0], so they go before the shards. The entry's
  * slot and its files are not touched (registry_remove, handle_drop). Caller holds g_index_mutex. */
 static void
+legacy_graph_release_locked(IndexEntry *e)
+{
+    if (!e->legacy_graph)
+        return;
+    if (!cuvs_legacy_graph_free(e->legacy_graph))
+    {
+        LOG_ERROR("[legacy_graph] CUDA completion unconfirmed during release db=%u index=%u\n",
+                  e->db_oid, e->index_oid);
+        _Exit(EXIT_FAILURE);
+    }
+    g_legacy_graph_slot_used[e->gpu_device_id] = false;
+    e->legacy_graph = NULL;
+    e->legacy_graph_generation = 0;
+    LOG_INFO("[legacy_graph] released db=%u index=%u gpu=%u\n",
+             e->db_oid, e->index_oid, e->gpu_device_id);
+}
+
+static void
 entry_release(IndexEntry *e)
 {
     xlog_retire(e);
     free_delta_cache(e);
     free_main_bf_cache(e);
+    legacy_graph_release_locked(e);
     if (e->shard_count >= 2 || e->shards)
         free_index_shards(e);
     else if (e->handle)
@@ -10885,6 +10973,8 @@ entry_detach(IndexEntry *e, IndexEntry *old)
 {
     *old = *e;
     e->xlog = NULL;
+    e->legacy_graph = NULL;
+    e->legacy_graph_generation = 0;
     e->handle = NULL;          e->tids = NULL;
     e->shards = NULL;          e->shard_count = 0;
     e->delta_idx = NULL;       e->delta_rows = NULL;    e->n_delta = 0;
@@ -17501,6 +17591,7 @@ handle_extend(int client_fd, const CuvsCmdFrame *cmd)
     e->tids = grown;
     memcpy(e->tids + old_n, new_tids_src, (size_t)n_new * sizeof(uint64_t));
 
+    legacy_graph_release_locked(e);
     int rc = cuvs_cagra_extend(e->handle, new_vecs, n_new, (int)cmd->dim,
                                cmd->max_chunk_size, (int)e->gpu_device_id);
     if (rc != 0)
@@ -18031,6 +18122,7 @@ handle_compact(int client_fd, const CuvsCmdFrame *cmd)
 
     /* Swap handle + tids. */
     free_delta_cache(e);
+    legacy_graph_release_locked(e);
     e->delta_residency = 0;
     CuvsCagraIndex old_handle = e->handle;
     uint64_t *old_tids         = e->tids;
@@ -19053,6 +19145,51 @@ handle_page_manual(int client_fd, const CuvsCmdFrame *cmd)
     reply_msg(client_fd, status, "%s", message);
 }
 
+/* The private candidate prewarms only on explicit legacy LOAD. Keep normal
+ * load success when a graph slot cannot be prepared. */
+static void
+legacy_graph_prepare_locked(IndexEntry *e)
+{
+    const char *enabled = getenv("CUVS_LEGACY_GRAPH_SLOT");
+    if (!enabled || strcmp(enabled, "1") != 0 || g_shutdown || g_hnsw_build_active ||
+        !e || !entry_is_cagra_single(e) || e->stale || e->inflight || e->pinned ||
+        e->dim != CUVS_LEGACY_GRAPH_DIM || e->metric != CUVS_METRIC_L2 ||
+        e->n_vecs != CUVS_LEGACY_GRAPH_ROWS || !e->index_rfn || !e->heap_rfn)
+        return;
+    if (e->legacy_graph && e->legacy_graph_generation == e->delta_residency)
+        return;
+    legacy_graph_release_locked(e);
+    const int device = (int) e->gpu_device_id;
+    if (device < 0 || device >= CUVS_MAX_GPUS || g_legacy_graph_slot_used[device])
+        return;
+    const size_t used = total_vram_used(device), budget = budget_eff_bytes(device);
+    const size_t slot_bytes = CUVS_LEGACY_GRAPH_SLOT_BYTES;
+    if ((budget && (used >= budget || slot_bytes > budget - used)) ||
+        gpu_free_vram_bytes(device) < slot_bytes)
+    {
+        LOG_INFO("[legacy_graph] prepare refused by device budget db=%u index=%u\n",
+                 e->db_oid, e->index_oid);
+        return;
+    }
+
+    CuvsLegacyGraphSlot *slot = NULL;
+    CuvsCagraResidentSearchStatus status = cuvs_legacy_graph_prepare(e->handle, device, &slot);
+    if (status == CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED)
+    {
+        LOG_ERROR("[legacy_graph] CUDA completion unconfirmed during prepare db=%u index=%u\n",
+                  e->db_oid, e->index_oid);
+        _Exit(EXIT_FAILURE);
+    }
+    if (status != CUVS_CAGRA_RESIDENT_SEARCH_OK)
+        return;
+    g_legacy_graph_slot_used[device] = true;
+    e->legacy_graph = slot;
+    e->legacy_graph_generation = delta_residency(e);
+    LOG_INFO("[legacy_graph] ready db=%u index=%u generation=%llu gpu=%d bytes=%zu\n",
+             e->db_oid, e->index_oid, (unsigned long long) e->legacy_graph_generation,
+             device, slot_bytes);
+}
+
 static void
 handle_manual(int client_fd, const CuvsCmdFrame *cmd)
 {
@@ -19155,6 +19292,7 @@ handle_manual(int client_fd, const CuvsCmdFrame *cmd)
             }
             if (cmd->op == CUVS_OP_LOAD)
             {
+                legacy_graph_prepare_locked(e);
                 pthread_mutex_unlock(&g_index_mutex);
                 reply_msg(client_fd, CUVS_STATUS_OK, loaded_now ? "loaded" : "already resident");
                 return;
@@ -24406,9 +24544,7 @@ reply_hnsw_cold_exact(int client_fd, const CuvsCmdFrame *cmd)
     (void) send_all(client_fd, &reply, sizeof(reply));
 }
 
-/* The CPU shim never allocates CUDA memory. The native wrapper still
- * allocates per-search device matrices and can initialize SDK descriptors
- * outside RMM. A resident handle alone cannot authorize that allocation. */
+/* A CPU-shim control for the admission barrier, independent of native slots. */
 static bool
 legacy_warm_backing_proven(void)
 {
@@ -24426,7 +24562,7 @@ legacy_warm_lease_locked(const CuvsCmdFrame *cmd, LegacyWarmLease *lease)
 {
     IndexEntry *entry;
 
-    if (!legacy_warm_backing_proven() || !g_hnsw_build_active || g_shutdown || g_saving_victim ||
+    if (!g_hnsw_build_active || g_shutdown || g_saving_victim ||
         !g_hnsw_owner_db || !g_hnsw_owner_table || !cmd->db_oid || !cmd->table_oid ||
         (cmd->db_oid == g_hnsw_owner_db && cmd->table_oid == g_hnsw_owner_table) ||
         cmd->op != CUVS_OP_SEARCH || cmd->search_mode || cmd->use_cpu_hnsw ||
@@ -24439,8 +24575,18 @@ legacy_warm_lease_locked(const CuvsCmdFrame *cmd, LegacyWarmLease *lease)
         !entry_current(entry, cmd) || entry->dim != cmd->dim || entry->metric != cmd->metric)
         return false;
 
+    CuvsLegacyGraphSlot *graph = NULL;
+    if (entry->legacy_graph && entry->legacy_graph_generation == entry->delta_residency &&
+        cmd->heap_relfilenode == entry->heap_rfn && cmd->index_relfilenode == entry->index_rfn &&
+        cmd->dim == CUVS_LEGACY_GRAPH_DIM && entry->n_vecs == CUVS_LEGACY_GRAPH_ROWS &&
+        cmd->metric == CUVS_METRIC_L2 && cmd->k == CUVS_LEGACY_GRAPH_K &&
+        !cmd->itopk_size && !cmd->search_width && !entry->inflight)
+        graph = entry->legacy_graph;
+    if (!graph && !legacy_warm_backing_proven())
+        return false;
+
     *lease = (LegacyWarmLease) {.db_oid = cmd->db_oid, .index_oid = cmd->index_oid,
-        .generation = delta_residency(entry), .next = g_legacy_warm_leases};
+        .generation = delta_residency(entry), .graph = graph, .next = g_legacy_warm_leases};
     ++entry->inflight;
     g_legacy_warm_leases = lease;
     return true;

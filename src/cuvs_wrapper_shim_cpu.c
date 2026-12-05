@@ -32,6 +32,30 @@
 #include <stdint.h>
 
 #include "cuvs_wrapper.h"
+
+CuvsCagraResidentSearchStatus
+cuvs_legacy_graph_prepare(CuvsCagraIndex index, int device, CuvsLegacyGraphSlot **out)
+{
+    (void) index;
+    (void) device;
+    *out = NULL;
+    return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+}
+
+CuvsCagraResidentSearchStatus
+cuvs_legacy_graph_replay(CuvsLegacyGraphSlot *slot, const float *query, CuvsSearchResult *out)
+{
+    (void) slot;
+    (void) query;
+    (void) out;
+    return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+}
+
+bool
+cuvs_legacy_graph_free(CuvsLegacyGraphSlot *slot)
+{
+    return slot == NULL;
+}
 #include "cuvs_ipc.h"   /* CUVS_METRIC_* */
 #include "cuvs_util.h"  /* cuvs_cagra_itopk_size, cuvs_cagra_degree_searchable */
 
