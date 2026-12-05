@@ -1575,6 +1575,7 @@ static size_t   g_page_bf_claim[CUVS_MAX_GPUS];
 /* The HNSW wrapper has a route budget, not a measured allocation.
  * Serialize competing allocators without charging that budget as bytes. */
 static bool g_hnsw_build_active;
+static unsigned g_hnsw_gpu_waiters; /* atomic: blocks new optional graph preparations */
 static uint32_t g_hnsw_owner_db;
 static uint32_t g_hnsw_owner_table;
 static unsigned g_hnsw_exclusive_commands;
@@ -18405,10 +18406,12 @@ hnsw_test_phase(void *arg, const char *phase)
 
 /* Called under g_index_mutex; never wait here while holding that lock. */
 static int
-hnsw_gpu_work_pending(void *unused)
+hnsw_gpu_work_pending(void *arg)
 {
     int busy = g_unlocked_gpu_jobs != 0 || g_hnsw_build_active || g_saving_victim || g_hnsw_exclusive_commands;
-    (void)unused;
+    const uint64_t *prepare_deadline = arg;
+    if (g_legacy_graph_jobs && cuvs_hnsw_monotonic_us() >= *prepare_deadline)
+        return -1;
     for (int gpu = 0; gpu < CUVS_MAX_GPUS; gpu++)
     {
         if (g_pending_build_vram[gpu]) busy = 1;
@@ -18671,7 +18674,13 @@ handle_build_hnsw_file(int client_fd, const CuvsCmdFrame *cmd)
     for (int i = 0; i < n_usable_gpus(); ++i)
         fold_waited |= __atomic_load_n(&g_fold_active[usable_gpu(i)], __ATOMIC_SEQ_CST);
 #endif
-    int wait_rc = cuvs_hnsw_wait_for_idle(&g_index_mutex, owner_fd, hnsw_gpu_work_pending, NULL);
+    /* Optional graph capture must not make a mandatory build wait forever.
+     * Never enter HNSW with a live capture; refuse this attempt if it stalls. */
+    uint64_t prepare_deadline = cuvs_hnsw_monotonic_us() + UINT64_C(1000000);
+    __atomic_add_fetch(&g_hnsw_gpu_waiters, 1, __ATOMIC_SEQ_CST);
+    int wait_rc = cuvs_hnsw_wait_for_idle(&g_index_mutex, owner_fd, hnsw_gpu_work_pending,
+                                          &prepare_deadline);
+    __atomic_sub_fetch(&g_hnsw_gpu_waiters, 1, __ATOMIC_SEQ_CST);
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     for (int i = 0; i < n_usable_gpus(); ++i)
         __atomic_fetch_sub(&g_fold_waiters[usable_gpu(i)], 1, __ATOMIC_SEQ_CST);
@@ -18686,6 +18695,13 @@ handle_build_hnsw_file(int client_fd, const CuvsCmdFrame *cmd)
                  (unsigned long long) finished);
     }
 #endif
+    if (wait_rc == -2)
+    {
+        reply.status = CUVS_STATUS_BUILD_FAILED;
+        snprintf(reply.error, sizeof(reply.error),
+                 "legacy search graph preparation did not drain before HNSW admission; retry later");
+        goto done;
+    }
     if (wait_rc)
         goto cancelled;
     locked = 1;
@@ -19226,7 +19242,8 @@ legacy_graph_reserve_locked(IndexEntry *e, const CuvsCmdFrame *cmd, LegacyGraphP
 {
     const char *enabled = getenv("CUVS_LEGACY_GRAPH_SLOT");
     if (!enabled || strcmp(enabled, "1") != 0 || g_shutdown || g_hnsw_build_active ||
-        g_saving_victim || g_hnsw_exclusive_commands > 1 || !e || !entry_is_cagra_single(e) ||
+        g_saving_victim || __atomic_load_n(&g_hnsw_gpu_waiters, __ATOMIC_SEQ_CST) ||
+        g_hnsw_exclusive_commands > 1 || !e || !entry_is_cagra_single(e) ||
         e->stale || e->inflight || e->pinned ||
         e->metric != CUVS_METRIC_L2 || !e->index_rfn || !e->heap_rfn)
         return false;
@@ -19374,7 +19391,7 @@ legacy_graph_capture(const LegacyGraphPreparation *job)
 #ifdef CUVS_TEST_HOOKS
     page_overlay_test_gate("CUVS_TEST_LEGACY_GRAPH_PREPARE_FIFO");
 #endif
-    if (!g_shutdown)
+    if (!g_shutdown && !__atomic_load_n(&g_hnsw_gpu_waiters, __ATOMIC_SEQ_CST))
     {
         CuvsCagraResidentSearchStatus status =
             cuvs_legacy_graph_prepare(job->index, job->device, &job->shape, &slot);

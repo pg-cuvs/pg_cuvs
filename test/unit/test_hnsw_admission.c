@@ -65,5 +65,19 @@ static void run_case(int cancel) {
 }
 int main(void) {
     run_case(0); run_case(1);
+    int pair[2];
+    pthread_t thread;
+    Fixture expired = {.mutex=PTHREAD_MUTEX_INITIALIZER, .busy=-1};
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    expired.owner = pair[0];
+    assert(pthread_create(&thread, NULL, waiter, &expired) == 0);
+    for (int i=0; !atomic_load(&expired.finished) && i<1000; i++) poll(NULL, 0, 1);
+    assert(atomic_load(&expired.finished) && !atomic_load(&expired.admitted));
+    assert(pthread_join(thread, NULL) == 0 && expired.rc == -2);
+    assert(pthread_mutex_trylock(&expired.mutex) == 0);
+    pthread_mutex_unlock(&expired.mutex);
+    pthread_mutex_destroy(&expired.mutex);
+    close(pair[0]);
+    close(pair[1]);
     puts("PASS HNSW drains prior GPU work without holding registry lock; wait is owner-cancellable");
 }
