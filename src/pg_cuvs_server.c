@@ -19218,14 +19218,22 @@ typedef struct LegacyGraphPreparation
 } LegacyGraphPreparation;
 
 static bool
-legacy_graph_auto_enabled(void)
+legacy_graph_clean_auto_locked(const IndexEntry *e)
 {
 #ifdef CUVS_TEST_HOOKS
     const char *enabled = getenv("CUVS_TEST_LEGACY_GRAPH_AUTO");
-    return enabled && strcmp(enabled, "1") == 0;
-#else
-    return false;
+    if (enabled && strcmp(enabled, "1") == 0)
+        return true;
 #endif
+    /* Preserve stock AUTO's GPU delta candidate path whenever it could be
+     * used. An absent file and no cached rows give the usual cache miss.
+     * A later append is already covered by the backend's delta_merged=0 path. */
+    if (e->delta_idx || e->delta_rows || e->delta_file.size)
+        return false;
+    char path[512];
+    struct stat st;
+    delta_file_path(path, sizeof(path), g_index_dir, e->db_oid, e->index_oid);
+    return lstat(path, &st) != 0 && errno == ENOENT;
 }
 
 static bool
@@ -19240,8 +19248,7 @@ legacy_graph_parameters_match(const CuvsCmdFrame *cmd, const CuvsLegacyGraphShap
 static bool
 legacy_graph_reserve_locked(IndexEntry *e, const CuvsCmdFrame *cmd, LegacyGraphPreparation *job)
 {
-    const char *enabled = getenv("CUVS_LEGACY_GRAPH_SLOT");
-    if (!enabled || strcmp(enabled, "1") != 0 || g_shutdown || g_hnsw_build_active ||
+    if (g_shutdown || g_hnsw_build_active ||
         g_saving_victim || __atomic_load_n(&g_hnsw_gpu_waiters, __ATOMIC_SEQ_CST) ||
         g_hnsw_exclusive_commands > 1 || !e || !entry_is_cagra_single(e) ||
         e->stale || e->inflight || e->pinned ||
@@ -19262,16 +19269,31 @@ legacy_graph_reserve_locked(IndexEntry *e, const CuvsCmdFrame *cmd, LegacyGraphP
         {"top10", {1000000, 768, 10, 0, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}, 1048576, 1},
         {"top10-256", {1000000, 768, 10, 256, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}, 1048576, 1},
     };
-    const char *name = getenv("CUVS_LEGACY_GRAPH_PROFILE");
-    if (!name || !name[0])
-        name = e->dim == 4 ? "probe" : e->n_vecs <= 32768 ? "tenant" : "overlap";
+    const char *name = NULL;
+#ifdef CUVS_TEST_HOOKS
+    const char *enabled = getenv("CUVS_LEGACY_GRAPH_SLOT");
+    if (enabled)
+    {
+        if (strcmp(enabled, "1") != 0)
+            return false;
+        name = getenv("CUVS_LEGACY_GRAPH_PROFILE");
+        if (!name || !name[0])
+            name = e->dim == 4 ? "probe" : e->n_vecs <= 32768 ? "tenant" : "overlap";
+    }
+#elif defined(PGCUVS_CPU_SHIM)
+    return false;
+#endif
+    if (!cmd && !name)
+        return false; /* Stock explicit LOAD has no requested search shape. */
+
     CuvsLegacyGraphShape shape = {0};
     unsigned limit = 0;
     const char *profile = NULL;
     for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); ++i)
     {
-        if (strcmp(name, profiles[i].name) == 0 && e->n_vecs >= profiles[i].shape.rows &&
-            e->n_vecs <= profiles[i].max_rows)
+        if ((name ? strcmp(name, profiles[i].name) == 0 : profiles[i].shape.degree != 0) &&
+            e->n_vecs >= profiles[i].shape.rows && e->n_vecs <= profiles[i].max_rows &&
+            (!cmd || legacy_graph_parameters_match(cmd, &profiles[i].shape)))
         {
             shape = profiles[i].shape;
             shape.rows = e->n_vecs;
@@ -19287,7 +19309,8 @@ legacy_graph_reserve_locked(IndexEntry *e, const CuvsCmdFrame *cmd, LegacyGraphP
                 !cmd->table_oid || cmd->index_relfilenode != e->index_rfn ||
                 cmd->heap_relfilenode != e->heap_rfn || !legacy_graph_parameters_match(cmd, &shape) ||
                 (cmd->delta_search_mode != CUVS_DELTA_SEARCH_CPU &&
-                 !(cmd->delta_search_mode == CUVS_DELTA_SEARCH_AUTO && legacy_graph_auto_enabled()))))
+                 !(cmd->delta_search_mode == CUVS_DELTA_SEARCH_AUTO &&
+                   legacy_graph_clean_auto_locked(e)))))
         return false;
 #ifdef CUVS_TEST_HOOKS
     const char *cap = getenv("CUVS_TEST_LEGACY_GRAPH_BACKING_BYTES");
@@ -24833,7 +24856,7 @@ legacy_warm_lease_locked(const CuvsCmdFrame *cmd, LegacyWarmLease *lease)
         cmd->op != CUVS_OP_SEARCH || cmd->search_mode || cmd->use_cpu_hnsw ||
         cmd->cagra_batch_wait_us || cmd->n_filter_tids ||
         (cmd->delta_search_mode != CUVS_DELTA_SEARCH_CPU &&
-         !(cmd->delta_search_mode == CUVS_DELTA_SEARCH_AUTO && legacy_graph_auto_enabled())) ||
+         cmd->delta_search_mode != CUVS_DELTA_SEARCH_AUTO) ||
         cmd->n_probes != CUVS_SEARCH_HNSW_COLD_EXACT)
         return false;
     entry = find_index(cmd->db_oid, cmd->index_oid);
@@ -24846,7 +24869,9 @@ legacy_warm_lease_locked(const CuvsCmdFrame *cmd, LegacyWarmLease *lease)
     if (entry->legacy_graph && entry->legacy_graph_generation == entry->legacy_graph_identity &&
         cmd->heap_relfilenode == entry->heap_rfn && cmd->index_relfilenode == entry->index_rfn &&
         entry->n_vecs == shape->rows && cmd->metric == CUVS_METRIC_L2 &&
-        legacy_graph_parameters_match(cmd, shape) && !entry->inflight)
+        legacy_graph_parameters_match(cmd, shape) && !entry->inflight &&
+        (cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU ||
+         legacy_graph_clean_auto_locked(entry)))
         graph = entry->legacy_graph;
     if (!graph && (cmd->delta_search_mode != CUVS_DELTA_SEARCH_CPU ||
                    !legacy_warm_backing_proven()))

@@ -170,12 +170,14 @@ main(void)
     assert(!legacy_warm_lease_locked(&query, &lease));
     query.itopk_size = 256;
     query.delta_search_mode = CUVS_DELTA_SEARCH_AUTO;
+    g_indexes[1].delta_idx = (CuvsBfIndex) &tid;
     assert(!legacy_warm_lease_locked(&query, &lease));
     setenv("CUVS_TEST_LEGACY_GRAPH_AUTO", "1", 1);
     assert(legacy_warm_lease_locked(&query, &lease));
     assert(lease.graph == g_indexes[1].legacy_graph);
     legacy_warm_release_locked(&lease);
     unsetenv("CUVS_TEST_LEGACY_GRAPH_AUTO");
+    g_indexes[1].delta_idx = NULL;
     assert(entry_bytes_on(&g_indexes[1], 0) == CUVS_LEGACY_GRAPH_WIKI_BYTES);
 
     g_hnsw_build_active = false;
@@ -240,6 +242,30 @@ main(void)
     legacy_graph_retire_mutation_locked(&g_indexes[0]);
     g_indexes[0].n_vecs = 1048577;
     assert(!legacy_graph_reserve_locked(&g_indexes[0], &query, &jobs[2]));
+
+    /* No experiment settings are required by the stock clean AUTO route. */
+    unsetenv("CUVS_LEGACY_GRAPH_SLOT");
+    unsetenv("CUVS_LEGACY_GRAPH_PROFILE");
+    char directory[] = "/tmp/cuvs-graph-eligibility.XXXXXX";
+    assert(mkdtemp(directory));
+    snprintf(g_index_dir, sizeof(g_index_dir), "%s", directory);
+    g_indexes[0].n_vecs = 2048;
+    query.delta_search_mode = CUVS_DELTA_SEARCH_AUTO;
+    assert(legacy_graph_reserve_locked(&g_indexes[0], &query, &jobs[2]));
+    legacy_graph_settle_locked(&jobs[2], (CuvsLegacyGraphSlot *) &tid);
+    g_hnsw_build_active = true;
+    assert(legacy_warm_lease_locked(&query, &lease));
+    legacy_warm_release_locked(&lease);
+    g_indexes[0].delta_idx = (CuvsBfIndex) &tid;
+    assert(!legacy_warm_lease_locked(&query, &lease));
+    g_indexes[0].delta_idx = NULL;
+    char delta_path[512];
+    delta_file_path(delta_path, sizeof(delta_path), g_index_dir, query.db_oid, query.index_oid);
+    int fd = open(delta_path, O_CREAT | O_WRONLY | O_EXCL, 0600);
+    assert(fd >= 0 && close(fd) == 0);
+    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(unlink(delta_path) == 0 && rmdir(directory) == 0);
+    legacy_graph_release_locked(&g_indexes[0]);
     pthread_mutex_unlock(&g_index_mutex);
 
     puts("PASS lease guards, two slots, post-EXTEND graph reprepare, planning bounds and unchanged delta identity");

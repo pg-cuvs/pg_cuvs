@@ -665,6 +665,16 @@ test-hnsw-admission: test/unit/test_hnsw_admission.c src/cuvs_hnsw_build_common.
 	$(CC) -std=gnu11 -Wall -Wextra -I src -o $@ test/unit/test_hnsw_admission.c -lpthread
 	./$@
 
+ifeq ($(shell uname -s),Linux)
+test-unit: test-legacy-warm-lease-daemon
+endif
+.PHONY: test-legacy-warm-lease-daemon
+EXTRA_CLEAN += test-legacy-warm-lease-daemon
+test-legacy-warm-lease-daemon:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_TEST_HOOKS -ffunction-sections -fdata-sections -I src \
+		test/unit/test_legacy_warm_lease_daemon.c -Wl,--gc-sections -lm -lpthread $(TEST_RT_LIB) -o $@
+	./$@
+
 # I3 shared admission contract: the estimate and the I4 hook, built as C11 and
 # as C++17 (the header is also included by the C++/CUDA wrapper).
 test-unit: test-ivfpq-resident-format
