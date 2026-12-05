@@ -77,6 +77,7 @@ SET ROLE es_alice;
 CREATE DOMAIN pg_temp.vector AS real[] CHECK (es_a.probe_ok(VALUE));
 SELECT es_try('SELECT ctid FROM pg_cuvs_batch_search(''es_t''::regclass, ARRAY[''[0.5,0,0,0]''::public.vector], 1100)') AS batch_search;
 SELECT es_try('SELECT ctid FROM cuvs_filtered_knn(''es_idx''::regclass, ''[0.5,0,0,0]''::public.vector, NULL::bigint[], 5)') AS filtered_knn;
+DROP DOMAIN pg_temp.vector;
 RESET ROLE;
 SELECT what, count(*) FROM es_a.seen GROUP BY 1 ORDER BY 1;
 
