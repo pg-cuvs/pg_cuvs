@@ -28,6 +28,7 @@
 #include "nodes/makefuncs.h"
 #include "parser/parsetree.h"
 #include "utils/builtins.h"
+#include "utils/fmgrprotos.h"
 #include "utils/float.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -648,6 +649,240 @@ typedef struct CuvsPendingDrop
 } CuvsPendingDrop;
 
 static List *cuvs_pending_drops = NIL;   /* of CuvsPendingDrop*, in TopMemoryContext */
+typedef struct CuvsPendingLegacyReindex
+{
+    Oid index;
+    uint32_t new_rfn, heap_rfn;
+    uint64_t xid;
+    struct CuvsPendingLegacyReindex *next;
+} CuvsPendingLegacyReindex;
+
+static CuvsPendingLegacyReindex *cuvs_pending_legacy_reindexes;
+
+/* These two files are written by PostgreSQL, not by the daemon. Preserve
+ * them below a PG-owned 0700 name before the daemon swaps the base. */
+static const char *const legacy_pg_parts[] = {"delta", "deltaproof"};
+
+static void
+cuvs_legacy_pg_archive(char *path, size_t n, Oid index, uint64_t xid)
+{
+    snprintf(path, n, "%s/.legacy-pg-reindex-%u-%u-%llu", cuvs_index_dir,
+             MyDatabaseId, index, (unsigned long long)xid);
+}
+
+typedef struct CuvsLegacyPendingWrite {
+    uint64_t xid;
+    uint32_t new_rfn;
+    uint32_t heap_rfn;
+    bool old_sharded;
+} CuvsLegacyPendingWrite;
+
+static void
+cuvs_legacy_pg_pending_path(char *path, size_t len, Oid index)
+{
+    snprintf(path, len, "%s/.legacy-pg-reindex-%u-%u-current", cuvs_index_dir,
+             MyDatabaseId, index);
+}
+
+static bool
+cuvs_legacy_pg_pending_read(Oid index, CuvsLegacyPendingWrite *pending)
+{
+    char path[MAXPGPATH];
+    struct stat st;
+    cuvs_legacy_pg_pending_path(path, sizeof(path), index);
+    int fd = OpenTransientFile(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+        st.st_size == sizeof(*pending) && pread(fd, pending, sizeof(*pending), 0) == sizeof(*pending) &&
+        pending->xid != 0 && pending->new_rfn != 0 && pending->heap_rfn != 0;
+    CloseTransientFile(fd);
+    return ok;
+}
+
+static bool
+cuvs_legacy_pg_sync_dir(const char *path)
+{
+    int fd = OpenTransientFile(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    bool ok = pg_fsync(fd) == 0;
+    CloseTransientFile(fd);
+    return ok;
+}
+
+static void
+cuvs_legacy_pg_clear(Oid index, uint64_t xid)
+{
+    char dir[MAXPGPATH], path[MAXPGPATH];
+
+    cuvs_legacy_pg_archive(dir, sizeof(dir), index, xid);
+    for (size_t i = 0; i < lengthof(legacy_pg_parts); i++)
+    {
+        snprintf(path, sizeof(path), "%s/%s", dir, legacy_pg_parts[i]);
+        unlink(path);
+    }
+    snprintf(path, sizeof(path), "%s/pending.delta", dir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/sealed", dir);
+    unlink(path);
+    (void) rmdir(dir);
+    CuvsLegacyPendingWrite pending;
+    if (cuvs_legacy_pg_pending_read(index, &pending) && pending.xid == xid)
+    {
+        cuvs_legacy_pg_pending_path(path, sizeof(path), index);
+        unlink(path);
+    }
+    (void) cuvs_legacy_pg_sync_dir(cuvs_index_dir);
+}
+
+
+static bool
+cuvs_legacy_pg_preserve(Oid index, uint64_t xid, uint32_t new_rfn, uint32_t heap_rfn)
+{
+    char dir[MAXPGPATH], from[MAXPGPATH], to[MAXPGPATH];
+    struct stat st;
+
+    cuvs_legacy_pg_archive(dir, sizeof(dir), index, xid);
+    if (mkdir(dir, 0700) != 0)
+        return false;
+    for (size_t i = 0; i < lengthof(legacy_pg_parts); i++)
+    {
+        snprintf(from, sizeof(from), "%s/%u_%u.%s", cuvs_index_dir, MyDatabaseId, index, legacy_pg_parts[i]);
+        snprintf(to, sizeof(to), "%s/%s", dir, legacy_pg_parts[i]);
+        if (lstat(from, &st) != 0)
+        {
+            if (errno == ENOENT)
+                continue;
+            goto fail;
+        }
+        if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || link(from, to) != 0)
+            goto fail;
+    }
+    if (!cuvs_legacy_pg_sync_dir(dir))
+        goto fail;
+    snprintf(from, sizeof(from), "%s/%u_%u.shards", cuvs_index_dir, MyDatabaseId, index);
+    int shard_stat = lstat(from, &st);
+    if (shard_stat != 0 && errno != ENOENT)
+        goto fail;
+    CuvsLegacyPendingWrite pending = {.xid = xid, .new_rfn = new_rfn, .heap_rfn = heap_rfn,
+        .old_sharded = shard_stat == 0};
+    cuvs_legacy_pg_pending_path(from, sizeof(from), index);
+    int fd = OpenTransientFile(from, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW);
+    if (fd < 0)
+        goto fail;
+    bool ok = write(fd, &pending, sizeof(pending)) == sizeof(pending) && pg_fsync(fd) == 0;
+    CloseTransientFile(fd);
+    if (ok && cuvs_legacy_pg_sync_dir(cuvs_index_dir))
+        return true;
+    unlink(from);   /* This invocation created the failed record. */
+fail:
+    cuvs_legacy_pg_clear(index, xid);
+    return false;
+}
+
+
+static bool cuvs_index_sharded(Relation indexRel);
+
+static void
+cuvs_finish_legacy_reindexes(XactEvent event)
+{
+    uint32_t phase;
+
+    if (event == XACT_EVENT_COMMIT)
+        phase = CUVS_LEGACY_REINDEX_COMMIT;
+    else if (event == XACT_EVENT_ABORT)
+        phase = CUVS_LEGACY_REINDEX_ABORT;
+    else
+        return;
+    while (cuvs_pending_legacy_reindexes)
+    {
+        CuvsPendingLegacyReindex *pending = cuvs_pending_legacy_reindexes;
+        cuvs_pending_legacy_reindexes = pending->next;
+        int result = cuvs_ipc_legacy_reindex(cuvs_socket_path, phase, MyDatabaseId, pending->index,
+                                            pending->new_rfn, pending->heap_rfn, pending->xid,
+                                            GetSystemIdentifier(), NULL, 0);
+        if (result == CUVS_STATUS_OK)
+            cuvs_legacy_pg_clear(pending->index, pending->xid);
+        else if (result != CUVS_STATUS_LEGACY_REINDEX_DEFERRED || phase != CUVS_LEGACY_REINDEX_ABORT)
+            elog(WARNING, "pg_cuvs: legacy REINDEX outcome for index %u was not applied by the daemon",
+                 pending->index);
+        pfree(pending);
+    }
+}
+
+static void
+cuvs_prepare_legacy_reindex(Oid index, uint32_t new_rfn, uint32_t heap_rfn)
+{
+    CuvsPendingLegacyReindex *pending;
+    uint64_t xid;
+    int rc;
+
+    /* This first slice tracks one replacement per index in a top-level transaction. */
+    if (IsSubTransaction())
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                        errmsg("transactional legacy REINDEX does not support savepoints")));
+    for (pending = cuvs_pending_legacy_reindexes; pending; pending = pending->next)
+        if (pending->index == index)
+            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                            errmsg("only one legacy REINDEX per index is supported in a transaction")));
+    xid = U64FromFullTransactionId(GetTopFullTransactionId());
+    /* A previously retired generation can leave a PG-owned receipt if
+     * its backend exited after daemon publication. Never replace an active one. */
+    char intent[MAXPGPATH];
+    struct stat existing;
+    snprintf(intent, sizeof(intent), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, index);
+    if (lstat(intent, &existing) != 0 && errno == ENOENT)
+    {
+        CuvsLegacyPendingWrite prior;
+        if (cuvs_legacy_pg_pending_read(index, &prior))
+            cuvs_legacy_pg_clear(index, prior.xid);
+    }
+    if (!cuvs_legacy_pg_preserve(index, xid, new_rfn, heap_rfn))
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                        errmsg("could not establish a writable legacy REINDEX recovery journal")));
+    pending = MemoryContextAlloc(TopMemoryContext, sizeof(*pending));
+    rc = cuvs_ipc_legacy_reindex(cuvs_socket_path, CUVS_LEGACY_REINDEX_PREPARE,
+                                MyDatabaseId, index, new_rfn, heap_rfn, xid, GetSystemIdentifier(), NULL, 0);
+    if (rc != CUVS_STATUS_OK)
+    {
+        cuvs_legacy_pg_clear(index, xid);
+        pfree(pending);
+        if (rc == CUVS_STATUS_NOT_FOUND)
+            return;
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                        errmsg("could not preserve the prior legacy REINDEX generation")));
+    }
+    *pending = (CuvsPendingLegacyReindex) {.index = index, .new_rfn = new_rfn,
+        .heap_rfn = heap_rfn, .xid = xid, .next = cuvs_pending_legacy_reindexes};
+    cuvs_pending_legacy_reindexes = pending;
+}
+
+static void
+cuvs_prepare_legacy_build(Relation heap, Relation index, Oid build_oid, bool concurrent)
+{
+    char path[MAXPGPATH];
+    unsigned saved_heap, saved_table, saved_index;
+
+    /* A replacement of the same legacy CAGRA generation can retain the
+     * old build. A heap rewrite, a savepoint, or a concurrent build uses
+     * the established catalog-identity and heap fallback path. */
+    if (concurrent || IsSubTransaction() || build_oid != RelationGetRelid(index) ||
+        index->rd_rel->relam != get_am_oid("cagra", true) ||
+        index->rd_createSubid != InvalidSubTransactionId ||
+        strcmp(cuvs_resolve_index_dir_rel(index), cuvs_index_dir) != 0)
+        return;
+    snprintf(path, sizeof(path), "%s/%u_%u.relfilenode", cuvs_index_dir, MyDatabaseId, build_oid);
+    FILE *record = fopen(path, "r");
+    if (!record)
+        return;
+    int count = fscanf(record, "%u %u %u", &saved_heap, &saved_table, &saved_index);
+    fclose(record);
+    if (count == 3 && saved_index && saved_index != index->rd_rel->relfilenode &&
+        saved_heap == heap->rd_rel->relfilenode && saved_table == RelationGetRelid(heap))
+        cuvs_prepare_legacy_reindex(build_oid, index->rd_rel->relfilenode, heap->rd_rel->relfilenode);
+}
+
 static void cuvs_empty_rebuild(Relation indexRel);   /* defined after cuvs_mark_index_stale */
 static void cuvs_empty_rebuild_cancel(Oid oid);
 #ifdef CUVS_PAGE_FORMAT
@@ -737,6 +972,10 @@ cuvs_page_pin_publication(const CuvsPendingDrop *pending, uint32 phase)
 static void
 cuvs_xact_callback(XactEvent event, void *arg)
 {
+    if (event == XACT_EVENT_PRE_PREPARE && cuvs_pending_legacy_reindexes)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                        errmsg("transactional legacy REINDEX does not support prepared transactions")));
+    cuvs_finish_legacy_reindexes(event);
     if (cuvs_pending_drops == NIL)
         return;
 
@@ -2875,11 +3114,102 @@ cuvs_identity_usable(int reason)
  * refuse. With notice, a build that is not current is reported once per index in this backend (NOTICE): the planner and the
  * functions ask with it, aminsert without (not on every INSERT). Past 256 indexes nothing more is reported. */
 static bool cuvs_build_refused(Relation indexRel);
+#include "cuvs_legacy_replay_test.h"
+
+
+/* Return true while the intent must still fence the index path. Only a
+ * backend with the matching catalog identity and a definite full-XID
+ * outcome can request replay. The caller holds an index relation lock. */
+static bool
+cuvs_replay_legacy_reindex(Relation index, CuvsIndexAmCache *cache)
+{
+    char dir[MAXPGPATH], description[128], extra;
+    struct stat st;
+    unsigned old_rfn, new_rfn;
+    unsigned long long xid;
+    uint32_t index_rfn, heap_rfn, phase;
+    Oid oid = RelationGetRelid(index);
+    FullTransactionId full_xid;
+    char *status;
+    Datum value;
+    int rc;
+    LOCAL_FCINFO(status_fcinfo, 1);
+
+    if (!cuvs_index_dir || !cuvs_index_dir[0] || !cuvs_socket_path || !cuvs_socket_path[0])
+        return false;
+    rc = snprintf(dir, sizeof(dir), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, oid);
+    if (rc < 0 || rc >= sizeof(dir))
+        return false;
+    rc = lstat(dir, &st);
+    if (rc != 0 && errno == ENOENT)
+        return false;
+    if (index->rd_rel->relam != get_am_oid("cagra", true) ||
+        strcmp(cuvs_resolve_index_dir_rel(index), cuvs_index_dir) != 0)
+        return false;
+#ifdef CUVS_PAGE_FORMAT
+    if (cuvs_cagra_has_pages(index))
+        return false;
+#endif
+    cache->identity_checked = false;
+    if (rc != 0 || !S_ISDIR(st.st_mode) || RecoveryInProgress())
+        return true;
+
+    index_rfn = index->rd_rel->relfilenode;
+    heap_rfn = cuvs_heap_rfn_of(index);
+    rc = cuvs_ipc_legacy_reindex(cuvs_socket_path, CUVS_LEGACY_REINDEX_QUERY,
+                                MyDatabaseId, oid, index_rfn, heap_rfn, 0,
+                                GetSystemIdentifier(), description, sizeof(description));
+    if (rc == CUVS_STATUS_NOT_FOUND)
+        return false;
+    if (rc != CUVS_STATUS_OK ||
+        sscanf(description, "%u %u %llu %c", &old_rfn, &new_rfn, &xid, &extra) != 3)
+        return true;
+
+    full_xid = FullTransactionIdFromU64(xid);
+    if (!TransactionIdIsNormal(XidFromFullTransactionId(full_xid)) ||
+        !FullTransactionIdPrecedes(full_xid, ReadNextFullTransactionId()))
+        return true;
+    /* Use PostgreSQL's CLOG truncation and epoch checks. It returns NULL
+     * when the full XID is too old to determine. */
+    InitFunctionCallInfoData(*status_fcinfo, NULL, 1, InvalidOid, NULL, NULL);
+    status_fcinfo->args[0].value = UInt64GetDatum(xid);
+    status_fcinfo->args[0].isnull = false;
+    value = pg_xact_status(status_fcinfo);
+    if (status_fcinfo->isnull)
+        return true;
+    status = TextDatumGetCString(value);
+    phase = 0;
+    if (index_rfn == new_rfn && strcmp(status, "committed") == 0)
+        phase = CUVS_LEGACY_REINDEX_COMMIT;
+    else if (index_rfn == old_rfn && strcmp(status, "aborted") == 0)
+        phase = CUVS_LEGACY_REINDEX_ABORT;
+    pfree(status);
+    if (!phase)
+        return true;
+    if (phase == CUVS_LEGACY_REINDEX_ABORT)
+    {
+        char path[MAXPGPATH];
+        if (cuvs_daemon_uid >= 0 && (uid_t)cuvs_daemon_uid != geteuid())
+            return cuvs_test_replay_split(index, old_rfn, new_rfn, heap_rfn, xid);
+        snprintf(path, sizeof(path), "%s/needs-selection", dir);
+        if (lstat(path, &st) == 0)
+            return cuvs_test_replay_dirty(index, dir, old_rfn, new_rfn, heap_rfn, xid);
+    }
+
+    rc = cuvs_ipc_legacy_reindex(cuvs_socket_path, phase, MyDatabaseId, oid, new_rfn,
+                                 heap_rfn, xid, GetSystemIdentifier(), NULL, 0);
+    if (rc == CUVS_STATUS_OK)
+        cuvs_legacy_pg_clear(oid, xid);
+    return rc != CUVS_STATUS_OK;
+}
+
 static bool
 cuvs_build_current_ex(Relation indexRel, bool notice)
 {
     CuvsIndexAmCache *c = cuvs_index_amcache(indexRel);
 
+    if (notice && cuvs_replay_legacy_reindex(indexRel, c))
+        return false;
     if (c->identity_checked && c->identity_reason == CUVS_ID_DAEMON_REFUSED && !cuvs_build_refused(indexRel))
         c->identity_checked = false;   /* the record changed since the refusal: judge it again */
     if (!c->identity_checked)
@@ -2911,6 +3241,23 @@ cuvs_build_current_ex(Relation indexRel, bool notice)
     }
     return c->identity_current;
 }
+bool cuvs_build_current_oid(Oid index_oid);
+/* A mixed pair found at startup may mark this index stale. Only an existing
+ * interrupted intent may try the regular identity/outcome verifier before
+ * this planner gate. A genuine stale marker still disables the path. */
+static bool
+cuvs_test_legacy_resume_stale(Oid index)
+{
+    char path[MAXPGPATH];
+    struct stat st;
+
+    if (!cuvs_index_dir)
+        return false;
+    snprintf(path, sizeof(path), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, index);
+    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) &&
+        cuvs_build_current_oid(index) && !cuvs_index_is_stale(index);
+}
+
 static bool
 cuvs_build_current(Relation indexRel)
 {
@@ -3316,6 +3663,12 @@ cuvs_delta_unlink(Oid index_oid)
 
     cuvs_delta_path(index_oid, path, sizeof(path));
     (void) unlink(path);
+    size_t length = strlen(path);
+    if (length >= 6 && length - 6 + sizeof(".deltaproof") <= sizeof(path))
+    {
+        memcpy(path + length - 6, ".deltaproof", sizeof(".deltaproof"));
+        (void) unlink(path);
+    }
 }
 
 /* ----------------------------------------------------------------
@@ -3815,7 +4168,9 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
         }
         else if (cuvs_breaker_state(index_oid) == CUVS_CIRCUIT_OPEN)
             fb_reason = CUVS_FB_BREAKER;
-        else if (cuvs_index_is_stale(index_oid))
+        else if (cuvs_index_is_stale(index_oid)
+                 && !cuvs_test_legacy_resume_stale(index_oid)
+                 )
             fb_reason = CUVS_FB_STALE;
         else if (cuvs_index_delete_drift_stale(index_oid, path->indexinfo->rel->tuples))
             fb_reason = CUVS_FB_DRIFT;
@@ -5226,6 +5581,7 @@ cuvs_build_parallel(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
 
         PG_TRY();
         {
+            cuvs_prepare_legacy_build(heapRel, indexRel, build_index_oid, indexInfo->ii_Concurrent);
             cuvs_identity_for(build_index_oid, indexRel);
             rc = cuvs_ipc_build_multi(
                 cuvs_socket_path, (uint32_t) MyDatabaseId, build_index_oid,
@@ -5492,6 +5848,8 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
 
             if (page_format)
                 page_request.build_xid = U64FromFullTransactionId(GetTopFullTransactionId());
+            if (!page_format)
+                cuvs_prepare_legacy_build(heapRel, indexRel, build_index_oid, indexInfo->ii_Concurrent);
             cuvs_identity_for(build_index_oid, indexRel);
             rc = cuvs_ipc_build(
                 cuvs_socket_path,
@@ -9154,18 +9512,25 @@ cuvs_empty_rebuild_cancel(Oid oid)
  * closed by marking the index stale). */
 static bool
 cuvs_delta_append(Relation indexRel, uint64_t tid, const float *vec, int dim,
-                  uint32_t metric)
+                  uint32_t metric, const char *pending_dir)
 {
     char            path[MAXPGPATH];
     int             fd;
+    int             flags = O_RDWR | O_CREAT | PG_BINARY;
     CuvsDeltaHeader hdr;
     off_t           fsize, rec_off;
     size_t          rec_bytes = cuvs_delta_record_bytes((uint32_t) dim);
     bool            ok = false;
 
-    cuvs_delta_path(RelationGetRelid(indexRel), path, sizeof(path));
+    if (pending_dir)
+    {
+        snprintf(path, sizeof(path), "%s/pending.delta", pending_dir);
+        flags |= O_NOFOLLOW;
+    }
+    else
+        cuvs_delta_path(RelationGetRelid(indexRel), path, sizeof(path));
 
-    fd = OpenTransientFile(path, O_RDWR | O_CREAT | PG_BINARY);
+    fd = OpenTransientFile(path, flags);
     if (fd < 0)
         return false;
     /* Serialize concurrent appends from other backends (O_CREAT does not
@@ -9184,7 +9549,7 @@ cuvs_delta_append(Relation indexRel, uint64_t tid, const float *vec, int dim,
         {
             flock(fd, LOCK_UN);
             CloseTransientFile(fd);
-            fd = OpenTransientFile(path, O_RDWR | O_CREAT | PG_BINARY);
+            fd = OpenTransientFile(path, flags);
             if (fd < 0)
                 return false;
             if (flock(fd, LOCK_EX) != 0)
@@ -9198,7 +9563,8 @@ cuvs_delta_append(Relation indexRel, uint64_t tid, const float *vec, int dim,
      * match them rather than the 0600 OpenTransientFile default. Access is gated
      * by the index directory's own permissions (0700 in production), and the
      * vectors are already readable via .cagra. */
-    (void) fchmod(fd, 0644);
+    if (!pending_dir)
+        (void) fchmod(fd, 0644);
 
     fsize = lseek(fd, 0, SEEK_END);
     if (fsize < 0)
@@ -9207,8 +9573,8 @@ cuvs_delta_append(Relation indexRel, uint64_t tid, const float *vec, int dim,
     if (fsize == 0)
     {
         /* New delta: tie it to the current base build via the .tids body CRC. */
-        uint32_t base_crc;
-        if (!cuvs_read_tids_crc(RelationGetRelid(indexRel), &base_crc))
+        uint32_t base_crc = 0;
+        if (!pending_dir && !cuvs_read_tids_crc(RelationGetRelid(indexRel), &base_crc))
             goto done;   /* no base artifact -> can't establish generation */
         cuvs_delta_header_init(&hdr, (uint32_t) dim, metric, base_crc);
     }
@@ -9224,6 +9590,9 @@ cuvs_delta_append(Relation indexRel, uint64_t tid, const float *vec, int dim,
     if (hdr.n_rows >= (int64_t) cuvs_max_delta_rows)
         goto done;       /* cap reached -> caller marks stale, bounds growth */
 
+    if (pending_dir && hdr.n_rows >= (MaxAllocSize - sizeof(hdr)) / rec_bytes)
+        goto done;
+
     /* Write the record at the canonical slot, bump the count, trim torn tail. */
     rec_off = (off_t) sizeof(hdr) + (off_t) hdr.n_rows * (off_t) rec_bytes;
     if (cuvs_pwrite_all(fd, rec_off, &tid, sizeof(tid)) != 0)
@@ -9237,6 +9606,8 @@ cuvs_delta_append(Relation indexRel, uint64_t tid, const float *vec, int dim,
     if (ftruncate(fd, (off_t) sizeof(hdr) + (off_t) hdr.n_rows * (off_t) rec_bytes) != 0)
         goto done;
     if (pg_fsync(fd) != 0)
+        goto done;
+    if (pending_dir && fsize == 0 && !cuvs_legacy_pg_sync_dir(pending_dir))
         goto done;
     ok = true;
 
@@ -9346,6 +9717,46 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
     if (isnull[0])
         return false;
 
+    cagra_am = get_am_oid("cagra", true);
+    if (OidIsValid(cagra_am) && indexRel->rd_rel->relam == cagra_am && cuvs_index_dir &&
+        strcmp(cuvs_resolve_index_dir_rel(indexRel), cuvs_index_dir) == 0)
+    {
+        char path[MAXPGPATH], archive[MAXPGPATH];
+        struct stat st;
+        Oid oid = RelationGetRelid(indexRel);
+        snprintf(path, sizeof(path), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, oid);
+        if (lstat(path, &st) == 0 || errno != ENOENT)
+        {
+            CuvsLegacyPendingWrite pending;
+            if (!cuvs_legacy_pg_pending_read(oid, &pending) ||
+                pending.heap_rfn != heapRel->rd_rel->relfilenode)
+                ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                errmsg("pg_cuvs: awaiting a legacy REINDEX outcome")));
+            if (pending.new_rfn != indexRel->rd_rel->relfilenode)
+            {
+                if (pending.old_sharded)
+                    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                                    errmsg("pg_cuvs: cannot add rows to a sharded legacy generation during REINDEX recovery")));
+                cuvs_legacy_pg_archive(archive, sizeof(archive), oid, pending.xid);
+                snprintf(path, sizeof(path), "%s/sealed", archive);
+                if (lstat(path, &st) == 0 || errno != ENOENT)
+                    ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                                    errmsg("pg_cuvs: legacy REINDEX recovery is publishing")));
+                cuvs_check_untyped_index_dimension(indexRel, heapRel, values[0]);
+                vec = DatumGetPgVector(values[0]);
+                tid = cuvs_tid_encode(ItemPointerGetBlockNumber(heap_tid), ItemPointerGetOffsetNumber(heap_tid));
+                XLogFlush(XactLastRecEnd);
+                if (!cuvs_delta_append(indexRel, tid, vec->x, vec->dim, cuvs_index_metric(indexRel), archive))
+                    ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                    errmsg("pg_cuvs: could not record a row during legacy REINDEX recovery")));
+                return false;
+            }
+            if (!cuvs_build_current_ex(indexRel, false))
+                ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                errmsg("pg_cuvs: the new REINDEX generation is unavailable")));
+        }
+    }
+
     /* the build is not the catalog's index (rebuilt, truncated or rolled back since, or no record): nothing to add to it. The
      * planner takes the heap for this index until REINDEX, which builds from the heap.
      * A build this backend judges current but the daemon refused (DAEMON_REFUSED) is another case: the refusal is this backend's
@@ -9407,7 +9818,6 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
      * daemon's handle_extend rejects a NULL handle), so they skip the wasted
      * round-trip + misleading "CAGRA index not loaded" rejection and append
      * straight to the delta below. */
-    cagra_am = get_am_oid("cagra", true);
     if (cuvs_socket_path && cuvs_socket_path[0] != '\0'
         && OidIsValid(cagra_am) && indexRel->rd_rel->relam == cagra_am)
     {
@@ -9431,7 +9841,7 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
         (void) cuvs_ipc_take_shm_error();
     }
 
-    if (!cuvs_delta_append(indexRel, tid, vec->x, (int) vec->dim, metric))
+    if (!cuvs_delta_append(indexRel, tid, vec->x, (int) vec->dim, metric, NULL))
         cuvs_mark_index_stale(indexRel);
 
     return false;   /* no in-index entry stored */

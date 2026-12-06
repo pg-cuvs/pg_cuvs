@@ -644,6 +644,24 @@ typedef struct CuvsPageRebuildResult
 #define CUVS_OP_PAGE_PIN_PUBLICATION 83
 /* D-07(a): Train IVF-Flat centroids and list assignments on GPU for pgvector export. */
 #define CUVS_OP_TRAIN_IVF_FLAT 84
+/* Local legacy same-OID generation resolution. Existing frame layout. */
+#define CUVS_OP_LEGACY_REINDEX 86
+#define CUVS_LEGACY_REINDEX_PREPARE 1
+#define CUVS_LEGACY_REINDEX_COMMIT  2
+#define CUVS_LEGACY_REINDEX_ABORT   3
+#define CUVS_LEGACY_REINDEX_QUERY   4
+#define CUVS_LEGACY_REINDEX_CLEANUP 5
+#define CUVS_LEGACY_REINDEX_EXCHANGE 6
+#define CUVS_LEGACY_EXCHANGE_SELECT 0
+#define CUVS_LEGACY_EXCHANGE_CLEANUP 1
+#define CUVS_LEGACY_EXCHANGE_RESTORE 2
+int cuvs_ipc_legacy_export(const char *socket_path, uint32_t db, uint32_t index, uint32_t new_rfn,
+                           uint32_t heap_rfn, uint64_t xid, uint64_t sysid, int *sources, size_t count, uint32_t *mode);
+int cuvs_ipc_legacy_import(int sock, int manifest, int journal, int identity, int delta, int delta_proof);
+int cuvs_ipc_legacy_reindex(const char *socket_path, uint32_t phase, uint32_t db,
+                           uint32_t index, uint32_t new_rfn, uint32_t heap_rfn,
+                           uint64_t xid, uint64_t sysid, char *intent, size_t intent_len);
+
 
 typedef struct CuvsPageReclaimRequest
 {
@@ -778,6 +796,7 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
  * reports as "GPU VRAM exhausted". The backend's breaker treats it as OOM_FALLBACK. */
 #define CUVS_STATUS_GPU_SEARCH_FAILED 33
 #define CUVS_STATUS_HNSW_COLD_EXACT 34 /* opted-in SELECT should use its native exact plan */
+#define CUVS_STATUS_LEGACY_REINDEX_DEFERRED 35 /* backend will choose rows on subsequent access */
 /* EXPORT_PAGE_HNSW_FILE: the head has no build-time hnswlib file, or the
  * file no longer matches the identity, size and CRC-32 its build recorded. */
 #define CUVS_STATUS_PAGE_HNSW_FILE_ABSENT 29

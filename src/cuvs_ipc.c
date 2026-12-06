@@ -4715,6 +4715,65 @@ cuvs_ipc_manual(const char *socket_path, uint32_t op, uint32_t db_oid,
 }
 
 int
+cuvs_ipc_legacy_reindex(const char *socket_path, uint32_t phase, uint32_t db,
+                      uint32_t index, uint32_t new_rfn, uint32_t heap_rfn, uint64_t xid,
+                      uint64_t sysid, char *intent, size_t intent_len)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_LEGACY_REINDEX, .db_oid = db, .index_oid = index,
+                       .k = phase, .n_vecs = (int64_t)xid};
+    snprintf(cmd.shm_key, sizeof(cmd.shm_key), "%llu", (unsigned long long)sysid);
+    cuvs_ipc_set_index_identity(index, new_rfn, heap_rfn);
+    return ipc_manual_reply(socket_path, &cmd, NULL, 0, intent, intent_len);
+}
+
+int
+cuvs_ipc_legacy_export(const char *socket_path, uint32_t db, uint32_t index, uint32_t new_rfn,
+                       uint32_t heap_rfn, uint64_t xid, uint64_t sysid, int *sources, size_t count, uint32_t *mode)
+{
+    CuvsCmdFrame cmd = {.op = CUVS_OP_LEGACY_REINDEX, .k = CUVS_LEGACY_REINDEX_EXCHANGE,
+                       .db_oid = db, .index_oid = index, .n_vecs = (int64_t)xid};
+    CuvsReplyHeader hdr;
+    int sock = uds_connect_ex(socket_path, 15);
+    if (sock < 0)
+        return -1;
+    snprintf(cmd.shm_key, sizeof(cmd.shm_key), "%llu", (unsigned long long)sysid);
+    cuvs_ipc_set_index_identity(index, new_rfn, heap_rfn);
+    if (send_cmd(sock, &cmd) == 0 && recv_all(sock, &hdr, sizeof(hdr)) == 0 &&
+        hdr.status == CUVS_STATUS_OK)
+    {
+        size_t i;
+        for (i = 0; i < count; i++)
+        {
+            unsigned char tag;
+            if (cuvs_fd_recv(sock, &tag, sizeof(tag), &sources[i]) != 0 || tag != i)
+                break;
+        }
+        if (i == count)
+        {
+            *mode = hdr.n_results;
+            return sock;
+        }
+    }
+    close(sock);
+    return -1;
+}
+
+int
+cuvs_ipc_legacy_import(int sock, int manifest, int journal, int identity, int delta, int delta_proof)
+{
+    const unsigned char tag = 0;
+    CuvsReplyHeader hdr;
+    if (cuvs_fd_send(sock, manifest, &tag, sizeof(tag)) != 0 ||
+        cuvs_fd_send(sock, journal, &tag, sizeof(tag)) != 0 ||
+        cuvs_fd_send(sock, identity, &tag, sizeof(tag)) != 0 ||
+        cuvs_fd_send(sock, delta, &tag, sizeof(tag)) != 0 ||
+        cuvs_fd_send(sock, delta_proof, &tag, sizeof(tag)) != 0 ||
+        recv_all(sock, &hdr, sizeof(hdr)) != 0)
+        return CUVS_STATUS_ERROR;
+    return hdr.status;
+}
+
+int
 cuvs_ipc_page_manual(const char *socket_path, uint32_t op, uint32_t db_oid,
                      uint32_t index_oid, const CuvsPageSearchRequest *request,
                      char *msg, size_t msglen)

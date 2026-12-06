@@ -665,6 +665,37 @@ int    cuvs_xlog_record_decode(const unsigned char *buf, uint32_t dim, uint64_t 
 void   cuvs_xlog_scan(const unsigned char *buf, size_t len, uint32_t dim, uint32_t metric,
                       int64_t tids_n_vecs, uint32_t tids_crc32, CuvsXlogScan *out);
 
+/* Test sidecar; existing legacy journal and delta formats are unchanged. */
+#define CUVS_TEST_REPLAY_SOURCES 9
+#define CUVS_TEST_REPLAY_CANONICAL 5
+/* PostgreSQL's selected journal is assembled within MaxAllocSize. */
+#define CUVS_REPLAY_MAX_JOURNAL_BYTES ((size_t)1 << 30)
+#define CUVS_TEST_REPLAY_COMPLETE_MAGIC UINT64_C(0x4c52434f4d500001)
+
+typedef struct CuvsReplayStamp {
+    uint64_t dev, ino, size, msec, mnsec, csec, cnsec;
+} CuvsReplayStamp;
+typedef struct CuvsReplaySelection {
+    uint64_t sysid, xid, db, index, old_rfn, new_rfn, heap_rfn;
+    CuvsReplayStamp sources[CUVS_TEST_REPLAY_SOURCES], journal;
+    unsigned char canonical_hash[CUVS_TEST_REPLAY_CANONICAL][32];
+} CuvsReplaySelection;
+typedef struct CuvsReplayComplete {
+    uint64_t magic, sysid, xid, db, index, old_rfn, new_rfn, heap_rfn;
+    CuvsReplayStamp canonical[CUVS_TEST_REPLAY_CANONICAL];
+    unsigned char hash[CUVS_TEST_REPLAY_CANONICAL][32];
+} CuvsReplayComplete;
+extern const char *const cuvs_replay_canonical[CUVS_TEST_REPLAY_CANONICAL];
+bool cuvs_test_replay_published_matches(const CuvsReplayStamp *now, const CuvsReplayStamp *bound);
+extern const char *const cuvs_replay_sources[CUVS_TEST_REPLAY_SOURCES];
+int cuvs_test_replay_stamp(const char *dir, const char *name, CuvsReplayStamp *stamp);
+int cuvs_test_replay_fd_stamp(int fd, CuvsReplayStamp *stamp);
+/* Hash a pinned regular file and check that its stamp stays stable. When
+ * tids_crc is supplied, also verify the TID body in the same read pass. */
+bool cuvs_replay_digest_fd(int fd, const CuvsReplayStamp *bound,
+                           unsigned char hash[32], uint32_t *tids_crc);
+
+
 /* The first k distinct TIDs of a candidate list sorted best-first: idx_out gets the indices (into the
  * list, ascending) of the first occurrence of each tid, at most k. `base` + i*stride + tid_off points at
  * a uint64_t tid. Returns the count. A row can be both in the graph and in .delta (its EXTEND was applied
