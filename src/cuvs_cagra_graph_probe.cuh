@@ -111,14 +111,14 @@ LegacyGraphNodes inspect_legacy_graph_nodes(cudaGraph_t graph)
 struct CuvsLegacyGraphSlot {
     const int device;
     const CuvsLegacyGraphShape shape;
-    rmm::cuda_stream stream;
+    OwnedSearchStream stream;
     std::shared_ptr<LegacyGraphScratch> arena;
     raft::device_resources resources;
     LegacyGraphHostIo host;
     LegacyGraphHandles graph;
 
     CuvsLegacyGraphSlot(int dev, const CuvsLegacyGraphShape &requested)
-        : device(dev), shape(requested),
+        : device(dev), shape(requested), stream("base"),
           arena(std::make_shared<LegacyGraphScratch>(shape.backing_bytes, stream.view())),
           resources(stream.view()) {}
 

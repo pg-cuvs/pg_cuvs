@@ -463,6 +463,21 @@ cuvs_bf_search(CuvsBfIndex index, const float *query_vec, int dim, int top_k,
     return 0;
 }
 
+/* The shim has no device stream; keep the same exact search and fault path. */
+void
+cuvs_set_legacy_reader_priority(bool high)
+{
+    (void)high;
+}
+
+int
+cuvs_bf_search_on_stream(CuvsBfIndex index, const float *query, int dim, int k,
+                         CuvsSearchResult *out, int device, bool legacy_reader)
+{
+    (void)legacy_reader;
+    return cuvs_bf_search(index, query, dim, k, out, device);
+}
+
 int
 cuvs_bf_search_filtered(CuvsBfIndex index, const float *query_vec, int dim,
                         int top_k, const uint32_t *bitset_words,

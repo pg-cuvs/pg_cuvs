@@ -45,34 +45,34 @@ main(void)
 
     pthread_mutex_lock(&g_index_mutex);
     unsetenv("CUVS_TEST_LEGACY_WARM_LEASE");
-    assert(!legacy_warm_lease_locked(&read, &lease)); /* No backing proof. */
+    assert(!legacy_warm_lease_locked(&read, -1, &lease)); /* No backing proof. */
     assert(g_indexes[0].inflight == 0);
     setenv("CUVS_TEST_LEGACY_WARM_LEASE", "1", 1);
 
     query = read;
     query.table_oid = g_hnsw_owner_table;
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
     query = read;
     query.index_relfilenode = 99;
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
     query = read;
     query.delta_search_mode = CUVS_DELTA_SEARCH_GPU;
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
     query = read;
     query.cagra_batch_wait_us = 16;
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
     query = read;
     query.search_mode = 1;
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
 
     g_indexes[0].handle = NULL;
-    assert(!legacy_warm_lease_locked(&read, &lease));
+    assert(!legacy_warm_lease_locked(&read, -1, &lease));
     g_indexes[0] = original;
     g_indexes[0].stale = 1;
-    assert(!legacy_warm_lease_locked(&read, &lease));
+    assert(!legacy_warm_lease_locked(&read, -1, &lease));
     g_indexes[0] = original;
 
-    assert(legacy_warm_lease_locked(&read, &lease));
+    assert(legacy_warm_lease_locked(&read, -1, &lease));
     assert(g_indexes[0].inflight == 1 && lease.generation != 0);
     int peer[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, peer) == 0);
@@ -103,9 +103,9 @@ main(void)
         query = read;
         query.op = writes[i];
         assert(hnsw_command_needs_exclusion_locked(&query));
-        assert(legacy_warm_has_lease_locked(&query));
+        assert(legacy_warm_find_lease_locked(&query));
         query.index_oid++;
-        assert(!legacy_warm_has_lease_locked(&query));
+        assert(!legacy_warm_find_lease_locked(&query));
     }
 
     /* Unrelated removal compacts entries. The lease follows the key and
@@ -113,15 +113,15 @@ main(void)
     g_indexes[1] = g_indexes[0];
     g_indexes[0] = (IndexEntry) {.valid = 1, .db_oid = 1, .index_oid = 9};
     g_n_indexes = 2;
-    assert(legacy_warm_has_lease_locked(&read));
+    assert(legacy_warm_find_lease_locked(&read));
     legacy_warm_release_locked(&lease);
-    assert(!legacy_warm_has_lease_locked(&read) && g_indexes[1].inflight == 0);
+    assert(!legacy_warm_find_lease_locked(&read) && g_indexes[1].inflight == 0);
 
     g_hnsw_build_active = true;
-    assert(legacy_warm_lease_locked(&read, &lease));
+    assert(legacy_warm_lease_locked(&read, -1, &lease));
     g_indexes[1].delta_residency++;
     legacy_warm_release_locked(&lease);
-    assert(!legacy_warm_has_lease_locked(&read) && g_indexes[1].inflight == 1);
+    assert(!legacy_warm_find_lease_locked(&read) && g_indexes[1].inflight == 1);
 
     unsetenv("CUVS_TEST_LEGACY_WARM_LEASE");
     g_indexes[1].inflight = 0;
@@ -133,28 +133,31 @@ main(void)
         (CuvsLegacyGraphShape) {512, 4, 1, 0, 0, 0, CUVS_LEGACY_GRAPH_PROBE_BYTES};
     query = read;
     query.k = 1;
-    assert(legacy_warm_lease_locked(&query, &lease));
+    assert(legacy_warm_lease_locked(&query, -1, &lease));
     assert(lease.graph == g_indexes[1].legacy_graph && lease.generation != 0);
     LegacyWarmLease busy = {0};
-    assert(!legacy_warm_lease_locked(&query, &busy));
+    /* Other in-flight work is not a reader-only wait. */
+    ++g_indexes[1].inflight;
+    assert(!legacy_warm_lease_locked(&query, -1, &busy));
+    --g_indexes[1].inflight;
     assert(legacy_warm_launch_status_locked(&lease, &g_indexes[1], -1) == CUVS_STATUS_OK);
     g_indexes[1].legacy_graph_generation = 0;
     assert(legacy_warm_launch_status_locked(&lease, &g_indexes[1], -1) ==
            CUVS_STATUS_SEARCH_RETRY);
     legacy_warm_release_locked(&lease);
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
     g_indexes[1].legacy_graph_generation = g_indexes[1].delta_residency;
     query.search_width = 2;
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
     query.search_width = 0;
     query.itopk_size = 64;
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
     query.itopk_size = 0;
     query.k = 2;
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
     query.k = 1;
     query.heap_relfilenode++;
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
 
     g_indexes[1].n_vecs = 1000000;
     g_indexes[1].dim = 768;
@@ -164,16 +167,16 @@ main(void)
     query.dim = 768;
     query.k = 10;
     query.itopk_size = 256;
-    assert(legacy_warm_lease_locked(&query, &lease));
+    assert(legacy_warm_lease_locked(&query, -1, &lease));
     legacy_warm_release_locked(&lease);
     query.itopk_size = 0;
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
     query.itopk_size = 256;
     query.delta_search_mode = CUVS_DELTA_SEARCH_AUTO;
     g_indexes[1].delta_idx = (CuvsBfIndex) &tid;
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
     setenv("CUVS_TEST_LEGACY_GRAPH_AUTO", "1", 1);
-    assert(legacy_warm_lease_locked(&query, &lease));
+    assert(legacy_warm_lease_locked(&query, -1, &lease));
     assert(lease.graph == g_indexes[1].legacy_graph);
     legacy_warm_release_locked(&lease);
     unsetenv("CUVS_TEST_LEGACY_GRAPH_AUTO");
@@ -254,16 +257,16 @@ main(void)
     assert(legacy_graph_reserve_locked(&g_indexes[0], &query, &jobs[2]));
     legacy_graph_settle_locked(&jobs[2], (CuvsLegacyGraphSlot *) &tid);
     g_hnsw_build_active = true;
-    assert(legacy_warm_lease_locked(&query, &lease));
+    assert(legacy_warm_lease_locked(&query, -1, &lease));
     legacy_warm_release_locked(&lease);
     g_indexes[0].delta_idx = (CuvsBfIndex) &tid;
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
     g_indexes[0].delta_idx = NULL;
     char delta_path[512];
     delta_file_path(delta_path, sizeof(delta_path), g_index_dir, query.db_oid, query.index_oid);
     int fd = open(delta_path, O_CREAT | O_WRONLY | O_EXCL, 0600);
     assert(fd >= 0 && close(fd) == 0);
-    assert(!legacy_warm_lease_locked(&query, &lease));
+    assert(!legacy_warm_lease_locked(&query, -1, &lease));
     assert(unlink(delta_path) == 0 && rmdir(directory) == 0);
     legacy_graph_release_locked(&g_indexes[0]);
     pthread_mutex_unlock(&g_index_mutex);

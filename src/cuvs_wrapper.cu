@@ -113,9 +113,48 @@ namespace {
 
 /* I3-D: a slot owns rmm::cuda_stream when --rmm-dedicated-stream is on and
  * builds device_resources on that stream; off keeps the per-thread default. */
+/* Configured by the daemon before it starts worker threads. */
+static bool legacy_reader_high = true;
+
+extern "C" void
+cuvs_set_legacy_reader_priority(bool high)
+{
+    legacy_reader_high = high;
+}
+
+/* Keep the ordinary RAFT stream for non-reader callers. A reader stream is
+ * owned until all graph or resource handles that use its view are gone. */
+class OwnedSearchStream {
+    std::unique_ptr<rmm::cuda_stream> ordinary;
+    cudaStream_t reader = nullptr;
+public:
+    OwnedSearchStream() : ordinary(std::make_unique<rmm::cuda_stream>()) {}
+    explicit OwnedSearchStream(const char *role)
+    {
+        int least, greatest, actual;
+        RAFT_CUDA_TRY(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        RAFT_CUDA_TRY(cudaStreamCreateWithPriority(&reader, cudaStreamNonBlocking,
+                                                   legacy_reader_high ? greatest : 0));
+        try {
+            RAFT_CUDA_TRY(cudaStreamGetPriority(reader, &actual));
+        } catch (...) {
+            (void)cudaStreamDestroy(reader);
+            throw;
+        }
+        std::fprintf(stderr, "[legacy_reader] role=%s priority=%d range=%d..%d\n",
+                     role, actual, greatest, least);
+    }
+    OwnedSearchStream(const OwnedSearchStream &) = delete;
+    ~OwnedSearchStream() { if (reader) (void)cudaStreamDestroy(reader); }
+    rmm::cuda_stream_view view() const
+    {
+        return reader ? rmm::cuda_stream_view(reader) : ordinary->view();
+    }
+};
+
 struct RaftResTraits {
     using Res = raft::device_resources;
-    using Stream = rmm::cuda_stream;
+    using Stream = OwnedSearchStream;
     static std::unique_ptr<Stream> make_stream() { return std::make_unique<Stream>(); }
     static bool stream_ready(Stream *stream) noexcept
     {
@@ -130,6 +169,7 @@ using DevicePool = CuvsResPool<RaftResTraits>;
 using ResSlot = DevicePool::Slot;
 
 static DevicePool g_device_pools[CUVS_MAX_GPUS];
+static DevicePool g_legacy_reader_pools[CUVS_MAX_GPUS];
 
 /* Limiting adaptors provide atomic, allocation-aligned byte counters. The
  * upstream enforces the quota; the usage adaptor only counts live allocations. */
@@ -201,12 +241,14 @@ struct RmmPoolRegistry {
                 /* Process exit with a lost CUDA context: let the driver reclaim
                  * the pool rather than freeing it on the wrong device. */
                 g_device_pools[dev].abandon();
+                g_legacy_reader_pools[dev].abandon();
                 (void)pools[dev].release();
                 (void)usages[dev].release();
                 (void)upstreams[dev].release();
                 continue;
             }
             g_device_pools[dev].clear();
+            g_legacy_reader_pools[dev].clear();
             rmm::mr::set_current_device_resource(previous[dev]);
             usages[dev].reset();
             pools[dev].reset();
@@ -242,7 +284,7 @@ static thread_local int g_last_build_att = 0;
 /* test-only: armed by cuvs_set_inject_build_oom(n); each build decrements and fails. */
 static std::atomic<int> g_inject_build_oom{0};
 
-std::unique_ptr<ResSlot> acquire_res(int device_id)
+static std::unique_ptr<ResSlot> acquire_res(int device_id, DevicePool &pool, bool reader)
 {
     /* A new slot's stream/handles are created on the selected device. */
     cudaError_t err = cudaSetDevice(device_id);
@@ -251,12 +293,9 @@ std::unique_ptr<ResSlot> acquire_res(int device_id)
                 device_id, cudaGetErrorString(err));
         throw std::runtime_error("cudaSetDevice failed in acquire_res");
     }
-    return g_device_pools[device_id].acquire();
-}
-
-void release_res(int device_id, std::unique_ptr<ResSlot> r)
-{
-    g_device_pools[device_id].release(std::move(r));
+    if (reader)
+        return pool.acquire_with([] { return std::make_unique<OwnedSearchStream>("bf"); });
+    return pool.acquire();
 }
 
 /* Q6 (cuvs_host_free_fence.hpp): RAFT's default host resource becomes a
@@ -407,13 +446,16 @@ static void cagra_knn_precision(raft::device_resources &res, const float *rows_d
  * constructor is safe -- no other thread can race the device selection within
  * the same PooledRes lifetime. */
 struct PooledRes {
+    DevicePool &pool;
     std::unique_ptr<ResSlot> r;
     int dev;
     bool poisoned = false;
     /* Q6: host frees on this thread wait for the borrowed stream until the
      * resource is returned or destroyed (closed first in the destructor). */
     std::optional<CuvsHostFreeFence::Scope> fence;
-    explicit PooledRes(int device_id) : r(acquire_res(device_id)), dev(device_id) {
+    explicit PooledRes(int device_id, bool reader = false)
+        : pool(reader ? g_legacy_reader_pools[device_id] : g_device_pools[device_id]),
+          r(acquire_res(device_id, pool, reader)), dev(device_id) {
         try {
             cudaError_t err = cudaSetDevice(device_id);
             if (err != cudaSuccess) {
@@ -425,7 +467,7 @@ struct PooledRes {
             fence.emplace(static_cast<void *>(r->res->get_stream().value()), fence_sync_stream,
                           device_id, fence_log_failure);
         } catch (...) {
-            g_device_pools[dev].retire(std::move(r));
+            pool.retire(std::move(r));
             throw;
         }
     }
@@ -440,8 +482,8 @@ struct PooledRes {
                             "destroying the resource instead of pooling it\n", dev);
             poisoned = true;
         }
-        if (r && !poisoned) release_res(dev, std::move(r));
-        else if (r) g_device_pools[dev].retire(std::move(r));
+        if (r && !poisoned) pool.release(std::move(r));
+        else if (r) pool.retire(std::move(r));
     }
     raft::device_resources &get() { return *r->res; }
     void poison() { poisoned = true; }
@@ -539,7 +581,8 @@ extern "C" int
 cuvs_rmm_set_dedicated_stream(int on)
 {
     for (int dev = 0; dev < CUVS_MAX_GPUS; dev++)
-        if (g_device_pools[dev].set_dedicated(on != 0) != 0)
+        if (g_device_pools[dev].set_dedicated(on != 0) != 0 ||
+            g_legacy_reader_pools[dev].set_dedicated(true) != 0)
             return -1;
     return 0;
 }
@@ -1553,13 +1596,14 @@ cuvs_bf_build_from_cagra(CuvsCagraIndex source, int64_t n, int dim, uint32_t met
 }
 
 extern "C" int
-cuvs_bf_search(
+cuvs_bf_search_on_stream(
     CuvsBfIndex       index,
     const float      *query_vec,
     int               dim,
     int               top_k,
     CuvsSearchResult *results,
-    int               device_id)
+    int               device_id,
+    bool              legacy_reader)
 {
     g_last_search_error[0] = '\0';
     if (!index)
@@ -1580,8 +1624,10 @@ cuvs_bf_search(
         return 0;
     }
 
-    PooledRes _pr(device_id);
+    std::optional<PooledRes> resources;
     try {
+        resources.emplace(device_id, legacy_reader);
+        auto &_pr = *resources;
         raft::device_resources &res = _pr.get();
 
         SearchHostIo<int64_t> io(res, device_id, dim, bk, 0, impl->precision == 1);
@@ -1624,17 +1670,24 @@ cuvs_bf_search(
         return 0;
     } catch (const std::bad_alloc &e) {
         set_search_error("cuvs_bf_search", e.what());
-        _pr.poison();
+        if (resources) resources->poison();
         return CUVS_SEARCH_FAILED_OOM;
     } catch (const std::exception &e) {
         set_search_error("cuvs_bf_search", e.what());
-        _pr.poison();
+        if (resources) resources->poison();
         return 1;
     } catch (...) {
         set_search_error("cuvs_bf_search", "unknown exception");
-        _pr.poison();
+        if (resources) resources->poison();
         return 1;
     }
+}
+
+extern "C" int
+cuvs_bf_search(CuvsBfIndex index, const float *query, int dim, int k,
+               CuvsSearchResult *out, int device)
+{
+    return cuvs_bf_search_on_stream(index, query, dim, k, out, device, false);
 }
 
 extern "C" void

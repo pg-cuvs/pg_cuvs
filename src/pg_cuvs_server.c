@@ -181,7 +181,7 @@ shm_map_read(int fd, size_t bytes)
  * after its size was checked cannot end the daemon with SIGBUS while it is read (review R3 L4). Same owner check and
  * length check as shm_map_read; the result is unmapped with munmap(ptr, bytes) as a mapping is. */
 static void *
-shm_copy_read(int fd, size_t bytes)
+shm_copy_read_into(int fd, size_t bytes, void *storage)
 {
     off_t  size;
     size_t off = 0;
@@ -200,7 +200,7 @@ shm_copy_read(int fd, size_t bytes)
         errno = EINVAL;
         return MAP_FAILED;
     }
-    p = mmap(NULL, bytes ? bytes : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    p = storage ? storage : mmap(NULL, bytes ? bytes : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED)
         return MAP_FAILED;
     while (off < bytes)
@@ -211,13 +211,49 @@ shm_copy_read(int fd, size_t bytes)
         if (r <= 0)
         {
             LOG_ERROR("pg_cuvs_server: a request segment of %zu bytes held %zu when it was read\n", bytes, off);
-            munmap(p, bytes ? bytes : 1);
+            if (!storage)
+                munmap(p, bytes ? bytes : 1);
             errno = EINVAL;
             return MAP_FAILED;
         }
         off += (size_t) r;
     }
     return p;
+}
+
+static void *
+shm_copy_read(int fd, size_t bytes)
+{
+    return shm_copy_read_into(fd, bytes, NULL);
+}
+
+/* Single-query OP1 copies keep their original fd/length checks and never
+ * borrow mutable client storage. A bounded static pool covers every on-disk
+ * vector dimension. On saturation, latency-sensitive shapes still fit the
+ * caller's scratch; other sizes retain the ordinary mapped-copy fallback. */
+typedef struct SearchQuerySlot {
+    bool busy;
+    float data[CUVS_VECTORS_MAX_DIM];
+} SearchQuerySlot;
+static SearchQuerySlot g_query_slots[8];
+
+static SearchQuerySlot *
+borrow_query_slot(size_t bytes)
+{
+    if (bytes <= sizeof(g_query_slots[0].data))
+        for (size_t i = 0; i < sizeof(g_query_slots) / sizeof(g_query_slots[0]); ++i)
+            if (!__atomic_test_and_set(&g_query_slots[i].busy, __ATOMIC_ACQUIRE))
+                return &g_query_slots[i];
+    return NULL;
+}
+
+static void
+release_query_copy(SearchQuerySlot *slot, float *query, size_t bytes)
+{
+    if (slot)
+        __atomic_clear(&slot->busy, __ATOMIC_RELEASE);
+    else if (query != MAP_FAILED && bytes > CUVS_EXTRA_SEARCH_MAX_DIM * sizeof(float))
+        munmap(query, bytes);
 }
 
 /* The same for an fd the backend passed over the socket (SCM_RIGHTS, a memfd corpus): no name, so no owner check; the
@@ -1595,9 +1631,19 @@ typedef struct LegacyWarmLease
     uint32_t db_oid, index_oid;
     uint64_t generation, graph_generation;
     CuvsLegacyGraphSlot *graph;
+    CuvsBfIndex delta_index;
+    DeltaRows *delta_rows;
+    uint64_t delta_revision;
+    uint32_t delta_generation, delta_device;
+    int64_t delta_indexed, delta_total;
     struct LegacyWarmLease *next;
 } LegacyWarmLease;
 static LegacyWarmLease *g_legacy_warm_leases;
+typedef struct LegacyWriterWait {
+    uint32_t db_oid, index_oid;
+    struct LegacyWriterWait *next;
+} LegacyWriterWait;
+static LegacyWriterWait *g_legacy_writers; /* protected by g_index_mutex */
 static _Thread_local LegacyWarmLease *t_legacy_warm_lease;
 
 static const IndexEntry *g_saving_victim;
@@ -1777,6 +1823,7 @@ static uint32_t g_hnsw_auto_overflow = CUVS_HNSW_AUTO_OVERFLOW_DEFAULT;
 static uint32_t g_hnsw_ace_quality = CUVS_HNSW_ACE_QUALITY_AUTO;
 /* I3-D (UC-6 A): pooled RAFT resources own a dedicated RMM stream (on) or use
  * the per-thread default stream (off = I2 behaviour). Startup-only. */
+static bool g_legacy_reader_high = true;
 static int g_rmm_dedicated_stream = CUVS_RMM_DEDICATED_STREAM_DEFAULT;
 static size_t g_rmm_pool_limits[CUVS_MAX_GPUS];
 /* Estimated quota reservations for unlocked builds, separate from logical
@@ -1970,15 +2017,15 @@ static void legacy_graph_schedule_locked(IndexEntry *e, const CuvsCmdFrame *cmd)
 
 static bool independent_save_reader_locked(const CuvsCmdFrame *cmd);
 
-static bool
-legacy_warm_has_lease_locked(const CuvsCmdFrame *cmd)
+static const LegacyWarmLease *
+legacy_warm_find_lease_locked(const CuvsCmdFrame *cmd)
 {
     if (!cmd)
-        return false;
+        return NULL;
     for (LegacyWarmLease *lease = g_legacy_warm_leases; lease; lease = lease->next)
         if (lease->db_oid == cmd->db_oid && lease->index_oid == cmd->index_oid)
-            return true;
-    return false;
+            return lease;
+    return NULL;
 }
 
 static bool
@@ -1999,6 +2046,48 @@ registry_peer_disconnected(int client_fd)
            (peer.revents & (POLLHUP | POLLERR | POLLNVAL));
 }
 
+static void
+registry_owner_wait_tick_locked(void)
+{
+    struct timespec wake;
+    clock_gettime(CLOCK_REALTIME, &wake);
+    wake.tv_nsec += 100000000;
+    if (wake.tv_nsec >= 1000000000)
+    {
+        wake.tv_nsec -= 1000000000;
+        ++wake.tv_sec;
+    }
+    pthread_cond_timedwait(&g_registry_owner_finished, &g_index_mutex, &wake);
+}
+
+/* Only commands that can change this legacy index get reader admission priority. */
+static bool
+legacy_index_mutation(const CuvsCmdFrame *cmd)
+{
+    if (!cmd || !cmd->db_oid || !cmd->index_oid)
+        return false;
+    switch (cmd->op)
+    {
+        case CUVS_OP_BUILD: case CUVS_OP_BUILD_PAGES:
+        case CUVS_OP_BUILD_FLAT: case CUVS_OP_BUILD_IVFPQ:
+        case CUVS_OP_MARK_STALE: case CUVS_OP_DROP_INDEX: case CUVS_OP_DROP_PAGES_INDEX:
+        case CUVS_OP_EXTEND: case CUVS_OP_COMPACT: case CUVS_OP_LOAD:
+        case CUVS_OP_UNLOAD: case CUVS_OP_UNLOAD_PAGE_LEGACY:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool
+legacy_writer_waiting_locked(const CuvsCmdFrame *cmd)
+{
+    for (const LegacyWriterWait *w = g_legacy_writers; w; w = w->next)
+        if (w->db_oid == cmd->db_oid && w->index_oid == cmd->index_oid)
+            return true;
+    return false;
+}
+
 static bool
 wait_registry_owner_locked(int client_fd, const CuvsCmdFrame *cmd, bool exclusive)
 {
@@ -2007,23 +2096,33 @@ wait_registry_owner_locked(int client_fd, const CuvsCmdFrame *cmd, bool exclusiv
         LOG_INFO("[legacy_graph] waiting for graph preparation op=%u db=%u index=%u\n",
                  cmd->op, cmd->db_oid, cmd->index_oid);
 #endif
-    while (!g_shutdown && ((exclusive && (g_hnsw_build_active || legacy_warm_has_lease_locked(cmd) ||
+    bool connected = true;
+    bool writer = exclusive && legacy_index_mutation(cmd);
+    LegacyWriterWait waiter;
+    if (writer)
+    {
+        waiter = (LegacyWriterWait){cmd->db_oid, cmd->index_oid, g_legacy_writers};
+        g_legacy_writers = &waiter;
+    }
+    while (!g_shutdown && ((exclusive && (g_hnsw_build_active || legacy_warm_find_lease_locked(cmd) ||
                                           legacy_graph_preparation_blocks_locked(cmd))) ||
            (g_saving_victim && (!cmd || !independent_save_reader_locked(cmd)))))
     {
-        struct timespec wake;
         if (registry_peer_disconnected(client_fd))
-            return false;
-        clock_gettime(CLOCK_REALTIME, &wake);
-        wake.tv_nsec += 100000000;
-        if (wake.tv_nsec >= 1000000000)
         {
-            wake.tv_nsec -= 1000000000;
-            ++wake.tv_sec;
+            connected = false;
+            break;
         }
-        pthread_cond_timedwait(&g_registry_owner_finished, &g_index_mutex, &wake);
+        registry_owner_wait_tick_locked();
     }
-    return !g_shutdown;
+    if (writer)
+    {
+        LegacyWriterWait **link = &g_legacy_writers;
+        while (*link != &waiter)
+            link = &(*link)->next;
+        *link = waiter.next;
+    }
+    return connected && !g_shutdown;
 }
 
 /* Returns with g_index_mutex held. Recheck after a concurrent publication
@@ -8902,6 +9001,24 @@ send_graph_degree_refusal(int client_fd, IndexEntry *e, int degree)
 
 static bool legacy_warm_backing_proven(void);
 
+/* Validate the pinned base graph and the matching delta prefix and tail. */
+static bool
+legacy_warm_delta_current(const LegacyWarmLease *lease, const IndexEntry *e, uint64_t now)
+{
+    return e && !e->stale &&
+        e->delta_residency == lease->generation &&
+        e->legacy_graph == lease->graph &&
+        e->legacy_graph_generation == lease->graph_generation &&
+        e->legacy_graph_identity == lease->graph_generation &&
+        e->delta_idx == lease->delta_index && e->delta_rows == lease->delta_rows &&
+        e->delta_revision == lease->delta_revision &&
+        e->delta_generation == lease->delta_generation &&
+        e->delta_n_indexed == lease->delta_indexed && e->n_delta == lease->delta_total &&
+        e->gpu_device_id == lease->delta_device &&
+        (lease->delta_total == lease->delta_indexed ||
+         (now >= e->delta_tail_since &&
+          now - e->delta_tail_since < DELTA_TAIL_QUIET_US));
+}
 static int
 legacy_warm_launch_status_locked(const LegacyWarmLease *lease,
                                  const IndexEntry *entry, int client_fd)
@@ -8916,6 +9033,8 @@ legacy_warm_launch_status_locked(const LegacyWarmLease *lease,
          entry->legacy_graph_generation != lease->graph_generation ||
          entry->legacy_graph_identity != lease->graph_generation) :
         !legacy_warm_backing_proven())
+        return CUVS_STATUS_SEARCH_RETRY;
+    if (lease->delta_rows && !legacy_warm_delta_current(lease, entry, admission_mono_us()))
         return CUVS_STATUS_SEARCH_RETRY;
     return CUVS_STATUS_OK;
 }
@@ -9098,10 +9217,14 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         return;
     }
 
-    float *query = shm_copy_read(shm_fd, vec_bytes);
+    float scratch[CUVS_EXTRA_SEARCH_MAX_DIM];
+    SearchQuerySlot *slot = borrow_query_slot(vec_bytes);
+    void *storage = slot ? slot->data : (vec_bytes <= sizeof(scratch) ? scratch : NULL);
+    float *query = shm_copy_read_into(shm_fd, vec_bytes, storage);
     close(shm_fd);
     if (query == MAP_FAILED)
     {
+        release_query_copy(slot, query, vec_bytes);
         pthread_mutex_unlock(&g_index_mutex);
         send_error(client_fd, "mmap failed");
         return;
@@ -9113,7 +9236,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
      * a user error: distinct status, no CPU fallback. */
     if (cmd->dim != e->dim)
     {
-        munmap(query, vec_bytes);
+        release_query_copy(slot, query, vec_bytes);
         CuvsReplyHeader hdr = {0};
         hdr.status = CUVS_STATUS_DIM_MISMATCH;
         snprintf(hdr.error, sizeof(hdr.error),
@@ -9184,7 +9307,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
 
             if (enqueued)
             {
-                munmap(query, vec_bytes);
+                release_query_copy(slot, query, vec_bytes);
                 CuvsReplyHeader hdr = {0};
                 hdr.status = (uint32_t) req.status;
                 if (req.status == CUVS_STATUS_OK)
@@ -9214,7 +9337,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             e = find_index(cmd->db_oid, cmd->index_oid);
             if (!e)
             {
-                munmap(query, vec_bytes);
+                release_query_copy(slot, query, vec_bytes);
                 pthread_mutex_unlock(&g_index_mutex);
                 CuvsReplyHeader hdr = {0};
                 hdr.status = CUVS_STATUS_NOT_FOUND;
@@ -9230,7 +9353,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
                  && e->handle != NULL && e->rev_tids != NULL
                  && e->rev_item_ids != NULL))
         {
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             CuvsReplyHeader hdr = {0};
             hdr.status = CUVS_STATUS_NO_VECTORS;
             strncpy(hdr.error,
@@ -9378,7 +9501,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
                     }
                     if (pret == 0) {
                         did_prefilter = 1;
-                        munmap(query, vec_bytes);  /* unmap before D-wedge path runs */
+                        release_query_copy(slot, query, vec_bytes);  /* unmap before D-wedge path runs */
                         for (int i = 0; i < k; i++) {
                             int64_t id = praw[i].item_id;
                             if (id < 0 || id >= e->n_vecs) break;
@@ -9420,7 +9543,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
 
         if (!e->main_bf_idx)
         {
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             CuvsReplyHeader hdr = {0};
             hdr.status = CUVS_STATUS_NO_VECTORS;
             strncpy(hdr.error,
@@ -9476,7 +9599,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         if (!raw || !results)
         {
             free(raw); free(results);
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             pthread_mutex_unlock(&g_index_mutex);
             send_error(client_fd, "malloc failed");
             return;
@@ -9488,7 +9611,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         if (ret != 0)
         {
             free(raw); free(results);
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             CuvsReplyHeader hdr = {0};
             char where[48];
             snprintf(where, sizeof where, "brute_force search on GPU %d", delta_gpu_of(e));
@@ -9536,7 +9659,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         {
             free(raw); free(results);
             free(filter_tids);
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             CuvsReplyHeader hdr = {0};
             hdr.status = CUVS_STATUS_ERROR;
             strncpy(hdr.error,
@@ -9574,7 +9697,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
                 k, exact_chunk_cap, results, &n_valid);
         }
         free(filter_tids);
-        munmap(query, vec_bytes);
+        release_query_copy(slot, query, vec_bytes);
 
         if (exact_status != CUVS_STATUS_OK)
         {
@@ -9643,7 +9766,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
          * it is, refuse rather than widen the result set. */
         if (cmd->n_filter_tids > 0)
         {
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             CuvsReplyHeader hdr = {0};
             hdr.status = CUVS_STATUS_ERROR;
             strncpy(hdr.error,
@@ -9662,7 +9785,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
                            : CUVS_STATUS_OK;
         if (delta_status != CUVS_STATUS_OK)
         {
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             pthread_mutex_unlock(&g_index_mutex);
             send_delta_prepare_error(client_fd, delta_status);
             return;
@@ -9673,7 +9796,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             int wide = cagra_unsearchable_degree(e, 1, eff_k, cmd->itopk_size);
             if (wide)
             {
-                munmap(query, vec_bytes);
+                release_query_copy(slot, query, vec_bytes);
                 send_graph_degree_refusal(client_fd, e, wide);
                 return;
             }
@@ -9685,7 +9808,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
          * path. Done under the lock before the in-flight window opens. */
         if (use_bf && !refresh_shard_bf_caches(e, cmd->bf_precision))
         {
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             CuvsReplyHeader hdr = {0};
             hdr.status = CUVS_STATUS_NO_VECTORS;
             strncpy(hdr.error,
@@ -9703,7 +9826,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         if (!args || !threads)
         {
             free(args); free(threads);
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             pthread_mutex_unlock(&g_index_mutex);
             send_error(client_fd, "malloc failed");
             return;
@@ -9747,7 +9870,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         {
             for (int s = 0; s < sc; s++) free(args[s].out);
             free(args); free(threads);
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             pthread_mutex_unlock(&g_index_mutex);
             send_error(client_fd, "malloc failed");
             return;
@@ -9815,7 +9938,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
              * delta search also needs that base to stay valid. */
             for (int s = 0; s < sc; s++) free(args[s].out);
             free(args); free(threads);
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             pthread_mutex_unlock(&g_index_mutex);
             CuvsReplyHeader hdr = {0};
             hdr.status = same_resident ? CUVS_STATUS_STALE : CUVS_STATUS_SEARCH_RETRY;
@@ -9861,7 +9984,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             search_failure_reply(&hdr, args[fs].rc, where, args[fs].why);
             for (int s = 0; s < sc; s++) free(args[s].out);
             free(args); free(threads);
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             record_search_stat(e, hdr.status, 0, hdr.error);
             pthread_mutex_unlock(&g_index_mutex);
             send_all(client_fd, &hdr, sizeof(hdr));
@@ -9876,7 +9999,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         {
             for (int s = 0; s < sc; s++) free(args[s].out);
             free(args); free(threads); free(cand); free(out);
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             pthread_mutex_unlock(&g_index_mutex);
             send_error(client_fd, "malloc failed");
             return;
@@ -9955,7 +10078,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         e->last_search_mode = use_bf ? 3 : 0;   /* Phase 3L: 3=gpu_bf, 0=gpu_cagra */
         pthread_mutex_unlock(&g_index_mutex);
         n_valid = delta_finish_unlocked(&tail, query, cand, n_total, k, out);
-        munmap(query, vec_bytes);
+        release_query_copy(slot, query, vec_bytes);
         free(cand);
 
         CuvsReplyHeader hdr = {0};
@@ -9991,7 +10114,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
             CuvsSearchResult *hraw = malloc((size_t)k * sizeof(CuvsSearchResult));
             if (!hraw)
             {
-                munmap(query, vec_bytes);
+                release_query_copy(slot, query, vec_bytes);
                 pthread_mutex_unlock(&g_index_mutex);
                 send_error(client_fd, "malloc failed");
                 return;
@@ -10014,7 +10137,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
                     }
                 }
                 free(hraw);
-                munmap(query, vec_bytes);
+                release_query_copy(slot, query, vec_bytes);
                 clock_gettime(CLOCK_MONOTONIC, &t1);
                 uint32_t hlat = (uint32_t)((t1.tv_sec  - t0.tv_sec)  * 1000000 +
                                            (t1.tv_nsec - t0.tv_nsec) / 1000);
@@ -10090,7 +10213,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
 
         if (enqueued)
         {
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             CuvsReplyHeader hdr = {0};
             hdr.status = (uint32_t) req.status;
             if (req.status == CUVS_STATUS_OK)
@@ -10122,7 +10245,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         e = find_index(cmd->db_oid, cmd->index_oid);
         if (!e)
         {
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             pthread_mutex_unlock(&g_index_mutex);
             CuvsReplyHeader hdr = {0};
             hdr.status = CUVS_STATUS_SEARCH_RETRY;
@@ -10137,9 +10260,12 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
     if (delta_status == CUVS_STATUS_OK && e->handle &&
         (!t_legacy_warm_lease || !t_legacy_warm_lease->graph))
         delta_status = prepare_delta_cache(&e, cmd->delta_search_mode, &delta_ready);
+    if (delta_status == CUVS_STATUS_OK && t_legacy_warm_lease &&
+        t_legacy_warm_lease->delta_rows)
+        delta_ready = 1;
     if (delta_status != CUVS_STATUS_OK)
     {
-        munmap(query, vec_bytes);
+        release_query_copy(slot, query, vec_bytes);
         pthread_mutex_unlock(&g_index_mutex);
         send_delta_prepare_error(client_fd, delta_status);
         return;
@@ -10152,7 +10278,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         int wide = cagra_unsearchable_degree(e, 1, k, cmd->itopk_size);
         if (wide)
         {
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             send_graph_degree_refusal(client_fd, e, wide);
             return;
         }
@@ -10161,7 +10287,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
     CuvsSearchResult *raw = malloc(k * sizeof(CuvsSearchResult));
     if (!raw)
     {
-        munmap(query, vec_bytes);
+        release_query_copy(slot, query, vec_bytes);
         pthread_mutex_unlock(&g_index_mutex);
         send_error(client_fd, "malloc failed");
         return;
@@ -10174,7 +10300,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
     if (e->handle == NULL)
     {
         free(raw);
-        munmap(query, vec_bytes);
+        release_query_copy(slot, query, vec_bytes);
         CuvsReplyHeader hdr = {0};
         hdr.status = CUVS_STATUS_NO_VECTORS;
         strncpy(hdr.error,
@@ -10192,7 +10318,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         if (status != CUVS_STATUS_OK)
         {
             free(raw);
-            munmap(query, vec_bytes);
+            release_query_copy(slot, query, vec_bytes);
             pthread_mutex_unlock(&g_index_mutex);
             if (status != CUVS_STATUS_CANCELED)
                 send_error_code(client_fd, status, "resident CAGRA lease no longer valid");
@@ -10226,7 +10352,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
 
     if (ret != 0)
     {
-        munmap(query, vec_bytes);
+        release_query_copy(slot, query, vec_bytes);
         free(raw);
         CuvsReplyHeader hdr = {0};
         /* ret==2 is the wrapper's own dim-mismatch guard (defense in depth in
@@ -10256,7 +10382,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
     CuvsResult *results = malloc(k * sizeof(CuvsResult));
     if (!results)
     {
-        munmap(query, vec_bytes);
+        release_query_copy(slot, query, vec_bytes);
         free(raw);
         pthread_mutex_unlock(&g_index_mutex);
         send_error(client_fd, "malloc failed");
@@ -10271,8 +10397,8 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         n_dc = (int) ((int64_t) k < e->delta_n_indexed ? (int64_t) k : e->delta_n_indexed);
         draw = malloc((size_t) n_dc * sizeof(CuvsSearchResult));
         if (!draw
-            || cuvs_bf_search(e->delta_idx, query, (int) cmd->dim, n_dc, draw,
-                              e->gpu_device_id) != 0)
+            || cuvs_bf_search_on_stream(e->delta_idx, query, (int) cmd->dim, n_dc, draw,
+                                         e->gpu_device_id, e->legacy_graph != NULL) != 0)
         {
             free(draw);             /* no usable delta -> base-only, as before */
             draw = NULL;
@@ -10282,6 +10408,31 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
     CuvsResult *cand;
     int base_valid;
     int n_cand = cagra_collect_candidates(e, raw, k, draw, n_dc, results, &cand, &base_valid);
+    int status = CUVS_STATUS_OK;
+    if (t_legacy_warm_lease && t_legacy_warm_lease->delta_rows)
+    {
+        status = legacy_warm_launch_status_locked(t_legacy_warm_lease, e, client_fd);
+        if (status == CUVS_STATUS_OK && (!draw || !cand))
+            status = CUVS_STATUS_SEARCH_RETRY;
+    }
+    if (status != CUVS_STATUS_OK)
+    {
+        free(cand);
+        free(results);
+        free(draw);
+        free(raw);
+        release_query_copy(slot, query, vec_bytes);
+        pthread_mutex_unlock(&g_index_mutex);
+        if (status != CUVS_STATUS_CANCELED)
+            send_error_code(client_fd, status, "warm AUTO search could not complete the pinned delta prefix");
+        return;
+    }
+#ifdef CUVS_TEST_HOOKS
+    if (t_legacy_warm_lease && t_legacy_warm_lease->delta_rows)
+        LOG_INFO("[warm_auto_test] daemon-merge db=%u idx=%u prefix=%d tail=%lld owner=%d\n",
+                 e->db_oid, e->index_oid, n_dc,
+                 (long long) (e->n_delta - e->delta_n_indexed), g_hnsw_build_active);
+#endif
     int delta_merged = cand != NULL;
     DeltaTail tail = cand ? delta_tail_pin(e) : (DeltaTail) {0};
     int n_valid = cand ? delta_finish_count(&tail, n_cand, k) : n_cand;
@@ -10314,7 +10465,7 @@ handle_search(int client_fd, const CuvsCmdFrame *cmd)
         n_valid = delta_finish_unlocked(&tail, query, cand, n_cand, k, results);
         free(cand);
     }
-    munmap(query, vec_bytes);
+    release_query_copy(slot, query, vec_bytes);
     free(draw);
     free(raw);
 
@@ -24853,9 +25004,22 @@ legacy_warm_backing_proven(void)
 }
 
 static bool
-legacy_warm_lease_locked(const CuvsCmdFrame *cmd, LegacyWarmLease *lease)
+legacy_only_reader_locked(const CuvsCmdFrame *cmd, const IndexEntry *entry)
+{
+    const LegacyWarmLease *holder = legacy_warm_find_lease_locked(cmd);
+    return entry->inflight == 1 && holder && holder->generation == entry->delta_residency &&
+        holder->graph == entry->legacy_graph &&
+        holder->graph_generation == entry->legacy_graph_generation;
+}
+
+static bool
+legacy_warm_lease_locked(const CuvsCmdFrame *cmd, int peer, LegacyWarmLease *lease)
 {
     IndexEntry *entry;
+retry:
+    if (registry_peer_disconnected(peer) || legacy_writer_waiting_locked(cmd) ||
+        __atomic_load_n(&g_hnsw_gpu_waiters, __ATOMIC_SEQ_CST))
+        return false;
 
     if (!g_hnsw_build_active || g_shutdown || g_saving_victim ||
         !g_hnsw_owner_db || !g_hnsw_owner_table || !cmd->db_oid || !cmd->table_oid ||
@@ -24876,10 +25040,18 @@ legacy_warm_lease_locked(const CuvsCmdFrame *cmd, LegacyWarmLease *lease)
     if (entry->legacy_graph && entry->legacy_graph_generation == entry->legacy_graph_identity &&
         cmd->heap_relfilenode == entry->heap_rfn && cmd->index_relfilenode == entry->index_rfn &&
         entry->n_vecs == shape->rows && cmd->metric == CUVS_METRIC_L2 &&
-        legacy_graph_parameters_match(cmd, shape) && !entry->inflight &&
+        legacy_graph_parameters_match(cmd, shape) &&
         (cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU ||
          legacy_graph_clean_auto_locked(entry)))
-        graph = entry->legacy_graph;
+    {
+        if (legacy_only_reader_locked(cmd, entry))
+        {
+            registry_owner_wait_tick_locked();
+            goto retry;
+        }
+        if (!entry->inflight)
+            graph = entry->legacy_graph;
+    }
     if (!graph && (cmd->delta_search_mode != CUVS_DELTA_SEARCH_CPU ||
                    !legacy_warm_backing_proven()))
         return false;
@@ -24905,10 +25077,119 @@ legacy_warm_release_locked(LegacyWarmLease *lease)
         *link = lease->next;
         if (entry && entry->delta_residency == lease->generation && entry->inflight > 0)
             --entry->inflight;
+        if (lease->delta_rows)
+        {
+            delta_rows_release(lease->delta_rows);
+            lease->delta_rows = NULL;
+#ifdef CUVS_TEST_HOOKS
+            LOG_INFO("[warm_auto_test] released db=%u idx=%u\n", lease->db_oid, lease->index_oid);
+#endif
+        }
         pthread_cond_broadcast(&g_registry_owner_finished);
     }
 }
 
+/* Caller holds the registry lock, and gets it back on every return. */
+static bool
+legacy_warm_delta_acquire(const CuvsCmdFrame *cmd, int peer, LegacyWarmLease *lease)
+{
+retry:
+    if (g_hnsw_exclusive_commands || legacy_writer_waiting_locked(cmd) || __atomic_load_n(&g_hnsw_gpu_waiters, __ATOMIC_SEQ_CST) ||
+        !g_hnsw_build_active || g_shutdown || g_saving_victim ||
+        !g_hnsw_owner_db || !g_hnsw_owner_table || !cmd->db_oid || !cmd->table_oid ||
+        (cmd->db_oid == g_hnsw_owner_db && cmd->table_oid == g_hnsw_owner_table) ||
+        cmd->op != CUVS_OP_SEARCH || cmd->delta_search_mode != CUVS_DELTA_SEARCH_AUTO ||
+        cmd->search_mode || cmd->use_cpu_hnsw || cmd->n_filter_tids ||
+        cmd->cagra_batch_wait_us || cmd->n_probes != CUVS_SEARCH_HNSW_COLD_EXACT ||
+        cmd->metric != CUVS_METRIC_L2 || cmd->k == 0 || cmd->k > CUVS_CAGRA_MAX_K ||
+        registry_peer_disconnected(peer))
+        return false;
+
+    IndexEntry *e = find_index(cmd->db_oid, cmd->index_oid);
+    if (!e || !entry_is_cagra_single(e) || !e->tids || e->stale ||
+        e->identity_legacy || e->dim != cmd->dim || e->metric != cmd->metric ||
+        !e->heap_rfn || !e->index_rfn || e->heap_rfn != cmd->heap_relfilenode ||
+        e->index_rfn != cmd->index_relfilenode ||
+        !e->legacy_graph || !e->legacy_graph_generation ||
+        e->legacy_graph_generation != e->legacy_graph_identity ||
+        e->n_vecs != e->legacy_graph_shape.rows ||
+        !legacy_graph_parameters_match(cmd, &e->legacy_graph_shape) ||
+        !e->delta_idx || !e->delta_rows || e->delta_n_indexed <= 0 ||
+        e->n_delta < e->delta_n_indexed || e->n_delta > e->delta_rows->capacity)
+        return false;
+
+    char delta_path[512], tids_path[512];
+    delta_file_path(delta_path, sizeof(delta_path), g_index_dir, cmd->db_oid, cmd->index_oid);
+    tids_file_path(tids_path, sizeof(tids_path), g_index_dir, cmd->db_oid, cmd->index_oid);
+    DeltaFileStamp delta = e->delta_file, tids = e->delta_tids_file;
+    *lease = (LegacyWarmLease) {
+        .db_oid = cmd->db_oid, .index_oid = cmd->index_oid,
+        .generation = delta_residency(e), .graph = e->legacy_graph,
+        .graph_generation = e->legacy_graph_generation, .next = g_legacy_warm_leases,
+        .delta_rows = e->delta_rows, .delta_index = e->delta_idx,
+        .delta_revision = e->delta_revision, .delta_generation = e->delta_generation,
+        .delta_device = e->gpu_device_id,
+        .delta_indexed = e->delta_n_indexed, .delta_total = e->n_delta
+    };
+    if (!legacy_warm_delta_current(lease, e, admission_mono_us()))
+    {
+        *lease = (LegacyWarmLease) {0};
+        return false;
+    }
+
+    if (e->inflight)
+    {
+        /* A preceding reader can have sent its result before dropping its lease. */
+        bool reader_busy = legacy_only_reader_locked(cmd, e);
+        *lease = (LegacyWarmLease) {0};
+        if (!reader_busy)
+            return false;
+        registry_owner_wait_tick_locked();
+        goto retry;
+    }
+
+    ++e->inflight;
+    delta_rows_pin(lease->delta_rows);
+    g_legacy_warm_leases = lease;
+    pthread_mutex_unlock(&g_index_mutex);
+
+#ifdef CUVS_TEST_HOOKS
+    LOG_INFO("[warm_auto_test] pinned op=1 db=%u idx=%u residency=%llu graph=%llu revision=%llu"
+             " prefix=%lld tail=%lld phase=before-stat-unlocked\n", cmd->db_oid, cmd->index_oid,
+             (unsigned long long) lease->generation, (unsigned long long) lease->graph_generation,
+             (unsigned long long) lease->delta_revision, (long long) lease->delta_indexed,
+             (long long) (lease->delta_total - lease->delta_indexed));
+    delta_test_pause("warm-auto-stat");
+#endif
+    struct stat ds, ts;
+    bool file_ok = lstat(delta_path, &ds) == 0 && S_ISREG(ds.st_mode) &&
+        lstat(tids_path, &ts) == 0 && S_ISREG(ts.st_mode) &&
+        delta_same_stamp(delta, delta_file_stamp(&ds)) &&
+        delta_same_stamp(tids, delta_file_stamp(&ts));
+
+    pthread_mutex_lock(&g_index_mutex);
+    e = find_index(cmd->db_oid, cmd->index_oid);
+    bool current = legacy_warm_delta_current(lease, e, admission_mono_us());
+    bool canceled = registry_peer_disconnected(peer);
+    if (!file_ok || !current || canceled || !g_hnsw_build_active || g_shutdown ||
+        g_saving_victim || g_hnsw_exclusive_commands || legacy_writer_waiting_locked(cmd) ||
+        __atomic_load_n(&g_hnsw_gpu_waiters, __ATOMIC_SEQ_CST) ||
+        (g_hnsw_owner_db == cmd->db_oid && g_hnsw_owner_table == cmd->table_oid))
+    {
+#ifdef CUVS_TEST_HOOKS
+        LOG_INFO("[warm_auto_test] rejected db=%u idx=%u files=%d generation=%d peer_closed=%d\n",
+                 cmd->db_oid, cmd->index_oid, file_ok, current, canceled);
+#endif
+        legacy_warm_release_locked(lease);
+        *lease = (LegacyWarmLease) {0};
+        return false;
+    }
+#ifdef CUVS_TEST_HOOKS
+    LOG_INFO("[warm_auto_test] revalidated db=%u idx=%u revision=%llu\n",
+             cmd->db_oid, cmd->index_oid, (unsigned long long) lease->delta_revision);
+#endif
+    return true;
+}
 /* Only resident reads of another graph can enter during a dirty save. */
 static bool
 independent_save_reader_locked(const CuvsCmdFrame *cmd)
@@ -25035,7 +25316,17 @@ connection_thread(void *arg)
         return NULL;
     }
     LegacyWarmLease warm_lease = {0};
-    bool warm = exclusive && legacy_warm_lease_locked(&cmd, &warm_lease);
+    bool warm = false;
+    if (exclusive)
+        warm = legacy_warm_delta_acquire(&cmd, client_fd, &warm_lease);
+    if (!warm && registry_peer_disconnected(client_fd))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        close(client_fd);
+        return NULL;
+    }
+    if (!warm && exclusive)
+        warm = legacy_warm_lease_locked(&cmd, client_fd, &warm_lease);
     if (warm)
         exclusive = false;
 #ifdef CUVS_TEST_HOOKS
@@ -26319,6 +26610,17 @@ main(int argc, char **argv)
                 return 1;
             }
         }
+        else if (strcmp(argv[i], "--legacy-reader-priority") == 0)
+        {
+            const char *v = i + 1 < argc ? argv[++i] : "";
+            if (!strcmp(v, "high")) g_legacy_reader_high = true;
+            else if (!strcmp(v, "normal")) g_legacy_reader_high = false;
+            else
+            {
+                LOG_ERROR("--legacy-reader-priority requires high or normal\n");
+                return 1;
+            }
+        }
         else if (strcmp(argv[i], "--rmm-dedicated-stream") == 0)
         {
             const char *v = i + 1 < argc ? argv[++i] : "";
@@ -26529,6 +26831,9 @@ main(int argc, char **argv)
     /* Install the per-device allocator before probes, persisted-index reloads,
      * warmup or worker threads can make the first RMM allocation. An explicit
      * zero keeps the old allocation path. Any failed init aborts startup. */
+    cuvs_set_legacy_reader_priority(g_legacy_reader_high);
+    LOG_INFO("legacy reader stream priority: %s (--legacy-reader-priority)\n",
+             g_legacy_reader_high ? "high" : "normal");
     /* Before the pool, probes, loads and warmup acquire any RAFT resource. */
     if (cuvs_rmm_set_dedicated_stream(g_rmm_dedicated_stream) != 0)
     {

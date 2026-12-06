@@ -162,6 +162,11 @@ int cuvs_bf_search(
     int              device_id
 );
 
+/* Startup configuration. The optional reader pool is used only by the
+ * resident legacy graph's public BF prefix, never by a writer. */
+void cuvs_set_legacy_reader_priority(bool high);
+int cuvs_bf_search_on_stream(CuvsBfIndex index, const float *query, int dim, int k,
+                             CuvsSearchResult *out, int device, bool legacy_reader);
 void cuvs_bf_free(CuvsBfIndex index, int device_id);
 
 /*
