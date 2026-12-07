@@ -34,13 +34,18 @@ def run_sql(pg, sql, *, must=True):
     return r
 
 
-def start_daemon(daemon_bin, pg, log_path, extra_env=None):
+def start_daemon(daemon_bin, pg, log_path, extra_env=None, extra_args=None):
     env = dict(pg.env)
     if extra_env:
         env.update(extra_env)
     f = log_path.open("w")
+    cmd = [daemon_bin, "--socket", pg.socket, "--index-dir", pg.indexdir]
+    if extra_args is None:
+        cmd += ["--gpu-devices", "0"]
+    else:
+        cmd += list(extra_args)
     p = subprocess.Popen(
-        [daemon_bin, "--socket", pg.socket, "--index-dir", pg.indexdir, "--gpu-devices", "0"],
+        cmd,
         env=env,
         stdout=f,
         stderr=f,
@@ -292,6 +297,81 @@ def test_fsync_order_and_crash_cuts(bindir, daemon_bin, trace_so, logs):
                 stop_daemon(d, df)
 
 
+def test_auto_shard_second_reindex(bindir, daemon_bin, logs):
+    print("=== [TEST D] Auto-sharding (shard_count=0) multi-REINDEX + ROLLBACK ===", flush=True)
+    with tempfile.TemporaryDirectory(prefix="shard-auto-") as tmp:
+        (logs / "auto").mkdir(parents=True, exist_ok=True)
+        pg = Cluster(Path(tmp) / "pg", bindir, logs / "auto")
+        # 2 virtual GPUs + 2 MiB budget (scratch=0): 8000 x dim=64 (~2.44 MiB) resolves auto-sharding to 2 shards.
+        d, df = start_daemon(
+            daemon_bin,
+            pg,
+            logs / "auto" / "daemon.log",
+            extra_env={"CUVS_SHIM_GPU_COUNT": "2"},
+            extra_args=["--max-vram-mb", "2", "--rmm-scratch-permille", "0", "--build-evict-scope", "lru"],
+        )
+        try:
+            pg.start()
+            run_sql(pg, "CREATE EXTENSION vector; CREATE EXTENSION pg_cuvs;")
+            # 8000 vectors of dim=64: [id, 0, 0, ..., 0]
+            run_sql(
+                pg,
+                "SET cuvs.shard_count=0; "
+                "CREATE TABLE auto_v AS "
+                "SELECT i AS id, (ARRAY[i::real] || array_fill(0::real, ARRAY[63]))::vector(64) AS v "
+                "FROM generate_series(1, 8000) i; "
+                "CREATE INDEX auto_v_ix ON auto_v USING cagra(v vector_l2_ops) "
+                "WITH (graph_degree = 16, intermediate_graph_degree = 32);",
+            )
+            oid = int(run_sql(pg, "SELECT 'auto_v_ix'::regclass::oid").stdout.strip())
+            rfn1 = int(run_sql(pg, "SELECT pg_relation_filenode('auto_v_ix'::regclass)").stdout.strip())
+            assert (pg.indexdir / f"5_{oid}.shards").is_file(), "auto-sharding initial build did not create .shards"
+            gen_parent = pg.indexdir / f"5_{oid}.generations"
+            qvec = "[" + ",".join(["200.1"] + ["0"] * 63) + "]"
+
+            def check_auto(want_id):
+                r = run_sql(
+                    pg,
+                    f"SET enable_seqscan=off; SET cuvs.k=1; SET cuvs.debug=on; "
+                    f"SELECT id FROM auto_v ORDER BY v <-> '{qvec}'::vector LIMIT 1",
+                )
+                assert r.stdout.strip() == str(want_id), f"auto_v got {r.stdout!r}, want {want_id}"
+                assert "daemon_candidates" in r.stderr, f"auto_v did not use daemon_candidates: {r.stderr}"
+
+            check_auto(200)
+
+            # 1st auto-sharding REINDEX -> g<rfn2>
+            run_sql(pg, "BEGIN; SET cuvs.shard_count=0; DELETE FROM auto_v WHERE id=200; REINDEX INDEX auto_v_ix; COMMIT;")
+            rfn2 = int(run_sql(pg, "SELECT pg_relation_filenode('auto_v_ix'::regclass)").stdout.strip())
+            assert rfn2 != rfn1 and (gen_parent / f"g{rfn2}").is_dir()
+            check_auto(201)
+
+            # 2nd auto-sharding REINDEX -> g<rfn3> (must not fail with stale 1.3.20 recovery journal)
+            run_sql(pg, "BEGIN; SET cuvs.shard_count=0; DELETE FROM auto_v WHERE id=201; REINDEX INDEX auto_v_ix; COMMIT;")
+            rfn3 = int(run_sql(pg, "SELECT pg_relation_filenode('auto_v_ix'::regclass)").stdout.strip())
+            assert rfn3 != rfn2 and (gen_parent / f"g{rfn3}").is_dir()
+            check_auto(199)
+
+            # 3rd auto-sharding REINDEX -> ROLLBACK must preserve g<rfn3> and leave no stale journal
+            run_sql(pg, "BEGIN; SET cuvs.shard_count=0; DELETE FROM auto_v WHERE id=199; REINDEX INDEX auto_v_ix; ROLLBACK;")
+            assert int(run_sql(pg, "SELECT pg_relation_filenode('auto_v_ix'::regclass)").stdout.strip()) == rfn3
+            check_auto(199)
+
+            # 4th auto-sharding REINDEX after ROLLBACK -> COMMIT -> g<rfn4>
+            run_sql(pg, "BEGIN; SET cuvs.shard_count=0; DELETE FROM auto_v WHERE id=199; REINDEX INDEX auto_v_ix; COMMIT;")
+            rfn4 = int(run_sql(pg, "SELECT pg_relation_filenode('auto_v_ix'::regclass)").stdout.strip())
+            assert rfn4 != rfn3 and (gen_parent / f"g{rfn4}").is_dir()
+            check_auto(202)
+
+            # Verify no leftover 1.3.20 legacy journals on either side
+            leftover = [p.name for p in pg.indexdir.iterdir() if p.name.startswith(".legacy-reindex")]
+            assert not leftover, f"leftover legacy reindex journals: {leftover}"
+        finally:
+            pg.stop()
+            stop_daemon(d, df)
+    print("PASS [TEST D] Auto-sharding (shard_count=0) multi-REINDEX + ROLLBACK", flush=True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("bindir", type=Path)
@@ -299,11 +379,17 @@ def main():
     p.add_argument("trace_so", type=Path)
     p.add_argument("old_client", type=Path)
     p.add_argument("logs", type=Path)
+    p.add_argument("--only", choices=["A", "B", "C", "D"], default=None)
     args = p.parse_args()
     args.logs.mkdir(parents=True, exist_ok=True)
-    test_gc_and_prepared(args.bindir.resolve(), args.daemon.resolve(), args.logs.resolve())
-    test_mixed_version(args.bindir.resolve(), args.daemon.resolve(), args.old_client.resolve(), args.logs.resolve())
-    test_fsync_order_and_crash_cuts(args.bindir.resolve(), args.daemon.resolve(), args.trace_so.resolve(), args.logs.resolve())
+    if args.only in (None, "A"):
+        test_gc_and_prepared(args.bindir.resolve(), args.daemon.resolve(), args.logs.resolve())
+    if args.only in (None, "B"):
+        test_mixed_version(args.bindir.resolve(), args.daemon.resolve(), args.old_client.resolve(), args.logs.resolve())
+    if args.only in (None, "C"):
+        test_fsync_order_and_crash_cuts(args.bindir.resolve(), args.daemon.resolve(), args.trace_so.resolve(), args.logs.resolve())
+    if args.only in (None, "D"):
+        test_auto_shard_second_reindex(args.bindir.resolve(), args.daemon.resolve(), args.logs.resolve())
 
 
 if __name__ == "__main__":

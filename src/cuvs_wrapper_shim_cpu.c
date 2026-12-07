@@ -1038,10 +1038,17 @@ static size_t shim_vram_free_get(void)
 int cuvs_detect_gpus(CuvsGpuDeviceInfo *out, int max_devices)
 {
     if (max_devices < 1) return 0;
-    out[0].device_id = 0;
-    out[0].total_vram_bytes = shim_vram_total();
-    snprintf(out[0].name, sizeof(out[0].name), "shim-cpu (PGCUVS_CPU_SHIM)");
-    return 1;
+    const char *e = getenv("CUVS_SHIM_GPU_COUNT");
+    int n = (e && e[0]) ? atoi(e) : 1;
+    if (n < 1) n = 1;
+    if (n > max_devices) n = max_devices;
+    for (int i = 0; i < n; i++)
+    {
+        out[i].device_id = i;
+        out[i].total_vram_bytes = shim_vram_total();
+        snprintf(out[i].name, sizeof(out[i].name), "shim-cpu-%d (PGCUVS_CPU_SHIM)", i);
+    }
+    return n;
 }
 
 int    cuvs_gpu_available(void) { return 1; }

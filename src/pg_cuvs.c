@@ -6038,7 +6038,25 @@ cuvs_finish_legacy_cagra_build(Relation heapRel, Relation indexRel)
     char gen[512];
 
     if (shard_build_directory(indexRel, gen))
+    {
+        /* Auto-sharding (cuvs.shard_count=0) may have prepared a 1.3.20 legacy
+         * journal before BUILD resolved to >=2 shards. Because build_sharded
+         * published an immutable generation without modifying fixed-name files,
+         * retire our PG-owned pending journal now. */
+        Oid idx_oid = RelationGetRelid(indexRel);
+        for (CuvsPendingLegacyReindex **pp = &cuvs_pending_legacy_reindexes; *pp; pp = &(*pp)->next)
+        {
+            if ((*pp)->index == idx_oid)
+            {
+                CuvsPendingLegacyReindex *p = *pp;
+                *pp = p->next;
+                cuvs_legacy_pg_clear(p->index, p->xid);
+                pfree(p);
+                break;
+            }
+        }
         return; /* daemon synced this generation's identity before BUILD returned */
+    }
     /* Phase 3C / the build record (heap compatibility for GCS, and the index identity). */
     cuvs_write_build_record(heapRel, indexRel);
 

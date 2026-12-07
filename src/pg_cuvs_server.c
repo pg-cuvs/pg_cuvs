@@ -11812,6 +11812,8 @@ shard_build_worker(void *p)
     return NULL;
 }
 
+static void legacy_reindex_clear(const char *dir);
+
 static void
 build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
               const float *vecs, const uint64_t *tids_in,
@@ -12289,6 +12291,19 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
      * reload sees only the sharded artifacts. Also remove orphan shard files
      * left by a prior build with a HIGHER shard count (e.g. REINDEX 4->2). */
     remove_other_kind_artifacts(save_dir, cmd->db_oid, cmd->index_oid, ART_REMOVED_BY_BUILD_SHARDED, (uint32_t)sc);
+
+    /* If auto-sharding (shard_count=0) prepared a 1.3.20 legacy journal before
+     * BUILD resolved to >=2 shards, retire that unused daemon backup now: an
+     * immutable generation never modifies fixed-name files. */
+    if (generation)
+    {
+        char legacy_dir[640];
+        struct stat lst;
+        snprintf(legacy_dir, sizeof(legacy_dir), "%s/.legacy-reindex-%u-%u",
+                 g_index_dir, cmd->db_oid, cmd->index_oid);
+        if (lstat(legacy_dir, &lst) == 0 && S_ISDIR(lst.st_mode))
+            legacy_reindex_clear(legacy_dir);
+    }
 
     /* --- Register the entry (no more eviction past this point). --- */
     IndexEntry *e = find_index(cmd->db_oid, cmd->index_oid);
