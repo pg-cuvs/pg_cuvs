@@ -32,6 +32,7 @@
 #include <stdint.h>
 
 #include "cuvs_wrapper.h"
+#include "cuvs_cagra_fold.h"
 
 CuvsCagraResidentSearchStatus
 cuvs_legacy_graph_prepare(CuvsCagraIndex index, int device, const CuvsLegacyGraphShape *shape,
@@ -242,6 +243,60 @@ cuvs_rmm_pool_init(int device_id, size_t initial_pool_bytes, uint32_t maximum_pe
     (void)maximum_percent;
     /* A CPU shim must not claim it applied a GPU allocator. */
     return initial_pool_bytes == 0 ? 0 : 1;
+}
+
+size_t
+cuvs_fold_prepare_prefix(CuvsCagraIndex *handle, uint64_t rows, int device)
+{
+    (void) handle;
+    (void) rows;
+    (void) device;
+    return 0;
+}
+
+bool
+cuvs_fold_prefix_available(CuvsCagraIndex handle, uint64_t rows)
+{
+    (void) handle;
+    (void) rows;
+    return false;
+}
+
+bool
+cuvs_fold_prefix_expose(CuvsCagraIndex handle)
+{
+    (void) handle;
+    return false;
+}
+
+size_t cuvs_rmm_pool_admission_used(int device_id, size_t sampled_used)
+{
+    (void)device_id;
+    return sampled_used;
+}
+void *cuvs_fold_dataset_take(int device_id, size_t bytes, size_t *capacity)
+{
+    (void) device_id;
+    (void) bytes;
+    *capacity = 0;
+    return NULL;
+}
+void cuvs_fold_dataset_release(int device_id, void *lease)
+{
+    (void) device_id;
+    (void) lease;
+}
+void cuvs_fold_dataset_prime(int device_id, size_t bytes)
+{
+    (void) device_id;
+    (void) bytes;
+}
+void cuvs_fold_dataset_enable(int enabled) { (void)enabled; }
+
+size_t cuvs_fold_dataset_idle_bytes(int device_id)
+{
+    (void) device_id;
+    return 0;
 }
 
 int

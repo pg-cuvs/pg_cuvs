@@ -223,7 +223,7 @@ src/cuvs_wrapper.o: src/cuvs_wrapper.cu src/cuvs_wrapper.h src/cuvs_hnsw_sdk_pla
                     src/cuvs_hnsw_nn_sdk_params.cuh src/cuvs_hnsw_nn_precision.h src/cuvs_hnsw_nn_capacity.h src/cuvs_hnsw_nn_upper_contract.h src/cuvs_hnsw_nn_center.h \
                     src/cuvs_failed_allocation.hpp src/cuvs_rmm_failure_resource.hpp src/cuvs_search_staging.hpp src/cuvs_cagra_graph_probe.cuh \
                     src/cuvs_cagra_fold.h src/cuvs_cagra_fold_capacity.h src/cuvs_cagra_fold_sdk.hpp \
-                    src/cuvs_page_overlay_gpu_rmm.hpp src/.cuvs-fold-mode
+                    src/cuvs_page_overlay_gpu_rmm.hpp src/cuvs_fold_standby.hpp src/cuvs_fold_prefix.hpp src/.cuvs-fold-mode
 	$(CUVS_SDK_PLAN_NOTE)
 	$(NVCC) $(NVCC_FLAGS) $(CUVS_SDK_PLAN_FLAGS) $(CUVS_FOLD_CPPFLAGS) -I$(CUVS_INCLUDE) -I$(CUVS_RAPIDS_INCLUDE) -I./src -c $< -o $@
 
@@ -2182,3 +2182,19 @@ test-extend-restart: server
 test-extend-restart-journal: server-test
 	PG_CONFIG=$(PG_CONFIG) CASES="torn damaged replay_batch fault_fsync fault_replay" \
 	    bash infra/scripts/tests/extend-restart-e2e.sh ./$(SERVER_TEST_BIN)
+
+
+.PHONY: test-fold-standby
+EXTRA_CLEAN += test-fold-standby
+test-unit: test-fold-standby
+test-fold-standby:
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -I src test/unit/test_fold_standby.cpp -lpthread -o $@
+	./$@
+
+
+.PHONY: test-fold-prefix
+EXTRA_CLEAN += test-fold-prefix
+test-unit: test-fold-prefix
+test-fold-prefix:
+	$(CXX) -std=c++17 -Wall -Wextra -Werror -I src test/unit/test_fold_prefix.cpp -lpthread -o $@
+	./$@

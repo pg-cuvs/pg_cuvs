@@ -42,6 +42,7 @@
 #include "cuvs_cagra_fold.h"
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 #include "cuvs_cagra_fold_capacity.h"
+#include "cuvs_fold_prefix_charge.h"
 #endif
 #if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
 #include "cuvs_page_recovery.h"
@@ -730,6 +731,9 @@ typedef struct PageCagraGraph
     uint32_t fold_live_base_slot;
     uint64_t fold_protected_us;
 #endif
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    CuvsFoldPrefixCharge *prefix_charge;
+#endif
 } PageCagraGraph;
 
 /* An initialized token belongs to one fold and must be released on all
@@ -969,6 +973,13 @@ static uint64_t g_page_fold_offer_order;
 static uint64_t g_page_daemon_id;
 static pthread_once_t g_page_daemon_once = PTHREAD_ONCE_INIT;
 static size_t g_page_graph_bytes[CUVS_MAX_GPUS];
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+/* Keep this optional until measured under native foreground pressure. */
+static uint32_t g_page_fold_prefix_percent;
+/* Held across one optional copy. An unconfirmed copy keeps this gate. */
+static bool g_page_fold_prefix_copy_active[CUVS_MAX_GPUS];
+static size_t g_page_fold_prefix_quarantined_bytes[CUVS_MAX_GPUS];
+#endif
 static CuvsPageOverlayBudget g_page_overlay_budget;
 #ifdef CUVS_PAGE_OVERLAY_GPU
 static uint32_t g_page_gpu_min_rows;
@@ -1064,6 +1075,13 @@ finish_page_graph_dispose(PageCagraGraph *entry)
         free(boot);
     }
     g_page_graph_bytes[entry->gpu] -= entry->bytes + entry->bf_bytes[0] + entry->bf_bytes[1];
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (entry->prefix_charge && cuvs_fold_prefix_charge_drop(entry->prefix_charge))
+    {
+        g_page_graph_bytes[entry->gpu] -= entry->prefix_charge->capacity;
+        free(entry->prefix_charge);
+    }
+#endif
     defer_page_overlay_release(entry->overlay.head);
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     defer_page_overlay_release(entry->proxy_rows);
@@ -1228,9 +1246,10 @@ page_graph_fold_unpin(PageGraphFoldRef *ref)
  * still active. Ownership of handle moves only on success. The caller has
  * reserved device capacity and built the same contiguous prefix. */
 static inline bool
-page_graph_register_fold_locked(const PageGraphFoldRef *source,
-                                 const CuvsPageFoldEvent *event,
-                                 CuvsCagraIndex handle, size_t bytes)
+page_graph_register_fold_storage_locked(const PageGraphFoldRef *source,
+                                        const CuvsPageFoldEvent *event,
+                                        CuvsCagraIndex handle, size_t bytes,
+                                        bool share_prefix)
 {
     const PageCagraGraph *entry;
     PageCagraGraph *parent = source->entry;
@@ -1254,7 +1273,12 @@ page_graph_register_fold_locked(const PageGraphFoldRef *source,
     if (parent->user_pinned)
     {
         size_t charge = page_pin_charge_on(parent, parent->gpu);
-        if (bytes > charge && !pin_budget_allows_locked(parent->gpu, bytes - charge))
+        size_t next_charge = bytes;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        if (share_prefix && parent->prefix_charge)
+            next_charge = cuvs_admission_sat_add(next_charge, parent->prefix_charge->capacity);
+#endif
+        if (next_charge > charge && !pin_budget_allows_locked(parent->gpu, next_charge - charge))
             return false;
     }
 
@@ -1295,6 +1319,21 @@ page_graph_register_fold_locked(const PageGraphFoldRef *source,
     candidate->recovery_physical_dead = parent->recovery_physical_dead;
     memcpy(candidate->storage_root, parent->storage_root, sizeof(candidate->storage_root));
 #endif
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (share_prefix)
+    {
+        if (!parent->prefix_charge || parent->prefix_charge->owners == SIZE_MAX ||
+            !cuvs_fold_prefix_expose(handle))
+        {
+            free(candidate);
+            return false;
+        }
+        candidate->prefix_charge = parent->prefix_charge;
+        ++candidate->prefix_charge->owners;
+    }
+#else
+    (void)share_prefix;
+#endif
     candidate->bytes = bytes;
     candidate->registered_order = ++g_page_access;
     candidate->fold_event = *event;
@@ -1302,6 +1341,14 @@ page_graph_register_fold_locked(const PageGraphFoldRef *source,
     g_page_graph_bytes[parent->gpu] += bytes;
     parent->fold_candidate = candidate;
     return true;
+}
+
+static inline bool
+page_graph_register_fold_locked(const PageGraphFoldRef *source,
+                                const CuvsPageFoldEvent *event,
+                                CuvsCagraIndex handle, size_t bytes)
+{
+    return page_graph_register_fold_storage_locked(source, event, handle, bytes, false);
 }
 
 /* A boot ID is opaque. Remember replaced IDs for this graph lineage so a
@@ -1674,6 +1721,12 @@ static pthread_cond_t g_page_bf_finished = PTHREAD_COND_INITIALIZER;
 /* One producer per device. Admission waits with the registry unlocked. */
 static bool g_fold_active[CUVS_MAX_GPUS];
 static size_t g_fold_claim[CUVS_MAX_GPUS];
+
+static size_t
+fold_pool_reservation(size_t peak, size_t already_allocated)
+{
+    return already_allocated < peak ? peak - already_allocated : 0;
+}
 static unsigned g_fold_waiters[CUVS_MAX_GPUS];
 static pthread_cond_t g_fold_finished = PTHREAD_COND_INITIALIZER;
 static pthread_t g_fold_threads[CUVS_MAX_GPUS];
@@ -2375,6 +2428,9 @@ total_vram_used(int device_id)
     {
         total += g_pending_build_vram[device_id] + g_page_graph_bytes[device_id] +
                  g_legacy_graph_reserved[device_id];
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        total += g_page_fold_prefix_quarantined_bytes[device_id];
+#endif
 #ifdef CUVS_PAGE_OVERLAY_GPU
         total += g_page_gpu_live[device_id];
 #endif
@@ -6677,6 +6733,19 @@ static size_t page_fold_reclaim_unoffered_locked(int device);
  */
 enum { ROOM_RECHECK_ADMISSION = 1 };
 
+/* Only the current graph of a lineage is a policy victim. Shared
+ * ancestors, candidates and detached handles can still own its dataset. */
+static size_t
+page_graph_evict_bytes(const PageCagraGraph *page)
+{
+    size_t bytes = page->bytes + page->bf_bytes[0] + page->bf_bytes[1];
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (page->prefix_charge && page->prefix_charge->owners == 1)
+        bytes += page->prefix_charge->capacity;
+#endif
+    return bytes;
+}
+
 static int
 make_room_checked(int device_id, CuvsRequester rq, uint64_t need, int slot_mode,
           CuvsEvictPick *pick_out, bool allow_fold_candidates, bool preview, bool permit_reads,
@@ -6728,7 +6797,7 @@ make_room_checked(int device_id, CuvsRequester rq, uint64_t need, int slot_mode,
                 .last_use = superseded ? 0 : page->last_search,
                 .loaded_at = superseded ? 0 : page->loaded_at,
                 .hits = page->hits,
-                .bytes = page->bytes + page->bf_bytes[0] + page->bf_bytes[1],
+                .bytes = page_graph_evict_bytes(page),
             };
             keys[n].page = page;
             n++;
@@ -6787,6 +6856,7 @@ make_room_checked(int device_id, CuvsRequester rq, uint64_t need, int slot_mode,
                     link = &(*link)->next;
                 if (*link && page_graph_reclaimable(*link))
                 {
+                    unit = page_graph_evict_bytes(*link);
                     LOG_INFO("[page-evict] %u/%u incarnation=%016llx bytes=%llu\n",
                              key.page->db_oid, key.page->index_oid,
                              (unsigned long long) key.page->index_nonce,
@@ -6889,6 +6959,61 @@ release_build_vram(size_t needed, int device_id)
 }
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
+static CuvsFoldPrefixCharge *
+page_fold_prepare_base_locked(CuvsCagraIndex *handle, int device,
+                              size_t final, size_t reserved, size_t *extra_claim)
+{
+    CuvsCagraFoldShape shape;
+    *extra_claim = 0;
+    if (!g_page_fold_prefix_percent || !*handle || !g_rmm_pool_limits[device] ||
+        g_page_fold_prefix_copy_active[device] ||
+        cuvs_cagra_fold_shape(*handle, &shape) != 0 || shape.stride != shape.dim ||
+        shape.rows >= UINT32_MAX || !shape.dim)
+        return NULL;
+    uint64_t capacity_rows = shape.rows +
+        (shape.rows * g_page_fold_prefix_percent + 99) / 100;
+    uint64_t dataset = cuvs_admission_sat_mul(capacity_rows, shape.dim * sizeof(float));
+    uint64_t adjacency = cuvs_admission_sat_mul(shape.rows, shape.degree * sizeof(uint32_t));
+    uint64_t replacement = cuvs_admission_sat_add(
+        cuvs_admission_sat_add(dataset, adjacency), CUVS_CAGRA_FOLD_WORKSPACE_MARGIN);
+    /* Peak includes the old graph while the replacement is being copied.
+     * Use only this build's existing reservation. Growing the reservation
+     * here can take a second dataset's worth of headroom from other tenants. */
+    if (capacity_rows >= UINT32_MAX || replacement >= CUVS_ADMISSION_BYTES_SATURATED ||
+        reserved < final || replacement > reserved - final)
+        return NULL;
+    CuvsFoldPrefixCharge *charge = calloc(1, sizeof(*charge));
+    if (!charge)
+        return NULL;
+    g_page_fold_prefix_copy_active[device] = true;
+    pthread_mutex_unlock(&g_index_mutex);
+    size_t actual = cuvs_fold_prepare_prefix(handle, capacity_rows, device);
+    pthread_mutex_lock(&g_index_mutex);
+    if (actual == SIZE_MAX)
+    {
+        /* Before BUILD releases its claim, preserve it as charged storage.
+         * The copy gate stays closed until the daemon restarts. */
+        g_page_fold_prefix_quarantined_bytes[device] = reserved;
+        free(charge);
+        LOG_WARN("[fold_prefix] gpu=%d quarantined_claim=%zu\n", device, reserved);
+        return NULL;
+    }
+    g_page_fold_prefix_copy_active[device] = false;
+    if (!actual)
+    {
+        free(charge);
+        return NULL;
+    }
+    /* The wrapper only reports a padded allocation larger than the source. */
+    *extra_claim = actual - shape.rows * shape.dim * sizeof(float);
+    charge->capacity = actual;
+    charge->owners = 1;
+    LOG_INFO("[fold_prefix] gpu=%d event=base rows=%llu capacity_rows=%llu capacity_bytes=%zu spare_bytes=%zu\n",
+             device, (unsigned long long)shape.rows, (unsigned long long)capacity_rows,
+             actual, *extra_claim);
+    return charge;
+}
+
 static int
 page_fold_should_yield(void *context)
 {
@@ -7219,7 +7344,8 @@ static uint64_t
 admission_pool_used_now(int device_id)
 {
     CuvsRmmPoolStats st;
-    return cuvs_rmm_pool_stats(device_id, &st) == 0 ? st.used_bytes : 0;
+    return cuvs_rmm_pool_stats(device_id, &st) == 0
+        ? cuvs_rmm_pool_admission_used(device_id, st.used_bytes) : 0;
 }
 
 /* For a pool shortfall (ADR-089 amendment, SR-B1): no allocator
@@ -7724,7 +7850,7 @@ lw_admission_check(int device_id, uint64_t needed, uint32_t knn_algo, int64_t n,
     if (cuvs_rmm_pool_stats(device_id, &pool) == 0)
     {
         ws->reserved = pool.reserved_bytes;
-        ws->pool_used = pool.used_bytes;
+        ws->pool_used = cuvs_rmm_pool_admission_used(device_id, pool.used_bytes);
     }
     ws->phys_free = cuvs_vram_physical_free_bytes_on(device_id);
     ws->lw_ub = lw_ub_for_build(n, dim, intermediate_graph_degree, knn_algo);
@@ -13021,6 +13147,20 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
     PageHnswFile page_hnsw_file = {{0}};
     bool page_denied = page_build && (new_handle || build_att) &&
         !build_publish_allowed(client_fd);
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    size_t prefix_extra = 0;
+    CuvsFoldPrefixCharge *prefix_charge = NULL;
+    /* Complete optional GPU preparation before creating the checkpoint
+     * or CPU HNSW sidecar. An unconfirmed copy consumes the handle. */
+    if (g_page_fold_prefix_percent && page_build && !page_denied && !build_att && new_handle)
+    {
+        pthread_mutex_lock(&g_index_mutex);
+        if (g_n_indexes + g_n_page_graphs < g_max_indexes)
+            prefix_charge = page_fold_prepare_base_locked(&new_handle, target_gpu, final, needed,
+                                                         &prefix_extra);
+        pthread_mutex_unlock(&g_index_mutex);
+    }
+#endif
     int page_status = page_build && new_handle && !page_denied ?
         persist_page_build(cmd, page_build, page_root, new_handle, target_gpu,
                            &page_graph_nonce, &page_cpu_hnsw, &page_hnsw_file) : 0;
@@ -13156,6 +13296,12 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
             entry->hnsw_file = page_hnsw_file;
             entry->bytes = final;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
+            if (prefix_charge)
+            {
+                entry->prefix_charge = prefix_charge;
+                entry->bytes = final + prefix_extra - prefix_charge->capacity;
+                prefix_charge = NULL;
+            }
             entry->boundary.graph_rows = entry->n_slots;
             entry->saved_head = (CuvsPageRecoveryHead) {
                 .graph_nonce = entry->graph_nonce, .n_slots = entry->n_slots,
@@ -13167,6 +13313,10 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
             g_page_graphs = entry;
             ++g_n_page_graphs;
             g_page_graph_bytes[target_gpu] += final;
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+            if (entry->prefix_charge)
+                g_page_graph_bytes[target_gpu] += prefix_extra;
+#endif
 #ifdef CUVS_TEST_HOOKS
             if (fixture_bf)
             {
@@ -13186,6 +13336,9 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
                 cuvs_hnsw_free(page_cpu_hnsw);
             cuvs_cagra_free(new_handle, target_gpu);
         }
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+        free(prefix_charge);
+#endif
         if (page_status == 0 && (page_build->flags & CUVS_PAGE_BUILD_DEFER_LEGACY))
             ++g_page_deferral_epoch;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -15769,7 +15922,7 @@ handle_stats(int client_fd, const CuvsCmdFrame *cmd)
         s->dim              = page->dim;
         s->metric           = page->metric;
         s->n_vecs           = (int64_t)page->n_slots;   /* graph rows, dead slots included */
-        s->vram_bytes       = page->bytes + page->bf_bytes[0] + page->bf_bytes[1];
+        s->vram_bytes       = page_pin_bytes(page);
         s->resident         = 1;
         fill_search_stats(s, &page->stats);
         s->last_requested_k = page->last_requested_k;
@@ -19602,7 +19755,8 @@ static uint64_t
 hnsw_pool_used(int device)
 {
     CuvsRmmPoolStats st;
-    return cuvs_rmm_pool_stats(device, &st) == 0 ? st.used_bytes : 0;
+    return cuvs_rmm_pool_stats(device, &st) == 0
+        ? cuvs_rmm_pool_admission_used(device, st.used_bytes) : 0;
 }
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -20152,7 +20306,12 @@ static const char *k_unload_warning =
 static size_t
 page_pin_bytes(const PageCagraGraph *page)
 {
-    return page->bytes + page->bf_bytes[0] + page->bf_bytes[1];
+    size_t bytes = page->bytes + page->bf_bytes[0] + page->bf_bytes[1];
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+    if (page->prefix_charge)
+        bytes += page->prefix_charge->capacity;
+#endif
+    return bytes;
 }
 
 /* Reserve any growth of an offered generation before PostgreSQL commits it. */
@@ -20961,7 +21120,7 @@ page_status_row(TextBuf *b, const PageCagraGraph *page)
     tb_printf(b, "%u\t%u\tresident\tpage_cagra\t%d\t%zu\t%lld\t%lld\t%u\t%d\t0\t%lld\t%d"
                  "\tnone\t1\t0\tincarnation:%016llx\t0\t0\t\t-1\t0\t1\n",
               page->db_oid, page->index_oid, page->gpu,
-              page->bytes + page->bf_bytes[0] + page->bf_bytes[1],
+              page_pin_bytes(page),
               (long long) page->last_search, (long long) page->loaded_at, page->hits,
               page->user_pinned,
               (long long) protect_until, eligible, (unsigned long long) page->index_nonce);
@@ -21985,6 +22144,22 @@ page_fold_configure(void)
 {
     const char *batch = getenv("CUVS_PAGE_FOLD_BATCH_ROWS");
     const char *profile = getenv("CUVS_PAGE_FOLD_PROFILE");
+    const char *headroom = getenv("CUVS_PAGE_FOLD_HEADROOM_PERCENT");
+
+    if (headroom)
+    {
+        char *end;
+        errno = 0;
+        unsigned long value = strtoul(headroom, &end, 10);
+
+        if (*headroom < '0' || *headroom > '9' || *end || errno || value > 100)
+            LOG_WARN("[fold_prefix] CUVS_PAGE_FOLD_HEADROOM_PERCENT must be 0..100; disabled\n");
+        else
+            g_page_fold_prefix_percent = (uint32_t)value;
+        LOG_INFO("[fold_prefix] headroom_percent=%u\n", g_page_fold_prefix_percent);
+    }
+
+    cuvs_fold_dataset_enable(g_page_fold_prefix_percent != 0);
 
     if (batch)
     {
@@ -22318,6 +22493,8 @@ page_fold_run(int device)
     const void *result_device_graph = NULL;
     float *rows = NULL;
     size_t peak, limit, used, host_bytes, host_mirror_charge = 0;
+    size_t standby_bytes = 0, pool_credit = 0;
+    void *standby = NULL;
     uint64_t pending, retained, claim;
     uint32_t max_positions = control.optimized ? g_page_fold_batch_rows : PAGE_FOLD_MAX_POSITIONS;
     uint32_t wanted, dim, base_sample, proxy_count;
@@ -22393,6 +22570,13 @@ retry_admission:
     if (claim >= CUVS_ADMISSION_BYTES_SATURATED || claim > SIZE_MAX)
         goto defer;
     peak = (size_t) claim;
+    size_t dataset_bytes = (shape.rows + wanted + proxy_count) * shape.stride * sizeof(float);
+    if (parent->prefix_charge && control.optimized && !proxy_count &&
+        cuvs_fold_prefix_available(parent->handle, shape.rows + wanted))
+    {
+        control.append_dataset = true;
+        peak -= dataset_bytes;
+    }
     limit = budget_eff_bytes(device);
     used = total_vram_used(device);
     if ((limit && (used >= limit || peak > limit - used)) || peak > gpu_free_vram_bytes(device))
@@ -22425,9 +22609,34 @@ retry_admission:
     old_handle = page_graph_fold_pin_locked(parent, &source);
     if (!old_handle)
         goto defer;
+    /* Move the idle block out of the foreground reclaim slot before
+     * crediting it to this fold. A losing take earns no credit. */
+    const size_t idle_bytes = g_page_fold_prefix_percent && control.optimized && !control.append_dataset
+        ? cuvs_fold_dataset_idle_bytes(device) : 0;
+    if (idle_bytes)
+    {
+        standby = cuvs_fold_dataset_take(device, dataset_bytes, &standby_bytes);
+        if (!standby && (idle_bytes >= dataset_bytes || page_fold_should_yield(&device)))
+            goto defer;
+        if (standby_bytes > peak)
+        {
+            /* Do not turn an oversized idle block into unreserved live
+             * storage for a smaller graph on the same device. */
+            cuvs_fold_dataset_release(device, standby);
+            standby = NULL;
+            standby_bytes = 0;
+        }
+        if (standby)
+        {
+            pool_credit = standby_bytes;
+            control.dataset_standby = &standby;
+        }
+    }
     snapshot = parent->overlay.head;
     cuvs_page_overlay_retain(snapshot);
     reserve_build_vram(peak, device);
+    if (g_rmm_pool_limits[device] > 0)
+        g_pending_rmm_build_vram[device] -= peak - fold_pool_reservation(peak, pool_credit);
     g_fold_claim[device] = peak;
     __atomic_store_n(&g_fold_active[device], true, __ATOMIC_SEQ_CST);
 #ifdef CUVS_PAGE_OVERLAY_GPU
@@ -22436,9 +22645,9 @@ retry_admission:
 #endif
     uint64_t started = admission_mono_us();
     pthread_mutex_unlock(&g_index_mutex);
-    LOG_INFO("[page_fold_begin] gpu=%d db=%u index=%u positions=%u reserve=%zu mono_us=%llu daemon_id=%llu\n",
+    LOG_INFO("[page_fold_begin] gpu=%d db=%u index=%u positions=%u reserve=%zu mono_us=%llu daemon_id=%llu standby_credit=%zu\n",
              device, event.db_oid, event.index_oid, wanted, peak,
-             (unsigned long long) started, (unsigned long long) event.daemon_id);
+             (unsigned long long) started, (unsigned long long) event.daemon_id, pool_credit);
 
     uint64_t staging_started = 0;
     if (g_page_fold_profile)
@@ -22554,7 +22763,22 @@ retry_admission:
     {
         pthread_mutex_lock(&g_index_mutex);
         if (!page_fold_should_yield(&device))
-            offered = page_graph_register_fold_locked(&source, &event, new_handle, (size_t) retained);
+        {
+            size_t actual_dataset = (shape.rows + proxy_count + event.positions) *
+                shape.stride * sizeof(float);
+            size_t extra = standby_bytes > actual_dataset ? standby_bytes - actual_dataset : 0;
+            if (control.append_dataset)
+                offered = page_graph_register_fold_storage_locked(&source, &event, new_handle,
+                    (size_t)retained - actual_dataset, true);
+            else
+                offered = page_graph_register_fold_locked(&source, &event, new_handle,
+                                                          (size_t)retained + extra);
+            if (offered && control.append_dataset)
+                LOG_INFO("[fold_prefix] gpu=%d event=append rows=%llu capacity_bytes=%zu spare_bytes=%zu graph=%llu\n",
+                         device, (unsigned long long)(shape.rows + event.positions),
+                         parent->prefix_charge->capacity, parent->prefix_charge->capacity - actual_dataset,
+                         (unsigned long long)event.graph_nonce);
+        }
         if (offered)
         {
             if (control.host_graph && result_device_graph)
@@ -22569,6 +22793,8 @@ retry_admission:
                     .rows = candidate->n_slots, .degree = shape.degree,
                 };
             }
+            if (g_rmm_pool_limits[device] > 0)
+                g_pending_rmm_build_vram[device] += pool_credit;
             release_build_vram(peak, device);
             g_fold_claim[device] = 0;
         }
@@ -22578,6 +22804,8 @@ retry_admission:
         page_fold_host_graph_release(&cache);
     if (new_handle && !offered)
         cuvs_cagra_free(new_handle, device);
+    if (standby)
+        cuvs_fold_dataset_release(device, standby);
     cuvs_page_overlay_release(staging);
     cuvs_page_overlay_release(snapshot);
     page_graph_fold_unpin(&source);
@@ -22585,8 +22813,30 @@ retry_admission:
     pthread_mutex_lock(&g_index_mutex);
     if (!offered)
     {
+        if (g_rmm_pool_limits[device] > 0)
+            g_pending_rmm_build_vram[device] += pool_credit;
         release_build_vram(peak, device);
         g_fold_claim[device] = 0;
+    }
+
+    /* Prime a replaceable buffer for one more batch while this fold still
+     * owns the foreground-yield hook. No extra backing may be grown. */
+    if (g_page_fold_prefix_percent && offered && control.optimized &&
+        !control.append_dataset && g_rmm_pool_limits[device] > 0 &&
+        !page_fold_should_yield(&device))
+    {
+        uint64_t next = cuvs_admission_sat_mul(shape.rows + proxy_count +
+            (uint64_t)event.positions + max_positions,
+            cuvs_admission_sat_mul(shape.stride, sizeof(float)));
+        limit = budget_eff_bytes(device);
+        used = total_vram_used(device);
+        if (next <= SIZE_MAX && next <= gpu_free_vram_bytes(device) &&
+            (!limit || (used < limit && next <= limit - used)))
+        {
+            pthread_mutex_unlock(&g_index_mutex);
+            cuvs_fold_dataset_prime(device, next);
+            pthread_mutex_lock(&g_index_mutex);
+        }
     }
 #ifdef CUVS_PAGE_OVERLAY_GPU
     /* The pool may have enough aggregate bytes and still refuse a backing
@@ -22648,6 +22898,8 @@ defer:
     }
 #endif
     pthread_mutex_unlock(&g_index_mutex);
+    if (source.entry)
+        page_graph_fold_unpin(&source);
     return;
 #ifdef CUVS_PAGE_OVERLAY_GPU
 reclaim_cache:
@@ -23810,12 +24062,14 @@ page_gpu_reserve(int device, size_t bytes)
     if (!g_fold_active[device] && !g_page_gpu_fold_waiting[device] && g_page_gpu_host_fold_device < 0 &&
         claimed <= cap && bytes <= cap - claimed &&
         (!limit || (used <= limit && bytes <= limit - used)) &&
-        cuvs_rmm_pool_stats(device, &stats) == 0 && stats.used_bytes <= stats.reserved_bytes)
+        cuvs_rmm_pool_stats(device, &stats) == 0)
     {
-        uint64_t available = stats.reserved_bytes - stats.used_bytes;
+        size_t pool_used = cuvs_rmm_pool_admission_used(device, stats.used_bytes);
         size_t pending = g_pending_rmm_build_vram[device];
 
-        if (pending <= available && bytes <= available - pending)
+        if (pool_used <= stats.reserved_bytes &&
+            pending <= stats.reserved_bytes - pool_used &&
+            bytes <= stats.reserved_bytes - pool_used - pending)
         {
             g_page_gpu_reserved[device] += bytes;
             reserve_build_vram(bytes, device);

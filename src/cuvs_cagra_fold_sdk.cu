@@ -566,9 +566,10 @@ void cuvs_cagra_fold_sdk(
     const bool direct = optimized && stride == dim && dataset.stride(0) == dim &&
                         dataset.extent(1) == dim && added.stride(0) == dim && added.extent(1) == dim;
     if (direct) {
-        RAFT_EXPECTS(dataset.data_handle() != old.data_handle() &&
+        const bool append = control && control->append_dataset;
+        RAFT_EXPECTS((dataset.data_handle() == old.data_handle()) == append &&
                      dataset.data_handle() != added.data_handle(),
-                     "Direct CAGRA fold requires an independent dataset");
+                     "Direct CAGRA fold requires exact prefix ownership");
         const size_t row_bytes = static_cast<size_t>(dim) * sizeof(float);
         const bool yield = control->should_yield != nullptr;
         const int64_t band = yield ? static_cast<int64_t>(
@@ -585,9 +586,12 @@ void cuvs_cagra_fold_sdk(
                 }
             }
         };
-        copy_rows(dataset.data_handle(), old.data_handle(), n_old);
+        if (!append)
+            copy_rows(dataset.data_handle(), old.data_handle(), n_old);
         copy_rows(dataset.data_handle() + n_old * stride, added.data_handle(), new_rows);
     } else {
+        RAFT_EXPECTS(!control || !control->append_dataset,
+                     "Shared dataset append requires the direct copy path");
         owned_host_dataset.emplace(raft::make_host_matrix<float, int64_t>(total_rows, stride));
         auto& host_dataset = *owned_host_dataset;
         if (control && control->should_yield) {

@@ -29,6 +29,13 @@ int cuvs_detect_gpus(CuvsGpuDeviceInfo *out, int max_devices);
  * Returns nonzero on init failure. */
 int cuvs_rmm_pool_init(int device_id, size_t initial_pool_bytes, uint32_t maximum_percent);
 int cuvs_rmm_pool_stats(int device_id, CuvsRmmPoolStats *out);
+/* Admission view of live pool bytes, excluding reclaimable idle fold storage. */
+size_t cuvs_rmm_pool_admission_used(int device_id, size_t sampled_used);
+void *cuvs_fold_dataset_take(int device_id, size_t bytes, size_t *capacity);
+void cuvs_fold_dataset_release(int device_id, void *lease);
+void cuvs_fold_dataset_prime(int device_id, size_t bytes);
+void cuvs_fold_dataset_enable(int enabled);
+size_t cuvs_fold_dataset_idle_bytes(int device_id);
 /* I3-B (UC-6): always-on lock-free peak of live pool bytes (0 without a
  * pool); reset sets the peak to the current live bytes. */
 size_t cuvs_rmm_pool_peak_bytes(int device_id);

@@ -16,6 +16,7 @@ size_t fixture_free(int device_id);
 #define cuvs_vram_free_bytes_on fixture_free
 #define cuvs_vram_physical_free_bytes_on fixture_free
 #define cuvs_rmm_pool_stats fixture_pool_stats
+#define cuvs_rmm_pool_admission_used fixture_pool_admission_used
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 #define cuvs_cagra_fold_shape fixture_fold_shape
 #define cuvs_cagra_fold_reuse_with_yield fixture_fold_call
@@ -41,6 +42,14 @@ size_t fixture_free(int device_id);
 #include <sys/un.h>
 
 static int failures;
+static size_t fixture_reclaimable_standby;
+
+size_t
+fixture_pool_admission_used(int device_id, size_t sampled)
+{
+    return device_id == 0 && fixture_reclaimable_standby <= sampled
+        ? sampled - fixture_reclaimable_standby : sampled;
+}
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
 
 #define MiB (UINT64_C(1) << 20)
@@ -422,6 +431,31 @@ cuvs_page_overlay_gpu_reclaim(int device)
     ++overlay_reclaims;
     pthread_mutex_unlock(&g_index_mutex);
     return true;
+}
+
+static void
+test_overlay_standby_admission(void)
+{
+    const size_t saved_limit = g_rmm_pool_limits[0];
+    const uint32_t saved_cap = g_page_gpu_cache_mib;
+    g_rmm_pool_limits[0] = POOL_USED;
+    g_page_gpu_cache_mib = 8;
+    /* The physical pool fixture is full; standby can release exactly 4 MiB. */
+    CHECK(!page_gpu_reserve(0, 4 * MiB));
+    fixture_reclaimable_standby = 4 * MiB;
+    bool reserved = page_gpu_reserve(0, 4 * MiB);
+    CHECK(reserved);
+    if (reserved)
+    {
+        bool extra = page_gpu_reserve(0, 1);
+        CHECK(!extra);
+        if (extra)
+            page_gpu_finish(0, 1, false);
+        page_gpu_finish(0, 4 * MiB, false);
+    }
+    fixture_reclaimable_standby = 0;
+    g_page_gpu_cache_mib = saved_cap;
+    g_rmm_pool_limits[0] = saved_limit;
 }
 
 static void
@@ -1569,6 +1603,7 @@ main(int argc, char **argv)
 #ifdef CUVS_PAGE_OVERLAY_GPU
         else if (strcmp(argv[1], "gpu-host-retry-vram") == 0)
         {
+            test_overlay_standby_admission();
             test_gpu_host_retry_vram(false);
             test_gpu_host_retry_vram(true);
         }

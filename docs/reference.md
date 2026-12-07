@@ -1035,6 +1035,37 @@ Supply and fold requests under host-budget pressure reclaim idle buffers
 across devices. Producers release borrowed buffers when their current fold
 finishes if a request reported pressure in the meantime.
 
+The daemon environment variable `CUVS_PAGE_FOLD_HEADROOM_PERCENT` accepts
+an integer from 0 to 100 and defaults to 0. With the default, RMM pool
+fragmentation can defer folds during sustained writes. For write-heavy
+workloads, set `CUVS_PAGE_FOLD_HEADROOM_PERCENT=10` in the daemon service
+environment and restart the daemon. Optimized append-only CAGRA page folds
+can then reuse space reserved for extra rows at BUILD. Promotion uses the
+existing BUILD reservation and the existing RMM pool backing. If the reservation
+cannot hold the original and replacement during the copy, or the pool cannot
+supply the replacement without growing, the index uses ordinary storage.
+Checkpoint recovery uses ordinary storage. Prefix sharing applies only to
+graphs created by `CREATE INDEX` or `REINDEX`. After a daemon restart, a
+reload following eviction, or a compaction rebuild, the index loads into
+ordinary storage without prefix headroom and behaves like 0% for prefix
+sharing until the next `REINDEX`. While running without prefix headroom (or
+after the reserved rows are exhausted), a long-lived snapshot holding older
+graph generations can fragment the RMM pool and stall subsequent folds.
+If CUDA cannot confirm that a promotion copy has finished, the daemon fails
+that build, retains the full build reservation as a quarantined charge (which
+can exceed the 10% prefix headroom), and disables further prefix promotion
+on the affected device until restart.
+
+Current and older graph generations can share the immutable rows of that
+dataset. The daemon charges the full capacity once and logs used rows,
+capacity and unused bytes in `[fold_prefix]`. At 10%, the reservation can
+reduce another tenant’s admission headroom near the limit by up to 10% of
+the original dataset per index, rounded up to a whole row. For one million
+768-dimensional FP32 vectors, the extra reservation is 307,200,000 bytes
+(about 293 MiB). A request near the device limit can be deferred or rejected.
+Once the reserved rows are used, a subsequent fold may need a new dataset
+allocation.
+
 With the RMM pool enabled, a fold reuses the pool's existing backing and can
 defer when that backing cannot satisfy its allocations. A fold cannot grow the
 pool's backing, which could stay resident after the fold yields to a build.
