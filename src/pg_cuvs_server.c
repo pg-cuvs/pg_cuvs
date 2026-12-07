@@ -14007,13 +14007,16 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
         return CUVS_STATUS_OK;
     }
 
+    if (cmd->k == CUVS_LEGACY_REINDEX_ABORT &&
+        g_peer_uid != (uid_t)-1 && g_peer_uid != geteuid() && identity_fd < 0)
+        return CUVS_STATUS_LEGACY_REINDEX_DEFERRED;
     if (identity_fd >= 0 && !legacy_reindex_identity_fd(identity_fd, path))
         return CUVS_STATUS_ERROR;
     if (current < 0 && identity_fd >= 0 && fstat(identity_fd, &st) == 0 && st.st_size == 0)
-        current = 0;  /* a retry after fencing the PG-owned identity */
+        current = 0;  /* a retry after fencing or recreating the PG-owned identity */
     if (cmd->k != CUVS_LEGACY_REINDEX_ABORT ||
         (current == 1 && (heap != heap_saved || (active != old && active != new_saved))) ||
-        (current != 1 && (current < 0 || lstat(marker, &st) != 0)))
+        (current != 1 && (current < 0 || (identity_fd < 0 && lstat(marker, &st) != 0))))
         return CUVS_STATUS_ERROR;
     snprintf(saved, sizeof(saved), "%s/needs-selection", dir);
     if (lstat(saved, &st) == 0)

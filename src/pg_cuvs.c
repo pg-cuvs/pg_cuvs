@@ -45,6 +45,7 @@
 #include "access/relation.h"       /* index_open/index_close (Phase 3M) */
 #include "access/parallel.h"       /* ParallelContext (ADR-034 §4A-2 parallel build) */
 #include "access/xact.h"           /* GetTransactionSnapshot (re-include safe) */
+#include "replication/message.h"   /* LogLogicalMessage: fallback when XactLastRecEnd is invalid */
 #include "optimizer/optimizer.h"   /* plan_create_index_workers (§4A-2) */
 #include "storage/shm_toc.h"       /* shm_toc for the parallel DSM (§4A-2) */
 #include "storage/dsm.h"           /* on_dsm_detach: partial cleanup when a parallel build is abandoned */
@@ -827,6 +828,21 @@ cuvs_prepare_legacy_reindex(Oid index, uint32_t new_rfn, uint32_t heap_rfn)
             ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                             errmsg("only one legacy REINDEX per index is supported in a transaction")));
     xid = U64FromFullTransactionId(GetTopFullTransactionId());
+    /* Flush the transaction's WAL record (in REINDEX, pg_class already has a
+     * record carrying this XID at XactLastRecEnd) before writing the intent so
+     * an immediate crash after ROLLBACK cannot roll nextXid back and reuse the
+     * same FullTransactionId. The LogLogicalMessage branch is a defensive
+     * fallback only for callers where XactLastRecEnd is still invalid. */
+    {
+        XLogRecPtr lsn = XactLastRecEnd;
+        if (lsn == InvalidXLogRecPtr)
+#if PG_VERSION_NUM >= 170000
+            lsn = LogLogicalMessage("pg_cuvs", "lr", 2, true, false);
+#else
+            lsn = LogLogicalMessage("pg_cuvs", "lr", 2, true);
+#endif
+        XLogFlush(lsn);
+    }
     /* A previously retired generation can leave a PG-owned receipt if
      * its backend exited after daemon publication. Never replace an active one. */
     char intent[MAXPGPATH];
@@ -3189,7 +3205,8 @@ cuvs_replay_legacy_reindex(Relation index, CuvsIndexAmCache *cache)
     if (phase == CUVS_LEGACY_REINDEX_ABORT)
     {
         char path[MAXPGPATH];
-        if (cuvs_daemon_uid >= 0 && (uid_t)cuvs_daemon_uid != geteuid())
+        if (st.st_uid != geteuid() ||
+            (cuvs_daemon_uid >= 0 && (uid_t)cuvs_daemon_uid != geteuid()))
             return cuvs_test_replay_split(index, old_rfn, new_rfn, heap_rfn, xid);
         snprintf(path, sizeof(path), "%s/needs-selection", dir);
         if (lstat(path, &st) == 0)

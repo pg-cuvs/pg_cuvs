@@ -1151,6 +1151,13 @@ installcheck-isolation-gpu:
 installcheck-tier1:
 	$(pg_regress_installcheck) $(REGRESS_OPTS) $(REGRESS_TIER1)
 
+# Split-UID transactional legacy REINDEX regression (requires root to run
+# separate postgres and cuvsd UIDs). Runs all 7 scenarios and exits non-zero
+# if any fail.
+test-legacy-split-uid: all $(SERVER_TEST_BIN)
+	BUILD_DIR=$(CURDIR) sh test/unit/test_legacy_split_uid.sh
+.PHONY: test-legacy-split-uid
+
 # Focused source-conversion regression. Also runs in both regression tiers.
 installcheck-hnsw-source:
 	$(pg_regress_installcheck) $(REGRESS_OPTS) hnsw_source_conversion hnsw_source_maintenance $(HNSW_SOURCE_FILE_TEST)

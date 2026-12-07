@@ -458,6 +458,72 @@ cuvs_test_replay_dirty(Relation index, const char *dir, unsigned old_rfn, unsign
     return result != CUVS_STATUS_OK;
 }
 
+/* Open the PG-owned build record for a split-UID restore. Recreate it with the
+ * existing 0644 build-record mode if an interrupted abort left ENOENT, or
+ * replace a daemon-owned record in a non-sticky shared directory where PG can
+ * unlink it to heal prior ownership drift without widening permissions. */
+static int
+cuvs_split_open_identity(const char *path)
+{
+    struct stat st;
+    bool created = false;
+    int fd = OpenTransientFile(path, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0 && errno == EACCES &&
+        lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid != geteuid() &&
+        unlink(path) == 0)
+        errno = ENOENT;
+    if (fd < 0 && errno == ENOENT)
+    {
+        fd = OpenTransientFile(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0)
+            return -1;
+        created = true;
+        if (fchmod(fd, 0644) != 0 || !cuvs_legacy_pg_sync_dir(cuvs_index_dir))
+        {
+            CloseTransientFile(fd);
+            unlink(path);
+            return -1;
+        }
+    }
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid())
+    {
+        CloseTransientFile(fd);
+        if (created)
+            unlink(path);
+        return -1;
+    }
+    return fd;
+}
+
+/* Remove PG-owned live .delta / .deltaproof before stamping the preserved
+ * archive copy so link-count ctime changes happen before manifest creation and
+ * a different-UID daemon in a sticky directory never hits EPERM on unlink. */
+static bool
+cuvs_split_unlink_pg_deltas(Oid index_oid)
+{
+    char path[MAXPGPATH];
+    struct stat st;
+    for (size_t i = 0; i < lengthof(legacy_pg_parts); i++)
+    {
+        snprintf(path, sizeof(path), "%s/%u_%u.%s", cuvs_index_dir,
+                 MyDatabaseId, index_oid, legacy_pg_parts[i]);
+        if (lstat(path, &st) != 0)
+        {
+            if (errno == ENOENT)
+                continue;
+            return false;
+        }
+        if (S_ISREG(st.st_mode) && st.st_uid == geteuid())
+        {
+            if (unlink(path) != 0 && errno != ENOENT)
+                return false;
+        }
+    }
+    return true;
+}
+
 /* The backend keeps its files private. The daemon lends read-only source
  * descriptors and holds its per-index selector for the whole exchange. */
 static bool
@@ -493,7 +559,7 @@ cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint3
         {
             snprintf(path, sizeof(path), "%s/%u_%u.relfilenode", cuvs_index_dir,
                      MyDatabaseId, RelationGetRelid(index));
-            identity = OpenTransientFile(path, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
+            identity = cuvs_split_open_identity(path);
             if (identity >= 0)
                 result = cuvs_ipc_legacy_import(sock, -1, -1, identity, -1, -1);
         }
@@ -510,7 +576,8 @@ cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint3
             }
         }
         bool prepared = false;
-        if (sock >= 0 && mode == CUVS_LEGACY_EXCHANGE_SELECT)
+        if (sock >= 0 && mode == CUVS_LEGACY_EXCHANGE_SELECT &&
+            cuvs_split_unlink_pg_deltas(RelationGetRelid(index)))
         {
             MemoryContext work = AllocSetContextCreate(CurrentMemoryContext, "legacy replay selection", ALLOCSET_DEFAULT_SIZES);
             MemoryContext previous = MemoryContextSwitchTo(work);
@@ -525,7 +592,7 @@ cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint3
             snprintf(path, sizeof(path), "%s/selected.xlog", temp);
             journal = OpenTransientFile(path, O_RDONLY | O_NOFOLLOW);
             snprintf(path, sizeof(path), "%s/%u_%u.relfilenode", cuvs_index_dir, MyDatabaseId, RelationGetRelid(index));
-            identity = OpenTransientFile(path, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
+            identity = cuvs_split_open_identity(path);
             if (manifest >= 0 && journal >= 0 && identity >= 0)
                 result = cuvs_ipc_legacy_import(sock, manifest, journal, identity, sources[5], sources[8]);
         }
