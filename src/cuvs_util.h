@@ -163,6 +163,45 @@ typedef struct CuvsTidsHeader {
 #ifdef __cplusplus
 extern "C" {
 #endif
+#define CUVS_MANIFEST_MAGIC 0x54464e4du   /* 'MNFT' little-endian */
+#define CUVS_MANIFEST_FMT   1u
+#define CUVS_MANIFEST_BYTES 76
+#define CUVS_MANIFEST_BODY  56
+
+#define CUVS_KIND_CAGRA 1u
+#define CUVS_KIND_FLAT  2u
+#define CUVS_KIND_SHARD 3u
+#define CUVS_KIND_IVFPQ 4u
+#define CUVS_MANIFEST_F_VECTORS 1u   /* g<G>.vectors belongs to the generation */
+#define CUVS_MANIFEST_F_HNSW    2u   /* g<G>.hnsw belongs to the generation */
+
+typedef struct CuvsGenManifest {
+    uint64_t mv;
+    uint64_t g;
+    uint64_t dl;
+    uint32_t kind;
+    uint32_t shard_count;
+    int64_t  n_vecs;
+    uint32_t tids_crc;
+    uint32_t cagra_ident;
+    uint32_t flags;
+} CuvsGenManifest;
+
+/* Why a manifest was refused (cuvs_manifest_decode). */
+#define CUVS_MANIFEST_E_LEN    (-1)   /* shorter or longer than 76 bytes */
+#define CUVS_MANIFEST_E_MAGIC  (-2)
+#define CUVS_MANIFEST_E_FMT    (-3)   /* unknown format version: fail closed */
+#define CUVS_MANIFEST_E_SIZE   (-4)   /* size field != 56 or a pad field != 0 */
+#define CUVS_MANIFEST_E_CRC    (-5)
+#define CUVS_MANIFEST_E_FIELDS (-6)   /* kind, shard_count, g, dl or n_vecs out of range */
+
+int cuvs_manifest_encode(const CuvsGenManifest *m, unsigned char out[CUVS_MANIFEST_BYTES]);
+int cuvs_manifest_decode(const unsigned char *buf, size_t len, CuvsGenManifest *m);
+int cuvs_gen_path(char *out, size_t n, const char *dir, uint32_t db_oid,
+                  uint32_t index_oid, uint64_t g, const char *ext);
+uint64_t cuvs_random_u64(void);
+int shard_generation_record(const char *dir, uint32_t db, uint32_t idx,
+                            uint32_t rfn, CuvsGenManifest *m, int create);
 uint32_t cuvs_crc32(const void *data, size_t len);
 
 /* Streaming CRC-32 for data that does not fit in one buffer (e.g. a large

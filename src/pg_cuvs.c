@@ -2565,11 +2565,40 @@ cuvs_reloption_index_dir(Relation indexRel)
 
 /* Resolver for callers holding an open index Relation (build/insert/bulkdelete):
  * reads rd_options directly, so no relcache open. */
+#include "cuvs_shard_generation.h"
+
+static bool
+shard_build_directory(Relation rel, char path[512])
+{
+    const char *dir = cuvs_reloption_index_dir(rel);
+    char parent[512];
+    struct stat st;
+    CuvsGenManifest manifest;
+
+    if (!shard_gen_paths(dir ? dir : get_index_dir(), MyDatabaseId, RelationGetRelid(rel),
+                         rel->rd_rel->relfilenode, parent, path))
+        return false;
+    if (lstat(path, &st) != 0)
+    {
+        if (errno == ENOENT)
+            return false;
+        ereport(ERROR, (errmsg("cannot inspect shard generation directory: %m")));
+    }
+    if (!S_ISDIR(st.st_mode) ||
+        shard_generation_record(path, MyDatabaseId, RelationGetRelid(rel),
+                                rel->rd_rel->relfilenode, &manifest, 0) != 0)
+        ereport(ERROR, (errmsg("invalid shard generation descriptor")));
+    return true;
+}
+
 const char *
 cuvs_resolve_index_dir_rel(Relation indexRel)
 {
     const char *reldir = cuvs_reloption_index_dir(indexRel);
+    static char gen[512];
 
+    if (shard_build_directory(indexRel, gen))
+        return gen;
     return reldir != NULL ? reldir : get_index_dir();
 }
 
@@ -2715,7 +2744,7 @@ cuvs_resolve_index_dir(Oid index_oid)
 
     if (rel != NULL)
     {
-        const char *reldir = cuvs_reloption_index_dir(rel);
+        const char *reldir = cuvs_resolve_index_dir_rel(rel);
 
         if (reldir != NULL)
         {
@@ -5992,6 +6021,10 @@ cuvs_build_cagra_from_heap(Relation heapRel, Relation indexRel, IndexInfo *index
 static void
 cuvs_finish_legacy_cagra_build(Relation heapRel, Relation indexRel)
 {
+    char gen[512];
+
+    if (shard_build_directory(indexRel, gen))
+        return; /* daemon synced this generation's identity before BUILD returned */
     /* Phase 3C / the build record (heap compatibility for GCS, and the index identity). */
     cuvs_write_build_record(heapRel, indexRel);
 
@@ -13109,6 +13142,7 @@ cuvs_manual_rel(FunctionCallInfo fcinfo, uint32 op)
     index_close(target, NoLock);
     UnlockRelationOid(relid, AccessShareLock);
 #endif
+    cuvs_identity_oid(relid);
     rc = cuvs_ipc_manual(cuvs_socket_path, op, (uint32_t) MyDatabaseId,
                          (uint32_t) relid, msg, sizeof(msg));
     cuvs_report_build_notice(relid);

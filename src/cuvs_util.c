@@ -3026,3 +3026,169 @@ cuvs_test_replay_stamp(const char *dir, const char *name, CuvsReplayStamp *stamp
         st.st_mtim.tv_nsec, st.st_ctim.tv_sec, st.st_ctim.tv_nsec};
     return 0;
 }
+
+
+/* Isolated generation descriptor format (WBS 1.3.19 / E2-07). */
+static void
+put_le32(unsigned char *p, uint32_t v)
+{
+    int i;
+    for (i = 0; i < 4; i++)
+        p[i] = (unsigned char) (v >> (8 * i));
+}
+
+static void
+put_le64(unsigned char *p, uint64_t v)
+{
+    int i;
+    for (i = 0; i < 8; i++)
+        p[i] = (unsigned char) (v >> (8 * i));
+}
+
+static uint32_t
+get_le32(const unsigned char *p)
+{
+    uint32_t v = 0;
+    int i;
+    for (i = 0; i < 4; i++)
+        v |= (uint32_t) p[i] << (8 * i);
+    return v;
+}
+
+static uint64_t
+get_le64(const unsigned char *p)
+{
+    uint64_t v = 0;
+    int i;
+    for (i = 0; i < 8; i++)
+        v |= (uint64_t) p[i] << (8 * i);
+    return v;
+}
+
+int
+cuvs_manifest_encode(const CuvsGenManifest *m, unsigned char out[CUVS_MANIFEST_BYTES])
+{
+    memset(out, 0, CUVS_MANIFEST_BYTES);
+    put_le32(out + 0, CUVS_MANIFEST_MAGIC);
+    put_le32(out + 4, CUVS_MANIFEST_FMT);
+    put_le32(out + 8, CUVS_MANIFEST_BODY);
+    put_le64(out + 16, m->mv);
+    put_le64(out + 24, m->g);
+    put_le64(out + 32, m->dl);
+    put_le32(out + 40, m->kind);
+    put_le32(out + 44, m->shard_count);
+    put_le64(out + 48, (uint64_t) m->n_vecs);
+    put_le32(out + 56, m->tids_crc);
+    put_le32(out + 60, m->cagra_ident);
+    put_le32(out + 64, m->flags);
+    put_le32(out + 72, cuvs_crc32(out, 72));
+    return 0;
+}
+
+int
+cuvs_manifest_decode(const unsigned char *buf, size_t len, CuvsGenManifest *m)
+{
+    CuvsGenManifest t;
+
+    if (len != CUVS_MANIFEST_BYTES)
+        return CUVS_MANIFEST_E_LEN;
+    if (get_le32(buf) != CUVS_MANIFEST_MAGIC)
+        return CUVS_MANIFEST_E_MAGIC;
+    if (get_le32(buf + 4) != CUVS_MANIFEST_FMT)
+        return CUVS_MANIFEST_E_FMT;
+    if (get_le32(buf + 8) != CUVS_MANIFEST_BODY ||
+        get_le32(buf + 12) != 0 ||
+        get_le32(buf + 68) != 0)
+        return CUVS_MANIFEST_E_SIZE;
+    if (get_le32(buf + 72) != cuvs_crc32(buf, 72))
+        return CUVS_MANIFEST_E_CRC;
+
+    t.mv          = get_le64(buf + 16);
+    t.g           = get_le64(buf + 24);
+    t.dl          = get_le64(buf + 32);
+    t.kind        = get_le32(buf + 40);
+    t.shard_count = get_le32(buf + 44);
+    t.n_vecs      = (int64_t) get_le64(buf + 48);
+    t.tids_crc    = get_le32(buf + 56);
+    t.cagra_ident = get_le32(buf + 60);
+    t.flags       = get_le32(buf + 64);
+
+    if (t.g == 0 || t.dl == 0 || t.n_vecs <= 0 || t.n_vecs > CUVS_TIDS_MAX_VECS ||
+        t.kind < CUVS_KIND_CAGRA || t.kind > CUVS_KIND_IVFPQ ||
+        (t.kind == CUVS_KIND_SHARD ? (t.shard_count < 2 || t.shard_count > 256) : t.shard_count != 0) ||
+        (t.flags & ~(CUVS_MANIFEST_F_VECTORS | CUVS_MANIFEST_F_HNSW)) != 0)
+        return CUVS_MANIFEST_E_FIELDS;
+
+    *m = t;
+    return 0;
+}
+
+static int
+name_fits(char *out, size_t n, int w)
+{
+    if (w < 0 || (size_t) w >= n)
+    {
+        if (n > 0)
+            out[0] = '\0';
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
+int
+cuvs_gen_path(char *out, size_t n, const char *dir, uint32_t db_oid, uint32_t index_oid,
+              uint64_t g, const char *ext)
+{
+    return name_fits(out, n, snprintf(out, n, "%s/%u_%u.g%llu.%s", dir, db_oid, index_oid,
+                                      (unsigned long long) g, ext));
+}
+
+uint64_t
+cuvs_random_u64(void)
+{
+    uint64_t v = 0;
+    int fd = open("/dev/urandom", O_RDONLY);
+
+    if (fd >= 0)
+    {
+        ssize_t r = read(fd, &v, sizeof(v));
+        close(fd);
+        if (r != (ssize_t) sizeof(v))
+            v = 0;
+    }
+    return v;
+}
+
+/* A descriptor is created exactly once inside the private generation. Existing
+ * and damaged descriptors are never interpreted as an older fixed-name index. */
+int
+shard_generation_record(const char *dir, uint32_t db, uint32_t idx, uint32_t rfn,
+                        CuvsGenManifest *m, int create)
+{
+    char path[600];
+    unsigned char bytes[CUVS_MANIFEST_BYTES + 1];
+    FILE *f;
+    int rc = -1;
+
+    if (cuvs_gen_path(path, sizeof(path), dir, db, idx, rfn, "manifest"))
+        return -1;
+    f = fopen(path, create ? "wbx" : "rb");
+    if (!f)
+        return -1;
+    if (create)
+    {
+        if (!cuvs_manifest_encode(m, bytes) &&
+            fwrite(bytes, 1, CUVS_MANIFEST_BYTES, f) == CUVS_MANIFEST_BYTES &&
+            !fflush(f) && !fsync(fileno(f)))
+            rc = 0;
+    }
+    else
+    {
+        size_t n = fread(bytes, 1, sizeof(bytes), f);
+        if (!ferror(f) && !cuvs_manifest_decode(bytes, n, m) &&
+            m->g == rfn && m->kind == CUVS_KIND_SHARD)
+            rc = 0;
+    }
+    return fclose(f) == 0 ? rc : -1;
+}
