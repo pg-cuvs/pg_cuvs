@@ -26,6 +26,7 @@
 #include "cuvs_admission_contract.h"   /* CuvsAdmissionReason (breaker classification) */
 #include "cuvs_lw_policy.h"   /* I4 workspace rule */
 
+#include <dirent.h>
 #include <string.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -3191,4 +3192,96 @@ shard_generation_record(const char *dir, uint32_t db, uint32_t idx, uint32_t rfn
             rc = 0;
     }
     return fclose(f) == 0 ? rc : -1;
+}
+
+/* Conservative shard generation GC (WBS 1.3.19).
+ * Preserves keep_rfn (committed catalog relfilenode) and resident_rfn (if any),
+ * refuses if active_inflight > 0 or pinned != 0 or keep_rfn == 0, and prunes
+ * only confirmed obsolete/quarantined g<rfn> subdirectories. */
+static int
+remove_flat_gen_dir(const char *dir_path)
+{
+    DIR *d = opendir(dir_path);
+    struct dirent *de;
+    char child[600];
+
+    if (!d)
+        return errno == ENOENT ? 0 : -1;
+    while ((de = readdir(d)) != NULL)
+    {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        if (snprintf(child, sizeof(child), "%s/%s", dir_path, de->d_name) >= (int) sizeof(child))
+        {
+            closedir(d);
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        if (unlink(child) != 0 && errno != ENOENT)
+        {
+            closedir(d);
+            return -1;
+        }
+    }
+    closedir(d);
+    return rmdir(dir_path) == 0 || errno == ENOENT ? 0 : -1;
+}
+
+int
+cuvs_gc_shard_generations_at(const char *root_dir, uint32_t db_oid, uint32_t index_oid,
+                             uint32_t keep_rfn, uint32_t resident_rfn,
+                             int active_inflight, int pinned, int *pruned_out)
+{
+    char parent[512];
+    char child[600];
+    DIR *d;
+    struct dirent *de;
+    int pruned = 0;
+    int pfd;
+
+    if (pruned_out)
+        *pruned_out = 0;
+    if (!root_dir || !keep_rfn || active_inflight > 0 || pinned != 0)
+        return -1;
+    if (snprintf(parent, sizeof(parent), "%s/%u_%u.generations",
+                 root_dir, db_oid, index_oid) >= 440)
+        return -1;
+
+    d = opendir(parent);
+    if (!d)
+        return errno == ENOENT ? 0 : -1;
+
+    while ((de = readdir(d)) != NULL)
+    {
+        char *end = NULL;
+        unsigned long val;
+        uint32_t rfn;
+        struct stat st;
+
+        if (de->d_name[0] != 'g' || de->d_name[1] < '1' || de->d_name[1] > '9')
+            continue;
+        errno = 0;
+        val = strtoul(de->d_name + 1, &end, 10);
+        if (errno != 0 || !end || *end != '\0' || val == 0 || val > UINT32_MAX)
+            continue;
+        rfn = (uint32_t) val;
+        if (rfn == keep_rfn || (resident_rfn != 0 && rfn == resident_rfn))
+            continue;
+        if (snprintf(child, sizeof(child), "%s/%s", parent, de->d_name) >= (int) sizeof(child))
+        {
+            closedir(d);
+            return -1;
+        }
+        if (lstat(child, &st) != 0 || !S_ISDIR(st.st_mode))
+            continue;
+        if (remove_flat_gen_dir(child) == 0)
+            pruned++;
+    }
+    pfd = dirfd(d);
+    if (pruned > 0 && pfd >= 0)
+        (void) fsync(pfd);
+    closedir(d);
+    if (pruned_out)
+        *pruned_out = pruned;
+    return 0;
 }

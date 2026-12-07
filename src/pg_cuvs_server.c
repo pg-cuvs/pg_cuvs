@@ -16444,7 +16444,7 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
         }
     }
 #endif
-    if (e && e->handle && e->inflight > 0)
+    if (e && (e->handle || e->shards) && e->inflight > 0)
     {
         pthread_mutex_unlock(&g_index_mutex);
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -16529,7 +16529,8 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
 #endif
     if (rootfd >= 0)
     {
-        char name[32];
+        char name[64];
+        bool synced = false;
 
         snprintf(name, sizeof(name), "%u_%u", db, idx);
         /* DROP was committed by PostgreSQL. The subtree is a cache. */
@@ -16537,8 +16538,16 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
         if (fstatat(rootfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode))
         {
             remove_page_tree_at(rootfd, name);
-            (void) fsync(rootfd);
+            synced = true;
         }
+        snprintf(name, sizeof(name), "%u_%u.generations", db, idx);
+        if (fstatat(rootfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode))
+        {
+            remove_page_tree_at(rootfd, name);
+            synced = true;
+        }
+        if (synced)
+            (void) fsync(rootfd);
         close(rootfd);
     }
 

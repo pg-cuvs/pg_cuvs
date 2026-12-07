@@ -202,6 +202,9 @@ int cuvs_gen_path(char *out, size_t n, const char *dir, uint32_t db_oid,
 uint64_t cuvs_random_u64(void);
 int shard_generation_record(const char *dir, uint32_t db, uint32_t idx,
                             uint32_t rfn, CuvsGenManifest *m, int create);
+int cuvs_gc_shard_generations_at(const char *root_dir, uint32_t db_oid, uint32_t index_oid,
+                                 uint32_t keep_rfn, uint32_t resident_rfn,
+                                 int active_inflight, int pinned, int *pruned_out);
 uint32_t cuvs_crc32(const void *data, size_t len);
 
 /* Streaming CRC-32 for data that does not fit in one buffer (e.g. a large

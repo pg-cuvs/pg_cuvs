@@ -888,6 +888,16 @@ cuvs_prepare_legacy_build(Relation heap, Relation index, Oid build_oid, bool con
         index->rd_createSubid != InvalidSubTransactionId ||
         strcmp(cuvs_resolve_index_dir_rel(index), cuvs_index_dir) != 0)
         return;
+    /* WBS 1.3.19: a sharded-to-sharded REINDEX preserves the fixed-name
+     * generation in place and publishes into an immutable *.generations/g<rfn>
+     * directory, so it does not use the in-place .legacy-reindex journal. */
+    if (cuvs_shard_count >= 2)
+    {
+        struct stat sh_st;
+        snprintf(path, sizeof(path), "%s/%u_%u.shards", cuvs_index_dir, MyDatabaseId, build_oid);
+        if (lstat(path, &sh_st) == 0)
+            return;
+    }
     snprintf(path, sizeof(path), "%s/%u_%u.relfilenode", cuvs_index_dir, MyDatabaseId, build_oid);
     FILE *record = fopen(path, "r");
     if (!record)

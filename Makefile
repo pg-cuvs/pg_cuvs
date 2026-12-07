@@ -452,6 +452,14 @@ test-hnsw-disk-plan: test/unit/test_hnsw_disk_plan.c src/cuvs_hnsw_disk_plan.h s
 
 EXTRA_CLEAN += test-hnsw-disk-plan
 
+.PHONY: test-shard-generation
+test-unit: test-shard-generation
+test-shard-generation: test/unit/test_shard_generation.c src/cuvs_shard_generation.h src/cuvs_util.c src/cuvs_util.h
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -I src -o $@ test/unit/test_shard_generation.c src/cuvs_util.c -lcrypto $(TEST_RT_LIB)
+	./$@
+
+EXTRA_CLEAN += test-shard-generation
+
 # Source structure checks of the HNSW build routes, run by the CPU job of
 # .github/workflows/ci.yml. The three check_* scripts read src/ as text, enforce
 # the invariants the approved route design relies on, and replay planted

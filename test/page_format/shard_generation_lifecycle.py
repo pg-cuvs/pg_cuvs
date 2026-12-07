@@ -1,0 +1,310 @@
+"""End-to-end WBS 1.3.19 lifecycle verification on Linux CPU shim:
+- GC lifetime: multi-REINDEX preservation, committed DROP INDEX cleanup,
+  and PREPARE TRANSACTION / ROLLBACK PREPARED preservation.
+- Mixed-version fail-closed: future manifest format (fmt=2), non-zero pad
+  bytes, and old backend (index_relfilenode=0) against *.generations/.
+- Power-loss / crash-cut durability: strict LD_PRELOAD fsync ordering trace
+  and 4 hard SIGKILL crash-cut recovery points + peer search continuity.
+"""
+
+import argparse
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from run import Cluster
+
+
+def run_sql(pg, sql, *, must=True):
+    r = subprocess.run(
+        ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-c", sql],
+        env=pg.env,
+        text=True,
+        capture_output=True,
+        timeout=35,
+    )
+    if must and r.returncode != 0:
+        raise RuntimeError(f"SQL failed ({r.returncode}): {sql}\n{r.stderr}")
+    return r
+
+
+def start_daemon(daemon_bin, pg, log_path, extra_env=None):
+    env = dict(pg.env)
+    if extra_env:
+        env.update(extra_env)
+    f = log_path.open("w")
+    p = subprocess.Popen(
+        [daemon_bin, "--socket", pg.socket, "--index-dir", pg.indexdir, "--gpu-devices", "0"],
+        env=env,
+        stdout=f,
+        stderr=f,
+    )
+    for _ in range(500):
+        if pg.socket.is_socket():
+            return p, f
+        if p.poll() is not None:
+            f.close()
+            raise RuntimeError(f"daemon exited early ({p.returncode}): {log_path.read_text()}")
+        time.sleep(0.02)
+    p.terminate()
+    f.close()
+    raise TimeoutError("daemon startup timeout")
+
+
+def stop_daemon(p, f):
+    if p.poll() is None:
+        p.terminate()
+        p.wait(timeout=20)
+    f.close()
+
+
+def check_ann(pg, table, want_id):
+    q = f"SELECT id FROM {table} ORDER BY v <-> '[200.1,1,2,3]'::vector LIMIT 1"
+    r = run_sql(pg, f"SET enable_seqscan=off; SET cuvs.k=1; SET cuvs.debug=on; {q}")
+    assert r.stdout.strip() == str(want_id), f"{table} got {r.stdout!r}, want {want_id}"
+    assert "daemon_candidates" in r.stderr, f"{table} did not use daemon_candidates: {r.stderr}"
+
+
+def setup_base(pg):
+    run_sql(pg, "CREATE EXTENSION vector; CREATE EXTENSION pg_cuvs;")
+    for t in ("victim", "peer"):
+        run_sql(
+            pg,
+            f"SET cuvs.shard_count=2; "
+            f"CREATE TABLE {t} AS SELECT i AS id, ARRAY[i::real,1,2,3]::vector(4) AS v "
+            f"FROM generate_series(1,512) i; "
+            f"CREATE INDEX {t}_ix ON {t} USING cagra(v vector_l2_ops);",
+        )
+    oid = int(run_sql(pg, "SELECT 'victim_ix'::regclass::oid").stdout.strip())
+    rfn = int(run_sql(pg, "SELECT pg_relation_filenode('victim_ix'::regclass)").stdout.strip())
+    return oid, rfn
+
+
+def test_gc_and_prepared(bindir, daemon_bin, logs):
+    print("=== [TEST A] GC lifetime + DROP INDEX + PREPARE TRANSACTION ===", flush=True)
+    with tempfile.TemporaryDirectory(prefix="shard-gc-") as tmp:
+        (logs / "gc").mkdir(parents=True, exist_ok=True)
+        pg = Cluster(Path(tmp) / "pg", bindir, logs / "gc")
+        with (pg.data / "postgresql.conf").open("a") as conf:
+            conf.write("max_prepared_transactions = 4\n")
+        d, df = start_daemon(daemon_bin, pg, logs / "gc" / "daemon.log")
+        try:
+            pg.start()
+            oid, rfn1 = setup_base(pg)
+            gen_parent = pg.indexdir / f"5_{oid}.generations"
+
+            # REINDEX #1 (committed -> g<rfn2>)
+            run_sql(pg, "BEGIN; SET cuvs.shard_count=2; DELETE FROM victim WHERE id=200; REINDEX INDEX victim_ix; COMMIT;")
+            rfn2 = int(run_sql(pg, "SELECT pg_relation_filenode('victim_ix'::regclass)").stdout.strip())
+            assert rfn2 != rfn1 and (gen_parent / f"g{rfn2}").is_dir()
+            check_ann(pg, "victim", 201)
+
+            # Prepared transaction with REINDEX #2 -> ROLLBACK PREPARED must restore g<rfn2>
+            run_sql(
+                pg,
+                "BEGIN; SET cuvs.shard_count=2; DELETE FROM victim WHERE id=201; "
+                "REINDEX INDEX victim_ix; PREPARE TRANSACTION 'wbs1319_prep';",
+            )
+            check_ann(pg, "peer", 200)
+            run_sql(pg, "ROLLBACK PREPARED 'wbs1319_prep';")
+            assert int(run_sql(pg, "SELECT pg_relation_filenode('victim_ix'::regclass)").stdout.strip()) == rfn2
+            check_ann(pg, "victim", 201)
+
+            # REINDEX #3 (committed -> g<rfn3>): g<rfn2> must NOT be auto-pruned during REINDEX
+            run_sql(pg, "BEGIN; SET cuvs.shard_count=2; DELETE FROM victim WHERE id=201; REINDEX INDEX victim_ix; COMMIT;")
+            rfn3 = int(run_sql(pg, "SELECT pg_relation_filenode('victim_ix'::regclass)").stdout.strip())
+            assert rfn3 != rfn2 and (gen_parent / f"g{rfn2}").is_dir() and (gen_parent / f"g{rfn3}").is_dir()
+            check_ann(pg, "victim", 199)  # |199 - 200.1| = 1.1 < |202 - 200.1| = 1.9
+
+            # Committed DROP INDEX must remove fixed-name artifacts AND *.generations/
+            run_sql(pg, "DROP INDEX victim_ix;")
+            assert not gen_parent.exists(), f"DROP INDEX left generations dir: {list(gen_parent.iterdir())}"
+            check_ann(pg, "peer", 200)
+        finally:
+            pg.stop()
+            stop_daemon(d, df)
+    print("PASS [TEST A] GC lifetime + DROP INDEX + PREPARE TRANSACTION", flush=True)
+
+
+def test_mixed_version(bindir, daemon_bin, old_client_bin, logs):
+    print("=== [TEST B] Mixed-version fail-closed (future fmt, pad, old backend rfn=0) ===", flush=True)
+    with tempfile.TemporaryDirectory(prefix="shard-mixed-") as tmp:
+        (logs / "mixed").mkdir(parents=True, exist_ok=True)
+        pg = Cluster(Path(tmp) / "pg", bindir, logs / "mixed")
+        d, df = start_daemon(daemon_bin, pg, logs / "mixed" / "daemon.log")
+        try:
+            pg.start()
+            oid, _ = setup_base(pg)
+            run_sql(pg, "BEGIN; SET cuvs.shard_count=2; DELETE FROM victim WHERE id=200; REINDEX INDEX victim_ix; COMMIT;")
+            rfn2 = int(run_sql(pg, "SELECT pg_relation_filenode('victim_ix'::regclass)").stdout.strip())
+            desc = pg.indexdir / f"5_{oid}.generations" / f"g{rfn2}" / f"5_{oid}.g{rfn2}.manifest"
+            saved = desc.read_bytes()
+            assert len(saved) == 76
+
+            # B3: Old backend (index_relfilenode=0) sending CUVS_OP_LOAD when *.generations/ exists
+            r_old = subprocess.run(
+                [old_client_bin, str(pg.socket), "5", str(oid)],
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            assert r_old.returncode == 0, f"old_client check failed: {r_old.stdout} {r_old.stderr}"
+
+            # B1: Future format version fmt=2 with valid CRC -> fail closed in planner AND daemon
+            assert run_sql(pg, "SELECT pg_cuvs_unload('victim_ix')").stdout.strip() == "unloaded"
+            fut = bytearray(saved)
+            struct.pack_into("<I", fut, 4, 2)
+            struct.pack_into("<I", fut, 72, zlib.crc32(fut[:72]) & 0xFFFFFFFF)
+            desc.write_bytes(fut)
+            r_plan = run_sql(pg, "SET enable_seqscan=off; EXPLAIN SELECT id FROM victim ORDER BY v <-> '[200.1,1,2,3]'::vector LIMIT 1", must=False)
+            assert r_plan.returncode != 0, "planner must reject future manifest fmt=2"
+            r_load = run_sql(pg, "SELECT pg_cuvs_load('victim_ix')", must=False)
+            assert r_load.returncode != 0, "daemon LOAD must reject future manifest fmt=2"
+
+            # B2: Non-zero reserved pad byte (offset 68) with valid CRC -> fail closed
+            pad = bytearray(saved)
+            pad[68] = 1
+            struct.pack_into("<I", pad, 72, zlib.crc32(pad[:72]) & 0xFFFFFFFF)
+            desc.write_bytes(pad)
+            r_plan2 = run_sql(pg, "SET enable_seqscan=off; EXPLAIN SELECT id FROM victim ORDER BY v <-> '[200.1,1,2,3]'::vector LIMIT 1", must=False)
+            assert r_plan2.returncode != 0, "planner must reject non-zero manifest pad"
+            r_load2 = run_sql(pg, "SELECT pg_cuvs_load('victim_ix')", must=False)
+            assert r_load2.returncode != 0, "daemon LOAD must reject non-zero manifest pad"
+
+            # Peer unaffected throughout, and restoring descriptor recovers cleanly
+            check_ann(pg, "peer", 200)
+            desc.write_bytes(saved)
+            assert run_sql(pg, "SELECT pg_cuvs_load('victim_ix')").stdout.strip() == "loaded"
+            check_ann(pg, "victim", 201)
+        finally:
+            pg.stop()
+            stop_daemon(d, df)
+    print("PASS [TEST B] Mixed-version fail-closed", flush=True)
+
+
+def test_fsync_order_and_crash_cuts(bindir, daemon_bin, trace_so, logs):
+    print("=== [TEST C] fsync durability ordering + 4 hard crash-cut SIGKILL tests ===", flush=True)
+    # C1: Strict fsync ordering trace
+    with tempfile.TemporaryDirectory(prefix="shard-trace-") as tmp:
+        (logs / "trace").mkdir(parents=True, exist_ok=True)
+        pg = Cluster(Path(tmp) / "pg", bindir, logs / "trace")
+        trace_log = logs / "trace" / "syscalls.log"
+        d, df = start_daemon(
+            daemon_bin,
+            pg,
+            logs / "trace" / "daemon.log",
+            extra_env={
+                "LD_PRELOAD": str(trace_so),
+                "TRACE_ROOT": str(pg.indexdir),
+                "TRACE_LOG": str(trace_log),
+            },
+        )
+        try:
+            pg.start()
+            oid, _ = setup_base(pg)
+            trace_log.write_text("")  # trace only the REINDEX generation publication
+            run_sql(pg, "BEGIN; SET cuvs.shard_count=2; DELETE FROM victim WHERE id=200; REINDEX INDEX victim_ix; COMMIT;")
+            rfn2 = int(run_sql(pg, "SELECT pg_relation_filenode('victim_ix'::regclass)").stdout.strip())
+            events = [l.strip() for l in trace_log.read_text().splitlines() if l.strip()]
+
+            def idx_of(pred, start=0):
+                for i in range(start, len(events)):
+                    if pred(events[i]):
+                        return i
+                raise AssertionError(f"missing expected syscall event after {start}; log:\n" + "\n".join(events))
+
+            parent = f"5_{oid}.generations"
+            gen = f"{parent}/g{rfn2}"
+            i_mk_p = idx_of(lambda e: e.startswith("MKDIR ") and e.endswith(parent))
+            i_fs_r = idx_of(lambda e: e == f"FSYNC {pg.indexdir}", i_mk_p + 1)
+            i_mk_g = idx_of(lambda e: e.startswith("MKDIR ") and e.endswith(gen), i_fs_r + 1)
+            i_fs_p = idx_of(lambda e: e.startswith("FSYNC ") and e.endswith(parent), i_mk_g + 1)
+            i_fs_s0 = idx_of(lambda e: e.startswith("FSYNC ") and gen in e and ".s000.cagra.tmp" in e, i_fs_p + 1)
+            i_fs_tids = idx_of(lambda e: e.startswith("FSYNC ") and gen in e and ".tids.tmp" in e, i_fs_s0 + 1)
+            i_fs_sh = idx_of(lambda e: e.startswith("FSYNC ") and gen in e and ".shards.tmp" in e, i_fs_tids + 1)
+            i_rn_tids = idx_of(lambda e: e.startswith("RENAME ") and gen in e and e.endswith(".tids"), i_fs_sh + 1)
+            i_fs_rfn = idx_of(lambda e: e.startswith("FSYNC ") and gen in e and e.endswith(".relfilenode"), i_rn_tids + 1)
+            i_fs_mf = idx_of(lambda e: e.startswith("FSYNC ") and gen in e and e.endswith(".manifest"), i_fs_rfn + 1)
+            i_fs_g1 = idx_of(lambda e: e.startswith("FSYNC ") and e.endswith(gen), i_fs_mf + 1)
+            i_rn_sh = idx_of(lambda e: e.startswith("RENAME ") and gen in e and e.endswith(".shards"), i_fs_g1 + 1)
+            i_fs_g2 = idx_of(lambda e: e.startswith("FSYNC ") and e.endswith(gen), i_rn_sh + 1)
+            assert i_mk_p < i_fs_r < i_mk_g < i_fs_p < i_fs_s0 < i_fs_tids < i_fs_sh < i_rn_tids < i_fs_rfn < i_fs_mf < i_fs_g1 < i_rn_sh < i_fs_g2
+            print("PASS [TEST C1] strict fsync durability ordering verified", flush=True)
+        finally:
+            pg.stop()
+            stop_daemon(d, df)
+
+    # C2: 4 hard SIGKILL crash-cut recovery points
+    cuts = [
+        "after_mkdir_gen",
+        "after_tids_rename",
+        "after_manifest_fsync",
+        "after_shards_rename_before_dir_fsync",
+    ]
+    for cut in cuts:
+        with tempfile.TemporaryDirectory(prefix=f"shard-cut-{cut[:10]}-") as tmp:
+            cut_logs = logs / f"cut_{cut}"
+            cut_logs.mkdir(parents=True, exist_ok=True)
+            pg = Cluster(Path(tmp) / "pg", bindir, cut_logs)
+            d, df = start_daemon(
+                daemon_bin,
+                pg,
+                cut_logs / "daemon-before.log",
+                extra_env={
+                    "LD_PRELOAD": str(trace_so),
+                    "TRACE_ROOT": str(pg.indexdir),
+                    "CRASH_CUT": cut,
+                },
+            )
+            try:
+                pg.start()
+                oid, rfn1 = setup_base(pg)
+                # Trigger REINDEX -> daemon receives SIGKILL at exact cut point
+                r = run_sql(
+                    pg,
+                    "BEGIN; SET cuvs.shard_count=2; DELETE FROM victim WHERE id=200; REINDEX INDEX victim_ix; COMMIT;",
+                    must=False,
+                )
+                assert r.returncode != 0, f"cut {cut}: REINDEX unexpectedly succeeded"
+                d.wait(timeout=15)
+                assert d.returncode == -9, f"cut {cut}: expected SIGKILL (-9), got {d.returncode}"
+                df.close()
+                # Clean stale socket & restart daemon + PG cleanly (no CRASH_CUT)
+                pg.socket.unlink(missing_ok=True)
+                pg.stop()
+                d, df = start_daemon(daemon_bin, pg, cut_logs / "daemon-after.log")
+                pg.start("restart")
+                assert int(run_sql(pg, "SELECT pg_relation_filenode('victim_ix'::regclass)").stdout.strip()) == rfn1
+                check_ann(pg, "victim", 200)
+                check_ann(pg, "peer", 200)
+                # Subsequent REINDEX must succeed cleanly
+                run_sql(pg, "BEGIN; SET cuvs.shard_count=2; DELETE FROM victim WHERE id=200; REINDEX INDEX victim_ix; COMMIT;")
+                check_ann(pg, "victim", 201)
+                print(f"PASS [TEST C2] crash-cut={cut} -> recovered prior (200), peer=200, retry=201", flush=True)
+            finally:
+                pg.stop()
+                stop_daemon(d, df)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("bindir", type=Path)
+    p.add_argument("daemon", type=Path)
+    p.add_argument("trace_so", type=Path)
+    p.add_argument("old_client", type=Path)
+    p.add_argument("logs", type=Path)
+    args = p.parse_args()
+    args.logs.mkdir(parents=True, exist_ok=True)
+    test_gc_and_prepared(args.bindir.resolve(), args.daemon.resolve(), args.logs.resolve())
+    test_mixed_version(args.bindir.resolve(), args.daemon.resolve(), args.old_client.resolve(), args.logs.resolve())
+    test_fsync_order_and_crash_cuts(args.bindir.resolve(), args.daemon.resolve(), args.trace_so.resolve(), args.logs.resolve())
+
+
+if __name__ == "__main__":
+    main()
