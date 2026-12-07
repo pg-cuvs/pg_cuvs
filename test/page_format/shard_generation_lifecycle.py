@@ -372,6 +372,156 @@ def test_auto_shard_second_reindex(bindir, daemon_bin, logs):
     print("PASS [TEST D] Auto-sharding (shard_count=0) multi-REINDEX + ROLLBACK", flush=True)
 
 
+def test_p2_1_cold_generation_mark_stale(bindir, daemon_bin, logs):
+    print("=== [TEST E1] P2-1: handle_mark_stale writes .stale into cold generation dir ===", flush=True)
+    with tempfile.TemporaryDirectory(prefix="shard-p2-1-") as tmp:
+        (logs / "p2_1").mkdir(parents=True, exist_ok=True)
+        pg = Cluster(Path(tmp) / "pg", bindir, logs / "p2_1")
+        d, df = start_daemon(daemon_bin, pg, logs / "p2_1" / "daemon.log")
+        try:
+            pg.start()
+            oid, _ = setup_base(pg)
+            # Move victim_ix to an immutable generation g<rfn2>
+            run_sql(pg, "BEGIN; SET cuvs.shard_count=2; DELETE FROM victim WHERE id=200; REINDEX INDEX victim_ix; COMMIT;")
+            rfn2 = int(run_sql(pg, "SELECT pg_relation_filenode('victim_ix'::regclass)").stdout.strip())
+            gen_dir = pg.indexdir / f"5_{oid}.generations" / f"g{rfn2}"
+            assert gen_dir.is_dir()
+
+            # Evict victim_ix so daemon has e == NULL (cold generation)
+            assert run_sql(pg, "SELECT pg_cuvs_unload('victim_ix')").stdout.strip() == "unloaded"
+
+            # Trigger cuvs_mark_index_stale via ambulkdelete (cuvs.max_delta_rows=0)
+            run_sql(pg, "DELETE FROM victim WHERE id=10;")
+            vac_env = dict(pg.env)
+            vac_env["PGOPTIONS"] = "-c cuvs.max_delta_rows=0"
+            r_vac = subprocess.run(
+                ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-c", "VACUUM victim;"],
+                env=vac_env, text=True, capture_output=True, timeout=35,
+            )
+            assert r_vac.returncode == 0, f"VACUUM failed: {r_vac.stderr}"
+
+            gen_stale = gen_dir / f"5_{oid}.stale"
+            fixed_stale = pg.indexdir / f"5_{oid}.stale"
+            assert gen_stale.is_file(), f"cold generation .stale missing at {gen_stale} (fixed_stale exists={fixed_stale.exists()})"
+            assert not fixed_stale.exists(), f"stale marker leaked into fixed dir {fixed_stale}"
+
+            # Reloading the generation must observe stale = true
+            assert run_sql(pg, "SELECT pg_cuvs_load('victim_ix')").stdout.strip() == "loaded"
+            stale_flag = run_sql(
+                pg,
+                "SELECT stale FROM pg_cuvs_gpu_search_stats() WHERE index_oid = 'victim_ix'::regclass::oid",
+            ).stdout.strip()
+            assert stale_flag == "t", f"reloaded generation lost stale state: stale={stale_flag!r}"
+
+            # Also verify mismatched resident generation (rolled-back REINDEX leaves aborted gen resident):
+            # commit a clean g<rfn3>, then run a rolled-back REINDEX so daemon holds g<rfn_aborted>,
+            # then trigger mark_stale -> must mark live g<rfn3>, NOT g<rfn_aborted>.
+            run_sql(pg, "BEGIN; SET cuvs.shard_count=2; REINDEX INDEX victim_ix; COMMIT;")
+            rfn3 = int(run_sql(pg, "SELECT pg_relation_filenode('victim_ix'::regclass)").stdout.strip())
+            gen3_dir = pg.indexdir / f"5_{oid}.generations" / f"g{rfn3}"
+            assert gen3_dir.is_dir() and not (gen3_dir / f"5_{oid}.stale").exists()
+            run_sql(pg, "BEGIN; SET cuvs.shard_count=2; REINDEX INDEX victim_ix; ROLLBACK;")
+            assert int(run_sql(pg, "SELECT pg_relation_filenode('victim_ix'::regclass)").stdout.strip()) == rfn3
+            run_sql(pg, "DELETE FROM victim WHERE id=11;")
+            r_vac2 = subprocess.run(
+                ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-c", "VACUUM victim;"],
+                env=vac_env, text=True, capture_output=True, timeout=35,
+            )
+            assert r_vac2.returncode == 0, f"VACUUM #2 failed: {r_vac2.stderr}"
+            assert (gen3_dir / f"5_{oid}.stale").is_file(), f"live g{rfn3} missed .stale when aborted gen was resident"
+            assert run_sql(pg, "SELECT pg_cuvs_load('victim_ix')").stdout.strip() == "loaded"
+            stale_flag3 = run_sql(
+                pg,
+                "SELECT stale FROM pg_cuvs_gpu_search_stats() WHERE index_oid = 'victim_ix'::regclass::oid",
+            ).stdout.strip()
+            assert stale_flag3 == "t", f"live g{rfn3} lost stale state after reload: stale={stale_flag3!r}"
+        finally:
+            pg.stop()
+            stop_daemon(d, df)
+    print("PASS [TEST E1] P2-1: cold generation .stale persisted and preserved across reload", flush=True)
+
+
+def test_p2_2_early_build_failure_cleans_empty_gen_dir(bindir, daemon_bin, logs):
+    print("=== [TEST E2] P2-2: build_sharded early failure removes empty g<rfn> dir ===", flush=True)
+    with tempfile.TemporaryDirectory(prefix="shard-p2-2-") as tmp:
+        (logs / "p2_2").mkdir(parents=True, exist_ok=True)
+        pg = Cluster(Path(tmp) / "pg", bindir, logs / "p2_2")
+        # Tight 2 MiB budget + default build-evict-scope (none): initial build fits,
+        # REINDEX creates g<rfn> then fails early in shard admission (before commit_ok).
+        d, df = start_daemon(
+            daemon_bin,
+            pg,
+            logs / "p2_2" / "daemon.log",
+            extra_env={"CUVS_SHIM_GPU_COUNT": "2"},
+            extra_args=["--max-vram-mb", "2", "--rmm-scratch-permille", "0"],
+        )
+        try:
+            pg.start()
+            run_sql(pg, "CREATE EXTENSION vector; CREATE EXTENSION pg_cuvs;")
+            run_sql(
+                pg,
+                "SET cuvs.shard_count=2; "
+                "CREATE TABLE p2_v AS "
+                "SELECT i AS id, (ARRAY[i::real] || array_fill(0::real, ARRAY[63]))::vector(64) AS v "
+                "FROM generate_series(1, 8000) i; "
+                "CREATE INDEX p2_v_ix ON p2_v USING cagra(v vector_l2_ops) "
+                "WITH (graph_degree = 16, intermediate_graph_degree = 32);",
+            )
+            oid = int(run_sql(pg, "SELECT 'p2_v_ix'::regclass::oid").stdout.strip())
+            gen_parent = pg.indexdir / f"5_{oid}.generations"
+
+            r = run_sql(pg, "SET cuvs.shard_count=2; REINDEX INDEX p2_v_ix;", must=False)
+            assert r.returncode != 0, "expected early admission failure on REINDEX"
+            assert "evicting resident indexes" in r.stderr, f"unexpected error: {r.stderr}"
+
+            leftover = sorted(p.name for p in gen_parent.iterdir()) if gen_parent.exists() else []
+            assert not leftover, f"early build_sharded failure left empty generation dir(s): {leftover}"
+        finally:
+            pg.stop()
+            stop_daemon(d, df)
+    print("PASS [TEST E2] P2-2: build_sharded early failure left no empty g<rfn> dir", flush=True)
+
+
+def test_p2_3_concurrent_fixed_shard_cold_load(bindir, daemon_bin, logs):
+    print("=== [TEST E3] P2-3: concurrent cold pg_cuvs_load on fixed-name sharded index ===", flush=True)
+    with tempfile.TemporaryDirectory(prefix="shard-p2-3-") as tmp:
+        (logs / "p2_3").mkdir(parents=True, exist_ok=True)
+        pg = Cluster(Path(tmp) / "pg", bindir, logs / "p2_3")
+        d, df = start_daemon(
+            daemon_bin,
+            pg,
+            logs / "p2_3" / "daemon.log",
+            extra_env={"CUVS_SHIM_LOAD_DELAY_MS": "200"},
+        )
+        try:
+            pg.start()
+            setup_base(pg)
+            # Keep victim_ix in fixed-name sharded layout (dir == g_index_dir, no REINDEX yet)
+            assert run_sql(pg, "SELECT pg_cuvs_unload('victim_ix')").stdout.strip() == "unloaded"
+
+            # Fire two concurrent pg_cuvs_load calls against the cold fixed-name sharded index
+            p1 = subprocess.Popen(
+                ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-c", "SELECT pg_cuvs_load('victim_ix')"],
+                env=pg.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            time.sleep(0.05)
+            p2 = subprocess.Popen(
+                ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-c", "SELECT pg_cuvs_load('victim_ix')"],
+                env=pg.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            out1, err1 = p1.communicate(timeout=30)
+            out2, err2 = p2.communicate(timeout=30)
+            assert p1.returncode == 0, f"concurrent load #1 failed ({p1.returncode}): {err1}"
+            assert p2.returncode == 0, f"concurrent load #2 failed ({p2.returncode}): {err2}"
+            assert out1.strip() == "loaded", f"expected concurrent load #1 to report 'loaded', got: {out1!r}"
+            assert out2.strip() == "loaded", f"expected concurrent load #2 to hit cold-load race and report 'loaded', got: {out2!r}"
+            check_ann(pg, "victim", 200)
+        finally:
+            pg.stop()
+            stop_daemon(d, df)
+    print("PASS [TEST E3] P2-3: concurrent fixed-name sharded cold load succeeded for both callers", flush=True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("bindir", type=Path)
@@ -379,7 +529,7 @@ def main():
     p.add_argument("trace_so", type=Path)
     p.add_argument("old_client", type=Path)
     p.add_argument("logs", type=Path)
-    p.add_argument("--only", choices=["A", "B", "C", "D"], default=None)
+    p.add_argument("--only", choices=["A", "B", "C", "D", "E1", "E2", "E3"], default=None)
     args = p.parse_args()
     args.logs.mkdir(parents=True, exist_ok=True)
     if args.only in (None, "A"):
@@ -390,6 +540,12 @@ def main():
         test_fsync_order_and_crash_cuts(args.bindir.resolve(), args.daemon.resolve(), args.trace_so.resolve(), args.logs.resolve())
     if args.only in (None, "D"):
         test_auto_shard_second_reindex(args.bindir.resolve(), args.daemon.resolve(), args.logs.resolve())
+    if args.only in (None, "E1"):
+        test_p2_1_cold_generation_mark_stale(args.bindir.resolve(), args.daemon.resolve(), args.logs.resolve())
+    if args.only in (None, "E2"):
+        test_p2_2_early_build_failure_cleans_empty_gen_dir(args.bindir.resolve(), args.daemon.resolve(), args.logs.resolve())
+    if args.only in (None, "E3"):
+        test_p2_3_concurrent_fixed_shard_cold_load(args.bindir.resolve(), args.daemon.resolve(), args.logs.resolve())
 
 
 if __name__ == "__main__":

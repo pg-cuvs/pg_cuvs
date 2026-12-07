@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <time.h>
 #include <string.h>
 #include <math.h>
 #include <stdint.h>
@@ -756,7 +757,13 @@ int cuvs_cagra_serialize(CuvsCagraIndex index, const char *path, int device_id)
 { (void)device_id; return shim_write((ShimIndex *)index, path); }
 
 CuvsCagraIndex cuvs_cagra_deserialize(const char *path, int dim, int device_id)
-{ (void)dim; (void)device_id; return (CuvsCagraIndex) shim_read(path); }
+{
+    (void)dim; (void)device_id;
+    { const char *d = getenv("CUVS_SHIM_LOAD_DELAY_MS");
+      long ms = (d && d[0]) ? atol(d) : 0;
+      if (ms > 0) { struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&ts, NULL); } }
+    return (CuvsCagraIndex) shim_read(path);
+}
 
 /* Direct .cagra write: the shim has no cuVS file format, so there is nothing to lay out:
  * the daemon sees -1 and keeps using cuvs_cagra_serialize. */

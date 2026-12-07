@@ -9493,6 +9493,7 @@ cuvs_mark_index_stale(Relation indexRel)
 {
     SharedInvalidationMessage msg;
 
+    cuvs_identity_for(RelationGetRelid(indexRel), indexRel);
     (void) cuvs_ipc_mark_stale(cuvs_socket_path,
                               (uint32_t) MyDatabaseId,
                               (uint32_t) RelationGetRelid(indexRel));

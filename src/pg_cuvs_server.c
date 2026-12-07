@@ -11863,8 +11863,12 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
             else if (errno == EEXIST && lstat(parent, &st) == 0 && S_ISDIR(st.st_mode))
                 parent_ok = true;
         }
-        if (!parent_ok || mkdir(gen, 0755) != 0 || fsync_path(parent) != 0)
+        bool gen_created = false;
+        if (parent_ok && mkdir(gen, 0755) == 0)
+            gen_created = true;
+        if (!gen_created || fsync_path(parent) != 0)
         {
+            if (gen_created) (void) rmdir(gen);
             munmap(mem, total);
             send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED,
                             "cannot reserve immutable shard generation");
@@ -11891,6 +11895,7 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
     char           (*shard_final)[512] = malloc((size_t)sc * sizeof(*shard_final));
     if (!new_tids || !shards || !recs || !shard_tmp || !shard_final)
     {
+        if (generation) { (void) rmdir(save_dir); (void) fsync_path(parent); }
         free(new_tids); free(shards); free(recs); free(shard_tmp); free(shard_final);
         munmap(mem, total);
         send_error_code(client_fd, CUVS_STATUS_BUILD_FAILED, "sharded build alloc failed");
@@ -11903,6 +11908,7 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
      * and the alternative selected by pick_gpu_for_index are covered. */
     if (!page_wait_before_build_locked(client_fd, cmd, "BUILD_SHARD"))
     {
+        if (generation) { (void) rmdir(save_dir); (void) fsync_path(parent); }
         pthread_mutex_unlock(&g_index_mutex);
         free(new_tids); free(shards); free(recs); free(shard_tmp); free(shard_final);
         munmap(mem, total);
@@ -12119,6 +12125,7 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
             if (shard_tmp[j][0])
                 unlink(shard_tmp[j]);
         }
+        if (generation) { (void) rmdir(save_dir); (void) fsync_path(parent); }
         pthread_mutex_unlock(&g_index_mutex);
         free(new_tids); free(shards); free(recs); free(shard_tmp); free(shard_final);
         cuvs_set_inject_build_oom(0);   /* #82: see handle_build */
@@ -12184,6 +12191,7 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
         }
         unlink(tids_tmp);
         unlink(shards_tmp);
+        if (generation) { (void) rmdir(save_dir); (void) fsync_path(parent); }
         pthread_mutex_unlock(&g_index_mutex);
         free(new_tids); free(shards); free(recs); free(shard_tmp); free(shard_final);
         send_error_code(client_fd, persist_status, persist_error);
@@ -16372,19 +16380,33 @@ handle_mark_stale(int client_fd, const CuvsCmdFrame *cmd)
     pthread_mutex_lock(&g_index_mutex);
 
     IndexEntry *e = find_index(cmd->db_oid, cmd->index_oid);
-    if (e && !e->stale)
+    bool same_gen = e && (cmd->index_relfilenode == 0 || e->shard_count < 2 ||
+                          e->index_rfn == cmd->index_relfilenode);
+    if (same_gen && !e->stale)
     {
         e->extra_search_generation = 0;
         e->stale = 1;
         e->stale_since = now;
     }
 
-    /* Persist the marker even if the index is not currently resident, so a
-     * later load_index picks it up. Use the active shard generation directory
-     * when resident so stale state survives restart/reload. */
-    stale_file_path(stale_path, sizeof(stale_path), e ? shard_entry_dir(e) : g_index_dir,
+    /* Persist the marker even if the index is not currently resident, or if a
+     * different (e.g. rolled-back) generation is currently resident, so a later
+     * load_index of the live generation picks it up. */
+    char parent[512], gen[512];
+    const char *stale_dir = g_index_dir;
+    if (same_gen)
+        stale_dir = shard_entry_dir(e);
+    else if (cmd->index_relfilenode != 0 &&
+             shard_gen_paths(g_index_dir, cmd->db_oid, cmd->index_oid,
+                             cmd->index_relfilenode, parent, gen))
+    {
+        struct stat st;
+        if (lstat(gen, &st) == 0 && S_ISDIR(st.st_mode))
+            stale_dir = gen;
+    }
+    stale_file_path(stale_path, sizeof(stale_path), stale_dir,
                     cmd->db_oid, cmd->index_oid);
-    int fd = open(stale_path, O_WRONLY | O_CREAT, 0600);
+    int fd = open(stale_path, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
     if (fd >= 0)
         close(fd);
 
@@ -21299,16 +21321,15 @@ handle_manual(int client_fd, const CuvsCmdFrame *cmd)
                     ? load_manual_index(db, idx, dir)
                     : load_index(db, idx, CUVS_RQ_LOAD);
                 t_manual_loading = 0;
-                if (load_rc != 0 && dir == gen)
+                if (load_rc != 0)
                 {
                     IndexEntry *raced = find_index(db, idx);
                     if (raced && raced->shard_count >= 2 &&
-                        raced->index_rfn == cmd->index_relfilenode &&
-                        raced->heap_rfn == cmd->heap_relfilenode)
-                    {
+                        strcmp(shard_entry_dir(raced), dir) == 0 &&
+                        (cmd->index_relfilenode == 0 ||
+                         (raced->index_rfn == cmd->index_relfilenode &&
+                          raced->heap_rfn == cmd->heap_relfilenode)))
                         load_rc = 0;
-                        e = raced;
-                    }
                 }
                 if (load_rc != 0)
                 {
