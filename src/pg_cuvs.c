@@ -2606,9 +2606,13 @@ cuvs_resolve_index_dir_rel(Relation indexRel)
 {
     const char *reldir = cuvs_reloption_index_dir(indexRel);
     static char gen[512];
+    char tmp[512];
 
-    if (shard_build_directory(indexRel, gen))
+    if (shard_build_directory(indexRel, tmp))
+    {
+        memcpy(gen, tmp, sizeof(gen));
         return gen;
+    }
     return reldir != NULL ? reldir : get_index_dir();
 }
 
@@ -13149,10 +13153,16 @@ cuvs_manual_rel(FunctionCallInfo fcinfo, uint32 op)
         if (op == CUVS_OP_UNLOAD)
             op = CUVS_OP_UNLOAD_PAGE_LEGACY;
     }
+    cuvs_identity_for(relid, target);
     index_close(target, NoLock);
     UnlockRelationOid(relid, AccessShareLock);
+#else
+    {
+        Relation target = index_open(relid, AccessShareLock);
+        cuvs_identity_for(relid, target);
+        index_close(target, AccessShareLock);
+    }
 #endif
-    cuvs_identity_oid(relid);
     rc = cuvs_ipc_manual(cuvs_socket_path, op, (uint32_t) MyDatabaseId,
                          (uint32_t) relid, msg, sizeof(msg));
     cuvs_report_build_notice(relid);

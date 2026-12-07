@@ -22,6 +22,7 @@
 #endif
 
 #include "cuvs_util.h"
+#include "cuvs_shard_generation.h"
 #include "cuvs_ipc.h"   /* CUVS_STATUS_* defines (PG-free, CUDA-free) */
 #include "cuvs_admission_contract.h"   /* CuvsAdmissionReason (breaker classification) */
 #include "cuvs_lw_policy.h"   /* I4 workspace rule */
@@ -3197,34 +3198,35 @@ shard_generation_record(const char *dir, uint32_t db, uint32_t idx, uint32_t rfn
 /* Conservative shard generation GC (WBS 1.3.19).
  * Preserves keep_rfn (committed catalog relfilenode) and resident_rfn (if any),
  * refuses if active_inflight > 0 or pinned != 0 or keep_rfn == 0, and prunes
- * only confirmed obsolete/quarantined g<rfn> subdirectories. */
+ * only confirmed obsolete/quarantined g<rfn> subdirectories using openat/O_NOFOLLOW
+ * and unlinkat to avoid symlink-following TOCTOU. */
 static int
-remove_flat_gen_dir(const char *dir_path)
+remove_flat_gen_dir_at(int parent_fd, const char *name)
 {
-    DIR *d = opendir(dir_path);
+    int cfd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    DIR *d;
     struct dirent *de;
-    char child[600];
 
-    if (!d)
+    if (cfd < 0)
         return errno == ENOENT ? 0 : -1;
+    d = fdopendir(cfd);
+    if (!d)
+    {
+        close(cfd);
+        return -1;
+    }
     while ((de = readdir(d)) != NULL)
     {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
             continue;
-        if (snprintf(child, sizeof(child), "%s/%s", dir_path, de->d_name) >= (int) sizeof(child))
-        {
-            closedir(d);
-            errno = ENAMETOOLONG;
-            return -1;
-        }
-        if (unlink(child) != 0 && errno != ENOENT)
+        if (unlinkat(cfd, de->d_name, 0) != 0 && errno != ENOENT)
         {
             closedir(d);
             return -1;
         }
     }
     closedir(d);
-    return rmdir(dir_path) == 0 || errno == ENOENT ? 0 : -1;
+    return (unlinkat(parent_fd, name, AT_REMOVEDIR) == 0 || errno == ENOENT) ? 0 : -1;
 }
 
 int
@@ -3233,23 +3235,28 @@ cuvs_gc_shard_generations_at(const char *root_dir, uint32_t db_oid, uint32_t ind
                              int active_inflight, int pinned, int *pruned_out)
 {
     char parent[512];
-    char child[600];
+    int pfd;
     DIR *d;
     struct dirent *de;
     int pruned = 0;
-    int pfd;
+    int rc = 0;
 
     if (pruned_out)
         *pruned_out = 0;
     if (!root_dir || !keep_rfn || active_inflight > 0 || pinned != 0)
         return -1;
-    if (snprintf(parent, sizeof(parent), "%s/%u_%u.generations",
-                 root_dir, db_oid, index_oid) >= 440)
+    if (!shard_gen_parent_path(root_dir, db_oid, index_oid, parent))
         return -1;
 
-    d = opendir(parent);
-    if (!d)
+    pfd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (pfd < 0)
         return errno == ENOENT ? 0 : -1;
+    d = fdopendir(pfd);
+    if (!d)
+    {
+        close(pfd);
+        return -1;
+    }
 
     while ((de = readdir(d)) != NULL)
     {
@@ -3267,21 +3274,19 @@ cuvs_gc_shard_generations_at(const char *root_dir, uint32_t db_oid, uint32_t ind
         rfn = (uint32_t) val;
         if (rfn == keep_rfn || (resident_rfn != 0 && rfn == resident_rfn))
             continue;
-        if (snprintf(child, sizeof(child), "%s/%s", parent, de->d_name) >= (int) sizeof(child))
-        {
-            closedir(d);
-            return -1;
-        }
-        if (lstat(child, &st) != 0 || !S_ISDIR(st.st_mode))
+        if (fstatat(pfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode))
             continue;
-        if (remove_flat_gen_dir(child) == 0)
-            pruned++;
+        if (remove_flat_gen_dir_at(pfd, de->d_name) != 0)
+        {
+            rc = -1;
+            break;
+        }
+        pruned++;
     }
-    pfd = dirfd(d);
-    if (pruned > 0 && pfd >= 0)
-        (void) fsync(pfd);
+    if (rc == 0 && pruned > 0 && fsync(pfd) != 0)
+        rc = -1;
     closedir(d);
     if (pruned_out)
         *pruned_out = pruned;
-    return 0;
+    return rc;
 }

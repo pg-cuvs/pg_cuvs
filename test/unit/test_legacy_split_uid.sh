@@ -221,9 +221,9 @@ SQL
   stop_env
 }
 
-# 5. Finding 3 (pre-existing daemon-owned 0644 .relfilenode in non-sticky 0770 self-heals)
+# 5. Finding 3 (unsharded: pre-existing daemon-owned 0644 .relfilenode in non-sticky 0770 self-heals)
 run_f3heal() {
-  setup_env "f3heal" "cuvsd:cuvsgrp" "0770" "2" "10001" && start_d "f3heal" "" && start_pg || {
+  setup_env "f3heal" "cuvsd:cuvsgrp" "0770" "0" "10001" && start_d "f3heal" "" && start_pg || {
     check_case "Finding3-self-heal" "0" "setup/start failed"; stop_env; return
   }
   $PSQL "psql -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION vector; CREATE EXTENSION pg_cuvs;'" >/dev/null 2>&1 &&
@@ -252,6 +252,69 @@ SQL
   stop_env
 }
 
+# 5b. Finding 3 sharded (1.3.19): daemon-owned fixed-name .relfilenode never blocks search or next REINDEX
+run_f3_sharded() {
+  setup_env "f3s" "cuvsd:cuvsgrp" "0770" "2" "10001" && start_d "f3s" "" && start_pg || {
+    check_case "Finding3-sharded" "0" "setup/start failed"; stop_env; return
+  }
+  $PSQL "psql -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION vector; CREATE EXTENSION pg_cuvs;'" >/dev/null 2>&1 &&
+  $PSQL "psql -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<'SQL'
+CREATE TABLE tf3s (id int primary key, v vector(4));
+INSERT INTO tf3s SELECT i, ARRAY[i::float4, 0, 0, 0]::vector(4) FROM generate_series(1, 200) i;
+CREATE INDEX idxf3s ON tf3s USING cagra (v vector_l2_ops);
+BEGIN; REINDEX INDEX idxf3s; ROLLBACK;
+SQL
+  RC=$?
+  chown cuvsd:cuvsgrp "$IDXDIR"/*.relfilenode 2>/dev/null || RC=1
+  chmod 0644 "$IDXDIR"/*.relfilenode 2>/dev/null || RC=1
+  ANS=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SELECT id FROM tf3s ORDER BY v <-> '[50,0,0,0]' LIMIT 1;\"" 2>/dev/null || echo "err")
+  LEFT=$(ls -d "$IDXDIR"/.legacy-reindex-* "$IDXDIR"/.legacy-pg-reindex-* 2>/dev/null | wc -l | tr -d ' ')
+  RE_RC=1
+  if [ "$RC" = "0" ]; then
+    $PSQL "psql -v ON_ERROR_STOP=1 -c 'REINDEX INDEX idxf3s;'" >/dev/null 2>&1
+    RE_RC=$?
+  fi
+  CUR=$($PSQL "psql -qAt -c \"SELECT current || '|' || reason FROM pg_cuvs_build_identity_status() WHERE index = 'idxf3s'::regclass;\"" 2>/dev/null || echo "err")
+  ANS2=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SELECT id FROM tf3s ORDER BY v <-> '[50,0,0,0]' LIMIT 1;\"" 2>/dev/null || echo "err")
+  OK=0
+  [ "$RC" = "0" ] && [ "$RE_RC" = "0" ] && [ "$LEFT" = "0" ] && [ "$CUR" = "true|current" ] && [ "$ANS" = "50" ] && [ "$ANS2" = "50" ] && OK=1
+  check_case "Finding3-sharded" "$OK" "rc=$RC reindex_rc=$RE_RC left=$LEFT post_reindex=$CUR ans=$ANS ans2=$ANS2"
+  stop_env
+}
+
+# 5c. Finding 3 sharded upgrade-polluted (pre-1.3.20 F5 state: .relfilenode already daemon-owned before first REINDEX)
+run_f3_sharded_upgrade() {
+  setup_env "f3su" "cuvsd:cuvsgrp" "0770" "2" "10001" && start_d "f3su" "" && start_pg || {
+    check_case "Finding3-sharded-upgrade" "0" "setup/start failed"; stop_env; return
+  }
+  $PSQL "psql -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION vector; CREATE EXTENSION pg_cuvs;'" >/dev/null 2>&1 &&
+  $PSQL "psql -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<'SQL'
+CREATE TABLE tf3su (id int primary key, v vector(4));
+INSERT INTO tf3su SELECT i, ARRAY[i::float4, 0, 0, 0]::vector(4) FROM generate_series(1, 200) i;
+CREATE INDEX idxf3su ON tf3su USING cagra (v vector_l2_ops);
+SQL
+  RC=$?
+  # Pre-existing daemon-owned .relfilenode left by an older release before upgrade
+  chown cuvsd:cuvsgrp "$IDXDIR"/*.relfilenode 2>/dev/null || RC=1
+  chmod 0644 "$IDXDIR"/*.relfilenode 2>/dev/null || RC=1
+  if [ "$RC" = "0" ]; then
+    $PSQL "psql -v ON_ERROR_STOP=1 -c 'BEGIN; REINDEX INDEX idxf3su; ROLLBACK;'" >/dev/null 2>&1 || RC=1
+  fi
+  ANS=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SELECT id FROM tf3su ORDER BY v <-> '[50,0,0,0]' LIMIT 1;\"" 2>/dev/null || echo "err")
+  LEFT=$(ls -d "$IDXDIR"/.legacy-reindex-* "$IDXDIR"/.legacy-pg-reindex-* 2>/dev/null | wc -l | tr -d ' ')
+  RE_RC=1
+  if [ "$RC" = "0" ]; then
+    $PSQL "psql -v ON_ERROR_STOP=1 -c 'REINDEX INDEX idxf3su;'" >/dev/null 2>&1
+    RE_RC=$?
+  fi
+  CUR=$($PSQL "psql -qAt -c \"SELECT current || '|' || reason FROM pg_cuvs_build_identity_status() WHERE index = 'idxf3su'::regclass;\"" 2>/dev/null || echo "err")
+  ANS2=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SELECT id FROM tf3su ORDER BY v <-> '[50,0,0,0]' LIMIT 1;\"" 2>/dev/null || echo "err")
+  OK=0
+  [ "$RC" = "0" ] && [ "$RE_RC" = "0" ] && [ "$LEFT" = "0" ] && [ "$CUR" = "true|current" ] && [ "$ANS" = "50" ] && [ "$ANS2" = "50" ] && OK=1
+  check_case "Finding3-sharded-upgrade" "$OK" "rc=$RC reindex_rc=$RE_RC left=$LEFT post_reindex=$CUR ans=$ANS ans2=$ANS2"
+  stop_env
+}
+
 # 6. F7-single (.relfilenode ENOENT in sticky 1777, SELECT mode)
 run_f7_single() {
   setup_env "f7" "root:root" "1777" "0" "10001" && start_d "f7" "" && start_pg || {
@@ -277,7 +340,7 @@ SQL
   stop_env
 }
 
-# 7. F7-sharded (.relfilenode ENOENT in sticky 1777, RESTORE mode, shards=2)
+# 7. F7-sharded (.relfilenode removed between REINDEX and ROLLBACK in sticky 1777, shards=2)
 run_f7_sharded() {
   setup_env "f7s" "root:root" "1777" "2" "10001" && start_d "f7s" "" && start_pg || {
     check_case "F7-sharded" "0" "setup/start failed"; stop_env; return
@@ -287,18 +350,62 @@ run_f7_sharded() {
 CREATE TABLE tf7s (id int primary key, v vector(4));
 INSERT INTO tf7s SELECT i, ARRAY[i::float4, 0, 0, 0]::vector(4) FROM generate_series(1, 200) i;
 CREATE INDEX idxf7s ON tf7s USING cagra (v vector_l2_ops);
-BEGIN; REINDEX INDEX idxf7s; ROLLBACK;
+SQL
+  RC=$?
+  if [ "$RC" = "0" ]; then
+    # Remove fixed-name .relfilenode between REINDEX and ROLLBACK (mid-transaction)
+    $PSQL "psql -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<SQL
+BEGIN;
+REINDEX INDEX idxf7s;
+\! rm -f '$IDXDIR'/*.relfilenode
+ROLLBACK;
+SQL
+    RC=$?
+  fi
+  ANS=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SELECT id FROM tf7s ORDER BY v <-> '[50,0,0,0]' LIMIT 1;\"" 2>/dev/null || echo "err")
+  LEFT=$(ls -d "$IDXDIR"/.legacy-reindex-* "$IDXDIR"/.legacy-pg-reindex-* 2>/dev/null | wc -l | tr -d ' ')
+  # Verify automatic recovery to true|current via next REINDEX without manual cleanup
+  RE_RC=1
+  if [ "$RC" = "0" ]; then
+    $PSQL "psql -v ON_ERROR_STOP=1 -c 'REINDEX INDEX idxf7s;'" >/dev/null 2>&1
+    RE_RC=$?
+  fi
+  CUR=$($PSQL "psql -qAt -c \"SELECT current || '|' || reason FROM pg_cuvs_build_identity_status() WHERE index = 'idxf7s'::regclass;\"" 2>/dev/null || echo "err")
+  ANS2=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SELECT id FROM tf7s ORDER BY v <-> '[50,0,0,0]' LIMIT 1;\"" 2>/dev/null || echo "err")
+  OK=0
+  [ "$RC" = "0" ] && [ "$RE_RC" = "0" ] && [ "$LEFT" = "0" ] && [ "$CUR" = "true|current" ] && [ "$ANS" = "50" ] && [ "$ANS2" = "50" ] && OK=1
+  check_case "F7-sharded" "$OK" "rc=$RC reindex_rc=$RE_RC left=$LEFT post_reindex=$CUR ans=$ANS ans2=$ANS2"
+  stop_env
+}
+
+# 7b. F7-sharded-live-delete: deleting .relfilenode on an already-recovered live index
+# honestly reports status=false and auto-heals to true|current on next REINDEX.
+run_f7_sharded_live_delete() {
+  setup_env "f7sl" "root:root" "1777" "2" "10001" && start_d "f7sl" "" && start_pg || {
+    check_case "F7-sharded-live-delete" "0" "setup/start failed"; stop_env; return
+  }
+  $PSQL "psql -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION vector; CREATE EXTENSION pg_cuvs;'" >/dev/null 2>&1 &&
+  $PSQL "psql -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<'SQL'
+CREATE TABLE tf7sl (id int primary key, v vector(4));
+INSERT INTO tf7sl SELECT i, ARRAY[i::float4, 0, 0, 0]::vector(4) FROM generate_series(1, 200) i;
+CREATE INDEX idxf7sl ON tf7sl USING cagra (v vector_l2_ops);
+BEGIN; REINDEX INDEX idxf7sl; ROLLBACK;
 SQL
   RC=$?
   rm -f "$IDXDIR"/*.relfilenode
-  ANS=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SELECT id FROM tf7s ORDER BY v <-> '[50,0,0,0]' LIMIT 1;\"" 2>/dev/null || echo "err")
-  UID_V=$(stat -c '%u' "$IDXDIR"/*.relfilenode 2>/dev/null || echo "none")
-  MODE_V=$(stat -c '%a' "$IDXDIR"/*.relfilenode 2>/dev/null || echo "none")
-  LEFT=$(ls -d "$IDXDIR"/.legacy-reindex-* "$IDXDIR"/.legacy-pg-reindex-* 2>/dev/null | wc -l | tr -d ' ')
-  CUR=$($PSQL "psql -qAt -c \"SELECT current || '|' || reason FROM pg_cuvs_build_identity_status() WHERE index = 'idxf7s'::regclass;\"" 2>/dev/null || echo "err")
+  CUR_BEFORE=$($PSQL "psql -qAt -c \"SELECT current || '|' || reason FROM pg_cuvs_build_identity_status() WHERE index = 'idxf7sl'::regclass;\"" 2>/dev/null || echo "err")
+  ANS_BEFORE=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SELECT id FROM tf7sl ORDER BY v <-> '[50,0,0,0]' LIMIT 1;\"" 2>/dev/null || echo "err")
+  RE_RC=1
+  if [ "$RC" = "0" ]; then
+    $PSQL "psql -v ON_ERROR_STOP=1 -c 'REINDEX INDEX idxf7sl;'" >/dev/null 2>&1
+    RE_RC=$?
+  fi
+  CUR_AFTER=$($PSQL "psql -qAt -c \"SELECT current || '|' || reason FROM pg_cuvs_build_identity_status() WHERE index = 'idxf7sl'::regclass;\"" 2>/dev/null || echo "err")
+  ANS_AFTER=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SELECT id FROM tf7sl ORDER BY v <-> '[50,0,0,0]' LIMIT 1;\"" 2>/dev/null || echo "err")
   OK=0
-  [ "$RC" = "0" ] && [ "$UID_V" = "$PG_UID" ] && [ "$MODE_V" = "644" ] && [ "$LEFT" = "0" ] && [ "$CUR" = "true|current" ] && [ "$ANS" = "50" ] && OK=1
-  check_case "F7-sharded" "$OK" "rc=$RC uid=$UID_V mode=$MODE_V left=$LEFT status=$CUR ans=$ANS"
+  [ "$RC" = "0" ] && [ "$CUR_BEFORE" = "false|no build record" ] && [ "$ANS_BEFORE" = "50" ] && \
+    [ "$RE_RC" = "0" ] && [ "$CUR_AFTER" = "true|current" ] && [ "$ANS_AFTER" = "50" ] && OK=1
+  check_case "F7-sharded-live-delete" "$OK" "rc=$RC before=$CUR_BEFORE/$ANS_BEFORE reindex_rc=$RE_RC after=$CUR_AFTER/$ANS_AFTER"
   stop_env
 }
 
@@ -372,14 +479,18 @@ run_f1s
 run_f1u
 run_f6
 run_f3heal
+run_f3_sharded
+run_f3_sharded_upgrade
 run_f7_single
 run_f7_sharded
+run_f7_sharded_live_delete
 run_crash_case "Crash-same-s0" postgres 0
 run_crash_case "Crash-same-s2" postgres 2
 run_crash_case "Crash-split-s0" cuvsd 0
 run_crash_case "Crash-split-s2" cuvsd 2
 
+TOTAL=$((PASSED + FAILS))
 echo "============================================================"
-echo "SPLIT-UID REGRESSION SUMMARY: ${PASSED}/11 GREEN, ${FAILS}/11 RED"
+echo "SPLIT-UID REGRESSION SUMMARY: ${PASSED}/${TOTAL} GREEN, ${FAILS}/${TOTAL} RED"
 echo "============================================================"
 exit $FAILS
