@@ -27,11 +27,41 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <time.h>
 #include <string.h>
 #include <math.h>
 #include <stdint.h>
 
 #include "cuvs_wrapper.h"
+#include "cuvs_cagra_fold.h"
+
+CuvsCagraResidentSearchStatus
+cuvs_legacy_graph_prepare(CuvsCagraIndex index, int device, const CuvsLegacyGraphShape *shape,
+                          CuvsExtraSearchStop should_yield, void *arg, CuvsLegacyGraphSlot **out)
+{
+    (void) index;
+    (void) device;
+    (void) shape;
+    (void) should_yield;
+    (void) arg;
+    *out = NULL;
+    return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+}
+
+CuvsCagraResidentSearchStatus
+cuvs_legacy_graph_replay(CuvsLegacyGraphSlot *slot, const float *query, CuvsSearchResult *out)
+{
+    (void) slot;
+    (void) query;
+    (void) out;
+    return CUVS_CAGRA_RESIDENT_SEARCH_FAILED;
+}
+
+bool
+cuvs_legacy_graph_free(CuvsLegacyGraphSlot *slot)
+{
+    return slot == NULL;
+}
 #include "cuvs_ipc.h"   /* CUVS_METRIC_* */
 #include "cuvs_util.h"  /* cuvs_cagra_itopk_size, cuvs_cagra_degree_searchable */
 
@@ -214,6 +244,60 @@ cuvs_rmm_pool_init(int device_id, size_t initial_pool_bytes, uint32_t maximum_pe
     (void)maximum_percent;
     /* A CPU shim must not claim it applied a GPU allocator. */
     return initial_pool_bytes == 0 ? 0 : 1;
+}
+
+size_t
+cuvs_fold_prepare_prefix(CuvsCagraIndex *handle, uint64_t rows, int device)
+{
+    (void) handle;
+    (void) rows;
+    (void) device;
+    return 0;
+}
+
+bool
+cuvs_fold_prefix_available(CuvsCagraIndex handle, uint64_t rows)
+{
+    (void) handle;
+    (void) rows;
+    return false;
+}
+
+bool
+cuvs_fold_prefix_expose(CuvsCagraIndex handle)
+{
+    (void) handle;
+    return false;
+}
+
+size_t cuvs_rmm_pool_admission_used(int device_id, size_t sampled_used)
+{
+    (void)device_id;
+    return sampled_used;
+}
+void *cuvs_fold_dataset_take(int device_id, size_t bytes, size_t *capacity)
+{
+    (void) device_id;
+    (void) bytes;
+    *capacity = 0;
+    return NULL;
+}
+void cuvs_fold_dataset_release(int device_id, void *lease)
+{
+    (void) device_id;
+    (void) lease;
+}
+void cuvs_fold_dataset_prime(int device_id, size_t bytes)
+{
+    (void) device_id;
+    (void) bytes;
+}
+void cuvs_fold_dataset_enable(int enabled) { (void)enabled; }
+
+size_t cuvs_fold_dataset_idle_bytes(int device_id)
+{
+    (void) device_id;
+    return 0;
 }
 
 int
@@ -433,6 +517,21 @@ cuvs_bf_search(CuvsBfIndex index, const float *query_vec, int dim, int top_k,
     if (dim != ix->dim) return 2;
     shim_topk(ix, query_vec, dim, top_k, NULL, 0, results);
     return 0;
+}
+
+/* The shim has no device stream; keep the same exact search and fault path. */
+void
+cuvs_set_legacy_reader_priority(bool high)
+{
+    (void)high;
+}
+
+int
+cuvs_bf_search_on_stream(CuvsBfIndex index, const float *query, int dim, int k,
+                         CuvsSearchResult *out, int device, bool legacy_reader)
+{
+    (void)legacy_reader;
+    return cuvs_bf_search(index, query, dim, k, out, device);
 }
 
 int
@@ -658,7 +757,13 @@ int cuvs_cagra_serialize(CuvsCagraIndex index, const char *path, int device_id)
 { (void)device_id; return shim_write((ShimIndex *)index, path); }
 
 CuvsCagraIndex cuvs_cagra_deserialize(const char *path, int dim, int device_id)
-{ (void)dim; (void)device_id; return (CuvsCagraIndex) shim_read(path); }
+{
+    (void)dim; (void)device_id;
+    { const char *d = getenv("CUVS_SHIM_LOAD_DELAY_MS");
+      long ms = (d && d[0]) ? atol(d) : 0;
+      if (ms > 0) { struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&ts, NULL); } }
+    return (CuvsCagraIndex) shim_read(path);
+}
 
 /* Direct .cagra write: the shim has no cuVS file format, so there is nothing to lay out:
  * the daemon sees -1 and keeps using cuvs_cagra_serialize. */
@@ -940,10 +1045,17 @@ static size_t shim_vram_free_get(void)
 int cuvs_detect_gpus(CuvsGpuDeviceInfo *out, int max_devices)
 {
     if (max_devices < 1) return 0;
-    out[0].device_id = 0;
-    out[0].total_vram_bytes = shim_vram_total();
-    snprintf(out[0].name, sizeof(out[0].name), "shim-cpu (PGCUVS_CPU_SHIM)");
-    return 1;
+    const char *e = getenv("CUVS_SHIM_GPU_COUNT");
+    int n = (e && e[0]) ? atoi(e) : 1;
+    if (n < 1) n = 1;
+    if (n > max_devices) n = max_devices;
+    for (int i = 0; i < n; i++)
+    {
+        out[i].device_id = i;
+        out[i].total_vram_bytes = shim_vram_total();
+        snprintf(out[i].name, sizeof(out[i].name), "shim-cpu-%d (PGCUVS_CPU_SHIM)", i);
+    }
+    return n;
 }
 
 int    cuvs_gpu_available(void) { return 1; }

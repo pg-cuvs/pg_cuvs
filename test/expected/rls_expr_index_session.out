@@ -112,6 +112,7 @@ SELECT es_try('SELECT ctid FROM cuvs_filtered_knn(''es_idx''::regclass, ''[0.5,0
  error 0A000: pg_cuvs: index "es_idx" has an expression or a predicate, and the vectors it stores cannot answer this call now
 (1 row)
 
+DROP DOMAIN pg_temp.vector;
 RESET ROLE;
 SELECT what, count(*) FROM es_a.seen GROUP BY 1 ORDER BY 1;
  what | count 

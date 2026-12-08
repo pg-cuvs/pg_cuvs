@@ -16,6 +16,9 @@
 #include "cuvs_cagra_fold.h"
 #include "cuvs_cagra_fold_sdk.hpp"
 #include "cuvs_page_overlay_gpu_rmm.hpp"
+#include "cuvs_fold_standby.hpp"
+#include "cuvs_fold_prefix.hpp"
+#include <rmm/device_buffer.hpp>
 #endif
 #include "cuvs_hnsw_build_common.h"
 #include "cuvs_ipc.h"   /* CUVS_METRIC_* (PG-free, CUDA-free defines) */
@@ -113,9 +116,48 @@ namespace {
 
 /* I3-D: a slot owns rmm::cuda_stream when --rmm-dedicated-stream is on and
  * builds device_resources on that stream; off keeps the per-thread default. */
+/* Configured by the daemon before it starts worker threads. */
+static bool legacy_reader_high = true;
+
+extern "C" void
+cuvs_set_legacy_reader_priority(bool high)
+{
+    legacy_reader_high = high;
+}
+
+/* Keep the ordinary RAFT stream for non-reader callers. A reader stream is
+ * owned until all graph or resource handles that use its view are gone. */
+class OwnedSearchStream {
+    std::unique_ptr<rmm::cuda_stream> ordinary;
+    cudaStream_t reader = nullptr;
+public:
+    OwnedSearchStream() : ordinary(std::make_unique<rmm::cuda_stream>()) {}
+    explicit OwnedSearchStream(const char *role)
+    {
+        int least, greatest, actual;
+        RAFT_CUDA_TRY(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        RAFT_CUDA_TRY(cudaStreamCreateWithPriority(&reader, cudaStreamNonBlocking,
+                                                   legacy_reader_high ? greatest : 0));
+        try {
+            RAFT_CUDA_TRY(cudaStreamGetPriority(reader, &actual));
+        } catch (...) {
+            (void)cudaStreamDestroy(reader);
+            throw;
+        }
+        std::fprintf(stderr, "[legacy_reader] role=%s priority=%d range=%d..%d\n",
+                     role, actual, greatest, least);
+    }
+    OwnedSearchStream(const OwnedSearchStream &) = delete;
+    ~OwnedSearchStream() { if (reader) (void)cudaStreamDestroy(reader); }
+    rmm::cuda_stream_view view() const
+    {
+        return reader ? rmm::cuda_stream_view(reader) : ordinary->view();
+    }
+};
+
 struct RaftResTraits {
     using Res = raft::device_resources;
-    using Stream = rmm::cuda_stream;
+    using Stream = OwnedSearchStream;
     static std::unique_ptr<Stream> make_stream() { return std::make_unique<Stream>(); }
     static bool stream_ready(Stream *stream) noexcept
     {
@@ -130,11 +172,35 @@ using DevicePool = CuvsResPool<RaftResTraits>;
 using ResSlot = DevicePool::Slot;
 
 static DevicePool g_device_pools[CUVS_MAX_GPUS];
+static DevicePool g_legacy_reader_pools[CUVS_MAX_GPUS];
 
 /* Limiting adaptors provide atomic, allocation-aligned byte counters. The
  * upstream enforces the quota; the usage adaptor only counts live allocations. */
 using RmmUpstream = CuvsRmmFailureUpstream;
 using RmmPool = rmm::mr::pool_memory_resource<RmmUpstream>;
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+/* Foreground no-growth consumers may reclaim as well. Only the producer
+ * itself must not discard the standby it is sizing or replacing. */
+std::atomic<bool> fold_prefix_copy_quarantined[CUVS_MAX_GPUS]{};
+bool fold_standby_enabled = false;  /* set by the daemon before starting workers */
+thread_local bool fold_standby_producer = false;
+struct FoldStandbyProducer {
+    bool previous = fold_standby_producer;
+    FoldStandbyProducer() { fold_standby_producer = true; }
+    ~FoldStandbyProducer() { fold_standby_producer = previous; }
+};
+
+struct FoldDataset {
+    /* The allocation stream outlives the buffer even after custody moves to a
+     * graph. All data users must finish before normal graph destruction. */
+    FoldDataset(std::size_t bytes, rmm::device_async_resource_ref resource)
+        : capacity(bytes), storage(bytes, stream.view(), resource) {}
+    std::size_t capacity;
+    rmm::cuda_stream stream;
+    rmm::device_buffer storage;
+    std::unique_ptr<CuvsFoldPrefix> prefix;
+};
+#endif
 /* I3-B (UC-6 A): the live-usage adaptor plus an always-on lock-free peak
  * (CAS max on the same atomic counter; no shared_mutex as in
  * statistics_resource_adaptor). Mirrors rmm 26.04 limiting_resource_adaptor
@@ -142,7 +208,19 @@ using RmmPool = rmm::mr::pool_memory_resource<RmmUpstream>;
  * a limit: the upstream adaptor enforces the quota. */
 class PeakUsage final : public rmm::mr::device_memory_resource {
 public:
-    PeakUsage(RmmPool *upstream, int dev) : upstream_{*upstream}, dev_{dev} {}
+    PeakUsage(RmmPool *upstream, RmmUpstream *backing, int dev)
+        : upstream_{*upstream}, backing_{backing}, dev_{dev} {}
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+    CuvsFoldStandby<FoldDataset> standby;
+#endif
+    std::size_t admission_used(std::size_t sampled_used) const
+    {
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+        if (fold_standby_enabled)
+            return standby.charged(sampled_used, [this] { return get_allocated_bytes(); });
+#endif
+        return sampled_used;
+    }
     std::size_t get_allocated_bytes() const { return cuvs_peak_meter_live(dev_); }
     std::size_t get_peak_bytes() const { return cuvs_peak_meter_peak(dev_); }
     void reset_peak() { cuvs_peak_meter_reset(dev_); }
@@ -155,6 +233,19 @@ private:
         std::size_t level = cuvs_peak_meter_reserve(dev_, sz);
         try {
             void *p = cuvs_failed_allocation::outer([&] {
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+                if (fold_standby_enabled && !fold_standby_producer)
+                    return standby.foreground<rmm::out_of_memory>([&] {
+                        const RmmUpstream::NoGrowth trial(backing_);
+                        return upstream_.allocate(stream, bytes);
+                    }, [&] {
+                        cuvs_failed_allocation::clear();
+                        return upstream_.allocate(stream, bytes);
+                    }, [&](std::size_t reclaimed) {
+                        fprintf(stderr, "[fold_dataset_standby] gpu=%d event=reclaim bytes=%zu\n",
+                                dev_, reclaimed);
+                    });
+#endif
                 return upstream_.allocate(stream, bytes);
             });
             cuvs_peak_meter_commit(dev_, level);   /* only a successful allocation */
@@ -178,6 +269,7 @@ private:
         return this == std::addressof(other);
     }
     rmm::device_async_resource_ref upstream_;
+    [[maybe_unused]] RmmUpstream *backing_;
     int dev_;
 };
 using RmmUsage = PeakUsage;
@@ -197,16 +289,26 @@ struct RmmPoolRegistry {
         g_rmm_registry = nullptr;
         for (int dev = 0; dev < CUVS_MAX_GPUS; dev++) {
             if (!pools[dev]) continue;
-            if (cudaSetDevice(dev) != cudaSuccess) {
-                /* Process exit with a lost CUDA context: let the driver reclaim
-                 * the pool rather than freeing it on the wrong device. */
+            if (cudaSetDevice(dev) != cudaSuccess
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+                || fold_prefix_copy_quarantined[dev].load()
+#endif
+            ) {
+                /* The driver reclaims pools with a lost context or a prefix
+                 * copy whose completion could not be confirmed. */
                 g_device_pools[dev].abandon();
+                g_legacy_reader_pools[dev].abandon();
                 (void)pools[dev].release();
                 (void)usages[dev].release();
                 (void)upstreams[dev].release();
                 continue;
             }
             g_device_pools[dev].clear();
+            g_legacy_reader_pools[dev].clear();
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+            /* Destroy the buffer while its counted resource is still live. */
+            usages[dev]->standby.take(0).reset();
+#endif
             rmm::mr::set_current_device_resource(previous[dev]);
             usages[dev].reset();
             pools[dev].reset();
@@ -242,7 +344,7 @@ static thread_local int g_last_build_att = 0;
 /* test-only: armed by cuvs_set_inject_build_oom(n); each build decrements and fails. */
 static std::atomic<int> g_inject_build_oom{0};
 
-std::unique_ptr<ResSlot> acquire_res(int device_id)
+static std::unique_ptr<ResSlot> acquire_res(int device_id, DevicePool &pool, bool reader)
 {
     /* A new slot's stream/handles are created on the selected device. */
     cudaError_t err = cudaSetDevice(device_id);
@@ -251,12 +353,9 @@ std::unique_ptr<ResSlot> acquire_res(int device_id)
                 device_id, cudaGetErrorString(err));
         throw std::runtime_error("cudaSetDevice failed in acquire_res");
     }
-    return g_device_pools[device_id].acquire();
-}
-
-void release_res(int device_id, std::unique_ptr<ResSlot> r)
-{
-    g_device_pools[device_id].release(std::move(r));
+    if (reader)
+        return pool.acquire_with([] { return std::make_unique<OwnedSearchStream>("bf"); });
+    return pool.acquire();
 }
 
 /* Q6 (cuvs_host_free_fence.hpp): RAFT's default host resource becomes a
@@ -407,13 +506,16 @@ static void cagra_knn_precision(raft::device_resources &res, const float *rows_d
  * constructor is safe -- no other thread can race the device selection within
  * the same PooledRes lifetime. */
 struct PooledRes {
+    DevicePool &pool;
     std::unique_ptr<ResSlot> r;
     int dev;
     bool poisoned = false;
     /* Q6: host frees on this thread wait for the borrowed stream until the
      * resource is returned or destroyed (closed first in the destructor). */
     std::optional<CuvsHostFreeFence::Scope> fence;
-    explicit PooledRes(int device_id) : r(acquire_res(device_id)), dev(device_id) {
+    explicit PooledRes(int device_id, bool reader = false)
+        : pool(reader ? g_legacy_reader_pools[device_id] : g_device_pools[device_id]),
+          r(acquire_res(device_id, pool, reader)), dev(device_id) {
         try {
             cudaError_t err = cudaSetDevice(device_id);
             if (err != cudaSuccess) {
@@ -425,7 +527,7 @@ struct PooledRes {
             fence.emplace(static_cast<void *>(r->res->get_stream().value()), fence_sync_stream,
                           device_id, fence_log_failure);
         } catch (...) {
-            g_device_pools[dev].retire(std::move(r));
+            pool.retire(std::move(r));
             throw;
         }
     }
@@ -440,8 +542,8 @@ struct PooledRes {
                             "destroying the resource instead of pooling it\n", dev);
             poisoned = true;
         }
-        if (r && !poisoned) release_res(dev, std::move(r));
-        else if (r) g_device_pools[dev].retire(std::move(r));
+        if (r && !poisoned) pool.release(std::move(r));
+        else if (r) pool.retire(std::move(r));
     }
     raft::device_resources &get() { return *r->res; }
     void poison() { poisoned = true; }
@@ -539,7 +641,8 @@ extern "C" int
 cuvs_rmm_set_dedicated_stream(int on)
 {
     for (int dev = 0; dev < CUVS_MAX_GPUS; dev++)
-        if (g_device_pools[dev].set_dedicated(on != 0) != 0)
+        if (g_device_pools[dev].set_dedicated(on != 0) != 0 ||
+            g_legacy_reader_pools[dev].set_dedicated(true) != 0)
             return -1;
     return 0;
 }
@@ -571,7 +674,7 @@ cuvs_rmm_pool_init(int device_id, size_t initial_pool_bytes, uint32_t maximum_pe
         /* A finite pool constructor maximum changes growth to remaining/2.
          * Enforce the quota upstream to retain the existing doubling policy. */
         auto pool = std::make_unique<RmmPool>(counted_upstream.get(), initial_pool_bytes);
-        auto usage = std::make_unique<RmmUsage>(pool.get(), device_id);
+        auto usage = std::make_unique<RmmUsage>(pool.get(), counted_upstream.get(), device_id);
         registry.previous[device_id] = upstream;
         rmm::mr::set_current_device_resource(usage.get());
         registry.upstreams[device_id] = std::move(counted_upstream);
@@ -629,6 +732,105 @@ cuvs_page_overlay_rmm_free(int device, void *data, std::size_t bytes, cudaStream
 }
 #endif
 
+extern "C" size_t
+cuvs_rmm_pool_admission_used(int device, size_t sampled_used)
+{
+    if (!g_rmm_registry || device < 0 || device >= CUVS_MAX_GPUS ||
+        !g_rmm_registry->usages[device])
+        return sampled_used;
+    return g_rmm_registry->usages[device]->admission_used(sampled_used);
+}
+
+extern "C" void
+cuvs_fold_dataset_enable(int enabled)
+{
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+    fold_standby_enabled = enabled != 0;
+#else
+    (void)enabled;
+#endif
+}
+
+extern "C" size_t
+cuvs_fold_dataset_idle_bytes(int device)
+{
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+    if (g_rmm_registry && device >= 0 && device < CUVS_MAX_GPUS &&
+        g_rmm_registry->usages[device])
+        return g_rmm_registry->usages[device]->standby.bytes();
+#endif
+    (void)device;
+    return 0;
+}
+
+extern "C" void *
+cuvs_fold_dataset_take(int device, size_t bytes, size_t *capacity)
+{
+    *capacity = 0;
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+    if (g_rmm_registry && device >= 0 && device < CUVS_MAX_GPUS &&
+        g_rmm_registry->usages[device])
+    {
+        auto &slot = g_rmm_registry->usages[device]->standby;
+        auto lease = slot.take(bytes);
+        if (!lease && slot.bytes() < bytes)
+        {
+            /* An undersized old block cannot help this generation. Return
+             * it to RMM so an ordinary no-growth attempt can coalesce it. */
+            auto obsolete = slot.take(0);
+        }
+        if (lease)
+        {
+            *capacity = lease->capacity;
+            return lease.release();
+        }
+    }
+#endif
+    (void)device;
+    (void)bytes;
+    return nullptr;
+}
+
+extern "C" void
+cuvs_fold_dataset_release(int device, void *lease)
+{
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+    if (lease && cudaSetDevice(device) == cudaSuccess)
+        delete static_cast<FoldDataset *>(lease);
+#endif
+    (void)device;
+    (void)lease;
+}
+
+extern "C" void
+cuvs_fold_dataset_prime(int device, size_t bytes)
+{
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+    if (bytes && g_rmm_registry && device >= 0 && device < CUVS_MAX_GPUS &&
+        g_rmm_registry->usages[device] && cudaSetDevice(device) == cudaSuccess)
+    {
+        auto &usage = *g_rmm_registry->usages[device];
+        try {
+            const FoldStandbyProducer producer;
+            const RmmUpstream::NoGrowth guard(g_rmm_registry->upstreams[device].get());
+            usage.standby.prime(bytes, [&]() -> std::unique_ptr<FoldDataset> {
+                auto block = std::make_unique<FoldDataset>(
+                    rmm::align_up(bytes, rmm::CUDA_ALLOCATION_ALIGNMENT),
+                    rmm::device_async_resource_ref{usage});
+                /* Optional storage does not wait on unrelated CUDA work. */
+                if (cudaStreamQuery(block->stream.view().value()) != cudaSuccess)
+                    return nullptr;
+                return block;
+            });
+        } catch (const std::exception &) {
+            cuvs_failed_allocation::clear();
+        }
+    }
+#endif
+    (void)device;
+    (void)bytes;
+}
+
 /* I3-B: lock-free peak of live pool allocations since the last reset. */
 extern "C" size_t
 cuvs_rmm_pool_peak_bytes(int device_id)
@@ -661,6 +863,11 @@ struct CuvsCagraIndexImpl {
     /* dataset MUST be declared before idx so destruction is reverse order:
      * idx destroyed first, then dataset. */
     raft::device_matrix<float, int64_t> dataset;
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+    std::shared_ptr<FoldDataset> fold_dataset;
+    std::optional<raft::device_matrix<uint32_t, int64_t>> prefix_graph;
+    uint64_t prefix_ticket = 0;
+#endif
     cuvs::neighbors::cagra::index<float, uint32_t> idx;
     uint32_t metric;   /* CUVS_METRIC_*; selects the tail padding sentinel */
 
@@ -669,6 +876,13 @@ struct CuvsCagraIndexImpl {
                        uint32_t m)
         : dataset(std::move(d)), idx(std::move(i)), metric(m)
     {}
+#ifdef PGCUVS_BETA3A_GPU_FOLD
+    ~CuvsCagraIndexImpl()
+    {
+        if (prefix_ticket)
+            fold_dataset->prefix->abandon(prefix_ticket);
+    }
+#endif
 };
 
 /* Forward decl: defined below, but cuvs_brute_force_search / cuvs_bf_build (above
@@ -1057,7 +1271,7 @@ cuvs_vram_free_bytes_on(int device_id)
         return cuvs_rmm_pool_headroom(free_bytes, async_reclaimable,
                                       (size_t)stats.maximum_bytes,
                                       (size_t)stats.reserved_bytes,
-                                      (size_t)stats.used_bytes);
+                                      cuvs_rmm_pool_admission_used(device_id, stats.used_bytes));
     return cuvs_rmm_pool_headroom(free_bytes, async_reclaimable, 0, 0, 0);
 }
 
@@ -1553,13 +1767,14 @@ cuvs_bf_build_from_cagra(CuvsCagraIndex source, int64_t n, int dim, uint32_t met
 }
 
 extern "C" int
-cuvs_bf_search(
+cuvs_bf_search_on_stream(
     CuvsBfIndex       index,
     const float      *query_vec,
     int               dim,
     int               top_k,
     CuvsSearchResult *results,
-    int               device_id)
+    int               device_id,
+    bool              legacy_reader)
 {
     g_last_search_error[0] = '\0';
     if (!index)
@@ -1580,8 +1795,10 @@ cuvs_bf_search(
         return 0;
     }
 
-    PooledRes _pr(device_id);
+    std::optional<PooledRes> resources;
     try {
+        resources.emplace(device_id, legacy_reader);
+        auto &_pr = *resources;
         raft::device_resources &res = _pr.get();
 
         SearchHostIo<int64_t> io(res, device_id, dim, bk, 0, impl->precision == 1);
@@ -1624,17 +1841,24 @@ cuvs_bf_search(
         return 0;
     } catch (const std::bad_alloc &e) {
         set_search_error("cuvs_bf_search", e.what());
-        _pr.poison();
+        if (resources) resources->poison();
         return CUVS_SEARCH_FAILED_OOM;
     } catch (const std::exception &e) {
         set_search_error("cuvs_bf_search", e.what());
-        _pr.poison();
+        if (resources) resources->poison();
         return 1;
     } catch (...) {
         set_search_error("cuvs_bf_search", "unknown exception");
-        _pr.poison();
+        if (resources) resources->poison();
         return 1;
     }
+}
+
+extern "C" int
+cuvs_bf_search(CuvsBfIndex index, const float *query, int dim, int k,
+               CuvsSearchResult *out, int device)
+{
+    return cuvs_bf_search_on_stream(index, query, dim, k, out, device, false);
 }
 
 extern "C" void
@@ -2174,6 +2398,8 @@ cuvs_cagra_search(
         return 1;
     }
 }
+
+#include "cuvs_cagra_graph_probe.cuh"
 
 /* Keep both staging and device allocations live across exception handling. */
 struct ResidentCagraBatchStorage {
@@ -2969,6 +3195,111 @@ cuvs_cagra_extend(CuvsCagraIndex index,
 
 #ifdef PGCUVS_BETA3A_GPU_FOLD
 
+extern "C" size_t
+cuvs_fold_prepare_prefix(CuvsCagraIndex *handle, uint64_t capacity_rows, int device)
+{
+    if (!handle || !*handle || !g_rmm_registry || device < 0 || device >= CUVS_MAX_GPUS ||
+        !g_rmm_registry->usages[device] || fold_prefix_copy_quarantined[device].load())
+        return 0;
+    auto &old = *static_cast<CuvsCagraIndexImpl *>(*handle);
+    const auto data = old.idx.dataset();
+    const auto graph = old.idx.graph();
+    const auto rows = old.idx.size();
+    const auto dim = old.idx.dim();
+    if (!rows || capacity_rows <= rows || capacity_rows >= UINT32_MAX || dim <= 0 ||
+        capacity_rows > SIZE_MAX / sizeof(float) / dim ||
+        !data.data_handle() || !graph.data_handle() || data.extent(0) != rows ||
+        data.stride(0) != dim || old.idx.dataset_fd().has_value() ||
+        old.idx.graph_fd().has_value() || old.idx.source_indices().has_value() ||
+        old.idx.mapping_fd().has_value())
+        return 0;
+    const FoldStandbyProducer producer;
+    const RmmUpstream::NoGrowth keep_backing(g_rmm_registry->upstreams[device].get());
+    std::optional<PooledRes> scope;
+    try {
+        scope.emplace(device);
+        auto &res = scope->get();
+        auto bytes = rmm::align_up(static_cast<size_t>(capacity_rows) * dim * sizeof(float),
+                                   rmm::CUDA_ALLOCATION_ALIGNMENT);
+        auto storage = std::make_shared<FoldDataset>(bytes,
+            rmm::device_async_resource_ref{*g_rmm_registry->usages[device]});
+        storage->prefix = std::make_unique<CuvsFoldPrefix>(rows, capacity_rows);
+        auto adjacency = raft::make_device_matrix<uint32_t, int64_t>(
+            res, rows, old.idx.graph_degree());
+        auto empty = raft::make_device_matrix<float, int64_t>(res, 0, 0);
+        cuvs::neighbors::cagra::index<float, uint32_t> next(res, old.idx.metric());
+        auto replacement = std::make_unique<CuvsCagraIndexImpl>(std::move(empty), std::move(next), old.metric);
+        replacement->fold_dataset = storage;
+        replacement->prefix_graph.emplace(std::move(adjacency));
+        /* Make exception unwinding safe before either allocation can die. */
+        try {
+            /* The copy stream cannot borrow a buffer until its RMM
+             * allocation stream is ready. */
+            RAFT_CUDA_TRY(cudaStreamSynchronize(storage->stream.view().value()));
+            RAFT_CUDA_TRY(cudaMemcpyAsync(storage->storage.data(), data.data_handle(),
+                          static_cast<size_t>(rows)*dim*sizeof(float), cudaMemcpyDeviceToDevice,
+                          res.get_stream().value()));
+            RAFT_CUDA_TRY(cudaMemcpyAsync(replacement->prefix_graph->data_handle(), graph.data_handle(),
+                          graph.size()*sizeof(uint32_t), cudaMemcpyDeviceToDevice,
+                          res.get_stream().value()));
+            auto view = raft::make_device_strided_matrix_view<const float, int64_t>(
+                static_cast<const float *>(storage->storage.data()), rows, dim, dim);
+            replacement->idx.update_dataset(res, view);
+            replacement->idx.update_graph(res, raft::make_const_mdspan(replacement->prefix_graph->view()));
+            res.sync_stream();
+            scope->fence_check();
+            if (replacement->idx.size() != rows ||
+                replacement->idx.dataset().data_handle() != storage->storage.data() ||
+                replacement->idx.graph().data_handle() != replacement->prefix_graph->data_handle())
+                throw std::runtime_error("CAGRA prefix base view differs from its owners");
+        } catch (...) {
+            const auto storage_status = cudaStreamSynchronize(storage->stream.view().value());
+            const auto copy_status = cudaStreamSynchronize(res.get_stream().value());
+            if (storage_status != cudaSuccess || copy_status != cudaSuccess)
+            {
+                /* Neither graph may be freed or put back into service while
+                 * CUDA could still reference it. Keep the slot and both
+                 * allocations until process exit, on this device only. */
+                fold_prefix_copy_quarantined[device].store(true);
+                (void)scope->r.release();
+                (void)replacement.release();
+                *handle = nullptr;
+                fprintf(stderr, "[fold_prefix] gpu=%d copy quarantined storage=%d copy=%d\n",
+                        device, int(storage_status), int(copy_status));
+                return SIZE_MAX;
+            }
+            throw;
+        }
+        *handle = replacement.release();
+        cuvs_cagra_free(&old, device);
+        return bytes;
+    } catch (const std::exception &) {
+        if (scope)
+            scope->poison();
+        cuvs_failed_allocation::clear();
+        return 0;
+    }
+}
+
+extern "C" bool
+cuvs_fold_prefix_available(CuvsCagraIndex handle, uint64_t rows)
+{
+    const auto *source = static_cast<const CuvsCagraIndexImpl *>(handle);
+    return source && source->fold_dataset && source->fold_dataset->prefix &&
+        source->fold_dataset->prefix->available(source->idx.size(), rows);
+}
+
+extern "C" bool
+cuvs_fold_prefix_expose(CuvsCagraIndex handle)
+{
+    auto *child = static_cast<CuvsCagraIndexImpl *>(handle);
+    if (!child || !child->prefix_ticket ||
+        !child->fold_dataset->prefix->expose(child->prefix_ticket))
+        return false;
+    child->prefix_ticket = 0;
+    return true;
+}
+
 extern "C" int
 cuvs_cagra_fold_shape(CuvsCagraIndex source, CuvsCagraFoldShape *shape)
 {
@@ -3013,10 +3344,12 @@ cuvs_cagra_fold_reuse_with_yield(CuvsCagraIndex source, const float *new_vectors
         return CUVS_CAGRA_FOLD_INVALID;
 
     const auto& old = *static_cast<const CuvsCagraIndexImpl *>(source);
+    const FoldStandbyProducer producer;
     const RmmUpstream::NoGrowth keep_backing(g_rmm_registry ?
         g_rmm_registry->upstreams[device_id].get() : nullptr);
     std::optional<PooledRes> scope;
     bool may_have_gpu_work = false;
+    uint64_t append_ticket = 0;
     try {
         using DatasetRowId = decltype(old.idx.data().n_rows());
         if (old.idx.dataset_fd().has_value() ||
@@ -3074,20 +3407,46 @@ cuvs_cagra_fold_reuse_with_yield(CuvsCagraIndex source, const float *new_vectors
             }
         }
         input_timer.finish(&CuvsCagraFoldPhases::input_us);
-        auto dataset = raft::make_device_matrix<float, int64_t>(resources, total, stride);
+        auto *lease = control && control->dataset_standby
+            ? static_cast<FoldDataset *>(*control->dataset_standby) : nullptr;
+        if (lease && lease->capacity < static_cast<size_t>(total) * stride * sizeof(float))
+            throw std::runtime_error("CAGRA fold dataset lease is too small");
+        auto shared = control && control->append_dataset ? old.fold_dataset : nullptr;
+        if (shared)
+        {
+            if (!shared->prefix || lease || stride != dim || !control->optimized ||
+                !(append_ticket = shared->prefix->begin(n_old, total)))
+                throw std::runtime_error("CAGRA fold prefix lease is unavailable");
+        }
+        const bool borrowed = shared || lease;
+        auto dataset = raft::make_device_matrix<float, int64_t>(resources, borrowed ? 0 : total,
+                                                               borrowed ? 0 : stride);
+        auto *dataset_data = shared ? static_cast<float *>(shared->storage.data()) :
+            lease ? static_cast<float *>(lease->storage.data()) : dataset.data_handle();
         auto dataset_view = raft::make_device_strided_matrix_view<float, int64_t>(
-            dataset.data_handle(), total, dim, stride);
+            dataset_data, total, dim, stride);
         cuvs::neighbors::cagra::index<float, uint32_t> next(resources, old.idx.metric());
         cuvs_cagra_fold_sdk(resources, old.idx, raft::make_const_mdspan(added.view()), dataset_view,
                             next, control);
         resources.sync_stream();
         scope->fence_check();
 
-        if (next.size() != total || next.dataset().data_handle() != dataset.data_handle() ||
+        if (next.size() != total || next.dataset().data_handle() != dataset_data ||
             next.graph().data_handle() == old_graph.data_handle())
             throw std::runtime_error("completed CAGRA fold has invalid ownership");
         cuvs_cagra_fold_checkpoint(control);
         auto completed = std::make_unique<CuvsCagraIndexImpl>(std::move(dataset), std::move(next), old.metric);
+        if (lease)
+        {
+            std::unique_ptr<FoldDataset> owner(lease);
+            *control->dataset_standby = nullptr;
+            completed->fold_dataset = std::move(owner);
+        }
+        if (shared)
+        {
+            completed->fold_dataset = std::move(shared);
+            completed->prefix_ticket = append_ticket;
+        }
         if (control && control->result_device_graph)
             *control->result_device_graph = completed->idx.graph().data_handle();
         *result = completed.release();
@@ -3096,7 +3455,11 @@ cuvs_cagra_fold_reuse_with_yield(CuvsCagraIndex source, const float *new_vectors
         /* Unwind the temporary buffers first. A healthy stop leaves the
          * borrowed stream alive for existing allocations that use it. */
         if (!may_have_gpu_work || cagra_fold_stream_confirmed(scope ? &*scope : nullptr, false))
+        {
+            if (append_ticket)
+                old.fold_dataset->prefix->abandon(append_ticket);
             return CUVS_CAGRA_FOLD_YIELDED;
+        }
         if (scope) scope->poison();
         return CUVS_CAGRA_FOLD_CUDA_UNCONFIRMED;
     } catch (const std::bad_alloc &) {
@@ -3104,6 +3467,8 @@ cuvs_cagra_fold_reuse_with_yield(CuvsCagraIndex source, const float *new_vectors
             return CUVS_CAGRA_FOLD_OOM;
         bool confirmed = cagra_fold_stream_confirmed(scope ? &*scope : nullptr);
         if (scope) scope->poison();
+        if (confirmed && append_ticket)
+            old.fold_dataset->prefix->abandon(append_ticket);
         return confirmed ? CUVS_CAGRA_FOLD_OOM : CUVS_CAGRA_FOLD_CUDA_UNCONFIRMED;
     } catch (const std::exception &error) {
         fprintf(stderr, "[cuvs_cagra_fold_reuse] %s\n", error.what());
@@ -3112,6 +3477,8 @@ cuvs_cagra_fold_reuse_with_yield(CuvsCagraIndex source, const float *new_vectors
     }
     bool confirmed = cagra_fold_stream_confirmed(scope ? &*scope : nullptr);
     if (scope) scope->poison();
+    if (confirmed && append_ticket)
+        old.fold_dataset->prefix->abandon(append_ticket);
     return confirmed ? CUVS_CAGRA_FOLD_ERROR : CUVS_CAGRA_FOLD_CUDA_UNCONFIRMED;
 }
 

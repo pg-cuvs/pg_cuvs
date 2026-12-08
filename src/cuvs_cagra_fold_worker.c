@@ -22,13 +22,13 @@
 #include "storage/dsm.h"
 #include "storage/latch.h"
 #include "storage/lmgr.h"
+#include "storage/procarray.h"
 #include "tcop/tcopprot.h"
 #include "utils/snapmgr.h"
 #include "cuvs_page_recovery.h"
 #include <unistd.h>
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 #include "storage/ipc.h"
-#include "storage/procarray.h"
 #include "utils/memutils.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"

@@ -32,7 +32,7 @@ static void *waiter(void *arg) {
     atomic_store(&f->finished, 1);
     return NULL;
 }
-static void run_case(int cancel) {
+static void run_case(int cancel, int hold_ms) {
     int pair[2];
     pthread_t thread;
     Fixture f = {.mutex=PTHREAD_MUTEX_INITIALIZER, .busy=1};
@@ -42,6 +42,10 @@ static void run_case(int cancel) {
     assert(pthread_create(&thread, NULL, waiter, &f) == 0);
     for (int i=0; !atomic_load(&f.observed) && i<1000; i++) poll(NULL, 0, 1);
     assert(atomic_load(&f.observed) && !atomic_load(&f.admitted));
+    if (hold_ms) {
+        poll(NULL, 0, hold_ms);
+        assert(!atomic_load(&f.finished) && !atomic_load(&f.admitted));
+    }
     // Act: completion must be able to reacquire the registry mutex; cancellation
     // must also return while the prior operation is still busy.
     int lock_rc = 1;
@@ -64,6 +68,8 @@ static void run_case(int cancel) {
     close(pair[0]); close(pair[1]);
 }
 int main(void) {
-    run_case(0); run_case(1);
-    puts("PASS HNSW drains prior GPU work without holding registry lock; wait is owner-cancellable");
+    run_case(0, 0);
+    run_case(0, 1200);
+    run_case(1, 1200);
+    puts("PASS HNSW waits for live GPU work past one second, then admits or honors owner cancellation");
 }

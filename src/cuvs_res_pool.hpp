@@ -58,7 +58,10 @@ public:
 
     /* Reuse a returned slot or build one. Construction happens outside the
      * lock; the caller has already selected the device. */
-    std::unique_ptr<Slot> acquire()
+    std::unique_ptr<Slot> acquire() { return acquire_with(Traits::make_stream); }
+
+    template <typename StreamFactory>
+    std::unique_ptr<Slot> acquire_with(StreamFactory make_stream)
     {
         bool dedicated;
         std::unique_ptr<Slot> slot;
@@ -80,7 +83,7 @@ public:
         const bool recycled = slot != nullptr;
         if (!slot) {
             slot = std::make_unique<Slot>();
-            if (dedicated) slot->stream = Traits::make_stream();
+            if (dedicated) slot->stream = make_stream();
         }
         try {
             slot->res = Traits::make_res(slot->stream.get());

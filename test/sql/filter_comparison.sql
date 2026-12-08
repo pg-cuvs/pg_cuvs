@@ -259,6 +259,15 @@ WHERE tenant_id = 1
 ORDER BY v <-> '[0.5,0.3,0.7,0.2,0.8,0.4,0.6,0.1]'::vector(8)
 LIMIT 10;
 
+SELECT count(*) > 0 AS got_rows, count(*) FILTER (WHERE tenant_id <> 1) AS wrong_tenant
+FROM (
+    SELECT fc.tenant_id FROM fc
+    WHERE tenant_id = 1
+    ORDER BY v <-> '[0.5,0.3,0.7,0.2,0.8,0.4,0.6,0.1]'::vector(8)
+    LIMIT 10
+) s;
+SELECT pg_cuvs_last_search_index() = 'fc_cagra'::regclass AS used_postfilter_cagra;
+
 -- ----------------------------------------------------------------
 -- Test 4: 3O pre-filter path (GPU BITSET) — forced via GUC
 --

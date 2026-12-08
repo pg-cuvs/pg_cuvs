@@ -28,6 +28,7 @@
 #include "nodes/makefuncs.h"
 #include "parser/parsetree.h"
 #include "utils/builtins.h"
+#include "utils/fmgrprotos.h"
 #include "utils/float.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
@@ -44,11 +45,14 @@
 #include "access/relation.h"       /* index_open/index_close (Phase 3M) */
 #include "access/parallel.h"       /* ParallelContext (ADR-034 §4A-2 parallel build) */
 #include "access/xact.h"           /* GetTransactionSnapshot (re-include safe) */
+#include "replication/message.h"   /* LogLogicalMessage: fallback when XactLastRecEnd is invalid */
 #include "optimizer/optimizer.h"   /* plan_create_index_workers (§4A-2) */
 #include "storage/shm_toc.h"       /* shm_toc for the parallel DSM (§4A-2) */
 #include "storage/dsm.h"           /* on_dsm_detach: partial cleanup when a parallel build is abandoned */
 #include "port/atomics.h"         /* pg_atomic_*: partial names published across the parallel DSM */
 #include "utils/snapmgr.h"         /* SnapshotAny / RegisterSnapshot (§4A-2) */
+#include "utils/fmgroids.h"
+#include "utils/hsearch.h"
 #include "utils/inval.h"           /* relcache invalidation interface */
 #include "storage/sinval.h"          /* immediate nontransactional plan invalidation */
 #include "access/genam.h"          /* try_index_open (ADR-045 index_dir reloption) */
@@ -66,6 +70,7 @@
 #include "commands/tablespace.h"
 #include "common/cryptohash.h"
 #include "cuvs_hnsw_digest.h"
+#include "nodes/nodeFuncs.h"
 #include "nodes/pg_list.h"
 #include "nodes/value.h"
 #include "nodes/pathnodes.h"
@@ -580,6 +585,38 @@ cuvs_identity_oid(Oid index_oid)
 static object_access_hook_type prev_object_access_hook = NULL;
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL; /* ADR-063 */
 static planner_hook_type prev_planner_hook = NULL;
+/* Backend-local planner scope. Never changes execution GUCs or caller identity. */
+static bool cuvs_planning_short_fill_exact = false;
+static IndexScanState *cuvs_short_fill_ann_scan = NULL;
+typedef struct CuvsColdRead
+{
+    IndexScanState *ann;
+    bool            use_exact;
+} CuvsColdRead;
+static CuvsColdRead *cuvs_cold_read = NULL;
+
+static bool
+cuvs_cold_read_allowed(IndexScanDesc scan)
+{
+    return cuvs_cold_read && cuvs_cold_read->ann->iss_ScanDesc == scan &&
+        scan->heapRelation && scan->xs_snapshot && IsMVCCSnapshot(scan->xs_snapshot);
+}
+
+static Oid
+cuvs_cold_read_table(IndexScanDesc scan)
+{
+    return cuvs_cold_read_allowed(scan) ? RelationGetRelid(scan->heapRelation) : InvalidOid;
+}
+
+static bool
+cuvs_cold_read_requested(IndexScanDesc scan, int status)
+{
+    if (status != CUVS_STATUS_HNSW_COLD_EXACT || !cuvs_cold_read_allowed(scan))
+        return false;
+    cuvs_cold_read->use_exact = true;
+    return true;
+}
+
 static PlannedStmt *cuvs_more_planner(Query *parse, const char *query_string,
                                      int cursor_options, ParamListInfo bound_params);
 
@@ -613,6 +650,265 @@ typedef struct CuvsPendingDrop
 } CuvsPendingDrop;
 
 static List *cuvs_pending_drops = NIL;   /* of CuvsPendingDrop*, in TopMemoryContext */
+typedef struct CuvsPendingLegacyReindex
+{
+    Oid index;
+    uint32_t new_rfn, heap_rfn;
+    uint64_t xid;
+    struct CuvsPendingLegacyReindex *next;
+} CuvsPendingLegacyReindex;
+
+static CuvsPendingLegacyReindex *cuvs_pending_legacy_reindexes;
+
+/* These two files are written by PostgreSQL, not by the daemon. Preserve
+ * them below a PG-owned 0700 name before the daemon swaps the base. */
+static const char *const legacy_pg_parts[] = {"delta", "deltaproof"};
+
+static void
+cuvs_legacy_pg_archive(char *path, size_t n, Oid index, uint64_t xid)
+{
+    snprintf(path, n, "%s/.legacy-pg-reindex-%u-%u-%llu", cuvs_index_dir,
+             MyDatabaseId, index, (unsigned long long)xid);
+}
+
+typedef struct CuvsLegacyPendingWrite {
+    uint64_t xid;
+    uint32_t new_rfn;
+    uint32_t heap_rfn;
+    bool old_sharded;
+} CuvsLegacyPendingWrite;
+
+static void
+cuvs_legacy_pg_pending_path(char *path, size_t len, Oid index)
+{
+    snprintf(path, len, "%s/.legacy-pg-reindex-%u-%u-current", cuvs_index_dir,
+             MyDatabaseId, index);
+}
+
+static bool
+cuvs_legacy_pg_pending_read(Oid index, CuvsLegacyPendingWrite *pending)
+{
+    char path[MAXPGPATH];
+    struct stat st;
+    cuvs_legacy_pg_pending_path(path, sizeof(path), index);
+    int fd = OpenTransientFile(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+        st.st_size == sizeof(*pending) && pread(fd, pending, sizeof(*pending), 0) == sizeof(*pending) &&
+        pending->xid != 0 && pending->new_rfn != 0 && pending->heap_rfn != 0;
+    CloseTransientFile(fd);
+    return ok;
+}
+
+static bool
+cuvs_legacy_pg_sync_dir(const char *path)
+{
+    int fd = OpenTransientFile(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    bool ok = pg_fsync(fd) == 0;
+    CloseTransientFile(fd);
+    return ok;
+}
+
+static void
+cuvs_legacy_pg_clear(Oid index, uint64_t xid)
+{
+    char dir[MAXPGPATH], path[MAXPGPATH];
+
+    cuvs_legacy_pg_archive(dir, sizeof(dir), index, xid);
+    for (size_t i = 0; i < lengthof(legacy_pg_parts); i++)
+    {
+        snprintf(path, sizeof(path), "%s/%s", dir, legacy_pg_parts[i]);
+        unlink(path);
+    }
+    snprintf(path, sizeof(path), "%s/pending.delta", dir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/sealed", dir);
+    unlink(path);
+    (void) rmdir(dir);
+    CuvsLegacyPendingWrite pending;
+    if (cuvs_legacy_pg_pending_read(index, &pending) && pending.xid == xid)
+    {
+        cuvs_legacy_pg_pending_path(path, sizeof(path), index);
+        unlink(path);
+    }
+    (void) cuvs_legacy_pg_sync_dir(cuvs_index_dir);
+}
+
+
+static bool
+cuvs_legacy_pg_preserve(Oid index, uint64_t xid, uint32_t new_rfn, uint32_t heap_rfn)
+{
+    char dir[MAXPGPATH], from[MAXPGPATH], to[MAXPGPATH];
+    struct stat st;
+
+    cuvs_legacy_pg_archive(dir, sizeof(dir), index, xid);
+    if (mkdir(dir, 0700) != 0)
+        return false;
+    for (size_t i = 0; i < lengthof(legacy_pg_parts); i++)
+    {
+        snprintf(from, sizeof(from), "%s/%u_%u.%s", cuvs_index_dir, MyDatabaseId, index, legacy_pg_parts[i]);
+        snprintf(to, sizeof(to), "%s/%s", dir, legacy_pg_parts[i]);
+        if (lstat(from, &st) != 0)
+        {
+            if (errno == ENOENT)
+                continue;
+            goto fail;
+        }
+        if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || link(from, to) != 0)
+            goto fail;
+    }
+    if (!cuvs_legacy_pg_sync_dir(dir))
+        goto fail;
+    snprintf(from, sizeof(from), "%s/%u_%u.shards", cuvs_index_dir, MyDatabaseId, index);
+    int shard_stat = lstat(from, &st);
+    if (shard_stat != 0 && errno != ENOENT)
+        goto fail;
+    CuvsLegacyPendingWrite pending = {.xid = xid, .new_rfn = new_rfn, .heap_rfn = heap_rfn,
+        .old_sharded = shard_stat == 0};
+    cuvs_legacy_pg_pending_path(from, sizeof(from), index);
+    int fd = OpenTransientFile(from, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW);
+    if (fd < 0)
+        goto fail;
+    bool ok = write(fd, &pending, sizeof(pending)) == sizeof(pending) && pg_fsync(fd) == 0;
+    CloseTransientFile(fd);
+    if (ok && cuvs_legacy_pg_sync_dir(cuvs_index_dir))
+        return true;
+    unlink(from);   /* This invocation created the failed record. */
+fail:
+    cuvs_legacy_pg_clear(index, xid);
+    return false;
+}
+
+
+static bool cuvs_index_sharded(Relation indexRel);
+
+static void
+cuvs_finish_legacy_reindexes(XactEvent event)
+{
+    uint32_t phase;
+
+    if (event == XACT_EVENT_COMMIT)
+        phase = CUVS_LEGACY_REINDEX_COMMIT;
+    else if (event == XACT_EVENT_ABORT)
+        phase = CUVS_LEGACY_REINDEX_ABORT;
+    else
+        return;
+    while (cuvs_pending_legacy_reindexes)
+    {
+        CuvsPendingLegacyReindex *pending = cuvs_pending_legacy_reindexes;
+        cuvs_pending_legacy_reindexes = pending->next;
+        int result = cuvs_ipc_legacy_reindex(cuvs_socket_path, phase, MyDatabaseId, pending->index,
+                                            pending->new_rfn, pending->heap_rfn, pending->xid,
+                                            GetSystemIdentifier(), NULL, 0);
+        if (result == CUVS_STATUS_OK)
+            cuvs_legacy_pg_clear(pending->index, pending->xid);
+        else if (result != CUVS_STATUS_LEGACY_REINDEX_DEFERRED || phase != CUVS_LEGACY_REINDEX_ABORT)
+            elog(WARNING, "pg_cuvs: legacy REINDEX outcome for index %u was not applied by the daemon",
+                 pending->index);
+        pfree(pending);
+    }
+}
+
+static void
+cuvs_prepare_legacy_reindex(Oid index, uint32_t new_rfn, uint32_t heap_rfn)
+{
+    CuvsPendingLegacyReindex *pending;
+    uint64_t xid;
+    int rc;
+
+    /* This first slice tracks one replacement per index in a top-level transaction. */
+    if (IsSubTransaction())
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                        errmsg("transactional legacy REINDEX does not support savepoints")));
+    for (pending = cuvs_pending_legacy_reindexes; pending; pending = pending->next)
+        if (pending->index == index)
+            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                            errmsg("only one legacy REINDEX per index is supported in a transaction")));
+    xid = U64FromFullTransactionId(GetTopFullTransactionId());
+    /* Flush the transaction's WAL record (in REINDEX, pg_class already has a
+     * record carrying this XID at XactLastRecEnd) before writing the intent so
+     * an immediate crash after ROLLBACK cannot roll nextXid back and reuse the
+     * same FullTransactionId. The LogLogicalMessage branch is a defensive
+     * fallback only for callers where XactLastRecEnd is still invalid. */
+    {
+        XLogRecPtr lsn = XactLastRecEnd;
+        if (lsn == InvalidXLogRecPtr)
+#if PG_VERSION_NUM >= 170000
+            lsn = LogLogicalMessage("pg_cuvs", "lr", 2, true, false);
+#else
+            lsn = LogLogicalMessage("pg_cuvs", "lr", 2, true);
+#endif
+        XLogFlush(lsn);
+    }
+    /* A previously retired generation can leave a PG-owned receipt if
+     * its backend exited after daemon publication. Never replace an active one. */
+    char intent[MAXPGPATH];
+    struct stat existing;
+    snprintf(intent, sizeof(intent), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, index);
+    if (lstat(intent, &existing) != 0 && errno == ENOENT)
+    {
+        CuvsLegacyPendingWrite prior;
+        if (cuvs_legacy_pg_pending_read(index, &prior))
+            cuvs_legacy_pg_clear(index, prior.xid);
+    }
+    if (!cuvs_legacy_pg_preserve(index, xid, new_rfn, heap_rfn))
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                        errmsg("could not establish a writable legacy REINDEX recovery journal")));
+    pending = MemoryContextAlloc(TopMemoryContext, sizeof(*pending));
+    rc = cuvs_ipc_legacy_reindex(cuvs_socket_path, CUVS_LEGACY_REINDEX_PREPARE,
+                                MyDatabaseId, index, new_rfn, heap_rfn, xid, GetSystemIdentifier(), NULL, 0);
+    if (rc != CUVS_STATUS_OK)
+    {
+        cuvs_legacy_pg_clear(index, xid);
+        pfree(pending);
+        if (rc == CUVS_STATUS_NOT_FOUND)
+            return;
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                        errmsg("could not preserve the prior legacy REINDEX generation")));
+    }
+    *pending = (CuvsPendingLegacyReindex) {.index = index, .new_rfn = new_rfn,
+        .heap_rfn = heap_rfn, .xid = xid, .next = cuvs_pending_legacy_reindexes};
+    cuvs_pending_legacy_reindexes = pending;
+}
+
+static void
+cuvs_prepare_legacy_build(Relation heap, Relation index, Oid build_oid, bool concurrent)
+{
+    char path[MAXPGPATH];
+    unsigned saved_heap, saved_table, saved_index;
+
+    /* A replacement of the same legacy CAGRA generation can retain the
+     * old build. A heap rewrite, a savepoint, or a concurrent build uses
+     * the established catalog-identity and heap fallback path. */
+    if (concurrent || IsSubTransaction() || build_oid != RelationGetRelid(index) ||
+        index->rd_rel->relam != get_am_oid("cagra", true) ||
+        index->rd_createSubid != InvalidSubTransactionId ||
+        strcmp(cuvs_resolve_index_dir_rel(index), cuvs_index_dir) != 0)
+        return;
+    /* WBS 1.3.19: a sharded-to-sharded REINDEX preserves the fixed-name
+     * generation in place and publishes into an immutable *.generations/g<rfn>
+     * directory, so it does not use the in-place .legacy-reindex journal. */
+    if (cuvs_shard_count >= 2)
+    {
+        struct stat sh_st;
+        snprintf(path, sizeof(path), "%s/%u_%u.shards", cuvs_index_dir, MyDatabaseId, build_oid);
+        if (lstat(path, &sh_st) == 0)
+            return;
+    }
+    snprintf(path, sizeof(path), "%s/%u_%u.relfilenode", cuvs_index_dir, MyDatabaseId, build_oid);
+    FILE *record = fopen(path, "r");
+    if (!record)
+        return;
+    int count = fscanf(record, "%u %u %u", &saved_heap, &saved_table, &saved_index);
+    fclose(record);
+    if (count == 3 && saved_index && saved_index != index->rd_rel->relfilenode &&
+        saved_heap == heap->rd_rel->relfilenode && saved_table == RelationGetRelid(heap))
+        cuvs_prepare_legacy_reindex(build_oid, index->rd_rel->relfilenode, heap->rd_rel->relfilenode);
+}
+
 static void cuvs_empty_rebuild(Relation indexRel);   /* defined after cuvs_mark_index_stale */
 static void cuvs_empty_rebuild_cancel(Oid oid);
 #ifdef CUVS_PAGE_FORMAT
@@ -702,6 +998,10 @@ cuvs_page_pin_publication(const CuvsPendingDrop *pending, uint32 phase)
 static void
 cuvs_xact_callback(XactEvent event, void *arg)
 {
+    if (event == XACT_EVENT_PRE_PREPARE && cuvs_pending_legacy_reindexes)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                        errmsg("transactional legacy REINDEX does not support prepared transactions")));
+    cuvs_finish_legacy_reindexes(event);
     if (cuvs_pending_drops == NIL)
         return;
 
@@ -1141,7 +1441,8 @@ typedef enum CuvsFbReason
     CUVS_FB_NOT_CURRENT,     /* the build is not for the index's current relfilenode (or has no record) */
     CUVS_FB_PAGE_NOT_LOADED, /* the daemon holds no graph of the page-format index (unloaded, evicted, or not yet recovered) */
     CUVS_FB_GRAPH_DEGREE,    /* graph_degree above the GPU-searchable multi-CTA width */
-    CUVS_FB_CAGRA_SHORT_FILL /* successful legacy CAGRA search with too few candidates */
+    CUVS_FB_CAGRA_SHORT_FILL, /* successful legacy CAGRA search with too few candidates */
+    CUVS_FB_HNSW_COLD_EXACT /* a different heap owns HNSW admission during a cold search */
 } CuvsFbReason;
 
 #define CUVS_FB_SLOTS 128    /* > MAX_INDEXES(64); lazy slots, never freed on DROP */
@@ -1206,6 +1507,7 @@ cuvs_fb_reason_name(int r)
         case CUVS_FB_PAGE_NOT_LOADED: return "page_not_loaded";
         case CUVS_FB_GRAPH_DEGREE: return "graph_degree";
         case CUVS_FB_CAGRA_SHORT_FILL: return "cagra_short_fill";
+        case CUVS_FB_HNSW_COLD_EXACT: return "hnsw_cold_exact";
         default:                  return "none";
     }
 }
@@ -2273,11 +2575,46 @@ cuvs_reloption_index_dir(Relation indexRel)
 
 /* Resolver for callers holding an open index Relation (build/insert/bulkdelete):
  * reads rd_options directly, so no relcache open. */
+#include "cuvs_shard_generation.h"
+
+static bool
+shard_build_directory(Relation rel, char path[512])
+{
+    const char *dir = cuvs_reloption_index_dir(rel);
+    const char *root = dir ? dir : get_index_dir();
+    char parent[512];
+    struct stat st;
+    CuvsGenManifest manifest;
+
+    if (!shard_gen_paths(root, MyDatabaseId, RelationGetRelid(rel),
+                         rel->rd_rel->relfilenode, parent, path))
+        return false;
+    if (lstat(path, &st) != 0)
+    {
+        if (errno == ENOENT ||
+            (errno == ENOTDIR && (lstat(root, &st) != 0 || !S_ISDIR(st.st_mode))))
+            return false;
+        ereport(ERROR, (errmsg("cannot inspect shard generation directory: %m")));
+    }
+    if (!S_ISDIR(st.st_mode) ||
+        shard_generation_record(path, MyDatabaseId, RelationGetRelid(rel),
+                                rel->rd_rel->relfilenode, &manifest, 0) != 0)
+        ereport(ERROR, (errmsg("invalid shard generation descriptor")));
+    return true;
+}
+
 const char *
 cuvs_resolve_index_dir_rel(Relation indexRel)
 {
     const char *reldir = cuvs_reloption_index_dir(indexRel);
+    static char gen[512];
+    char tmp[512];
 
+    if (shard_build_directory(indexRel, tmp))
+    {
+        memcpy(gen, tmp, sizeof(gen));
+        return gen;
+    }
     return reldir != NULL ? reldir : get_index_dir();
 }
 
@@ -2423,7 +2760,7 @@ cuvs_resolve_index_dir(Oid index_oid)
 
     if (rel != NULL)
     {
-        const char *reldir = cuvs_reloption_index_dir(rel);
+        const char *reldir = cuvs_resolve_index_dir_rel(rel);
 
         if (reldir != NULL)
         {
@@ -2838,11 +3175,103 @@ cuvs_identity_usable(int reason)
  * refuse. With notice, a build that is not current is reported once per index in this backend (NOTICE): the planner and the
  * functions ask with it, aminsert without (not on every INSERT). Past 256 indexes nothing more is reported. */
 static bool cuvs_build_refused(Relation indexRel);
+#include "cuvs_legacy_replay_test.h"
+
+
+/* Return true while the intent must still fence the index path. Only a
+ * backend with the matching catalog identity and a definite full-XID
+ * outcome can request replay. The caller holds an index relation lock. */
+static bool
+cuvs_replay_legacy_reindex(Relation index, CuvsIndexAmCache *cache)
+{
+    char dir[MAXPGPATH], description[128], extra;
+    struct stat st;
+    unsigned old_rfn, new_rfn;
+    unsigned long long xid;
+    uint32_t index_rfn, heap_rfn, phase;
+    Oid oid = RelationGetRelid(index);
+    FullTransactionId full_xid;
+    char *status;
+    Datum value;
+    int rc;
+    LOCAL_FCINFO(status_fcinfo, 1);
+
+    if (!cuvs_index_dir || !cuvs_index_dir[0] || !cuvs_socket_path || !cuvs_socket_path[0])
+        return false;
+    rc = snprintf(dir, sizeof(dir), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, oid);
+    if (rc < 0 || rc >= sizeof(dir))
+        return false;
+    rc = lstat(dir, &st);
+    if (rc != 0 && errno == ENOENT)
+        return false;
+    if (index->rd_rel->relam != get_am_oid("cagra", true) ||
+        strcmp(cuvs_resolve_index_dir_rel(index), cuvs_index_dir) != 0)
+        return false;
+#ifdef CUVS_PAGE_FORMAT
+    if (cuvs_cagra_has_pages(index))
+        return false;
+#endif
+    cache->identity_checked = false;
+    if (rc != 0 || !S_ISDIR(st.st_mode) || RecoveryInProgress())
+        return true;
+
+    index_rfn = index->rd_rel->relfilenode;
+    heap_rfn = cuvs_heap_rfn_of(index);
+    rc = cuvs_ipc_legacy_reindex(cuvs_socket_path, CUVS_LEGACY_REINDEX_QUERY,
+                                MyDatabaseId, oid, index_rfn, heap_rfn, 0,
+                                GetSystemIdentifier(), description, sizeof(description));
+    if (rc == CUVS_STATUS_NOT_FOUND)
+        return false;
+    if (rc != CUVS_STATUS_OK ||
+        sscanf(description, "%u %u %llu %c", &old_rfn, &new_rfn, &xid, &extra) != 3)
+        return true;
+
+    full_xid = FullTransactionIdFromU64(xid);
+    if (!TransactionIdIsNormal(XidFromFullTransactionId(full_xid)) ||
+        !FullTransactionIdPrecedes(full_xid, ReadNextFullTransactionId()))
+        return true;
+    /* Use PostgreSQL's CLOG truncation and epoch checks. It returns NULL
+     * when the full XID is too old to determine. */
+    InitFunctionCallInfoData(*status_fcinfo, NULL, 1, InvalidOid, NULL, NULL);
+    status_fcinfo->args[0].value = UInt64GetDatum(xid);
+    status_fcinfo->args[0].isnull = false;
+    value = pg_xact_status(status_fcinfo);
+    if (status_fcinfo->isnull)
+        return true;
+    status = TextDatumGetCString(value);
+    phase = 0;
+    if (index_rfn == new_rfn && strcmp(status, "committed") == 0)
+        phase = CUVS_LEGACY_REINDEX_COMMIT;
+    else if (index_rfn == old_rfn && strcmp(status, "aborted") == 0)
+        phase = CUVS_LEGACY_REINDEX_ABORT;
+    pfree(status);
+    if (!phase)
+        return true;
+    if (phase == CUVS_LEGACY_REINDEX_ABORT)
+    {
+        char path[MAXPGPATH];
+        if (st.st_uid != geteuid() ||
+            (cuvs_daemon_uid >= 0 && (uid_t)cuvs_daemon_uid != geteuid()))
+            return cuvs_test_replay_split(index, old_rfn, new_rfn, heap_rfn, xid);
+        snprintf(path, sizeof(path), "%s/needs-selection", dir);
+        if (lstat(path, &st) == 0)
+            return cuvs_test_replay_dirty(index, dir, old_rfn, new_rfn, heap_rfn, xid);
+    }
+
+    rc = cuvs_ipc_legacy_reindex(cuvs_socket_path, phase, MyDatabaseId, oid, new_rfn,
+                                 heap_rfn, xid, GetSystemIdentifier(), NULL, 0);
+    if (rc == CUVS_STATUS_OK)
+        cuvs_legacy_pg_clear(oid, xid);
+    return rc != CUVS_STATUS_OK;
+}
+
 static bool
 cuvs_build_current_ex(Relation indexRel, bool notice)
 {
     CuvsIndexAmCache *c = cuvs_index_amcache(indexRel);
 
+    if (notice && cuvs_replay_legacy_reindex(indexRel, c))
+        return false;
     if (c->identity_checked && c->identity_reason == CUVS_ID_DAEMON_REFUSED && !cuvs_build_refused(indexRel))
         c->identity_checked = false;   /* the record changed since the refusal: judge it again */
     if (!c->identity_checked)
@@ -2874,6 +3303,23 @@ cuvs_build_current_ex(Relation indexRel, bool notice)
     }
     return c->identity_current;
 }
+bool cuvs_build_current_oid(Oid index_oid);
+/* A mixed pair found at startup may mark this index stale. Only an existing
+ * interrupted intent may try the regular identity/outcome verifier before
+ * this planner gate. A genuine stale marker still disables the path. */
+static bool
+cuvs_test_legacy_resume_stale(Oid index)
+{
+    char path[MAXPGPATH];
+    struct stat st;
+
+    if (!cuvs_index_dir)
+        return false;
+    snprintf(path, sizeof(path), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, index);
+    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) &&
+        cuvs_build_current_oid(index) && !cuvs_index_is_stale(index);
+}
+
 static bool
 cuvs_build_current(Relation indexRel)
 {
@@ -3279,6 +3725,12 @@ cuvs_delta_unlink(Oid index_oid)
 
     cuvs_delta_path(index_oid, path, sizeof(path));
     (void) unlink(path);
+    size_t length = strlen(path);
+    if (length >= 6 && length - 6 + sizeof(".deltaproof") <= sizeof(path))
+    {
+        memcpy(path + length - 6, ".deltaproof", sizeof(".deltaproof"));
+        (void) unlink(path);
+    }
 }
 
 /* ----------------------------------------------------------------
@@ -3669,6 +4121,16 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
     (void) root;
     (void) loop_count;
 
+    if (cuvs_planning_short_fill_exact)
+    {
+        *indexStartupCost = 1e15;
+        *indexTotalCost = 1e15;
+        *indexSelectivity = 1.0;
+        *indexCorrelation = 0.0;
+        *indexPages = 0.0;
+        return;
+    }
+
     /* #141: reject index paths with no ORDER BY. count(*) needs zero columns, so
      * the planner may satisfy it with an Index Only Scan over this index; the
      * scan then reaches cuvs_gettuple with no query vector and yields zero
@@ -3768,7 +4230,9 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
         }
         else if (cuvs_breaker_state(index_oid) == CUVS_CIRCUIT_OPEN)
             fb_reason = CUVS_FB_BREAKER;
-        else if (cuvs_index_is_stale(index_oid))
+        else if (cuvs_index_is_stale(index_oid)
+                 && !cuvs_test_legacy_resume_stale(index_oid)
+                 )
             fb_reason = CUVS_FB_STALE;
         else if (cuvs_index_delete_drift_stale(index_oid, path->indexinfo->rel->tuples))
             fb_reason = CUVS_FB_DRIFT;
@@ -4551,7 +5015,8 @@ cuvs_build_hnsw_from_heap(Relation heapRel, Relation indexRel, IndexInfo *indexI
                 FileGetRawDesc(spool->vectors), spool->n, spool->dim, spool->metric,
                 2 * m, 4 * m, hierarchy, cap,	/* HNSW M = m: level 0 holds 2 * m neighbours, as pgvector's */
                 build_algo, ef_construction, &out->policy, &budget, &out->ace, &out->nn,
-                &out->hnsw_fd, error, sizeof(error), cuvs_hnsw_digest_step, &digest);
+                &out->hnsw_fd, error, sizeof(error), cuvs_hnsw_digest_step, &digest,
+                MyDatabaseId, RelationGetRelid(heapRel));
             /* The digest LOG also covers failed builds (daemon error reply,
              * including a daemon status CANCELED, IPC or reply-validation
              * failure), as the pre-RPC LOG did; the build error below is
@@ -5178,6 +5643,7 @@ cuvs_build_parallel(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
 
         PG_TRY();
         {
+            cuvs_prepare_legacy_build(heapRel, indexRel, build_index_oid, indexInfo->ii_Concurrent);
             cuvs_identity_for(build_index_oid, indexRel);
             rc = cuvs_ipc_build_multi(
                 cuvs_socket_path, (uint32_t) MyDatabaseId, build_index_oid,
@@ -5444,6 +5910,8 @@ cuvs_build_cagra_from_heap_impl(Relation heapRel, Relation indexRel, IndexInfo *
 
             if (page_format)
                 page_request.build_xid = U64FromFullTransactionId(GetTopFullTransactionId());
+            if (!page_format)
+                cuvs_prepare_legacy_build(heapRel, indexRel, build_index_oid, indexInfo->ii_Concurrent);
             cuvs_identity_for(build_index_oid, indexRel);
             rc = cuvs_ipc_build(
                 cuvs_socket_path,
@@ -5569,6 +6037,28 @@ cuvs_build_cagra_from_heap(Relation heapRel, Relation indexRel, IndexInfo *index
 static void
 cuvs_finish_legacy_cagra_build(Relation heapRel, Relation indexRel)
 {
+    char gen[512];
+
+    if (shard_build_directory(indexRel, gen))
+    {
+        /* Auto-sharding (cuvs.shard_count=0) may have prepared a 1.3.20 legacy
+         * journal before BUILD resolved to >=2 shards. Because build_sharded
+         * published an immutable generation without modifying fixed-name files,
+         * retire our PG-owned pending journal now. */
+        Oid idx_oid = RelationGetRelid(indexRel);
+        for (CuvsPendingLegacyReindex **pp = &cuvs_pending_legacy_reindexes; *pp; pp = &(*pp)->next)
+        {
+            if ((*pp)->index == idx_oid)
+            {
+                CuvsPendingLegacyReindex *p = *pp;
+                *pp = p->next;
+                cuvs_legacy_pg_clear(p->index, p->xid);
+                pfree(p);
+                break;
+            }
+        }
+        return; /* daemon synced this generation's identity before BUILD returned */
+    }
     /* Phase 3C / the build record (heap compatibility for GCS, and the index identity). */
     cuvs_write_build_record(heapRel, indexRel);
 
@@ -5985,8 +6475,8 @@ typedef struct CuvsScanState {
     int       cur;        /* next result to return */
     bool      searched;   /* cuvs_ipc_search already called */
     bool      page_format;
+    CuvsHnswExact *exact;
 #ifdef CUVS_PAGE_FORMAT
-    CuvsHnswExact *page_exact;
     CuvsCagraMeta *page_meta;
     CuvsResult *page_results;
     bool page_heap_tids;
@@ -6601,9 +7091,9 @@ cuvs_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
             ScanKey orderbys, int norderbys)
 {
     CuvsScanState *ss = (CuvsScanState *)scan->opaque;
+    cuvs_hnsw_exact_end(ss->exact);
+    ss->exact = NULL;
 #ifdef CUVS_PAGE_FORMAT
-    cuvs_hnsw_exact_end(ss->page_exact);
-    ss->page_exact = NULL;
     if (ss->page_meta) { pfree(ss->page_meta); ss->page_meta = NULL; }
     if (ss->page_results) { pfree(ss->page_results); ss->page_results = NULL; }
     ss->page_heap_tids = false;
@@ -7002,7 +7492,7 @@ page_search_filtered(Oid oid, Relation heap, Snapshot snapshot, const float *que
                                             1, dim, search_k, meta.metric, cuvs_itopk_size,
                                             cuvs_search_width, cuvs_cpu_hnsw_fallback, 1,
                                             cuvs_bf_precision, 0, strategy, excluded, words,
-                                            results, &count, latency);
+                                            results, &count, latency, false);
         if (rc == CUVS_STATUS_CANCELED)
             CHECK_FOR_INTERRUPTS();
         if (rc == CUVS_STATUS_OK)
@@ -7245,7 +7735,7 @@ page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int d
                               cuvs_search_width,
                               cuvs_cpu_hnsw_fallback && meta.metric != CUVS_METRIC_IP,
                               search_mode, cuvs_bf_precision, 0, strategy,
-                              excluded, words, results, &count, &latency);
+                              excluded, words, results, &count, &latency, false);
     if (rc == CUVS_STATUS_CANCELED)
         CHECK_FOR_INTERRUPTS();
     if (rc == CUVS_STATUS_OK && (nq == 1 || count == nq * search_k))
@@ -7920,12 +8410,14 @@ page_start_resident(IndexScanDesc scan, CuvsScanState *ss, const CuvsCagraMeta *
                                           (uint32) cuvs_bf_batch_wait_us,
                                           supplement.positions ? &supplement : NULL, cursor, base,
                                           CUVS_PAGE_SEARCH_MAX_K, pending, CUVS_PAGE_SEARCH_MAX_K,
-                                          &window, latency, &progress);
+                                          &window, latency, &progress, cuvs_cold_read_table(scan));
 #ifdef CUVS_TEST_HOOKS
         if (page_resident_proof.index_oid == oid)
             page_resident_proof.cursor_status = rc;
 #endif
         cuvs_cagra_free_supplement(&supplement);
+        if (cuvs_cold_read_requested(scan, rc))
+            break;
         if (rc == CUVS_STATUS_CANCELED)
             CHECK_FOR_INTERRUPTS();
         if (rc == CUVS_STATUS_NOT_FOUND)
@@ -8059,7 +8551,7 @@ page_start_search(IndexScanDesc scan, CuvsScanState *ss)
                                    cuvs_itopk_size, cuvs_search_width, cuvs_cpu_hnsw_fallback,
                                    cuvs_search_mode, cuvs_bf_precision,
                                    (uint32_t) cuvs_bf_batch_wait_us, NULL, 0,
-                                   ss->page_results, &ss->n_results, &latency);
+                                   ss->page_results, &ss->n_results, &latency, cuvs_cold_read_table(scan));
         if (rc == CUVS_STATUS_NOT_FOUND)
             cuvs_fb_record(RelationGetRelid(index), CUVS_FB_PAGE_NOT_LOADED);
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -8098,7 +8590,7 @@ page_start_search(IndexScanDesc scan, CuvsScanState *ss)
                                           cuvs_itopk_size, cuvs_search_width, cuvs_cpu_hnsw_fallback,
                                           cuvs_search_mode, cuvs_bf_precision,
                                           supplement.positions ? &supplement : NULL,
-                                          results, &count, &latency, &progress);
+                                          results, &count, &latency, &progress, cuvs_cold_read_table(scan));
         cuvs_cagra_free_supplement(&supplement);
         if (rc == CUVS_STATUS_OK)
         {
@@ -8122,6 +8614,8 @@ page_start_search(IndexScanDesc scan, CuvsScanState *ss)
             cuvs_fb_record(RelationGetRelid(index), CUVS_FB_PAGE_NOT_LOADED);
         pfree(results);
     }
+    if (cuvs_cold_read_requested(scan, rc))
+        return false;
     if (rc == CUVS_STATUS_CANCELED)
         CHECK_FOR_INTERRUPTS();
     if (rc != CUVS_STATUS_OK)
@@ -8155,7 +8649,7 @@ page_start_exact(IndexScanDesc scan, CuvsScanState *ss)
     }
 #endif
     cuvs_last_n_results = -1;
-    ss->page_exact = cuvs_hnsw_exact_begin(scan);
+    ss->exact = cuvs_hnsw_exact_begin(scan);
 }
 
 static bool
@@ -8181,10 +8675,14 @@ page_gettuple(IndexScanDesc scan, CuvsScanState *ss)
         }
 #endif
         if (!page_start_search(scan, ss))
+        {
+            if (cuvs_cold_read_allowed(scan) && cuvs_cold_read->use_exact)
+                return false;
             page_start_exact(scan, ss);
+        }
     }
 
-    if (!ss->page_exact)
+    if (!ss->exact)
     {
         while (ss->cur < ss->n_results && ss->page_returned < cuvs_k)
         {
@@ -8234,8 +8732,8 @@ page_gettuple(IndexScanDesc scan, CuvsScanState *ss)
         }
     }
 
-    if (!ss->page_exact || ss->page_returned >= cuvs_k ||
-        !cuvs_hnsw_exact_next(ss->page_exact, &scan->xs_heaptid,
+    if (!ss->exact || ss->page_returned >= cuvs_k ||
+        !cuvs_hnsw_exact_next(ss->exact, &scan->xs_heaptid,
                              &scan->xs_orderbyvals[0], &scan->xs_orderbynulls[0]))
         return false;
     ++ss->page_returned;
@@ -8273,10 +8771,64 @@ cuvs_report_daemon_not_current(Oid index_oid)
                      name ? quote_identifier(name) : "<index>")));
 }
 
+/* Keep the daemon's ranked order and the index TID. Heap fetch follows
+ * HOT chains in this snapshot and can return a different, visible TID.
+ * Deduplicate on that visible identity before deciding if there are k rows. */
+static void
+cuvs_legacy_visible_candidates(IndexScanDesc scan, CuvsScanState *ss)
+{
+    Relation heap = scan->heapRelation;
+    BlockNumber blocks = RelationGetNumberOfBlocks(heap);
+    IndexFetchTableData *fetch = table_index_fetch_begin(heap);
+    TupleTableSlot *slot = table_slot_create(heap, NULL);
+    HASHCTL ctl = {
+        .keysize = sizeof(uint64_t),
+        .entrysize = sizeof(uint64_t),
+        .hcxt = CurrentMemoryContext,
+    };
+    HTAB *seen = hash_create("legacy CAGRA visible results", ss->n_results,
+                             &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+    int visible = 0;
+
+    for (int i = 0; i < ss->n_results; ++i)
+    {
+        uint32 block;
+        uint16 offset;
+        ItemPointerData tid;
+        bool again = false;
+        bool duplicate;
+        uint64_t key;
+
+        CHECK_FOR_INTERRUPTS();
+        cuvs_tid_decode(ss->tids[i], &block, &offset);
+        if (ss->tids[i] >> 48 || block >= blocks ||
+            !OffsetNumberIsValid(offset) || offset > MaxHeapTuplesPerPage)
+            continue;
+        ItemPointerSet(&tid, block, offset);
+        table_index_fetch_reset(fetch);
+        if (!table_index_fetch_tuple(fetch, &tid, scan->xs_snapshot, slot, &again, NULL))
+            continue;
+        key = cuvs_tid_encode(ItemPointerGetBlockNumber(&slot->tts_tid),
+                              ItemPointerGetOffsetNumber(&slot->tts_tid));
+        hash_search(seen, &key, HASH_ENTER, &duplicate);
+        if (duplicate)
+            continue;
+        ss->tids[visible] = ss->tids[i];
+        ss->distances[visible++] = ss->distances[i];
+    }
+    hash_destroy(seen);
+    table_index_fetch_end(fetch);
+    ExecDropSingleTupleTableSlot(slot);
+    ss->n_results = visible;
+}
+
 static bool
 cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
 {
     CuvsScanState *ss = (CuvsScanState *)scan->opaque;
+    bool executor_short_fill = cuvs_short_fill_ann_scan &&
+        cuvs_short_fill_ann_scan->iss_ScanDesc == scan;
+
     (void)dir;
 
     if (ss->page_format)
@@ -8378,8 +8930,11 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
             ss->tids,
             ss->distances,
             &ss->n_results,
-            &latency_us,
+            &latency_us, cuvs_cold_read_table(scan),
             &delta_merged);
+
+        if (cuvs_cold_read_requested(scan, rc))
+            return false;
 
         bool ann_short = rc == CUVS_STATUS_OK &&
             strcmp(cuvs_ipc_last_error(), CUVS_LEGACY_ANN_SHORT) == 0;
@@ -8400,8 +8955,9 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
          * not be merged with the daemon's delta/tombstone sidecars below. */
         if (rc == CUVS_STATUS_GRAPH_DEGREE)
         {
-            ss->n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1, k,
-                                                 NULL, 0, ss->tids, ss->distances, false);
+            if (!executor_short_fill)
+                ss->n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1, k,
+                                                     NULL, 0, ss->tids, ss->distances, false);
             exact_cpu = true;
             rc = CUVS_STATUS_OK;
             cuvs_fb_record(index_oid, CUVS_FB_GRAPH_DEGREE);
@@ -8558,15 +9114,36 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
         }
 
         /* Phase 3A-4: filter dead TIDs via tombstones (snapshot-aware). */
+        int before_filter = ss->n_results;
         if (!exact_cpu && cuvs_max_delta_rows > 0)
             cuvs_apply_tombstones(ss, index_oid);
 
-        /* A successful legacy ANN dispatch may still run out of candidates.
-         * Rank the visible rows again rather than append to the short list. */
-        if (ann_short && ss->n_results < cuvs_k)
+        bool heap_mvcc = scan->heapRelation && scan->xs_snapshot &&
+            IsMVCCSnapshot(scan->xs_snapshot) &&
+            RelationGetForm(scan->heapRelation)->relam == HEAP_TABLE_AM_OID;
+        if (!exact_cpu && heap_mvcc && ss->n_results > 0)
+            cuvs_legacy_visible_candidates(scan, ss);
+
+        /* Decide before handing any TID to the executor. An invisible result
+         * consumes a daemon slot, and appending exact rows later could break
+         * ORDER BY or let LIMIT stop before the actual nearest visible row. */
+        if (!executor_short_fill && !exact_cpu && ss->n_results < cuvs_k &&
+            (ann_short || ss->n_results < before_filter) && heap_mvcc &&
+            scan->numberOfKeys == 0 && scan->numberOfOrderBys == 1 &&
+            !RelationGetForm(scan->heapRelation)->relrowsecurity &&
+            (RelationGetIndexExpressions(scan->indexRelation) == NIL ||
+             GetUserId() == scan->heapRelation->rd_rel->relowner) &&
+            cuvs_hnsw_exact_predicate_builtin(scan->indexRelation))
+        {
+            ss->exact = cuvs_hnsw_exact_begin(scan);
+            exact_cpu = true;
+            cuvs_fb_record(index_oid, CUVS_FB_CAGRA_SHORT_FILL);
+        }
+        else if (!executor_short_fill && ann_short && ss->n_results < cuvs_k)
         {
             ss->n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1,
                                                  cuvs_k, NULL, 0, ss->tids, ss->distances, false);
+            exact_cpu = true;
             cuvs_fb_record(index_oid, CUVS_FB_CAGRA_SHORT_FILL);
         }
 
@@ -8577,16 +9154,33 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
         cuvs_last_index_oid    = index_oid;
         cuvs_last_metric       = metric;
 
-        if (cuvs_debug)
+        if (cuvs_debug && !executor_short_fill)
         {
             static const char * const metric_names[] = {"l2", "cosine", "ip"};
             const char *mname = (metric < 3) ? metric_names[metric] : "?";
             ereport(NOTICE,
                     (errmsg("pg_cuvs: cagra scan oid=%u dim=%d metric=%s "
-                            "k=%d n=%d latency_us=%u",
+                            "k=%d n=%d latency_us=%u source=%s",
                             (uint32_t)index_oid, dim, mname,
-                            k, ss->n_results, latency_us)));
+                            k, ss->n_results, latency_us,
+                            exact_cpu ? "heap_exact" : "daemon_candidates")));
         }
+    }
+
+    if (ss->exact)
+    {
+        bool found;
+
+        if (ss->cur >= cuvs_k)
+            return false;
+        scan->xs_recheck = false;
+        scan->xs_recheckorderby = false;
+        found = cuvs_hnsw_exact_next(ss->exact, &scan->xs_heaptid,
+                                    &scan->xs_orderbyvals[0], &scan->xs_orderbynulls[0]);
+        if (!found || scan->xs_orderbynulls[0])
+            return false;
+        ++ss->cur;
+        return true;
     }
 
     /* Iterate stored results */
@@ -8713,7 +9307,7 @@ flat_gettuple(IndexScanDesc scan, ScanDirection dir)
             ss->tids,
             ss->distances,
             &ss->n_results,
-            &latency_us,
+            &latency_us, false,
             &delta_merged);
 
         if (rc == CUVS_STATUS_CANCELED)
@@ -8882,8 +9476,8 @@ static void
 cuvs_endscan(IndexScanDesc scan)
 {
     CuvsScanState *ss = (CuvsScanState *)scan->opaque;
+    cuvs_hnsw_exact_end(ss->exact);
 #ifdef CUVS_PAGE_FORMAT
-    cuvs_hnsw_exact_end(ss->page_exact);
     if (ss->page_meta) pfree(ss->page_meta);
     if (ss->page_results) pfree(ss->page_results);
 #endif
@@ -8901,6 +9495,7 @@ cuvs_mark_index_stale(Relation indexRel)
 {
     SharedInvalidationMessage msg;
 
+    cuvs_identity_for(RelationGetRelid(indexRel), indexRel);
     (void) cuvs_ipc_mark_stale(cuvs_socket_path,
                               (uint32_t) MyDatabaseId,
                               (uint32_t) RelationGetRelid(indexRel));
@@ -9002,18 +9597,25 @@ cuvs_empty_rebuild_cancel(Oid oid)
  * closed by marking the index stale). */
 static bool
 cuvs_delta_append(Relation indexRel, uint64_t tid, const float *vec, int dim,
-                  uint32_t metric)
+                  uint32_t metric, const char *pending_dir)
 {
     char            path[MAXPGPATH];
     int             fd;
+    int             flags = O_RDWR | O_CREAT | PG_BINARY;
     CuvsDeltaHeader hdr;
     off_t           fsize, rec_off;
     size_t          rec_bytes = cuvs_delta_record_bytes((uint32_t) dim);
     bool            ok = false;
 
-    cuvs_delta_path(RelationGetRelid(indexRel), path, sizeof(path));
+    if (pending_dir)
+    {
+        snprintf(path, sizeof(path), "%s/pending.delta", pending_dir);
+        flags |= O_NOFOLLOW;
+    }
+    else
+        cuvs_delta_path(RelationGetRelid(indexRel), path, sizeof(path));
 
-    fd = OpenTransientFile(path, O_RDWR | O_CREAT | PG_BINARY);
+    fd = OpenTransientFile(path, flags);
     if (fd < 0)
         return false;
     /* Serialize concurrent appends from other backends (O_CREAT does not
@@ -9032,7 +9634,7 @@ cuvs_delta_append(Relation indexRel, uint64_t tid, const float *vec, int dim,
         {
             flock(fd, LOCK_UN);
             CloseTransientFile(fd);
-            fd = OpenTransientFile(path, O_RDWR | O_CREAT | PG_BINARY);
+            fd = OpenTransientFile(path, flags);
             if (fd < 0)
                 return false;
             if (flock(fd, LOCK_EX) != 0)
@@ -9046,7 +9648,8 @@ cuvs_delta_append(Relation indexRel, uint64_t tid, const float *vec, int dim,
      * match them rather than the 0600 OpenTransientFile default. Access is gated
      * by the index directory's own permissions (0700 in production), and the
      * vectors are already readable via .cagra. */
-    (void) fchmod(fd, 0644);
+    if (!pending_dir)
+        (void) fchmod(fd, 0644);
 
     fsize = lseek(fd, 0, SEEK_END);
     if (fsize < 0)
@@ -9055,8 +9658,8 @@ cuvs_delta_append(Relation indexRel, uint64_t tid, const float *vec, int dim,
     if (fsize == 0)
     {
         /* New delta: tie it to the current base build via the .tids body CRC. */
-        uint32_t base_crc;
-        if (!cuvs_read_tids_crc(RelationGetRelid(indexRel), &base_crc))
+        uint32_t base_crc = 0;
+        if (!pending_dir && !cuvs_read_tids_crc(RelationGetRelid(indexRel), &base_crc))
             goto done;   /* no base artifact -> can't establish generation */
         cuvs_delta_header_init(&hdr, (uint32_t) dim, metric, base_crc);
     }
@@ -9072,6 +9675,9 @@ cuvs_delta_append(Relation indexRel, uint64_t tid, const float *vec, int dim,
     if (hdr.n_rows >= (int64_t) cuvs_max_delta_rows)
         goto done;       /* cap reached -> caller marks stale, bounds growth */
 
+    if (pending_dir && hdr.n_rows >= (MaxAllocSize - sizeof(hdr)) / rec_bytes)
+        goto done;
+
     /* Write the record at the canonical slot, bump the count, trim torn tail. */
     rec_off = (off_t) sizeof(hdr) + (off_t) hdr.n_rows * (off_t) rec_bytes;
     if (cuvs_pwrite_all(fd, rec_off, &tid, sizeof(tid)) != 0)
@@ -9085,6 +9691,8 @@ cuvs_delta_append(Relation indexRel, uint64_t tid, const float *vec, int dim,
     if (ftruncate(fd, (off_t) sizeof(hdr) + (off_t) hdr.n_rows * (off_t) rec_bytes) != 0)
         goto done;
     if (pg_fsync(fd) != 0)
+        goto done;
+    if (pending_dir && fsize == 0 && !cuvs_legacy_pg_sync_dir(pending_dir))
         goto done;
     ok = true;
 
@@ -9194,6 +9802,46 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
     if (isnull[0])
         return false;
 
+    cagra_am = get_am_oid("cagra", true);
+    if (OidIsValid(cagra_am) && indexRel->rd_rel->relam == cagra_am && cuvs_index_dir &&
+        strcmp(cuvs_resolve_index_dir_rel(indexRel), cuvs_index_dir) == 0)
+    {
+        char path[MAXPGPATH], archive[MAXPGPATH];
+        struct stat st;
+        Oid oid = RelationGetRelid(indexRel);
+        snprintf(path, sizeof(path), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, oid);
+        if (lstat(path, &st) == 0 || errno != ENOENT)
+        {
+            CuvsLegacyPendingWrite pending;
+            if (!cuvs_legacy_pg_pending_read(oid, &pending) ||
+                pending.heap_rfn != heapRel->rd_rel->relfilenode)
+                ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                errmsg("pg_cuvs: awaiting a legacy REINDEX outcome")));
+            if (pending.new_rfn != indexRel->rd_rel->relfilenode)
+            {
+                if (pending.old_sharded)
+                    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                                    errmsg("pg_cuvs: cannot add rows to a sharded legacy generation during REINDEX recovery")));
+                cuvs_legacy_pg_archive(archive, sizeof(archive), oid, pending.xid);
+                snprintf(path, sizeof(path), "%s/sealed", archive);
+                if (lstat(path, &st) == 0 || errno != ENOENT)
+                    ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                                    errmsg("pg_cuvs: legacy REINDEX recovery is publishing")));
+                cuvs_check_untyped_index_dimension(indexRel, heapRel, values[0]);
+                vec = DatumGetPgVector(values[0]);
+                tid = cuvs_tid_encode(ItemPointerGetBlockNumber(heap_tid), ItemPointerGetOffsetNumber(heap_tid));
+                XLogFlush(XactLastRecEnd);
+                if (!cuvs_delta_append(indexRel, tid, vec->x, vec->dim, cuvs_index_metric(indexRel), archive))
+                    ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                    errmsg("pg_cuvs: could not record a row during legacy REINDEX recovery")));
+                return false;
+            }
+            if (!cuvs_build_current_ex(indexRel, false))
+                ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                errmsg("pg_cuvs: the new REINDEX generation is unavailable")));
+        }
+    }
+
     /* the build is not the catalog's index (rebuilt, truncated or rolled back since, or no record): nothing to add to it. The
      * planner takes the heap for this index until REINDEX, which builds from the heap.
      * A build this backend judges current but the daemon refused (DAEMON_REFUSED) is another case: the refusal is this backend's
@@ -9255,7 +9903,6 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
      * daemon's handle_extend rejects a NULL handle), so they skip the wasted
      * round-trip + misleading "CAGRA index not loaded" rejection and append
      * straight to the delta below. */
-    cagra_am = get_am_oid("cagra", true);
     if (cuvs_socket_path && cuvs_socket_path[0] != '\0'
         && OidIsValid(cagra_am) && indexRel->rd_rel->relam == cagra_am)
     {
@@ -9279,7 +9926,7 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
         (void) cuvs_ipc_take_shm_error();
     }
 
-    if (!cuvs_delta_append(indexRel, tid, vec->x, (int) vec->dim, metric))
+    if (!cuvs_delta_append(indexRel, tid, vec->x, (int) vec->dim, metric, NULL))
         cuvs_mark_index_stale(indexRel);
 
     return false;   /* no in-index entry stored */
@@ -10981,7 +11628,7 @@ cuvs_rls_search_visible(Oid heap_oid, Oid index_oid, uint32_t metric, const floa
                 cuvs_socket_path, (uint32_t) MyDatabaseId, (uint32_t) index_oid,
                 sub, dim, kreq, metric, 1, 0, 0, 1, (uint32_t) cuvs_bf_precision, 0, 0,
                 (uint32_t) cuvs_delta_search_mode,
-                cand, cdist, &n_results, &latency_us, &delta_merged);
+                cand, cdist, &n_results, &latency_us, false, &delta_merged);
             kout = (uint32_t) kreq;               /* one query: row stride = kreq */
             for (int j = n_results; rc == CUVS_STATUS_OK && j < kreq; j++)
                 cand[j] = 0;
@@ -12527,8 +13174,15 @@ cuvs_manual_rel(FunctionCallInfo fcinfo, uint32 op)
         if (op == CUVS_OP_UNLOAD)
             op = CUVS_OP_UNLOAD_PAGE_LEGACY;
     }
+    cuvs_identity_for(relid, target);
     index_close(target, NoLock);
     UnlockRelationOid(relid, AccessShareLock);
+#else
+    {
+        Relation target = index_open(relid, AccessShareLock);
+        cuvs_identity_for(relid, target);
+        index_close(target, AccessShareLock);
+    }
 #endif
     rc = cuvs_ipc_manual(cuvs_socket_path, op, (uint32_t) MyDatabaseId,
                          (uint32_t) relid, msg, sizeof(msg));
@@ -13331,7 +13985,7 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
                 0,   /* cagra_batch_wait_us */
                 (uint32_t) cuvs_delta_search_mode,
                 tids_out, dists_out, &n_results,
-                &latency_us, &delta_merged);
+                &latency_us, false, &delta_merged);
         }
 
         if (rc == CUVS_STATUS_CANCELED)
@@ -15118,15 +15772,389 @@ static const CustomScanMethods cuvs_more_scan_methods = {
     .CreateCustomScanState = cuvs_more_create_state,
 };
 
-static PlannedStmt *
-cuvs_more_planner(Query *parse, const char *query_string,
-                  int cursor_options, ParamListInfo bound_params)
+/*
+ * The ordinary executor must evaluate permissions, security quals and SQL
+ * predicates before we can tell whether the ANN branch has filled its LIMIT.
+ * Both children run in the original EState. Buffer the ANN result until that
+ * decision; the independent native plan never sees a different snapshot.
+ */
+typedef struct CuvsShortFillState
 {
-    bool eligible = cuvs_search_more && cuvs_more_search_settings() && !bound_params &&
-        !(cursor_options & CURSOR_OPT_SCROLL) && cuvs_more_query_shape(parse);
-    PlannedStmt *stmt = prev_planner_hook ?
-        prev_planner_hook(parse, query_string, cursor_options, bound_params) :
-        standard_planner(parse, query_string, cursor_options, bound_params);
+    CustomScanState css;
+    PlanState      *ann;
+    PlanState      *exact;
+    Tuplestorestate *buffer;
+    int             limit;
+    bool            prepared;
+    bool            selected_exact;
+    bool            refill_short;
+    bool            cold_exact;
+} CuvsShortFillState;
+
+static void
+cuvs_short_fill_begin(CustomScanState *node, EState *estate, int eflags)
+{
+    CuvsShortFillState *state = (CuvsShortFillState *) node;
+    CustomScan *plan = castNode(CustomScan, node->ss.ps.plan);
+
+    state->limit = intVal(linitial(plan->custom_private));
+    state->refill_short = intVal(lsecond(plan->custom_private));
+    state->ann = ExecInitNode(linitial(plan->custom_plans), estate, eflags);
+    state->exact = ExecInitNode(lsecond(plan->custom_plans), estate, eflags);
+    node->custom_ps = list_make2(state->ann, state->exact);
+}
+
+/* Scope the opt-in to the first pull on this exact IndexScanDesc.
+ * RLS policy or expression execution can invoke another SQL query. */
+static TupleTableSlot *
+cuvs_short_fill_first_ann(CuvsShortFillState *state, IndexScanState *scan)
+{
+    IndexScanState *previous_ann = cuvs_short_fill_ann_scan;
+    CuvsColdRead *previous_cold = cuvs_cold_read;
+    CuvsColdRead read = {.ann = scan, .use_exact = false};
+    TupleTableSlot *row;
+
+    if (state->refill_short)
+        cuvs_short_fill_ann_scan = scan;
+    cuvs_cold_read = &read;
+    PG_TRY();
+    {
+        row = ExecProcNode(state->ann);
+    }
+    PG_FINALLY();
+    {
+        cuvs_short_fill_ann_scan = previous_ann;
+        cuvs_cold_read = previous_cold;
+    }
+    PG_END_TRY();
+    state->cold_exact = read.use_exact;
+    return row;
+}
+
+static TupleTableSlot *
+cuvs_short_fill_exec(CustomScanState *node)
+{
+    CuvsShortFillState *state = (CuvsShortFillState *) node;
+    TupleTableSlot *output = node->ss.ss_ScanTupleSlot;
+
+    if (!state->prepared)
+    {
+        IndexScanState *scan = castNode(IndexScanState, outerPlanState(state->ann));
+        IndexScan *plan = castNode(IndexScan, scan->ss.ps.plan);
+        int64 limit = state->limit;
+        bool no_limit = false;
+        int count = 0;
+
+        state->prepared = true;
+        if (!state->refill_short)
+        {
+            TupleTableSlot *row = cuvs_short_fill_first_ann(state, scan);
+
+            if (!state->cold_exact)
+                return row;
+            state->selected_exact = true;
+            cuvs_fb_record(plan->indexid, CUVS_FB_HNSW_COLD_EXACT);
+            if (cuvs_debug)
+                ereport(NOTICE,
+                        (errmsg("pg_cuvs: cagra scan oid=%u reason=hnsw_cold source=heap_exact",
+                                plan->indexid)));
+            return ExecProcNode(state->exact);
+        }
+        if (limit == 0)
+        {
+            LimitState *ann_limit = castNode(LimitState, state->ann);
+            Datum value;
+
+            /* The planner admits only an external integer parameter here. The
+             * original Limit nodes still enforce PostgreSQL's LIMIT semantics. */
+            value = ExecEvalExprSwitchContext(ann_limit->limitCount,
+                                             ann_limit->ps.ps_ExprContext, &no_limit);
+            if (!no_limit)
+            {
+                limit = DatumGetInt64(value);
+                if (limit <= 0)
+                    return ExecProcNode(state->ann);
+            }
+        }
+
+        /* An unbounded or over-budget request cannot be filled by one ANN scan.
+         * Let the native Limit stream it, without buffering or dispatching ANN. */
+        state->selected_exact = no_limit || limit > cuvs_k;
+        if (!state->selected_exact)
+        {
+            MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+
+            state->buffer = tuplestore_begin_heap(false, false, work_mem);
+            MemoryContextSwitchTo(old);
+            while (count < limit)
+            {
+                TupleTableSlot *row = count == 0 ?
+                    cuvs_short_fill_first_ann(state, scan) : ExecProcNode(state->ann);
+
+                if (TupIsNull(row))
+                    break;
+                tuplestore_puttupleslot(state->buffer, row);
+                ++count;
+            }
+            state->selected_exact = count < limit;
+            tuplestore_rescan(state->buffer);
+        }
+
+        if (state->selected_exact)
+            cuvs_fb_record(plan->indexid, state->cold_exact ?
+                           CUVS_FB_HNSW_COLD_EXACT : CUVS_FB_CAGRA_SHORT_FILL);
+        if (cuvs_debug)
+            ereport(NOTICE,
+                    (errmsg("pg_cuvs: cagra scan oid=%u limit=%s n=%d source=%s",
+                            plan->indexid,
+                            no_limit ? "ALL" : psprintf(INT64_FORMAT, limit), count,
+                            state->selected_exact ? "heap_exact" : "daemon_candidates")));
+    }
+    if (state->selected_exact)
+        return ExecProcNode(state->exact);
+    if (!state->buffer)
+        return ExecProcNode(state->ann);
+    ExecClearTuple(output);
+    if (!tuplestore_gettupleslot(state->buffer, true, false, output))
+        return NULL;
+    return output;
+}
+
+static void
+cuvs_short_fill_end(CustomScanState *node)
+{
+    CuvsShortFillState *state = (CuvsShortFillState *) node;
+
+    ExecClearTuple(node->ss.ss_ScanTupleSlot);
+    if (state->buffer)
+        tuplestore_end(state->buffer);
+    ExecEndNode(state->ann);
+    ExecEndNode(state->exact);
+}
+
+static void
+cuvs_short_fill_rescan(CustomScanState *node)
+{
+    CuvsShortFillState *state = (CuvsShortFillState *) node;
+
+    ExecClearTuple(node->ss.ss_ScanTupleSlot);
+    if (state->buffer)
+        tuplestore_end(state->buffer);
+    state->buffer = NULL;
+    state->prepared = false;
+    state->selected_exact = false;
+    state->cold_exact = false;
+    ExecReScan(state->ann);
+    ExecReScan(state->exact);
+}
+
+static void
+cuvs_short_fill_explain(CustomScanState *node, List *ancestors, ExplainState *explain)
+{
+    CuvsShortFillState *state = (CuvsShortFillState *) node;
+
+    if (explain->analyze && (state->prepared))
+        ExplainPropertyText("Result Source",
+                            state->selected_exact ? "native exact" : "index scan",
+                            explain);
+}
+
+static const CustomExecMethods cuvs_short_fill_exec_methods = {
+    .CustomName = "CuvsShortFill",
+    .BeginCustomScan = cuvs_short_fill_begin,
+    .ExecCustomScan = cuvs_short_fill_exec,
+    .EndCustomScan = cuvs_short_fill_end,
+    .ReScanCustomScan = cuvs_short_fill_rescan,
+    .ExplainCustomScan = cuvs_short_fill_explain,
+};
+
+static Node *
+cuvs_short_fill_create(CustomScan *plan)
+{
+    CuvsShortFillState *state = palloc0(sizeof(*state));
+
+    NodeSetTag(state, T_CustomScanState);
+    state->css.methods = &cuvs_short_fill_exec_methods;
+    state->css.slotOps = &TTSOpsMinimalTuple;
+    return (Node *) state;
+}
+
+static const CustomScanMethods cuvs_short_fill_methods = {
+    .CustomName = "CuvsShortFill",
+    .CreateCustomScanState = cuvs_short_fill_create,
+};
+
+static bool
+cuvs_short_fill_repeatable(Query *query)
+{
+    ListCell *lc;
+
+    if (query->commandType != CMD_SELECT || query->hasModifyingCTE ||
+        query->rowMarks || query->hasSubLinks || query->hasTargetSRFs ||
+        contain_volatile_functions((Node *) query->targetList) ||
+        contain_volatile_functions((Node *) query->jointree->quals))
+        return false;
+    foreach(lc, query->rtable)
+    {
+        RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+
+        if (rte->tablesample ||
+            contain_volatile_functions((Node *) rte->securityQuals) ||
+            (rte->subquery && !cuvs_short_fill_repeatable(rte->subquery)))
+            return false;
+    }
+    return true;
+}
+
+static bool
+cuvs_short_fill_simple_plan(PlannedStmt *stmt)
+{
+    return !stmt->parallelModeNeeded && stmt->subplans == NIL &&
+        stmt->paramExecTypes == NIL && stmt->rowMarks == NIL &&
+        IsA(stmt->planTree, Limit);
+}
+
+static bool
+cuvs_short_fill_external_limit(Node *expr)
+{
+    if (IsA(expr, FuncExpr))
+    {
+        FuncExpr *cast = castNode(FuncExpr, expr);
+
+        /* Parse analysis widens smallint and integer LIMIT parameters to bigint. */
+        if ((cast->funcid != F_INT8_INT2 && cast->funcid != F_INT8_INT4) ||
+            list_length(cast->args) != 1)
+            return false;
+        expr = linitial(cast->args);
+    }
+    return IsA(expr, Param) &&
+        castNode(Param, expr)->paramkind == PARAM_EXTERN;
+}
+
+static PlannedStmt *
+cuvs_short_fill_attach(Query *original, const char *sql, int cursor_options,
+                       ParamListInfo params, PlannedStmt *ann)
+{
+    Limit *limit;
+    IndexScan *scan;
+    Relation index;
+    Relation heap;
+    bool eligible;
+    bool refill_short = false;
+    int64 count = 0;
+    PlannedStmt *exact;
+    Plan *sort;
+    CustomScan *wrapper;
+    ListCell *left;
+    ListCell *right;
+    int next_id;
+    Plan *child;
+
+    if (!original || !cuvs_short_fill_simple_plan(ann))
+        return ann;
+    limit = castNode(Limit, ann->planTree);
+    if (limit->limitOffset || limit->limitOption != LIMIT_OPTION_COUNT ||
+        !IsA(outerPlan(limit), IndexScan))
+        return ann;
+    if (IsA(limit->limitCount, Const))
+    {
+        Const *value = castNode(Const, limit->limitCount);
+
+        if (value->constisnull || value->consttype != INT8OID)
+            return ann;
+        count = DatumGetInt64(value->constvalue);
+        if (count < 1 || count > cuvs_k)
+            return ann;
+    }
+    else if (!cuvs_short_fill_external_limit(limit->limitCount))
+        return ann;
+
+    scan = castNode(IndexScan, outerPlan(limit));
+    index = index_open(scan->indexid, NoLock);
+    heap = table_open(IndexGetRelation(scan->indexid, false), NoLock);
+    eligible = RelationGetForm(index)->relam == get_am_oid("cagra", true) &&
+        scan->indexorderdir == ForwardScanDirection && list_length(scan->indexorderby) == 1;
+    if (eligible && !cuvs_cagra_relation_cache(index)->page_format)
+        refill_short = RelationGetForm(heap)->relrowsecurity ||
+            (RelationGetIndexExpressions(index) != NIL &&
+             GetUserId() != RelationGetForm(heap)->relowner) ||
+            !cuvs_hnsw_exact_predicate_builtin(index);
+    table_close(heap, NoLock);
+    index_close(index, NoLock);
+    if (!eligible || !cuvs_short_fill_repeatable(original))
+        return ann;
+
+    cursor_options &= ~CURSOR_OPT_PARALLEL_OK;
+    cuvs_planning_short_fill_exact = true;
+    PG_TRY();
+    {
+        exact = prev_planner_hook ? prev_planner_hook(original, sql, cursor_options, params) :
+            standard_planner(original, sql, cursor_options, params);
+    }
+    PG_FINALLY();
+    {
+        cuvs_planning_short_fill_exact = false;
+    }
+    PG_END_TRY();
+
+    /* Only attach a native sequential plan with the same executor range table
+     * and permission checks. Do not splice plans with independent Params. */
+    if (!cuvs_short_fill_simple_plan(exact) ||
+        !equal(ann->rtable, exact->rtable) ||
+#if PG_VERSION_NUM >= 160000
+        !equal(ann->permInfos, exact->permInfos) ||
+#endif
+        !equal(limit->limitCount, castNode(Limit, exact->planTree)->limitCount))
+        return ann;
+    sort = outerPlan(exact->planTree);
+    if (!IsA(sort, Sort) || !IsA(outerPlan(sort), SeqScan) ||
+        castNode(SeqScan, outerPlan(sort))->scan.scanrelid != scan->scan.scanrelid ||
+        list_length(ann->planTree->targetlist) != list_length(exact->planTree->targetlist))
+        return ann;
+    forboth(left, ann->planTree->targetlist, right, exact->planTree->targetlist)
+    {
+        TargetEntry *a = lfirst_node(TargetEntry, left);
+        TargetEntry *b = lfirst_node(TargetEntry, right);
+
+        if (a->resjunk != b->resjunk || exprType((Node *) a->expr) != exprType((Node *) b->expr) ||
+            exprTypmod((Node *) a->expr) != exprTypmod((Node *) b->expr) ||
+            exprCollation((Node *) a->expr) != exprCollation((Node *) b->expr))
+            return ann;
+    }
+
+    wrapper = makeNode(CustomScan);
+    wrapper->scan.plan.startup_cost = ann->planTree->startup_cost;
+    wrapper->scan.plan.total_cost = ann->planTree->total_cost;
+    wrapper->scan.plan.plan_rows = ann->planTree->plan_rows;
+    wrapper->scan.plan.plan_width = ann->planTree->plan_width;
+    next_id = Max(ann->planTree->plan_node_id, scan->scan.plan.plan_node_id) + 1;
+    wrapper->scan.plan.plan_node_id = next_id++;
+    for (child = exact->planTree; child; child = outerPlan(child))
+        child->plan_node_id = next_id++;
+    wrapper->custom_plans = list_make2(ann->planTree, exact->planTree);
+    wrapper->custom_scan_tlist = copyObject(ann->planTree->targetlist);
+    wrapper->scan.plan.targetlist = copyObject(ann->planTree->targetlist);
+    foreach(left, wrapper->scan.plan.targetlist)
+    {
+        TargetEntry *tle = lfirst_node(TargetEntry, left);
+        Node *expr = (Node *) tle->expr;
+
+        tle->expr = (Expr *) makeVar(INDEX_VAR, tle->resno, exprType(expr),
+                                     exprTypmod(expr), exprCollation(expr), 0);
+    }
+    wrapper->custom_private = list_make2(makeInteger((int) count), makeInteger(refill_short));
+    wrapper->methods = &cuvs_short_fill_methods;
+    ann->relationOids = list_concat_unique_oid(ann->relationOids, exact->relationOids);
+    ann->invalItems = list_concat(ann->invalItems, exact->invalItems);
+    ann->dependsOnRole |= exact->dependsOnRole;
+    ann->transientPlan |= exact->transientPlan;
+    ann->planTree = &wrapper->scan.plan;
+    return ann;
+}
+
+static PlannedStmt *
+cuvs_more_attach(PlannedStmt *stmt, bool eligible)
+{
     Limit         *limit;
     IndexScan     *scan;
     OpExpr        *op;
@@ -15201,6 +16229,22 @@ cuvs_more_planner(Query *parse, const char *query_string,
     return stmt;
 }
 
+static PlannedStmt *
+cuvs_more_planner(Query *parse, const char *query_string,
+                  int cursor_options, ParamListInfo bound_params)
+{
+    bool eligible = cuvs_search_more && cuvs_more_search_settings() && !bound_params &&
+        !(cursor_options & CURSOR_OPT_SCROLL) && cuvs_more_query_shape(parse);
+    Query *original = enable_cuvs && !cuvs_planning_short_fill_exact &&
+        parse->commandType == CMD_SELECT && parse->limitCount && parse->sortClause &&
+        !(cursor_options & CURSOR_OPT_SCROLL) ? copyObject(parse) : NULL;
+    PlannedStmt *stmt = prev_planner_hook ?
+        prev_planner_hook(parse, query_string, cursor_options, bound_params) :
+        standard_planner(parse, query_string, cursor_options, bound_params);
+    stmt = cuvs_more_attach(stmt, eligible);
+    return cuvs_short_fill_attach(original, query_string, cursor_options, bound_params, stmt);
+}
+
 /* Register the Custom Scan methods so the executor can deserialize the node. */
 void
 cuvs_register_custom_scan(void)
@@ -15208,4 +16252,5 @@ cuvs_register_custom_scan(void)
     RegisterCustomScanMethods(&cuvs_filtered_scan_methods);
     RegisterCustomScanMethods(&cuvs_transient_bf_scan_methods);
     RegisterCustomScanMethods(&cuvs_more_scan_methods);
+    RegisterCustomScanMethods(&cuvs_short_fill_methods);
 }

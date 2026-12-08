@@ -246,6 +246,93 @@ memory`, with a DETAIL naming the search and its reason, e.g. `pg_cuvs_server: C
 this status every failed CAGRA, brute-force or shard search was reported as `53200` "GPU VRAM exhausted". The batch,
 filtered and page-format search paths still report their failures as before.
 
+### Observing searches during index maintenance
+
+When two sessions share a GPU, record the maintenance interval in the first
+session and query send and completion times in the second. Include a quiet
+control using the same queries. A query sent during a build can return after
+the build has finished. Count completions inside the maintenance interval
+separately from those crossing its end.
+
+For a CAGRA index, sample the following counters before and after the interval
+in the database containing the index (replace the example index name):
+
+```sql
+SELECT index_oid::regclass, resident, search_count, error_count, p99_latency_us
+FROM pg_stat_gpu_search
+WHERE index_oid = 'public.items_cagra_idx'::regclass;
+```
+
+The view reports per-index daemon statistics. A daemon restart or index rebuild
+resets the counters, and the view is empty while the daemon is down. Measure SQL
+latency at the client to include waiting before the daemon executes a search.
+To measure explicit reload latency, time the owner's
+`SELECT pg_cuvs_load('public.items_cagra_idx'::regclass)` call separately
+from the first search. Record whether the filesystem cache was warm or cold.
+
+After partial recovery of a page-format CAGRA index, a search rechecks
+the recovered graph against its PostgreSQL snapshot. If the snapshot cannot
+use that graph or too few candidates remain visible after the retry, the
+backend uses exact search for that snapshot.
+
+During an HNSW file build on a different table, an eligible CAGRA SELECT can
+use its native exact plan when the target graph is cold. PostgreSQL must be
+able to prepare a sequential scan and sort with the same permissions and
+statement snapshot. The dispatcher returns a cold-search response before
+waiting for the HNSW owner. Resident searches retain their GPU path. Explicit
+`pg_cuvs_load` still performs a real load. The fallback is recorded as
+`hnsw_cold_exact`; it does not establish GPU reload or GPU search progress.
+
+On a CUDA daemon, a successful ordinary legacy CAGRA scan can prepare a
+reusable search on its current resident graph. During a file build on an
+unrelated heap, a compatible single-query scan can replay the prepared search
+and return candidates through the usual SQL visibility checks. The daemon
+uses the actual wire candidate count, including any tombstone overfetch.
+
+| Legacy CAGRA configuration | Supported request settings |
+|---|---|
+| Plain L2, dimension 768, graph degree 64, 2,048–32,768 rows | k=1, itopk=0, width=0 |
+| Plain L2, dimension 768, graph degree 64, 1,000,000–1,048,576 rows | k=1 or 10 with itopk=0, or k=10 with itopk=256. Width=0 |
+
+The supported requests use CPU delta or AUTO when the delta sidecar is absent
+and there is no resident delta cache. AUTO with pending or cached delta, GPU
+delta, same-heap work, filters, batching, and requests outside the table use
+the existing admission path. An active owner can also delay a request when
+its prepared search is missing, busy, or tied to an older graph generation.
+EXTEND and other graph replacements discard the old preparation, and a
+compatible ordinary scan can prepare the replacement. The device budget
+includes each 128 KiB search arena. CUDA runtime metadata and other device
+allocations have their own costs.
+
+An HNSW request prevents new optional search preparations from starting.
+An in-flight preparation can yield after the CUDA work already submitted
+has finished. The build uses its normal cancellable admission wait and
+the preparation retains its buffers until CUDA completion.
+
+A legacy CAGRA scan can refill a shortlist when some of its candidates are
+invisible to the statement snapshot. PostgreSQL can also refill after applying
+the query filters when the plan uses a single legacy Index Scan, one distance
+ordering, and an eligible LIMIT. This includes eligible
+queries on partial and expression indexes and tables with row-level security,
+including queries through views. When enough filtered candidates remain, the
+executor returns them. When too few remain, it can use a sequential scan and
+sort planned with the same permissions and executed in the same snapshot.
+It makes that choice before returning the first row.
+
+Both a positive constant LIMIT up to `cuvs.k` and a generic prepared plan
+with an integer LIMIT parameter can qualify. For example, use
+`ORDER BY embedding <-> $1 LIMIT $2`. The executor reads the bound LIMIT on
+each execution. A positive value up to `cuvs.k` tries ANN first. A NULL or
+larger value uses the native plan directly. Zero returns no rows and a
+negative LIMIT raises the PostgreSQL error. OFFSET, WITH TIES, row locking,
+and volatile expressions fall outside this executor fallback.
+
+To identify the return path of a diagnostic execution, enable `cuvs.debug` in
+the same session and inspect the CAGRA scan NOTICE. The values `source=heap_exact`
+and `source=daemon_candidates` identify exact ranking and the candidate path,
+respectively. Either can follow a daemon request. Count the returned rows in the
+SQL result. When the source field is absent, the return path is unknown.
+
 ---
 
 ## 3. GUC reference
@@ -489,6 +576,7 @@ daemon-only ones have no session equivalent.
 | `--socket PATH` | `cuvs.socket_path` | `/tmp/.s.pg_cuvs` | UDS path |
 | `--index-dir DIR` | `cuvs.index_dir` | — | Artifact dir the daemon serves from; must match the backend's `index_dir` or searches fall back to seqscan |
 | `--max-vram-mb N` | — (daemon-only) | 90% of total VRAM | Logical index-residency budget, enforced by self-accounting (ADR-065). Excludes unused pool reservation and temporary workspace; it is separate from the RMM quota |
+| `--legacy-reader-priority high\|normal` | — (daemon-only) | `high` | Use the highest supported CUDA priority for resident legacy CAGRA graph replay and its public BF prefix. Select `normal` for priority zero. Startup logs the policy and stream creation logs the effective priority. |
 | `--rmm-pool-mb N` | `cuvs.rmm_pool_mb` (read-only status) | `512` MiB | Initial RMM pool reservation per allowed GPU, installed before probes/load/warmup. Explicit `0` disables the pool and keeps the legacy allocator. CPU shim builds default to `0`. Init failure aborts startup |
 | `--rmm-pool-max-percent N` | `cuvs.rmm_pool_max_percent` (read-only status) | `90` (ADR-091; `50` before) | Hard upstream quota: total CUDA memory × N%, rounded down to 256 bytes, on each allowed GPU. Range 1–100; initial reservation must fit. Preserves the pool's doubling/backoff growth policy |
 | `--rmm-scratch-permille N` | — (daemon-only, `scratch_permille` in `cuvs.rmm_pool_status`) | `9593` (Q1 qualification on one NVIDIA A100-SXM4-80GB host with `--cagra-build-overflow managed`; recalibrate for other GPUs or overflow policies) | CAGRA build scratch coefficient ρ. Admission, reservation and GPU choice use `N = final + min(ceil(final × ρ / 1000), cap)`, where `cap` is the measured per-algorithm cap below (ADR-091); residency accounting keeps `final`. `0` makes `N = final`. Range 0–100000. Restart to change |
@@ -946,6 +1034,37 @@ can use an SDK-owned host graph when the cache allocation cannot fit.
 Supply and fold requests under host-budget pressure reclaim idle buffers
 across devices. Producers release borrowed buffers when their current fold
 finishes if a request reported pressure in the meantime.
+
+The daemon environment variable `CUVS_PAGE_FOLD_HEADROOM_PERCENT` accepts
+an integer from 0 to 100 and defaults to 0. With the default, RMM pool
+fragmentation can defer folds during sustained writes. For write-heavy
+workloads, set `CUVS_PAGE_FOLD_HEADROOM_PERCENT=10` in the daemon service
+environment and restart the daemon. Optimized append-only CAGRA page folds
+can then reuse space reserved for extra rows at BUILD. Promotion uses the
+existing BUILD reservation and the existing RMM pool backing. If the reservation
+cannot hold the original and replacement during the copy, or the pool cannot
+supply the replacement without growing, the index uses ordinary storage.
+Checkpoint recovery uses ordinary storage. Prefix sharing applies only to
+graphs created by `CREATE INDEX` or `REINDEX`. After a daemon restart, a
+reload following eviction, or a compaction rebuild, the index loads into
+ordinary storage without prefix headroom and behaves like 0% for prefix
+sharing until the next `REINDEX`. While running without prefix headroom (or
+after the reserved rows are exhausted), a long-lived snapshot holding older
+graph generations can fragment the RMM pool and stall subsequent folds.
+If CUDA cannot confirm that a promotion copy has finished, the daemon fails
+that build, retains the full build reservation as a quarantined charge (which
+can exceed the 10% prefix headroom), and disables further prefix promotion
+on the affected device until restart.
+
+Current and older graph generations can share the immutable rows of that
+dataset. The daemon charges the full capacity once and logs used rows,
+capacity and unused bytes in `[fold_prefix]`. At 10%, the reservation can
+reduce another tenant’s admission headroom near the limit by up to 10% of
+the original dataset per index, rounded up to a whole row. For one million
+768-dimensional FP32 vectors, the extra reservation is 307,200,000 bytes
+(about 293 MiB). A request near the device limit can be deferred or rejected.
+Once the reserved rows are used, a subsequent fold may need a new dataset
+allocation.
 
 With the RMM pool enabled, a fold reuses the pool's existing backing and can
 defer when that backing cannot satisfy its allocations. A fold cannot grow the

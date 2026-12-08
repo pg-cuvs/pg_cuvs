@@ -16,17 +16,20 @@ size_t fixture_free(int device_id);
 #define cuvs_vram_free_bytes_on fixture_free
 #define cuvs_vram_physical_free_bytes_on fixture_free
 #define cuvs_rmm_pool_stats fixture_pool_stats
+#define cuvs_rmm_pool_admission_used fixture_pool_admission_used
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 #define cuvs_cagra_fold_shape fixture_fold_shape
 #define cuvs_cagra_fold_reuse_with_yield fixture_fold_call
 #define cuvs_cagra_extend fixture_extend
 #define cuvs_vram_raw_free_bytes_on fixture_raw_free
 #endif
+#define cuvs_hnsw_build_file fixture_hnsw_build_file
 #define fopen fixture_fopen
 #define main pg_cuvs_server_program_main
 #include "../../src/pg_cuvs_server.c"
 #undef main
 #undef fopen
+#undef cuvs_hnsw_build_file
 #undef cuvs_rmm_pool_stats
 #undef cuvs_vram_physical_free_bytes_on
 #undef cuvs_vram_free_bytes_on
@@ -39,6 +42,14 @@ size_t fixture_free(int device_id);
 #include <sys/un.h>
 
 static int failures;
+static size_t fixture_reclaimable_standby;
+
+size_t
+fixture_pool_admission_used(int device_id, size_t sampled)
+{
+    return device_id == 0 && fixture_reclaimable_standby <= sampled
+        ? sampled - fixture_reclaimable_standby : sampled;
+}
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
 
 #define MiB (UINT64_C(1) << 20)
@@ -131,6 +142,38 @@ route_line(const char *log, const char *phase)
     char key[64];
     snprintf(key, sizeof(key), "[hnsw_route] phase=%s ", phase);
     return strstr(log, key);
+}
+
+extern int cuvs_hnsw_build_file(int, int, const CuvsHnswFileBuild *, const char *,
+                                int, int *, char *, size_t);
+static bool observe_hnsw_registry;
+static bool registry_available;
+static bool observed_owner;
+
+static void *
+read_registry_during_build(void *context)
+{
+    int device = *(int *)context;
+    if (pthread_mutex_trylock(&g_index_mutex) == 0)
+    {
+        registry_available = find_index(1, 9) != NULL;
+        observed_owner = g_hnsw_build_active && !g_pending_build_vram[device];
+        pthread_mutex_unlock(&g_index_mutex);
+    }
+    return NULL;
+}
+
+int
+fixture_hnsw_build_file(int vectors_fd, int owner_fd, const CuvsHnswFileBuild *params,
+                        const char *workdir, int device, int *out_fd, char *error, size_t len)
+{
+    if (observe_hnsw_registry)
+    {
+        pthread_t reader;
+        assert(pthread_create(&reader, NULL, read_registry_during_build, &device) == 0);
+        assert(pthread_join(reader, NULL) == 0);
+    }
+    return cuvs_hnsw_build_file(vectors_fd, owner_fd, params, workdir, device, out_fd, error, len);
 }
 
 static IndexEntry g_resident;
@@ -316,6 +359,20 @@ build(BuildCall *c, uint64_t rows, uint32_t algo, char *log, size_t cap)
 }
 
 static void
+test_registry_during_hnsw(void)
+{
+    BuildCall call;
+    char log[8192];
+    reset(CUVS_HNSW_OVERFLOW_ERROR, 0);
+    observe_hnsw_registry = true;
+    build(&call, 512, CUVS_HNSW_ALGO_IVF_PQ, log, sizeof(log));
+    observe_hnsw_registry = false;
+    CHECK(strstr(call.error, "CPU shim unsupported") != NULL);
+    CHECK(registry_available && observed_owner);
+    CHECK(!g_hnsw_build_active && !g_pending_build_vram[0] && !g_pending_build_count[0]);
+}
+
+static void
 test_build_status13_bytes(void)
 {
     BuildCall c;
@@ -374,6 +431,31 @@ cuvs_page_overlay_gpu_reclaim(int device)
     ++overlay_reclaims;
     pthread_mutex_unlock(&g_index_mutex);
     return true;
+}
+
+static void
+test_overlay_standby_admission(void)
+{
+    const size_t saved_limit = g_rmm_pool_limits[0];
+    const uint32_t saved_cap = g_page_gpu_cache_mib;
+    g_rmm_pool_limits[0] = POOL_USED;
+    g_page_gpu_cache_mib = 8;
+    /* The physical pool fixture is full; standby can release exactly 4 MiB. */
+    CHECK(!page_gpu_reserve(0, 4 * MiB));
+    fixture_reclaimable_standby = 4 * MiB;
+    bool reserved = page_gpu_reserve(0, 4 * MiB);
+    CHECK(reserved);
+    if (reserved)
+    {
+        bool extra = page_gpu_reserve(0, 1);
+        CHECK(!extra);
+        if (extra)
+            page_gpu_finish(0, 1, false);
+        page_gpu_finish(0, 4 * MiB, false);
+    }
+    fixture_reclaimable_standby = 0;
+    g_page_gpu_cache_mib = saved_cap;
+    g_rmm_pool_limits[0] = saved_limit;
 }
 
 static void
@@ -1521,6 +1603,7 @@ main(int argc, char **argv)
 #ifdef CUVS_PAGE_OVERLAY_GPU
         else if (strcmp(argv[1], "gpu-host-retry-vram") == 0)
         {
+            test_overlay_standby_admission();
             test_gpu_host_retry_vram(false);
             test_gpu_host_retry_vram(true);
         }
@@ -1536,6 +1619,7 @@ main(int argc, char **argv)
         return 2;
     test_preflight_status13_bytes();
     test_preflight_disk_refusal();
+    test_registry_during_hnsw();
     test_build_status13_bytes();
     test_build_disk_refusal();
 #ifdef CUVS_CAGRA_FOLD_ENABLED

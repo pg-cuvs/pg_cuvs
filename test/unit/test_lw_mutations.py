@@ -254,7 +254,7 @@ def build_and_run(tree, startup_check=None):
     if LINUX:
         jobs['server'] = [CC, '-std=gnu11', '-O1', '-DPGCUVS_CPU_SHIM', '-D_POSIX_C_SOURCE=200809L',
                           '-I', 'src', 'src/pg_cuvs_server.c', 'src/cuvs_ipc.c', 'src/cuvs_util.c',
-                          'src/cuvs_objstore.c', 'src/cuvs_build_corpus.c',
+                          'src/cuvs_replay_digest.c', 'src/cuvs_objstore.c', 'src/cuvs_build_corpus.c',
                           'src/cuvs_wrapper_shim_cpu.c', 'src/cuvs_cache_policy.c', 'src/cuvs_peak_meter.c',
                           'src/cuvs_page_overlay.c', 'src/cuvs_hnsw_upper.c', '-lm', '-lpthread', '-lrt', '-lcurl',
                           '-lssl', '-lcrypto', '-o', 'bin-server']
@@ -264,7 +264,7 @@ def build_and_run(tree, startup_check=None):
         jobs['daemon'] = [CC, '-std=gnu11', '-O1', '-DPGCUVS_CPU_SHIM', '-ffunction-sections',
                           '-fdata-sections', '-I', 'src', '-o', 'bin-daemon',
                           'test/unit/test_lw_daemon.c', 'src/cuvs_ipc.c', 'src/cuvs_util.c',
-                          'src/cuvs_objstore.c', 'src/cuvs_build_corpus.c',
+                          'src/cuvs_replay_digest.c', 'src/cuvs_objstore.c', 'src/cuvs_build_corpus.c',
                           'src/cuvs_wrapper_shim_cpu.c', 'src/cuvs_cache_policy.c', 'src/cuvs_peak_meter.c',
                           'src/cuvs_page_overlay.c', 'src/cuvs_hnsw_upper.c', '-Wl,--gc-sections', '-lm', '-lpthread',
                           '-lrt', '-lcurl', '-lssl', '-lcrypto']

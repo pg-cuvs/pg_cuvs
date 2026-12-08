@@ -188,11 +188,11 @@ test_pinned_graph_is_not_reclaimable(void)
     entry = register_graph(&old, 5, 8192);
     register_graph(&reclaimable, 6, 4096);
     CHECK(page_graph_fold_pin_locked(entry, &ref) == &old, "pin pressured graph");
-    CHECK(make_room(0, CUVS_RQ_LOAD, 8192, 0, &pick, false, false) != 0,
+    CHECK(make_room(0, CUVS_RQ_LOAD, 8192, 0, &pick, false, false, false) != 0,
           "capacity picker counted pinned bytes as reclaimable");
     CHECK(!old.frees && !reclaimable.frees && g_page_graph_bytes[0] == 12288,
           "failed room pick freed a graph");
-    CHECK(make_room(0, CUVS_RQ_LOAD, 4096, 0, &pick, false, false) == 0,
+    CHECK(make_room(0, CUVS_RQ_LOAD, 4096, 0, &pick, false, false, false) == 0,
           "room picker failed to reclaim the unpinned graph");
     CHECK(!old.frees && reclaimable.frees == 1 && g_page_graph_bytes[0] == 8192,
           "room picker reclaimed the wrong graph");
@@ -464,6 +464,100 @@ test_checkpoint_crc_blocks(void)
 
 #endif
 
+#ifdef CUVS_CAGRA_FOLD_ENABLED
+static void
+test_prefix_eviction_preserves_other_tenant(void)
+{
+    const size_t graph = 256000000, dataset = 3072000000, prefix = 3379200000;
+    const uint64_t need = 3000000000;
+    const CuvsEvictScope previous_scope = g_reclaim.scope;
+    g_reclaim.scope.kind = CUVS_SCOPE_LRU;
+
+    for (int opt_in = 0; opt_in <= 1; ++opt_in)
+    {
+        FoldHandleProbe a = {0}, b = {0};
+        CuvsEvictPick pick;
+        pthread_mutex_lock(&g_index_mutex);
+        PageCagraGraph *other = register_graph(&b, 6, graph + dataset);
+        other->db_oid = 8;
+        other->loaded_at = time(NULL);
+        PageCagraGraph *victim = register_graph(&a, 5, graph + (opt_in ? 0 : dataset));
+        victim->loaded_at = 1;
+        if (opt_in)
+        {
+            victim->prefix_charge = calloc(1, sizeof(*victim->prefix_charge));
+            CHECK(victim->prefix_charge, "allocate prefix charge");
+            victim->prefix_charge->capacity = prefix;
+            victim->prefix_charge->owners = 1;
+            g_page_graph_bytes[0] += prefix;
+        }
+
+        int rc = make_room(0, CUVS_RQ_LOAD, need, 0, &pick, false, false, false);
+        printf("F-1 headroom=%d rc=%d A_frees=%d B_frees=%d resident=%zu\n",
+               10 * opt_in, rc, a.frees, b.frees, g_page_graph_bytes[0]);
+        CHECK(rc == 0 && a.frees == 1 && b.frees == 0,
+              "eviction ran past the one sufficient victim into another tenant");
+        CHECK(g_page_graph_bytes[0] == graph + dataset, "wrong post-eviction residency");
+        free_page_graph(&g_page_graphs);
+        pthread_mutex_unlock(&g_index_mutex);
+        CHECK(g_n_page_graphs == 0, "fixture leaked a graph");
+    }
+    /* A retired ancestor can still hold the shared dataset. The current
+     * graph is an eviction victim, but its prefix backing is not. */
+    FoldHandleProbe current = {0}, ancestor = {0};
+    pthread_mutex_lock(&g_index_mutex);
+    PageCagraGraph *old = register_graph(&ancestor, 6, graph);
+    g_page_graphs = NULL;
+    --g_n_page_graphs;
+    g_page_ancestors = old;
+    PageCagraGraph *page = register_graph(&current, 5, graph);
+    page->prefix_charge = calloc(1, sizeof(*page->prefix_charge));
+    CHECK(page->prefix_charge, "allocate shared charge");
+    page->prefix_charge->capacity = prefix;
+    page->prefix_charge->owners = 2;
+    old->prefix_charge = page->prefix_charge;
+    g_page_graph_bytes[0] += prefix;
+    CuvsEvictPick pick;
+    CHECK(make_room(0, CUVS_RQ_LOAD, need, 0, &pick, false, true, false) == -1,
+          "eviction credited backing still owned by a history reader");
+    CHECK(current.frees == 0 && ancestor.frees == 0, "preview released a generation");
+    free_page_graph(&g_page_graphs);
+    g_page_ancestors = NULL;
+    release_page_graph_resources(old);
+    finish_page_graph_dispose(old);
+    CHECK(g_page_graph_bytes[0] == 0, "shared eviction test leaked bytes");
+    pthread_mutex_unlock(&g_index_mutex);
+    g_reclaim.scope = previous_scope;
+}
+
+static void
+test_prefix_residency_is_charged_once(void)
+{
+    FoldHandleProbe old = {0}, head = {0};
+    PageGraphFoldRef old_reader = {0};
+    pthread_mutex_lock(&g_index_mutex);
+    PageCagraGraph *ancestor = register_graph(&old, 89, 1024);
+    PageCagraGraph *current = register_graph(&head, 90, 2048);
+    CuvsFoldPrefixCharge *charge = calloc(1, sizeof(*charge));
+    CHECK(charge, "allocate shared charge");
+    *charge = (CuvsFoldPrefixCharge){.capacity = 65536, .owners = 2};
+    ancestor->prefix_charge = current->prefix_charge = charge;
+    g_page_graph_bytes[0] += charge->capacity;
+    CHECK(page_pin_bytes(current) == 67584, "current pin omits shared tail");
+    CHECK(page_graph_fold_pin_locked(ancestor, &old_reader) == &old, "old view pin");
+    drop_page_graphs(2, 3);
+    pthread_mutex_unlock(&g_index_mutex);
+    release_retired_fold_graphs();
+    CHECK(head.frees == 1 && old.frees == 0, "DROP freed a pinned old prefix");
+    CHECK(g_page_graph_bytes[0] == 66560 && charge->owners == 1,
+          "DROP released shared capacity before its last graph");
+    page_graph_fold_unpin(&old_reader);
+    CHECK(old.frees == 1 && g_page_graph_bytes[0] == 0,
+          "last graph did not release the one shared charge");
+    puts("PASS shared prefix keeps one allocation charged through DROP and an older pinned reader");
+}
+#endif
+
 static void
 test_resident_batch_membership_and_delivery(void)
 {
@@ -517,11 +611,16 @@ main(void)
     test_drop_during_two_pins();
     test_pinned_graph_is_not_reclaimable();
 #ifdef CUVS_CAGRA_FOLD_ENABLED
+    CHECK(fold_pool_reservation(100, 30) == 70, "fold double charged its dataset");
+    CHECK(fold_pool_reservation(100, 0) == 100, "missing standby reduced allocation claim");
+    CHECK(fold_pool_reservation(100, 120) == 0, "pool credit underflow");
     test_recovery_charges_pinned_previous_boot();
     test_recovery_keeps_current_boot_candidate();
     test_recovery_retires_only_previous_boot_history();
     test_page_drop_waits_for_legacy_export();
     test_checkpoint_crc_blocks();
+    test_prefix_residency_is_charged_once();
+    test_prefix_eviction_preserves_other_tenant();
 #endif
     test_resident_batch_membership_and_delivery();
     alarm(0);

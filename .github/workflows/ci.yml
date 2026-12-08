@@ -269,6 +269,15 @@ jobs:
           make $PAGE_MAKE_FLAGS installcheck-shortlist || { echo "===== short candidate lists: regression.diffs ====="; cat test/regression.diffs; false; }
           make $PAGE_MAKE_FLAGS installcheck-search-fail || { echo "===== GPU search failures: regression.diffs ====="; cat test/regression.diffs; false; }
 
+      - name: Legacy split-UID transactional REINDEX regression
+        if: matrix.make_flags == 'CUVS_PAGE_FORMAT=0'
+        env:
+          PGCUVS_CPU_SHIM: "1"
+        run: |
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 pg_cuvs_server_test
+          sudo env "PATH=$PATH" make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 test-legacy-split-uid
+
       - name: Linux source and mutation checks
         timeout-minutes: 35
         env:

@@ -12,6 +12,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import threading
 from test_connectivity_pg_interrupts import Session
 
@@ -30,7 +31,7 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     schema = args.schema
-    libdir = args.library_dir or args.pg_bin.parent / "lib"
+    libdir = args.library_dir or Path(subprocess.check_output([args.pg_bin / "pg_config", "--pkglibdir"], text=True).strip())
     library_sha = hashlib.sha256((libdir / "pg_cuvs.so").read_bytes()).hexdigest()
     if args.expected_library_sha and library_sha != args.expected_library_sha:
         parser.error("installed ELF differs from expected SHA")

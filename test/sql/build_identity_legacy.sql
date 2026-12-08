@@ -143,6 +143,8 @@ CREATE INDEX bl4_i ON bl4 USING cagra (v vector_l2_ops);
 BEGIN;
 REINDEX INDEX bl4_i;
 ROLLBACK;
+-- Resolve this generation before injecting the two-field record of an older version.
+SELECT * FROM bl_case('bl4');
 SELECT bl_old_record('bl4_i', (SELECT relfilenode FROM pg_class WHERE relname = 'bl4'));
 SELECT pg_cuvs_unload('bl4_i') IS NOT NULL AS unloaded;
 \c

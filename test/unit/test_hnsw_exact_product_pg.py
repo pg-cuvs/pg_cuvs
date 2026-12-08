@@ -36,7 +36,7 @@ def main():
     p.mkdir(parents=True, exist_ok=False)
     schema = args.schema
     repo = Path(__file__).resolve().parents[2]
-    library_dir = args.library_dir or args.pg_bin.parent / 'lib'
+    library_dir = args.library_dir or Path(subprocess.check_output([args.pg_bin / "pg_config", "--pkglibdir"], text=True).strip())
     library = library_dir / 'pg_cuvs.so'
     library_sha = hashlib.sha256(library.read_bytes()).hexdigest()
     if args.expected_library_sha and library_sha != args.expected_library_sha:

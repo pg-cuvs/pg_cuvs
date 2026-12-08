@@ -54,6 +54,8 @@ M = [
      "        preserve_binding = read_hnsw_source(hnsw_final, tids_final, &old_binding);\n",
      "        preserve_binding = read_hnsw_source(hnsw_final, tids_final, &old_binding);\n"
      "        return 0;\n"),
+    ("failed eviction finalized", "    if (rc == 0)\n        finish_saved_index(e);\n    return rc;\n}\n\n/* Free",
+     "    finish_saved_index(e);\n    return rc;\n}\n\n/* Free"),
     ("eviction saves outside its guard", "        if (save_legacy && !e->file_current)",
      "        save_index(e);\n        if (save_legacy && !e->file_current)"),
     ("wrapper: peak CAS before the upstream allocate",

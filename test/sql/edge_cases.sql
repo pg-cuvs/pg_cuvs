@@ -296,14 +296,19 @@ ORDER BY index_name;
 -- Assert deterministic PLAN SHAPE only (COSTS OFF; never cost numbers).
 -- ============================================================================
 -- With seqscan disabled, the KNN order-by can only be served by the cagra
--- index scan -> the plan must use it.
+-- index scan -> CuvsShortFill wraps the primary GPU Index Scan and standby
+-- exact fallback, and execution must serve the answer via ec_cagra.
 SET enable_seqscan = off;
 EXPLAIN (COSTS OFF)
 SELECT id FROM ec ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 5;
+SELECT id FROM ec ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 1;
+SELECT pg_cuvs_last_search_index() = 'ec_cagra'::regclass AS used_cagra_default_k;
 -- A large cuvs.k must NOT flip the choice away from the GPU path.
 SET cuvs.k = 1000;
 EXPLAIN (COSTS OFF)
 SELECT id FROM ec ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 5;
+SELECT id FROM ec ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 1;
+SELECT pg_cuvs_last_search_index() = 'ec_cagra'::regclass AS used_cagra_large_k;
 RESET cuvs.k;
 RESET enable_seqscan;
 -- enable_cuvs=off makes the cagra cost 1e9; with seqscan enabled the planner

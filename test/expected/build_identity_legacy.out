@@ -263,6 +263,13 @@ CREATE INDEX bl4_i ON bl4 USING cagra (v vector_l2_ops);
 BEGIN;
 REINDEX INDEX bl4_i;
 ROLLBACK;
+-- Resolve this generation before injecting the two-field record of an older version.
+SELECT * FROM bl_case('bl4');
+ index_used | like_heap |  answer   
+------------+-----------+-----------
+ t          | t         | 1,2,3,4,5
+(1 row)
+
 SELECT bl_old_record('bl4_i', (SELECT relfilenode FROM pg_class WHERE relname = 'bl4'));
  bl_old_record 
 ---------------

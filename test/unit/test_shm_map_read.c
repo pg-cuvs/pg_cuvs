@@ -91,6 +91,29 @@ main(void)
         close(c);
     }
 
+    /* Pool saturation must not reuse a live query or drop the shrink check. */
+    {
+        SearchQuerySlot *slots[sizeof(g_query_slots) / sizeof(g_query_slots[0])];
+        for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); ++i)
+        {
+            slots[i] = borrow_query_slot(3072);
+            CHECK(slots[i] != NULL);
+            for (size_t j = 0; j < i; ++j)
+                CHECK(slots[j] != slots[i]);
+        }
+        CHECK(borrow_query_slot(3072) == NULL);
+        float fallback[768];
+        CHECK(shm_check_peer_owner(a, me));
+        CHECK(shm_copy_read_into(a, sizeof(fallback), fallback) == fallback);
+        release_query_copy(NULL, fallback, sizeof(fallback));
+        CHECK(shm_check_peer_owner(a, me));
+        CHECK(ftruncate(a, 4) == 0);
+        CHECK(shm_copy_read_into(a, 3072, slots[0]->data) == MAP_FAILED);
+        release_query_copy(slots[0], MAP_FAILED, 3072);
+        CHECK(borrow_query_slot(3072) == slots[0]);
+        for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); ++i)
+            release_query_copy(slots[i], slots[i]->data, 3072);
+    }
     close(a);
     close(b);
     if (failures)

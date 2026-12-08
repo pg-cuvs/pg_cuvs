@@ -44,7 +44,7 @@ try_search(const char *socket, uint32_t db, uint32_t idx,
     int count;
     uint32_t sample;
     int status = cuvs_ipc_search_pages(socket, db, idx, request, query, 1, 8, 10,
-        CUVS_METRIC_L2, 0, 0, 0, 0, 0, 0, NULL, 0, rows, &count, &sample);
+        CUVS_METRIC_L2, 0, 0, 0, 0, 0, 0, NULL, 0, rows, &count, &sample, false);
 
     if (status != expected || (expected == CUVS_STATUS_OK && (count != 10 || rows[0].tid != 0)))
     {
@@ -88,7 +88,7 @@ expect_overlay_search(const char *socket, uint32_t db, uint32_t index,
     int count;
     uint32_t latency;
     int status = cuvs_ipc_search_page_overlay(socket, db, index, request, &query[0][0], nq, 8, 1,
-        CUVS_METRIC_L2, 0, 0, 0, 0, 0, rows, results, &count, &latency, &progress);
+        CUVS_METRIC_L2, 0, 0, 0, 0, 0, rows, results, &count, &latency, &progress, false);
 
     if (status == expected && progress.covered_upto == covered &&
         (status != CUVS_STATUS_OK ||
@@ -212,7 +212,7 @@ check_merge_l2(const char *socket, uint32_t db, uint32_t index, CuvsPageSearchRe
     request.base.tail = 3;
     int status = cuvs_ipc_search_page_overlay(socket, db, index, &request, &query[0][0],
         2, 8, 3, CUVS_METRIC_L2, 0, 0, 0, 0, 0, &supplement,
-        results, &count, &latency, &progress);
+        results, &count, &latency, &progress, false);
     if (status != CUVS_STATUS_OK || count != 6 || progress.covered_upto != 2 ||
         results[0].slot != base.n_slots + 2 || results[0].distance != 0 ||
         results[1].slot != 0 || results[1].distance != 8 ||
@@ -228,7 +228,7 @@ check_merge_l2(const char *socket, uint32_t db, uint32_t index, CuvsPageSearchRe
     }
     status = cuvs_ipc_search_page_overlay(socket, db, index, &request, &query[0][0],
         2, 8, 260, CUVS_METRIC_L2, 0, 0, 0, 0, 0, &supplement,
-        results, &count, &latency, &progress);
+        results, &count, &latency, &progress, false);
     if (status != CUVS_STATUS_OK || count != 520 ||
         results[258].slot != CUVS_PAGE_SLOT_INVALID ||
         results[259].slot != CUVS_PAGE_SLOT_INVALID ||
@@ -267,7 +267,7 @@ check_merge_ip(const char *socket, uint32_t db, uint32_t index, CuvsPageSearchRe
     uint32_t latency;
     int count = 0;
     int status = cuvs_ipc_search_pages(socket, db, index, &base, query, 1, 8, 4,
-        CUVS_METRIC_IP, 0, 0, 1, 0, 0, 0, NULL, 0, old, &count, &latency);
+        CUVS_METRIC_IP, 0, 0, 1, 0, 0, 0, NULL, 0, old, &count, &latency, false);
     if (status != CUVS_STATUS_OK || count != 4 || old[0].tid != 0 ||
         fabsf(old[0].distance - (1.0f - 7.2f)) > 0.001f)
     {
@@ -283,7 +283,7 @@ check_merge_ip(const char *socket, uint32_t db, uint32_t index, CuvsPageSearchRe
     request.base.tail = 3;
     status = cuvs_ipc_search_page_overlay(socket, db, index, &request, query, 1, 8, 4,
         CUVS_METRIC_IP, 0, 0, 1, 0, 0, &supplement,
-        results, &count, &latency, &progress);
+        results, &count, &latency, &progress, false);
     if (status != CUVS_STATUS_OK || count != 4 || progress.covered_upto != 2 ||
         results[0].slot != 0 || fabsf(results[0].distance - 7.2f) > 0.001f ||
         results[1].slot != base.n_slots + 2 || results[1].distance != 4 ||
@@ -300,7 +300,7 @@ check_merge_ip(const char *socket, uint32_t db, uint32_t index, CuvsPageSearchRe
     /* This supplement enters exactly at the final retained position. */
     status = cuvs_ipc_search_page_overlay(socket, db, index, &request, query, 1, 8, 4,
         CUVS_METRIC_IP, 0, 0, 1, 0, 0, &weak_supplement,
-        results, &count, &latency, &progress);
+        results, &count, &latency, &progress, false);
     if (status != CUVS_STATUS_OK || count != 4 ||
         results[0].slot != 0 || results[1].slot != 1 ||
         results[2].slot != base.n_slots || results[3].slot != base.n_slots + 2 ||
@@ -334,7 +334,7 @@ pinned_search(void *arg)
 
     search->status = cuvs_ipc_search_page_overlay(search->socket, search->db, search->index,
         &search->request, query, 1, 8, 1, CUVS_METRIC_L2, 0, 0, 0, 0, 0, NULL,
-        &row, &search->count, &latency, &progress);
+        &row, &search->count, &latency, &progress, false);
     return NULL;
 }
 
@@ -396,7 +396,7 @@ check_host_budget(const char *socket, uint32_t db, uint32_t index,
         expect_supply(socket, db, index, &supply, &rows, CUVS_STATUS_OK, 2))
         return 1;
     status = cuvs_ipc_search_page_overlay(socket, ip_db, ip_index, &ip, vector, 1, 8, 1,
-        CUVS_METRIC_IP, 0, 0, 0, 0, 0, &rows, &row, &count, &latency, &progress);
+        CUVS_METRIC_IP, 0, 0, 0, 0, 0, &rows, &row, &count, &latency, &progress, false);
     if (status != CUVS_STATUS_PAGE_OVERLAY_HOST_FULL || count != 0 || progress.covered_upto != 0)
     {
         fprintf(stderr, "resident limit: status=%d count=%d\n", status, count);
@@ -514,7 +514,7 @@ main(int argc, char **argv)
     int count;
     uint32_t latency;
     int status = cuvs_ipc_search_pages(argv[1], db, idx, &request, &queries[0][0],
-        2, 8, 3, CUVS_METRIC_L2, 0, 0, 0, 0, 0, 0, NULL, 0, batch, &count, &latency);
+        2, 8, 3, CUVS_METRIC_L2, 0, 0, 0, 0, 0, 0, NULL, 0, batch, &count, &latency, false);
 
     if (status != CUVS_STATUS_OK || count != 6 || batch[0].tid != 0 || batch[3].tid != 1)
     {

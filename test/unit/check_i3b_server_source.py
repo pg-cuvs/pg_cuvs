@@ -97,7 +97,7 @@ for fn, n in arity.items():
         if fn == "load_index":
             load_rq.setdefault(rq, []).append(line)
 
-want = {"CUVS_RQ_LOAD_STARTUP": 1, "CUVS_RQ_LOAD_WARMUP": 1, "CUVS_RQ_LOAD": 8}
+want = {"CUVS_RQ_LOAD_STARTUP": 1, "CUVS_RQ_LOAD_WARMUP": 1, "CUVS_RQ_LOAD": 9}
 for rq, n in want.items():
     got = len(load_rq.get(rq, []))
     if got != n:
@@ -115,6 +115,9 @@ if "CUVS_RQ_LOAD_STARTUP" in funcs.get("handle_search", "") or \
 if not re.search(r"\bload_index\(db_oid,\s*index_oid,\s*CUVS_RQ_LOAD\)",
                  funcs.get("prepare_delta_cache", "")):
     fail("CK-36 (a): delta cache reload must use LOAD")
+if not re.search(r"\bload_index\(db,\s*idx,\s*CUVS_RQ_LOAD\)",
+                 funcs.get("load_manual_index", "")):
+    fail("CK-36 (a): manual cold load fallback must use LOAD")
 
 # Per-handler requester (review BLOCK 4): every build path names its own
 # BUILD_* kind on every admission, slot and post-admission OOM retry call,
@@ -186,13 +189,19 @@ if (not save_success.search(funcs.get("save_index", "")) or
     fail("CK-37 (a): save_index success does not set file_current")
 evict = funcs.get("evict_entry", "")
 guarded_save = re.search(r"(?P<guard>\bif\s*\(\s*save_legacy\s*&&\s*!\s*e->file_current\s*\))"
-                         r"\s*\{[^{}]*?\bint\s+\w+\s*=\s*save_index\s*\(\s*e\s*\)\s*;", evict)
-save_call = re.compile(r"\b(?:save_index|save_index_files|save_pending_compact)\s*\(")
+                         r"\s*\{[^{}]*?\bint\s+\w+\s*=\s*save_legacy_entry\s*\(\s*&e\s*,\s*rq\s*,\s*remaining\s*,\s*false\s*\)\s*;", evict)
+save_call = re.compile(r"\b(?:save_index|save_index_files|save_pending_compact|save_legacy_entry)\s*\(")
 if not guarded_save:
     fail("CK-37 (a): expected one file_current save guard in evict_entry "
          "(save_legacy && !e->file_current)")
 if len(save_call.findall(evict)) != 1:
     fail("CK-37 (a): evict_entry must make exactly one guarded save_index call")
+
+save_victim = funcs.get("save_legacy_entry", "")
+if len(save_call.findall(save_victim)) != 1 or "save_index_files(" not in save_victim:
+    fail("CK-37 (a): the dirty eviction helper must publish the files once")
+if not re.search(r"if\s*\(rc == 0\)\s*finish_saved_index\(e\);", save_victim):
+    fail("CK-37 (a): the dirty eviction helper must finalize only a successful save")
 
 # Only persistence paths can gate a save on file_current. Check the entire
 # caller for reads, since an early return can bypass a later save_index call.

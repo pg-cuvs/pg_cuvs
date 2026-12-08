@@ -14,7 +14,7 @@ BEHAVIOUR = [
     ('stream_off_by_default', 'cuvs_wrapper.h',
      '#define CUVS_RMM_DEDICATED_STREAM_DEFAULT 1', '#define CUVS_RMM_DEDICATED_STREAM_DEFAULT 0'),
     ('stream_never_created', 'cuvs_res_pool.hpp',
-     '        if (dedicated) slot->stream = Traits::make_stream();', '        (void)dedicated;'),
+     '        if (dedicated) slot->stream = make_stream();', '        (void)dedicated;'),
     ('res_not_built_on_stream', 'cuvs_res_pool.hpp',
      '        slot->res = Traits::make_res(slot->stream.get());', '        slot->res = Traits::make_res(nullptr);'),
     ('handles_discarded_on_release', 'cuvs_res_pool.hpp',
@@ -42,12 +42,12 @@ def wiring(w, s, sh):
     assert 'std::make_unique<Res>(stream->view())' in traits, 'RES_ON_STREAM_VIEW'
     assert 'std::make_unique<Stream>()' in traits, 'OWNS_RMM_CUDA_STREAM'
     assert ': std::make_unique<Res>()' in traits, 'OFF_IS_PER_THREAD_DEFAULT'
-    assert 'return g_device_pools[device_id].acquire();' in w, 'ACQUIRE_FROM_POOL'
+    assert 'return pool.acquire();' in w, 'ACQUIRE_FROM_POOL'
     destructor = w[w.index('~PooledRes()'):w.index('raft::device_resources &get()')]
-    assert 'if (r && !poisoned) release_res(dev, std::move(r));' in destructor, 'POOL_HEALTHY_HANDLES'
-    assert 'else if (r) g_device_pools[dev].retire(std::move(r));' in destructor, 'POISON_RETIRES'
-    ctor = w[w.index('explicit PooledRes(int device_id)'):w.index('~PooledRes()')]
-    assert re.search(r'catch \(\.\.\.\) \{\s*g_device_pools\[dev\]\.retire\(std::move\(r\)\);\s*throw;', ctor), \
+    assert 'if (r && !poisoned) pool.release(std::move(r));' in destructor, 'POOL_HEALTHY_HANDLES'
+    assert 'else if (r) pool.retire(std::move(r));' in destructor, 'POISON_RETIRES'
+    ctor = w[w.index('explicit PooledRes(int device_id, bool reader = false)'):w.index('~PooledRes()')]
+    assert re.search(r'catch \(\.\.\.\) \{\s*pool\.retire\(std::move\(r\)\);\s*throw;', ctor), \
         'CTOR_FAILURE_RETIRES'
     assert 'raft::device_resources &get() { return *r->res; }' in w, 'GET_SLOT_RES'
     main = s[s.index('\nmain(int argc'):]
@@ -59,9 +59,9 @@ def wiring(w, s, sh):
 
 SOURCE = [
     ('traits_ignore_stream', 'w', 'stream ? std::make_unique<Res>(stream->view()) : std::make_unique<Res>()', 'std::make_unique<Res>()'),
-    ('poisoned_slot_pooled', 'w', 'if (r && !poisoned) release_res(dev, std::move(r));', 'if (r) release_res(dev, std::move(r));'),
-    ('poisoned_slot_destroyed', 'w', 'else if (r) g_device_pools[dev].retire(std::move(r));', 'else if (r) r.reset();'),
-    ('ctor_failure_destroys_slot', 'w', '        } catch (...) {\n            g_device_pools[dev].retire(std::move(r));\n',
+    ('poisoned_slot_pooled', 'w', 'if (r && !poisoned) pool.release(std::move(r));', 'if (r) pool.release(std::move(r));'),
+    ('poisoned_slot_destroyed', 'w', 'else if (r) pool.retire(std::move(r));', 'else if (r) r.reset();'),
+    ('ctor_failure_destroys_slot', 'w', '        } catch (...) {\n            pool.retire(std::move(r));\n',
      '        } catch (...) {\n'),
     ('mode_set_after_pool_init', 's', '    /* Before the pool, probes, loads and warmup acquire any RAFT resource. */\n    if (cuvs_rmm_set_dedicated_stream(g_rmm_dedicated_stream) != 0)',
      '    if (0)'),

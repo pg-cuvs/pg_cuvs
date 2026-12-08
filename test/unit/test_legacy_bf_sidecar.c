@@ -3,6 +3,11 @@
 #include <stdio.h>
 #include <unistd.h>
 
+#include "../../src/cuvs_wrapper.h"
+static int pressure_pool(int device, CuvsRmmPoolStats *out);
+static size_t pressure_free(int device);
+#define cuvs_rmm_pool_stats pressure_pool
+#define cuvs_vram_free_bytes_on pressure_free
 static int fixture_fsync(int fd);
 static int fixture_rename(const char *from, const char *to);
 static int fixture_unlink(const char *path);
@@ -12,11 +17,50 @@ static int fixture_unlink(const char *path);
 #define main pg_cuvs_server_program_main
 #include "../../src/pg_cuvs_server.c"
 #undef main
+#undef cuvs_vram_free_bytes_on
+#undef cuvs_rmm_pool_stats
 #undef unlink
 #undef rename
 #undef fsync
 #include <assert.h>
 #include <sys/wait.h>
+
+#define TEST_MIB ((size_t)1 << 20)
+static bool pressure_enabled, simulate_pool, sample_after, saw_open_registry;
+static size_t capacity_after;
+
+static size_t
+pressure_free(int device)
+{
+    if (!pressure_enabled || simulate_pool)
+        return cuvs_vram_free_bytes_on(device);
+    size_t total = sample_after ? capacity_after : 512 * TEST_MIB;
+    size_t used = total_vram_used(device);
+    return total > used ? total - used : 0;
+}
+
+static int
+pressure_pool(int device, CuvsRmmPoolStats *out)
+{
+    if (!pressure_enabled || !simulate_pool)
+        return cuvs_rmm_pool_stats(device, out);
+    size_t external = sample_after ? capacity_after : 512 * TEST_MIB;
+    *out = (CuvsRmmPoolStats){.device_id = device, .maximum_bytes = 1024 * TEST_MIB,
+        .reserved_bytes = 1024 * TEST_MIB, .used_bytes = external + total_vram_used(device)};
+    return 0;
+}
+
+static void *
+sample_during_save(void *unused)
+{
+    (void)unused;
+    if (pthread_mutex_trylock(&g_index_mutex) == 0)
+    {
+        saw_open_registry = g_saving_victim != NULL;
+        pthread_mutex_unlock(&g_index_mutex);
+    }
+    return NULL;
+}
 
 static const uint32_t db = 1, idx = 2, dim = 2;
 /* the build identity (index and heap relfilenodes) every request carries, as the backend stamps it (entry_current) */
@@ -70,6 +114,14 @@ fixture_rename(const char *from, const char *to)
 static int
 fixture_fsync(int fd)
 {
+    if (pressure_enabled && !sample_after)
+    {
+        pthread_t sample;
+        assert(pthread_create(&sample,NULL,sample_during_save,NULL)==0);
+        assert(pthread_join(sample,NULL)==0);
+        sample_after = true;
+    }
+
     struct stat st;
     bool directory = fault != NO_FAULT && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode);
     if (directory && (fault == COMPACT_SYNC_FAIL ||
@@ -229,7 +281,7 @@ reused_tid_after_reload(void)
 
     int persist_failed = 0;
     pthread_mutex_lock(&g_index_mutex);
-    (void) evict_entry(e, 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, &persist_failed, true);
+    (void) evict_entry(e, 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, &persist_failed, true, NULL);
     assert(!persist_failed && find_index(db, idx) == NULL);
     assert(load_index(db, idx, CUVS_RQ_LOAD) == 0);
     pthread_mutex_unlock(&g_index_mutex);
@@ -294,7 +346,7 @@ reload_from_disk(void)
 {
     pthread_mutex_lock(&g_index_mutex);
     (void) evict_entry(find_index(db, idx), 0, CUVS_EVICT_MANUAL_UNLOAD, 0,
-                       CUVS_RQ_MANUAL, NULL, false);
+                       CUVS_RQ_MANUAL, NULL, false, NULL);
     assert(find_index(db, idx) == NULL);
     assert(load_index(db, idx, CUVS_RQ_LOAD) == 0);
     pthread_mutex_unlock(&g_index_mutex);
@@ -369,7 +421,7 @@ rebuild_crash_after_base_sync(void)
 
     /* A crash at this checkpoint leaves the old pair record and the new
      * graph. Verify both vector retirement and the fail-closed reload. */
-    (void) evict_entry(e, 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, NULL, false);
+    (void) evict_entry(e, 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, NULL, false, NULL);
     assert(load_index(db, idx, CUVS_RQ_LOAD) != 0 && !find_index(db, idx));
     stale_file_path(path, sizeof(path), g_index_dir, db, idx);
     assert(access(path, F_OK) == 0);
@@ -431,7 +483,7 @@ compact_save_retry(FixtureFault save_fault)
     assert(e->handle == retained && e->n_extended == 0);
     int persist_failed = 0;
     assert(evict_entry(e, 0, CUVS_EVICT_MANUAL_UNLOAD, 0,
-                       CUVS_RQ_MANUAL, &persist_failed, true) == 0);
+                       CUVS_RQ_MANUAL, &persist_failed, true, NULL) == 0);
     assert(persist_failed && find_index(db, idx) == e);
     assert(save_index(e) != 0);
     graph_renamed = false;
@@ -696,6 +748,54 @@ sharded_reload_with_bf_claim(void)
     assert(unlink(tids) == 0 && unlink(manifest) == 0);
 }
 
+/* Change external allocator pressure while the dirty victim is persisted.
+ * The real registry, TRY/LOAD policy, graph and two-file save are exercised. */
+static void
+pressure_save(const char *scenario)
+{
+    bool relieved = strstr(scenario, "relief") != NULL;
+    bool worse = strstr(scenario, "worse") != NULL;
+    simulate_pool = strstr(scenario, "pool") != NULL;
+    assert(build(g_index_dir, base_vecs, base_tids) == CUVS_STATUS_OK);
+    extend(105);
+    pthread_mutex_lock(&g_index_mutex);
+    IndexEntry *e = find_index(db, idx);
+    assert(e && !e->file_current);
+    e->vram_bytes = 256 * TEST_MIB;
+    g_max_vram_per_gpu[0] = 2ULL << 30;
+    g_rmm_pool_limits[0] = simulate_pool ? 1024 * TEST_MIB : 0;
+    g_rmm_build_headroom_permille = 0;
+    g_reclaim.scope.kind = CUVS_SCOPE_LRU;
+    g_reclaim.soft_evict = 1;
+    g_reclaim.t_min_s = g_reclaim.bonus_s = 0;
+    e->loaded_at = e->last_search = time(NULL) - 3600;
+    g_hnsw_exclusive_commands = 1;
+    t_exclusive_command = true;
+    capacity_after = 512 * TEST_MIB;
+    if (relieved)
+        capacity_after = simulate_pool ? 0 : 1024 * TEST_MIB;
+    if (worse)
+        capacity_after = (simulate_pool ? 768 : 320) * TEST_MIB;
+    CuvsAdmissionFields rejection = {0};
+    AdmitLine line = {.n = 4,.dim = dim,.igd = 2};
+    pressure_enabled = true;
+    int rc = ensure_vram(384 * TEST_MIB,0, simulate_pool ? CUVS_RQ_BUILD_CAGRA : CUVS_RQ_LOAD,&rejection,&line);
+    pressure_enabled = false;
+    t_exclusive_command = false;
+    g_hnsw_exclusive_commands = 0;
+    fprintf(stderr,"%s rc = %d reason = %u shared = %d entries = %d evicted = %llu\n", scenario, rc,
+            rejection.reason, saw_open_registry, g_n_indexes,(unsigned long long)g_cache_evictions[0]);
+    assert(sample_after && saw_open_registry);
+    assert((rc != 0) == worse);
+    if (worse)
+        assert(rejection.reason == (simulate_pool ? CUVS_ADMISSION_AR8 : CUVS_ADMISSION_AR4));
+    assert((find_index(db, idx) != NULL) == (relieved || worse));
+    assert(g_cache_evictions[0] == (!relieved && !worse));
+    if (relieved || worse)
+        assert(find_index(db, idx)->file_current);
+    pthread_mutex_unlock(&g_index_mutex);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -717,7 +817,9 @@ main(int argc, char **argv)
     fprintf(record_file, "%u 1 %u 0\n", heap_rfn, idx_rfn);
     assert(fclose(record_file) == 0);
 
-    if (strcmp(argv[1], "reused-tid") == 0)
+    if (strncmp(argv[1], "pressure-", 9) == 0)
+        pressure_save(argv[1]);
+    else if (strcmp(argv[1], "reused-tid") == 0)
         reused_tid_after_reload();
     else if (strcmp(argv[1], "streaming") == 0)
         same_count_streaming();
@@ -754,7 +856,9 @@ main(int argc, char **argv)
     else
         return 2;
 
-    (void) evict_entry(find_index(db, idx), 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, NULL, false);
+    IndexEntry *left = find_index(db, idx);
+    if (left)
+        (void) evict_entry(left, 0, CUVS_EVICT_MANUAL_UNLOAD, 0, CUVS_RQ_MANUAL, NULL, false, NULL);
     free(g_indexes);
     char path[512];
     index_file_path(path, sizeof(path), dir, db, idx);

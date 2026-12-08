@@ -46,6 +46,9 @@ typedef struct CuvsCagraFoldControl {
     uint32_t *host_graph;
     const void *cached_device_graph;
     const void **result_device_graph;
+    /* Exclusive, unpublished ownership. Only OK consumes this pointer. */
+    void **dataset_standby;
+    bool append_dataset;
 } CuvsCagraFoldControl;
 
 typedef struct CuvsCagraFoldShape {
@@ -54,6 +57,14 @@ typedef struct CuvsCagraFoldShape {
     uint64_t stride;
     uint64_t degree;
 } CuvsCagraFoldShape;
+
+/* Promotion only for private, unpublished handles. Failure leaves *handle
+ * unchanged. Capacity is charged by the registry before publication. */
+/* SIZE_MAX means completion could not be confirmed. The wrapper consumes
+ * the source and retains both allocations. Its caller must keep the claim. */
+size_t cuvs_fold_prepare_prefix(CuvsCagraIndex *handle, uint64_t capacity_rows, int device);
+bool cuvs_fold_prefix_available(CuvsCagraIndex handle, uint64_t rows);
+bool cuvs_fold_prefix_expose(CuvsCagraIndex handle);
 
 /* Metadata only. The caller holds the source live. Returns 0 on success. */
 int cuvs_cagra_fold_shape(CuvsCagraIndex source, CuvsCagraFoldShape *shape);

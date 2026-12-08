@@ -44,12 +44,29 @@ SELECT reloptions FROM pg_class WHERE relname = 'rd_cagra';
 SET enable_seqscan = off;
 EXPLAIN (COSTS OFF)
 SELECT id FROM rd ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 5;
-                      QUERY PLAN                       
--------------------------------------------------------
- Limit
-   ->  Index Scan using rd_cagra on rd
-         Order By: (embedding <-> '[1,0,0,0]'::vector)
-(3 rows)
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Custom Scan (CuvsShortFill)
+   ->  Limit
+         ->  Index Scan using rd_cagra on rd
+               Order By: (embedding <-> '[1,0,0,0]'::vector)
+   ->  Limit
+         ->  Sort
+               Sort Key: ((embedding <-> '[1,0,0,0]'::vector))
+               ->  Seq Scan on rd
+(8 rows)
+
+SELECT id FROM rd ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 1;
+ id 
+----
+  1
+(1 row)
+
+SELECT pg_cuvs_last_search_index() = 'rd_cagra'::regclass AS used_rd_cagra;
+ used_rd_cagra 
+---------------
+ t
+(1 row)
 
 RESET enable_seqscan;
 -- Cleanup.

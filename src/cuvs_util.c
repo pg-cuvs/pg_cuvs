@@ -22,10 +22,12 @@
 #endif
 
 #include "cuvs_util.h"
+#include "cuvs_shard_generation.h"
 #include "cuvs_ipc.h"   /* CUVS_STATUS_* defines (PG-free, CUDA-free) */
 #include "cuvs_admission_contract.h"   /* CuvsAdmissionReason (breaker classification) */
 #include "cuvs_lw_policy.h"   /* I4 workspace rule */
 
+#include <dirent.h>
 #include <string.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -2925,4 +2927,318 @@ cuvs_shm_check_size(int fd, size_t bytes, char *msg, size_t msglen)
         return EINVAL;
     }
     return 0;
+}
+
+#include <sys/file.h>
+
+const char *const cuvs_replay_sources[CUVS_TEST_REPLAY_SOURCES] = {
+    "cagra", "tids", "pair", "relfilenode", "xlog", "delta", "txnproof", "intent", "deltaproof"
+};
+
+const char *const cuvs_replay_canonical[CUVS_TEST_REPLAY_CANONICAL] = {
+    "cagra", "tids", "pair", "relfilenode", "xlog"
+};
+
+bool
+cuvs_test_replay_published_matches(const CuvsReplayStamp *now, const CuvsReplayStamp *bound)
+{
+    /* Dropping a hard link updates ctime on the published inode. */
+    return now->ino && now->dev == bound->dev && now->ino == bound->ino &&
+        now->size == bound->size && now->msec == bound->msec && now->mnsec == bound->mnsec;
+}
+
+int
+cuvs_test_replay_fd_stamp(int fd, CuvsReplayStamp *stamp)
+{
+    struct stat st;
+
+    memset(stamp, 0, sizeof(*stamp));
+    if (fd < 0)
+        return 0;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+        return -1;
+    *stamp = (CuvsReplayStamp) {st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec,
+        st.st_mtim.tv_nsec, st.st_ctim.tv_sec, st.st_ctim.tv_nsec};
+    return 0;
+}
+
+int
+cuvs_test_replay_stamp(const char *dir, const char *name, CuvsReplayStamp *stamp)
+{
+    char path[4096];
+    struct stat st;
+    int len = snprintf(path, sizeof(path), "%s/%s", dir, name);
+
+    memset(stamp, 0, sizeof(*stamp));
+    if (len < 0 || (size_t) len >= sizeof(path))
+        return -1;
+    if (lstat(path, &st) != 0)
+        return errno == ENOENT ? 0 : -1;
+    if (!S_ISREG(st.st_mode))
+        return -1;
+    *stamp = (CuvsReplayStamp) {st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec,
+        st.st_mtim.tv_nsec, st.st_ctim.tv_sec, st.st_ctim.tv_nsec};
+    return 0;
+}
+
+
+/* Isolated generation descriptor format (WBS 1.3.19 / E2-07). */
+static void
+put_le32(unsigned char *p, uint32_t v)
+{
+    int i;
+    for (i = 0; i < 4; i++)
+        p[i] = (unsigned char) (v >> (8 * i));
+}
+
+static void
+put_le64(unsigned char *p, uint64_t v)
+{
+    int i;
+    for (i = 0; i < 8; i++)
+        p[i] = (unsigned char) (v >> (8 * i));
+}
+
+static uint32_t
+get_le32(const unsigned char *p)
+{
+    uint32_t v = 0;
+    int i;
+    for (i = 0; i < 4; i++)
+        v |= (uint32_t) p[i] << (8 * i);
+    return v;
+}
+
+static uint64_t
+get_le64(const unsigned char *p)
+{
+    uint64_t v = 0;
+    int i;
+    for (i = 0; i < 8; i++)
+        v |= (uint64_t) p[i] << (8 * i);
+    return v;
+}
+
+int
+cuvs_manifest_encode(const CuvsGenManifest *m, unsigned char out[CUVS_MANIFEST_BYTES])
+{
+    memset(out, 0, CUVS_MANIFEST_BYTES);
+    put_le32(out + 0, CUVS_MANIFEST_MAGIC);
+    put_le32(out + 4, CUVS_MANIFEST_FMT);
+    put_le32(out + 8, CUVS_MANIFEST_BODY);
+    put_le64(out + 16, m->mv);
+    put_le64(out + 24, m->g);
+    put_le64(out + 32, m->dl);
+    put_le32(out + 40, m->kind);
+    put_le32(out + 44, m->shard_count);
+    put_le64(out + 48, (uint64_t) m->n_vecs);
+    put_le32(out + 56, m->tids_crc);
+    put_le32(out + 60, m->cagra_ident);
+    put_le32(out + 64, m->flags);
+    put_le32(out + 72, cuvs_crc32(out, 72));
+    return 0;
+}
+
+int
+cuvs_manifest_decode(const unsigned char *buf, size_t len, CuvsGenManifest *m)
+{
+    CuvsGenManifest t;
+
+    if (len != CUVS_MANIFEST_BYTES)
+        return CUVS_MANIFEST_E_LEN;
+    if (get_le32(buf) != CUVS_MANIFEST_MAGIC)
+        return CUVS_MANIFEST_E_MAGIC;
+    if (get_le32(buf + 4) != CUVS_MANIFEST_FMT)
+        return CUVS_MANIFEST_E_FMT;
+    if (get_le32(buf + 8) != CUVS_MANIFEST_BODY ||
+        get_le32(buf + 12) != 0 ||
+        get_le32(buf + 68) != 0)
+        return CUVS_MANIFEST_E_SIZE;
+    if (get_le32(buf + 72) != cuvs_crc32(buf, 72))
+        return CUVS_MANIFEST_E_CRC;
+
+    t.mv          = get_le64(buf + 16);
+    t.g           = get_le64(buf + 24);
+    t.dl          = get_le64(buf + 32);
+    t.kind        = get_le32(buf + 40);
+    t.shard_count = get_le32(buf + 44);
+    t.n_vecs      = (int64_t) get_le64(buf + 48);
+    t.tids_crc    = get_le32(buf + 56);
+    t.cagra_ident = get_le32(buf + 60);
+    t.flags       = get_le32(buf + 64);
+
+    if (t.g == 0 || t.dl == 0 || t.n_vecs <= 0 || t.n_vecs > CUVS_TIDS_MAX_VECS ||
+        t.kind < CUVS_KIND_CAGRA || t.kind > CUVS_KIND_IVFPQ ||
+        (t.kind == CUVS_KIND_SHARD ? (t.shard_count < 2 || t.shard_count > 256) : t.shard_count != 0) ||
+        (t.flags & ~(CUVS_MANIFEST_F_VECTORS | CUVS_MANIFEST_F_HNSW)) != 0)
+        return CUVS_MANIFEST_E_FIELDS;
+
+    *m = t;
+    return 0;
+}
+
+static int
+name_fits(char *out, size_t n, int w)
+{
+    if (w < 0 || (size_t) w >= n)
+    {
+        if (n > 0)
+            out[0] = '\0';
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
+int
+cuvs_gen_path(char *out, size_t n, const char *dir, uint32_t db_oid, uint32_t index_oid,
+              uint64_t g, const char *ext)
+{
+    return name_fits(out, n, snprintf(out, n, "%s/%u_%u.g%llu.%s", dir, db_oid, index_oid,
+                                      (unsigned long long) g, ext));
+}
+
+uint64_t
+cuvs_random_u64(void)
+{
+    uint64_t v = 0;
+    int fd = open("/dev/urandom", O_RDONLY);
+
+    if (fd >= 0)
+    {
+        ssize_t r = read(fd, &v, sizeof(v));
+        close(fd);
+        if (r != (ssize_t) sizeof(v))
+            v = 0;
+    }
+    return v;
+}
+
+/* A descriptor is created exactly once inside the private generation. Existing
+ * and damaged descriptors are never interpreted as an older fixed-name index. */
+int
+shard_generation_record(const char *dir, uint32_t db, uint32_t idx, uint32_t rfn,
+                        CuvsGenManifest *m, int create)
+{
+    char path[600];
+    unsigned char bytes[CUVS_MANIFEST_BYTES + 1];
+    FILE *f;
+    int rc = -1;
+
+    if (cuvs_gen_path(path, sizeof(path), dir, db, idx, rfn, "manifest"))
+        return -1;
+    f = fopen(path, create ? "wbx" : "rb");
+    if (!f)
+        return -1;
+    if (create)
+    {
+        if (!cuvs_manifest_encode(m, bytes) &&
+            fwrite(bytes, 1, CUVS_MANIFEST_BYTES, f) == CUVS_MANIFEST_BYTES &&
+            !fflush(f) && !fsync(fileno(f)))
+            rc = 0;
+    }
+    else
+    {
+        size_t n = fread(bytes, 1, sizeof(bytes), f);
+        if (!ferror(f) && !cuvs_manifest_decode(bytes, n, m) &&
+            m->g == rfn && m->kind == CUVS_KIND_SHARD)
+            rc = 0;
+    }
+    return fclose(f) == 0 ? rc : -1;
+}
+
+/* Conservative shard generation GC (WBS 1.3.19).
+ * Preserves keep_rfn (committed catalog relfilenode) and resident_rfn (if any),
+ * refuses if active_inflight > 0 or pinned != 0 or keep_rfn == 0, and prunes
+ * only confirmed obsolete/quarantined g<rfn> subdirectories using openat/O_NOFOLLOW
+ * and unlinkat to avoid symlink-following TOCTOU. */
+static int
+remove_flat_gen_dir_at(int parent_fd, const char *name)
+{
+    int cfd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    DIR *d;
+    struct dirent *de;
+
+    if (cfd < 0)
+        return errno == ENOENT ? 0 : -1;
+    d = fdopendir(cfd);
+    if (!d)
+    {
+        close(cfd);
+        return -1;
+    }
+    while ((de = readdir(d)) != NULL)
+    {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        if (unlinkat(cfd, de->d_name, 0) != 0 && errno != ENOENT)
+        {
+            closedir(d);
+            return -1;
+        }
+    }
+    closedir(d);
+    return (unlinkat(parent_fd, name, AT_REMOVEDIR) == 0 || errno == ENOENT) ? 0 : -1;
+}
+
+int
+cuvs_gc_shard_generations_at(const char *root_dir, uint32_t db_oid, uint32_t index_oid,
+                             uint32_t keep_rfn, uint32_t resident_rfn,
+                             int active_inflight, int pinned, int *pruned_out)
+{
+    char parent[512];
+    int pfd;
+    DIR *d;
+    struct dirent *de;
+    int pruned = 0;
+    int rc = 0;
+
+    if (pruned_out)
+        *pruned_out = 0;
+    if (!root_dir || !keep_rfn || active_inflight > 0 || pinned != 0)
+        return -1;
+    if (!shard_gen_parent_path(root_dir, db_oid, index_oid, parent))
+        return -1;
+
+    pfd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (pfd < 0)
+        return errno == ENOENT ? 0 : -1;
+    d = fdopendir(pfd);
+    if (!d)
+    {
+        close(pfd);
+        return -1;
+    }
+
+    while ((de = readdir(d)) != NULL)
+    {
+        char *end = NULL;
+        unsigned long val;
+        uint32_t rfn;
+        struct stat st;
+
+        if (de->d_name[0] != 'g' || de->d_name[1] < '1' || de->d_name[1] > '9')
+            continue;
+        errno = 0;
+        val = strtoul(de->d_name + 1, &end, 10);
+        if (errno != 0 || !end || *end != '\0' || val == 0 || val > UINT32_MAX)
+            continue;
+        rfn = (uint32_t) val;
+        if (rfn == keep_rfn || (resident_rfn != 0 && rfn == resident_rfn))
+            continue;
+        if (fstatat(pfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode))
+            continue;
+        if (remove_flat_gen_dir_at(pfd, de->d_name) != 0)
+        {
+            rc = -1;
+            break;
+        }
+        pruned++;
+    }
+    if (rc == 0 && pruned > 0 && fsync(pfd) != 0)
+        rc = -1;
+    closedir(d);
+    if (pruned_out)
+        *pruned_out = pruned;
+    return rc;
 }

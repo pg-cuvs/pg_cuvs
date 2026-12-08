@@ -161,8 +161,7 @@ TRUNCATE bi8;
 SELECT count(*) AS entries_after_truncate FROM pg_cuvs_index_status() WHERE index_oid = :bi8;
 DROP TABLE bi8;
 
--- 8. A rolled-back REINDEX alone (same rows): the index's relfilenode goes back, the daemon holds the rolled-back build. The heap
---    answers until REINDEX, and pg_stat_gpu_fallback says why.
+-- 8. A rolled-back REINDEX alone keeps the same heap. The first search recovers the prior index generation.
 CREATE TABLE bi9 (id int, v vector(4));
 SELECT bi_fill_old('bi9');
 CREATE INDEX bi9_i ON bi9 USING cagra (v vector_l2_ops);

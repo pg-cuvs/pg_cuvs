@@ -47,7 +47,7 @@ HEADER_MUTANTS = {
 WIRING = {
     "scope_on_borrowed_stream_with_hook": r"fence\.emplace\(static_cast<void \*>\(r->res->get_stream\(\)\.value\(\)\), fence_sync_stream,\s*device_id, fence_log_failure\);",
     "scope_closed_before_release": r"fence\.reset\(\);\s*\n\s*if \(fence_failed && !poisoned\)",
-    "fence_failure_poisons": r"const bool fence_failed = fence && fence->failures\(\) > 0;[\s\S]{0,400}poisoned = true;[\s\S]{0,80}if \(r && !poisoned\) release_res",
+    "fence_failure_poisons": r"const bool fence_failed = fence && fence->failures\(\) > 0;[\s\S]{0,400}poisoned = true;[\s\S]{0,80}if \(r && !poisoned\) pool\.release",
     "fence_check_throws": r"void fence_check\(\)\s*\{\s*if \(fence && fence->failures\(\) > 0\)\s*throw std::runtime_error",
     "cagra_build_checked": r"cuvs::neighbors::cagra::build\(\s*res,\s*params,\s*raft::make_const_mdspan\(d_corpus\.view\(\)\)\);\s*_pr\.fence_check\(\);",
     "ivfpq_build_checked": r"cuvs::neighbors::ivf_pq::build\(\s*res, params,\s*raft::make_const_mdspan\(d_corpus\.view\(\)\)\);\s*res\.sync_stream\(\);\s*_pr\.fence_check\(\);",

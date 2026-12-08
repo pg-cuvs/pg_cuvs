@@ -6,6 +6,7 @@ extern "C" {
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <math.h>
 
 #include "cuvs_ipc.h"   /* CUVS_METRIC_* (PG-free, CUDA-free defines) */
@@ -28,6 +29,13 @@ int cuvs_detect_gpus(CuvsGpuDeviceInfo *out, int max_devices);
  * Returns nonzero on init failure. */
 int cuvs_rmm_pool_init(int device_id, size_t initial_pool_bytes, uint32_t maximum_percent);
 int cuvs_rmm_pool_stats(int device_id, CuvsRmmPoolStats *out);
+/* Admission view of live pool bytes, excluding reclaimable idle fold storage. */
+size_t cuvs_rmm_pool_admission_used(int device_id, size_t sampled_used);
+void *cuvs_fold_dataset_take(int device_id, size_t bytes, size_t *capacity);
+void cuvs_fold_dataset_release(int device_id, void *lease);
+void cuvs_fold_dataset_prime(int device_id, size_t bytes);
+void cuvs_fold_dataset_enable(int enabled);
+size_t cuvs_fold_dataset_idle_bytes(int device_id);
 /* I3-B (UC-6): always-on lock-free peak of live pool bytes (0 without a
  * pool); reset sets the peak to the current live bytes. */
 size_t cuvs_rmm_pool_peak_bytes(int device_id);
@@ -161,6 +169,11 @@ int cuvs_bf_search(
     int              device_id
 );
 
+/* Startup configuration. The optional reader pool is used only by the
+ * resident legacy graph's public BF prefix, never by a writer. */
+void cuvs_set_legacy_reader_priority(bool high);
+int cuvs_bf_search_on_stream(CuvsBfIndex index, const float *query, int dim, int k,
+                             CuvsSearchResult *out, int device, bool legacy_reader);
 void cuvs_bf_free(CuvsBfIndex index, int device_id);
 
 /*
@@ -335,6 +348,24 @@ typedef enum {
     CUVS_CAGRA_RESIDENT_SEARCH_FAILED,
     CUVS_CAGRA_RESIDENT_SEARCH_CUDA_UNCONFIRMED
 } CuvsCagraResidentSearchStatus;
+
+#define CUVS_LEGACY_GRAPH_PROBE_BYTES (8u * 1024u * 1024u)
+#define CUVS_LEGACY_GRAPH_WIKI_BYTES (128u * 1024u)
+typedef struct {
+    int64_t rows;
+    uint32_t dim, k, itopk, width, degree;
+    size_t backing_bytes;
+} CuvsLegacyGraphShape;
+typedef struct CuvsLegacyGraphSlot CuvsLegacyGraphSlot;
+
+/* Caller retains the owning index and serializes prepare/replay/free. If CUDA
+ * completion is unconfirmed, the slot and its index must remain live. */
+CuvsCagraResidentSearchStatus cuvs_legacy_graph_prepare(
+    CuvsCagraIndex index, int device, const CuvsLegacyGraphShape *shape,
+    CuvsExtraSearchStop should_yield, void *arg, CuvsLegacyGraphSlot **slot);
+CuvsCagraResidentSearchStatus cuvs_legacy_graph_replay(
+    CuvsLegacyGraphSlot *slot, const float *query, CuvsSearchResult *out);
+bool cuvs_legacy_graph_free(CuvsLegacyGraphSlot *slot);
 
 /* Caller retains the pinned graph and input until completion is confirmed.
  * CUDA_UNCONFIRMED requires the daemon to terminate without releasing them. */
