@@ -21170,13 +21170,25 @@ legacy_graph_reserve_locked(IndexEntry *e, const CuvsCmdFrame *cmd, LegacyGraphP
         int64_t max_rows;
         unsigned slots;
     } profiles[] = {
-        {"probe", {512, 4, 1, 0, 0, 0, CUVS_LEGACY_GRAPH_PROBE_BYTES}, 512, 2},
+        {"probe", {512, 4, 1, 0, 0, 0, CUVS_LEGACY_GRAPH_PROBE_BYTES}, 512, 1},
         /* The pinned multi-CTA planner adds iterations at powers of
          * graph_degree / 2. Stay in the analyzed band with degree 64. */
         {"tenant", {2048, 768, 1, 0, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}, 32768, 2},
         {"overlap", {1000000, 768, 1, 0, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}, 1048576, 1},
         {"top10", {1000000, 768, 10, 0, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}, 1048576, 1},
         {"top10-256", {1000000, 768, 10, 256, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}, 1048576, 1},
+    };
+    static const struct {
+        const char *name;
+        CuvsLegacyGraphShape shape;
+        int64_t max_rows;
+        unsigned slots;
+    } sharded_profiles[] = {
+        {"probe", {512, 4, 1, 0, 0, 0, CUVS_LEGACY_GRAPH_PROBE_BYTES}, 512, 2},
+        {"tenant", {2048, 768, 1, 0, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}, 32768, 4},
+        {"overlap", {1000000, 768, 1, 0, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}, 1048576, 4},
+        {"top10", {1000000, 768, 10, 0, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}, 1048576, 4},
+        {"top10-256", {1000000, 768, 10, 256, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}, 1048576, 4},
         {"top10-128", {2048, 768, 10, 128, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}, 1048576, 4},
         {"top10-shard", {2048, 768, 10, 0, 0, 64, CUVS_LEGACY_GRAPH_WIKI_BYTES}, 1048576, 4},
     };
@@ -21252,17 +21264,17 @@ legacy_graph_reserve_locked(IndexEntry *e, const CuvsCmdFrame *cmd, LegacyGraphP
             }
             CuvsLegacyGraphShape shape = {0};
             unsigned limit = 0;
-            for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); ++i)
+            for (size_t i = 0; i < sizeof(sharded_profiles) / sizeof(sharded_profiles[0]); ++i)
             {
-                if ((name ? strcmp(name, profiles[i].name) == 0 : profiles[i].shape.degree != 0) &&
-                    se->n_vecs >= profiles[i].shape.rows && se->n_vecs <= profiles[i].max_rows &&
-                    (!check_cmd || legacy_graph_parameters_match(check_cmd, &profiles[i].shape)))
+                if ((name ? strcmp(name, sharded_profiles[i].name) == 0 : sharded_profiles[i].shape.degree != 0) &&
+                    se->n_vecs >= sharded_profiles[i].shape.rows && se->n_vecs <= sharded_profiles[i].max_rows &&
+                    (!check_cmd || legacy_graph_parameters_match(check_cmd, &sharded_profiles[i].shape)))
                 {
-                    shape = profiles[i].shape;
+                    shape = sharded_profiles[i].shape;
                     shape.rows = se->n_vecs;
-                    limit = profiles[i].slots;
+                    limit = sharded_profiles[i].slots;
                     if (!profile)
-                        profile = profiles[i].name;
+                        profile = sharded_profiles[i].name;
                     break;
                 }
             }
@@ -21777,11 +21789,14 @@ handle_manual(int client_fd, const CuvsCmdFrame *cmd)
             }
             if (cmd->op == CUVS_OP_LOAD)
             {
-                LegacyGraphPreparation job;
+                LegacyGraphPreparation job = {0};
                 bool prepare = legacy_graph_reserve_locked(e, NULL, &job);
                 pthread_mutex_unlock(&g_index_mutex);
                 if (prepare)
+                {
                     legacy_graph_capture(&job);
+                    free(job.shards);
+                }
                 reply_msg(client_fd, CUVS_STATUS_OK, loaded_now ? "loaded" : "already resident");
                 return;
             }

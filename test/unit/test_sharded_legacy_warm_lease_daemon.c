@@ -13,17 +13,17 @@ static int g_mock_cagra_search_calls = 0;
 static int g_dummy_slots[16];
 
 size_t
-cuvs_vram_free_bytes_on(int device)
+__wrap_cuvs_vram_free_bytes_on(int device)
 {
     assert(device >= 0 && device < CUVS_MAX_GPUS);
     return 1ULL << 30;
 }
 
 CuvsCagraResidentSearchStatus
-cuvs_legacy_graph_prepare(CuvsCagraIndex index, int device,
-                          const CuvsLegacyGraphShape *shape,
-                          int (*should_yield)(void *), void *yield_arg,
-                          CuvsLegacyGraphSlot **slot_out)
+__wrap_cuvs_legacy_graph_prepare(CuvsCagraIndex index, int device,
+                                 const CuvsLegacyGraphShape *shape,
+                                 int (*should_yield)(void *), void *yield_arg,
+                                 CuvsLegacyGraphSlot **slot_out)
 {
     (void) index;
     (void) device;
@@ -41,7 +41,7 @@ cuvs_legacy_graph_prepare(CuvsCagraIndex index, int device,
 }
 
 bool
-cuvs_legacy_graph_free(CuvsLegacyGraphSlot *slot)
+__wrap_cuvs_legacy_graph_free(CuvsLegacyGraphSlot *slot)
 {
     if (!slot)
         return false;
@@ -50,40 +50,31 @@ cuvs_legacy_graph_free(CuvsLegacyGraphSlot *slot)
 }
 
 CuvsCagraResidentSearchStatus
-cuvs_legacy_graph_replay(CuvsLegacyGraphSlot *slot, const float *query,
-                         CuvsSearchResult *out)
+__wrap_cuvs_legacy_graph_replay(CuvsLegacyGraphSlot *slot, const float *query,
+                                CuvsSearchResult *out)
 {
     (void) query;
     assert(slot != NULL);
     g_mock_replay_calls++;
     out[0].item_id = 0;
     out[0].distance = (slot == (CuvsLegacyGraphSlot *) &g_dummy_slots[1]) ? 0.1f : 0.2f;
+    for (int i = 1; i < 10; i++)
+    {
+        out[i].item_id = i;
+        out[i].distance = out[0].distance + 0.01f * (float) i;
+    }
     return CUVS_CAGRA_RESIDENT_SEARCH_OK;
 }
 
 int
-cuvs_cagra_search(CuvsCagraIndex index, const float *query, int dim, int k,
-                  CuvsSearchResult *results, int device_id,
-                  uint32_t itopk_size, uint32_t search_width)
+__wrap_cuvs_cagra_search(CuvsCagraIndex index, const float *query, int dim, int k,
+                         CuvsSearchResult *results, int device_id,
+                         uint32_t itopk_size, uint32_t search_width)
 {
     (void) index; (void) query; (void) dim; (void) k; (void) results;
     (void) device_id; (void) itopk_size; (void) search_width;
     g_mock_cagra_search_calls++;
     return 0;
-}
-
-int
-cuvs_bf_search(CuvsBfIndex bf_idx, const float *query, int dim, int k,
-               CuvsSearchResult *results, int device_id)
-{
-    (void) bf_idx; (void) query; (void) dim; (void) k; (void) results; (void) device_id;
-    return 0;
-}
-
-const char *
-cuvs_last_search_error(void)
-{
-    return "";
 }
 
 int
@@ -272,27 +263,85 @@ main(void)
     g_indexes[1].stale = 0;
 
     /* ----------------------------------------------------------------
-     * Contract 4: shard_search_worker replays via cuvs_legacy_graph_replay
-     * without calling cuvs_cagra_search when legacy_graph is attached.
+     * Contract 4: End-to-end handle_search over socketpair + shm_open
+     * under g_hnsw_build_active=true replays via cuvs_legacy_graph_replay
+     * without calling cuvs_cagra_search (catches handle_search wiring break M2).
      * ---------------------------------------------------------------- */
-    float qvec[4] = {1.0f, 0.0f, 0.0f, 0.0f};
-    CuvsSearchResult r0 = {0}, r1 = {0};
-    ShardSearchArg a0 = {
-        .handle = g_indexes[1].shards[0].handle,
-        .legacy_graph = g_indexes[1].shards[0].legacy_graph,
-        .query = qvec, .dim = 4, .sk = 1, .gpu_device_id = 0, .out = &r0,
-    };
-    ShardSearchArg a1 = {
-        .handle = g_indexes[1].shards[1].handle,
-        .legacy_graph = g_indexes[1].shards[1].legacy_graph,
-        .query = qvec, .dim = 4, .sk = 1, .gpu_device_id = 0, .out = &r1,
-    };
-    g_mock_replay_calls = 0;
-    g_mock_cagra_search_calls = 0;
-    shard_search_worker(&a0);
-    shard_search_worker(&a1);
-    assert(a0.rc == 0 && a1.rc == 0 && !a0.cuda_unconfirmed && !a1.cuda_unconfirmed);
-    assert(g_mock_replay_calls == 2 && g_mock_cagra_search_calls == 0);
+    {
+        /* Allocate full 100K TID array so shard 1 tid_offset=50000 maps valid TIDs */
+        uint64_t *big_tids = calloc(100000, sizeof(uint64_t));
+        assert(big_tids != NULL);
+        for (int i = 0; i < 10; i++)
+        {
+            big_tids[i] = (uint64_t) (1000 + i);
+            big_tids[50000 + i] = (uint64_t) (2000 + i);
+        }
+        uint64_t *orig_tids = g_indexes[1].tids;
+        g_indexes[1].tids = big_tids;
+
+        char shm_name[64];
+        snprintf(shm_name, sizeof(shm_name), "/pgcuvs_wbs149_q_%d", (int) getpid());
+        shm_unlink(shm_name);
+        int sfd = shm_open(shm_name, O_CREAT | O_RDWR, 0600);
+        assert(sfd >= 0);
+        size_t qbytes = 768 * sizeof(float);
+        assert(ftruncate(sfd, (off_t) qbytes) == 0);
+        float *qmap = mmap(NULL, qbytes, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+        assert(qmap != MAP_FAILED);
+        qmap[0] = 1.0f;
+        munmap(qmap, qbytes);
+        close(sfd);
+
+        g_peer_uid = geteuid();
+        g_hnsw_build_active = true;
+        CuvsCmdFrame scmd = read;
+        strncpy(scmd.shm_key, shm_name, sizeof(scmd.shm_key) - 1);
+        lease = (LegacyWarmLease) {0};
+        assert(legacy_warm_lease_locked(&scmd, -1, &lease));
+        assert(lease.sharded && lease.graph_generation != 0);
+        t_legacy_warm_lease = &lease;
+        pthread_mutex_unlock(&g_index_mutex);
+
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        g_mock_replay_calls = 0;
+        g_mock_cagra_search_calls = 0;
+        handle_search(sv[0], &scmd);
+
+        CuvsReplyHeader hdr = {0};
+        assert(recv_all(sv[1], &hdr, sizeof(hdr)) == 0);
+        assert(hdr.status == CUVS_STATUS_OK);
+        assert(hdr.n_results == 10);
+        CuvsResult res[10];
+        assert(recv_all(sv[1], res, sizeof(res)) == 0);
+        assert(res[0].tid == 1000); /* shard 0 closest (0.1f) */
+        assert(g_mock_replay_calls == 2 && g_mock_cagra_search_calls == 0);
+
+        close(sv[0]);
+        close(sv[1]);
+        shm_unlink(shm_name);
+
+        pthread_mutex_lock(&g_index_mutex);
+        t_legacy_warm_lease = NULL;
+        legacy_warm_release_locked(&lease);
+        assert(g_indexes[1].inflight == 0);
+        g_indexes[1].tids = orig_tids;
+        free(big_tids);
+    }
+
+    /* ----------------------------------------------------------------
+     * Contract 5: Non-L2 metric (COSINE) is refused by both
+     * entry_sharded_graphs_ready and legacy_warm_lease_locked (catches M3).
+     * ---------------------------------------------------------------- */
+    {
+        uint32_t orig_metric = g_indexes[1].metric;
+        g_indexes[1].metric = CUVS_METRIC_COSINE;
+        CuvsCmdFrame q_cos = read;
+        q_cos.metric = CUVS_METRIC_COSINE;
+        assert(!entry_sharded_graphs_ready(&g_indexes[1], &q_cos));
+        assert(!legacy_warm_lease_locked(&q_cos, -1, &lease));
+        g_indexes[1].metric = orig_metric;
+    }
 
     /* Release cleans both shard slots and returns g_legacy_graph_slots[0] to 0 */
     g_mock_free_calls = 0;
@@ -302,8 +351,74 @@ main(void)
     assert(g_indexes[1].shards[0].legacy_graph == NULL);
     assert(g_indexes[1].shards[1].legacy_graph == NULL);
     assert(g_indexes[1].legacy_graph_generation == 0);
+
+    /* ----------------------------------------------------------------
+     * Contract 6: Unsharded 1.3.15 invariance (sharded-only profiles never
+     * match unsharded entries; unsharded probe keeps slots=1) + multi-GPU
+     * sharded slot/VRAM accounting.
+     * ---------------------------------------------------------------- */
+    g_hnsw_build_active = false;
+    {
+        IndexEntry single = {
+            .valid = 1, .db_oid = 5, .index_oid = 700001,
+            .index_rfn = 3001, .heap_rfn = 4001, .dim = 768,
+            .metric = CUVS_METRIC_L2, .n_vecs = 4096,
+            .handle = (CuvsCagraIndex) &tids[0], .tids = tids,
+            .shard_count = 0, .gpu_device_id = 0, .delta_residency = 11,
+        };
+        CuvsCmdFrame sq = read;
+        sq.index_oid = 700001; sq.index_relfilenode = 3001; sq.heap_relfilenode = 4001;
+        sq.k = 10; sq.itopk_size = 128;
+        LegacyGraphPreparation sjob = {0};
+        assert(!legacy_graph_reserve_locked(&single, &sq, &sjob)); /* top10-128 sharded-only */
+        sq.itopk_size = 0;
+        assert(!legacy_graph_reserve_locked(&single, &sq, &sjob)); /* top10-shard sharded-only */
+
+        /* Unsharded probe keeps slots=1 (2nd slot refused) */
+        IndexEntry p1 = {
+            .valid = 1, .db_oid = 5, .index_oid = 700002,
+            .index_rfn = 3002, .heap_rfn = 4002, .dim = 4,
+            .metric = CUVS_METRIC_L2, .n_vecs = 512,
+            .handle = (CuvsCagraIndex) &tids[0], .tids = tids,
+            .shard_count = 0, .gpu_device_id = 0, .delta_residency = 12,
+        };
+        IndexEntry p2 = p1; p2.index_oid = 700003; p2.index_rfn = 3003;
+        setenv("CUVS_LEGACY_GRAPH_SLOT", "1", 1);
+        setenv("CUVS_LEGACY_GRAPH_PROFILE", "probe", 1);
+        LegacyGraphPreparation pj1 = {0}, pj2 = {0};
+        assert(legacy_graph_reserve_locked(&p1, NULL, &pj1));
+        assert(g_legacy_graph_slots[0] == 1);
+        assert(!legacy_graph_reserve_locked(&p2, NULL, &pj2)); /* slots=1 enforced */
+        g_indexes[2] = p1; g_n_indexes = 3;
+        legacy_graph_settle_locked(&pj1, NULL);
+        g_n_indexes = 2;
+        assert(g_legacy_graph_slots[0] == 0);
+        unsetenv("CUVS_LEGACY_GRAPH_SLOT");
+        unsetenv("CUVS_LEGACY_GRAPH_PROFILE");
+    }
+
+    /* Multi-GPU sharded accounting: shard 0 on GPU 0, shard 1 on GPU 1 */
+    {
+        g_indexes[1].shards[0].gpu_device_id = 0;
+        g_indexes[1].shards[1].gpu_device_id = 1;
+        g_indexes[1].legacy_graph_attempt_generation = 0;
+        g_mock_prepare_calls = 0;
+        g_mock_prepare_fail_on = 0;
+        LegacyGraphPreparation mjob = {0};
+        assert(legacy_graph_reserve_locked(&g_indexes[1], &read, &mjob));
+        assert(g_legacy_graph_slots[0] == 1 && g_legacy_graph_slots[1] == 1);
+        pthread_mutex_unlock(&g_index_mutex);
+        legacy_graph_capture(&mjob);
+        free(mjob.shards);
+        pthread_mutex_lock(&g_index_mutex);
+        assert(g_legacy_graph_slots[0] == 1 && g_legacy_graph_slots[1] == 1);
+        assert(total_vram_used(0) == (160ULL << 20) + CUVS_LEGACY_GRAPH_WIKI_BYTES);
+        assert(total_vram_used(1) == (160ULL << 20) + CUVS_LEGACY_GRAPH_WIKI_BYTES);
+        legacy_graph_release_locked(&g_indexes[1]);
+        assert(g_legacy_graph_slots[0] == 0 && g_legacy_graph_slots[1] == 0);
+    }
     pthread_mutex_unlock(&g_index_mutex);
 
-    printf("PASS test_sharded_legacy_warm_lease_daemon (4/4 contracts)\n");
+    printf("PASS test_sharded_legacy_warm_lease_daemon (6/6 contracts)\n");
     return 0;
 }
