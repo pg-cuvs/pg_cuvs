@@ -5,6 +5,7 @@ on:
     branches: [main, "release/**", "pr/**", "design/**"]
   pull_request:
     branches: [main, "release/**"]
+  workflow_dispatch:
 
 # ── Job 1: CPU-only unit tests ────────────────────────────────────────────
 # Runs on standard GitHub-hosted runners. No CUDA, no GPU, no daemon, no PG.
