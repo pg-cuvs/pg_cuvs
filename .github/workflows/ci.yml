@@ -481,10 +481,11 @@ jobs:
 
   # ── Job 2: Linux source and mutation checks (sharded, page-format-independent) ──
   # None of the 49 checks in test/unit/run_manual_checks.py depend on CUVS_PAGE_FORMAT
-  # or a running PostgreSQL cluster; only test_hnsw_ace_quality_mutations needs PG 16
-  # server headers (pg_config). Running them once in 4 time-balanced shards removes
-  # duplicate execution across the two tier1-shim matrix entries. Coverage (union == 49,
-  # each check exactly once) is enforced by test/unit/check_ci_shards.py.
+  # or the pre-started 5432 cluster; three checks need PG 16 server binaries/headers
+  # (test_connectivity_pg_interrupt_mutations, test_connectivity_pg_workspace_mutations,
+  # test_hnsw_ace_quality_mutations) and are grouped into the `rest` shard with
+  # need_pg16: true. Coverage (union == 49, each check once, PG16 deps on need_pg16
+  # shards) is enforced by test/unit/check_ci_shards.py.
   manual-checks:
     name: Linux source & mutation checks (${{ matrix.shard }})
     needs: scope
@@ -495,17 +496,17 @@ jobs:
       matrix:
         include:
           - shard: lw
-            need_pg_headers: false
+            need_pg16: false
             checks: test_lw_mutations
           - shard: ar8
-            need_pg_headers: false
+            need_pg16: false
             checks: test_ar8_mutations
           - shard: daemon-mut
-            need_pg_headers: false
-            checks: test_i3e_mutations test_ipc_connect_eintr_mutations test_connectivity_pg_interrupt_mutations test_physical_build_mutations
+            need_pg16: false
+            checks: test_i3e_mutations test_ipc_connect_eintr_mutations test_physical_build_mutations
           - shard: rest
-            need_pg_headers: true
-            checks: check_bf_verdict_source check_cagra_relcache_source check_circuit_source check_hnsw_ace_receipt_source check_hnsw_auto_overflow_source check_hnsw_explicit_source check_hnsw_nn_sdk_source check_i3_logs check_i3b_docs check_i3b_server_source check_i3b_sql_perms check_i3e_sql check_listen_backlog_source check_lw_docs check_metric_propagation_source mutate_cache_policy mutate_i3b_docs mutate_i3b_server_source mutate_peak_meter mutate_status_text test_admission_contract_mutations test_compact_retry_daemon_mutations test_connectivity_pg_workspace_mutations test_hnsw_ace_quality_mutations test_hnsw_auto_overflow_mutations test_hnsw_explicit_mutations test_hnsw_nn_capacity_mutations test_hnsw_nn_center_mutations test_hnsw_nn_policy_mutations test_hnsw_nn_precision_mutations test_hnsw_nn_sdk_params_mutations test_hnsw_nn_upper_consumer test_hnsw_nn_upper_precision_mutations test_hnsw_precision_mutations test_hnsw_row_sort_planner_equivalence test_hnsw_sdk_plan_mutations test_host_free_fence_mutations test_nn_upper_legacy_forwarder test_nn_upper_legacy_forwarder_mutant test_notice_mutations test_page_overlay_mutations test_res_pool_mutations test_vacuum_policy_mutations
+            need_pg16: true
+            checks: check_bf_verdict_source check_cagra_relcache_source check_circuit_source check_hnsw_ace_receipt_source check_hnsw_auto_overflow_source check_hnsw_explicit_source check_hnsw_nn_sdk_source check_i3_logs check_i3b_docs check_i3b_server_source check_i3b_sql_perms check_i3e_sql check_listen_backlog_source check_lw_docs check_metric_propagation_source mutate_cache_policy mutate_i3b_docs mutate_i3b_server_source mutate_peak_meter mutate_status_text test_admission_contract_mutations test_compact_retry_daemon_mutations test_connectivity_pg_interrupt_mutations test_connectivity_pg_workspace_mutations test_hnsw_ace_quality_mutations test_hnsw_auto_overflow_mutations test_hnsw_explicit_mutations test_hnsw_nn_capacity_mutations test_hnsw_nn_center_mutations test_hnsw_nn_policy_mutations test_hnsw_nn_precision_mutations test_hnsw_nn_sdk_params_mutations test_hnsw_nn_upper_consumer test_hnsw_nn_upper_precision_mutations test_hnsw_precision_mutations test_hnsw_row_sort_planner_equivalence test_hnsw_sdk_plan_mutations test_host_free_fence_mutations test_nn_upper_legacy_forwarder test_nn_upper_legacy_forwarder_mutant test_notice_mutations test_page_overlay_mutations test_res_pool_mutations test_vacuum_policy_mutations
     steps:
       - uses: actions/checkout@v4
 
@@ -513,10 +514,10 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libcurl4-openssl-dev libssl-dev
-          if [ "${{ matrix.need_pg_headers }}" = "true" ]; then
+          if [ "${{ matrix.need_pg16 }}" = "true" ]; then
             sudo apt-get install -y postgresql-common
             sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-            sudo apt-get install -y postgresql-server-dev-16
+            sudo apt-get install -y postgresql-16 postgresql-server-dev-16
           fi
 
       - name: Run manual check shard (${{ matrix.shard }})
