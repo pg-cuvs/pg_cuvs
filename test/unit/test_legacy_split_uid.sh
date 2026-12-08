@@ -35,10 +35,15 @@ else
   addgroup postgres cuvsgrp 2>/dev/null || true
 fi
 
+PG_BIN="$(pg_config --bindir 2>/dev/null || echo /usr/lib/postgresql/16/bin)"
+PG_PORT="${LEGACY_SPLIT_UID_PORT:-5439}"
 PG_UID=$(id -u postgres)
 FAILS=0
 PASSED=0
-PSQL="su -s /bin/sh postgres -c"
+run_pg_cmd() {
+  su -s /bin/sh postgres -c "PATH='$PG_BIN':\$PATH PGHOST='$PGDATA' PGPORT='$PG_PORT' $1"
+}
+PSQL="run_pg_cmd"
 
 setup_env() {
   NAME="$1"; DIR_OWNER="$2"; DIR_MODE="$3"; SHARD_CNT="$4"; DUID="${5:-10001}"
@@ -55,8 +60,11 @@ setup_env() {
   chmod "$DIR_MODE" "$IDXDIR"
   chmod 0770 "$SOCKDIR"
 
-  su -s /bin/sh postgres -c "initdb -D '$PGDATA' --no-locale --encoding=UTF8 >/dev/null 2>&1" || return 1
+  su -s /bin/sh postgres -c "'$PG_BIN/initdb' -D '$PGDATA' --no-locale --encoding=UTF8 >/dev/null 2>&1" || return 1
   cat >> "$PGDATA/postgresql.conf" <<EOF
+listen_addresses = ''
+unix_socket_directories = '$PGDATA'
+port = $PG_PORT
 shared_preload_libraries = 'pg_cuvs'
 cuvs.socket_path = '$SOCK'
 cuvs.index_dir = '$IDXDIR'
@@ -84,11 +92,11 @@ start_d() {
 }
 
 start_pg() {
-  su -s /bin/sh postgres -c "pg_ctl -D '$PGDATA' -l '/tmp/pg_${NAME}.log' -w start >/dev/null"
+  su -s /bin/sh postgres -c "'$PG_BIN/pg_ctl' -D '$PGDATA' -l '/tmp/pg_${NAME}.log' -w start >/dev/null"
 }
 
 stop_env() {
-  su -s /bin/sh postgres -c "pg_ctl -D '$PGDATA' -m fast stop >/dev/null" 2>/dev/null || true
+  su -s /bin/sh postgres -c "'$PG_BIN/pg_ctl' -D '$PGDATA' -m fast stop >/dev/null" 2>/dev/null || true
   kill_daemons
 }
 
@@ -430,10 +438,13 @@ run_crash_case() {
     chmod 0770 "$IDXDIR" "$SOCKDIR"
     DUID="10001"
   fi
-  su -s /bin/sh postgres -c "initdb -D '$PGDATA' --no-locale --encoding=UTF8 >/dev/null 2>&1" || {
+  su -s /bin/sh postgres -c "'$PG_BIN/initdb' -D '$PGDATA' --no-locale --encoding=UTF8 >/dev/null 2>&1" || {
     check_case "$LABEL" "0" "initdb failed"; stop_env; return
   }
   cat >> "$PGDATA/postgresql.conf" <<EOF
+listen_addresses = ''
+unix_socket_directories = '$PGDATA'
+port = $PG_PORT
 shared_preload_libraries = 'pg_cuvs'
 cuvs.socket_path = '$SOCK'
 cuvs.index_dir = '$IDXDIR'
@@ -459,7 +470,7 @@ BEGIN; REINDEX INDEX idxc; ROLLBACK;
 SQL
   RC=$?
   # Immediate crash right after ROLLBACK before any WAL flush or recovery query
-  su -s /bin/sh postgres -c "pg_ctl -D '$PGDATA' -m immediate stop >/dev/null" 2>/dev/null || true
+  su -s /bin/sh postgres -c "'$PG_BIN/pg_ctl' -D '$PGDATA' -m immediate stop >/dev/null" 2>/dev/null || true
   start_pg || RC=1
   # Trigger an unrelated committed write transaction to probe XID reuse
   $PSQL "psql -qAt -c 'CREATE TABLE reuse_probe(a int);'" >/dev/null 2>&1 || RC=1

@@ -2581,16 +2581,18 @@ static bool
 shard_build_directory(Relation rel, char path[512])
 {
     const char *dir = cuvs_reloption_index_dir(rel);
+    const char *root = dir ? dir : get_index_dir();
     char parent[512];
     struct stat st;
     CuvsGenManifest manifest;
 
-    if (!shard_gen_paths(dir ? dir : get_index_dir(), MyDatabaseId, RelationGetRelid(rel),
+    if (!shard_gen_paths(root, MyDatabaseId, RelationGetRelid(rel),
                          rel->rd_rel->relfilenode, parent, path))
         return false;
     if (lstat(path, &st) != 0)
     {
-        if (errno == ENOENT)
+        if (errno == ENOENT ||
+            (errno == ENOTDIR && (lstat(root, &st) != 0 || !S_ISDIR(st.st_mode))))
             return false;
         ereport(ERROR, (errmsg("cannot inspect shard generation directory: %m")));
     }

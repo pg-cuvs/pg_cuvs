@@ -89,7 +89,7 @@ ISOLATION_GPU  = pg_cuvs_hnsw_cic_writes
 # PGXS only knows how to build .c → .o; the .cu → .o rule is custom,
 # but the resulting object MUST be listed in OBJS to be linked into the .so.
 OBJS           = src/pg_cuvs.o src/cuvs_ipc.o src/cuvs_util.o $(WRAPPER_OBJ) src/hnsw_export.o src/cuvs_hnsw_scan.o src/cuvs_hnsw_rls.o src/cuvs_hnsw_exact.o src/cuvs_rls.o src/cuvs_build_corpus.o src/pg_cuvs_compaction.o src/cuvs_status_text.o src/cuvs_peak_meter.o src/cuvs_cagra_pages.o src/cuvs_cagra_pending_search.o src/cuvs_cagra_fold_worker.o src/cuvs_cover_admin.o src/cuvs_cover_reach_pg.o src/cuvs_cover_insert.o src/cuvs_cover_scan.o src/cuvs_cover_recert.o src/cuvs_cover_worker.o src/cuvs_cover_verify.o
-OBJS           += src/cuvs_cagra_history.o src/cuvs_cagra_resident_supply.o src/ivfflat_export.o
+OBJS           += src/cuvs_cagra_history.o src/cuvs_cagra_resident_supply.o src/ivfflat_export.o src/cuvs_replay_digest.o
 
 # nvcc settings (Phase 1: brute-force only; CAGRA added later)
 NVCC          ?= nvcc
@@ -316,9 +316,11 @@ SERVER_LDFLAGS += $(EXTRA_SERVER_LDFLAGS)
 # when ANY project header changes.
 SERVER_ALL_OBJS = src/pg_cuvs_server.o src/cuvs_objstore_server.o \
                   src/cuvs_ipc_server.o src/cuvs_util_server.o \
+                  src/cuvs_replay_digest_server.o \
                   src/cuvs_build_corpus_server.o \
                   src/pg_cuvs_server_test.o src/cuvs_objstore_server_test.o \
                   src/cuvs_ipc_server_test.o src/cuvs_util_server_test.o \
+                  src/cuvs_replay_digest_server_test.o \
                   src/cuvs_build_corpus_server_test.o \
                   src/cuvs_page_overlay_server.o src/cuvs_page_overlay_server_test.o
 $(SERVER_ALL_OBJS): $(wildcard src/*.h)
@@ -339,6 +341,9 @@ src/cuvs_ipc_server.o: src/cuvs_ipc.c src/cuvs_ipc.h src/cuvs_build_corpus.h
 # cuvs_util.o for server (same source, no PG headers needed)
 # Note: PGXS also builds cuvs_util.o for the .so; use a separate target.
 src/cuvs_util_server.o: src/cuvs_util.c src/cuvs_util.h src/cuvs_ipc.h
+	$(CC) $(SERVER_CFLAGS) -c $< -o $@
+
+src/cuvs_replay_digest_server.o: src/cuvs_replay_digest.c src/cuvs_util.h src/cuvs_ipc.h
 	$(CC) $(SERVER_CFLAGS) -c $< -o $@
 
 # I3-B lock-free pool peak meter (C11 atomics), called by the RMM adaptor in
@@ -366,7 +371,7 @@ src/cuvs_wrapper_shim_cpu.o: src/cuvs_wrapper_shim_cpu.c src/cuvs_wrapper.h src/
 src/cuvs_page_overlay_server.o: src/cuvs_page_overlay.c src/cuvs_page_overlay.h src/cuvs_ipc.h
 	$(CC) $(SERVER_CFLAGS) -c $< -o $@
 
-$(SERVER_BIN): src/pg_cuvs_server.o src/cuvs_ipc_server.o src/cuvs_util_server.o src/cuvs_objstore_server.o src/cuvs_build_corpus_server.o src/cuvs_cache_policy_server.o src/cuvs_peak_meter_server.o src/cuvs_hnsw_upper_server.o src/cuvs_page_overlay_server.o $(WRAPPER_OBJ) $(SERVER_PAGE_GPU_OBJ)
+$(SERVER_BIN): src/pg_cuvs_server.o src/cuvs_ipc_server.o src/cuvs_util_server.o src/cuvs_replay_digest_server.o src/cuvs_objstore_server.o src/cuvs_build_corpus_server.o src/cuvs_cache_policy_server.o src/cuvs_peak_meter_server.o src/cuvs_hnsw_upper_server.o src/cuvs_page_overlay_server.o $(WRAPPER_OBJ) $(SERVER_PAGE_GPU_OBJ)
 	$(CXX) -o $@ $^ $(SERVER_LDFLAGS)
 
 server: $(SERVER_BIN)
@@ -394,6 +399,9 @@ src/cuvs_ipc_server_test.o: src/cuvs_ipc.c src/cuvs_ipc.h src/cuvs_build_corpus.
 src/cuvs_util_server_test.o: src/cuvs_util.c src/cuvs_util.h src/cuvs_ipc.h
 	$(CC) $(SERVER_TEST_CFLAGS) -c $< -o $@
 
+src/cuvs_replay_digest_server_test.o: src/cuvs_replay_digest.c src/cuvs_util.h src/cuvs_ipc.h
+	$(CC) $(SERVER_TEST_CFLAGS) -c $< -o $@
+
 src/cuvs_objstore_server_test.o: src/cuvs_objstore.c src/cuvs_objstore.h src/cuvs_ipc.h src/cuvs_version.h
 	$(CC) $(SERVER_TEST_CFLAGS) -c $< -o $@
 
@@ -412,7 +420,7 @@ src/cuvs_hnsw_upper_server_test.o: src/cuvs_hnsw_upper.c src/cuvs_hnsw_upper.h
 src/cuvs_page_overlay_server_test.o: src/cuvs_page_overlay.c src/cuvs_page_overlay.h src/cuvs_ipc.h
 	$(CC) $(SERVER_TEST_CFLAGS) -c $< -o $@
 
-$(SERVER_TEST_BIN): src/pg_cuvs_server_test.o src/cuvs_ipc_server_test.o src/cuvs_util_server_test.o src/cuvs_objstore_server_test.o src/cuvs_build_corpus_server_test.o src/cuvs_cache_policy_server_test.o src/cuvs_peak_meter_server_test.o src/cuvs_hnsw_upper_server_test.o src/cuvs_page_overlay_server_test.o $(WRAPPER_OBJ) $(SERVER_PAGE_GPU_OBJ)
+$(SERVER_TEST_BIN): src/pg_cuvs_server_test.o src/cuvs_ipc_server_test.o src/cuvs_util_server_test.o src/cuvs_replay_digest_server_test.o src/cuvs_objstore_server_test.o src/cuvs_build_corpus_server_test.o src/cuvs_cache_policy_server_test.o src/cuvs_peak_meter_server_test.o src/cuvs_hnsw_upper_server_test.o src/cuvs_page_overlay_server_test.o $(WRAPPER_OBJ) $(SERVER_PAGE_GPU_OBJ)
 	$(CXX) -o $@ $^ $(SERVER_LDFLAGS)
 
 server-test: $(SERVER_TEST_BIN)
@@ -426,7 +434,7 @@ install-server-test: server-test
 # No-framework unit tests for the dependency-free helpers in cuvs_util.c.
 # Deliberately independent of PGXS/pg_config/CUDA so it runs on a laptop.
 # librt exists on Linux (CI/VM) but not macOS — link it only where present.
-TEST_RT_LIB := -lcrypto $(shell [ "$$(uname -s)" = "Linux" ] && echo -lrt)
+TEST_RT_LIB := $(shell [ "$$(uname -s)" = "Linux" ] && echo -lrt)
 test-unit: test-gpu-devices-daemon test-compact-retry test-device-norm test-failed-allocation test-build-oom-log test-peak-log-switch test/unit/test_cuvs_util.c src/cuvs_util.c src/cuvs_util.h src/cuvs_ipc.h \
            test/unit/test_build_corpus.c src/cuvs_build_corpus.c src/cuvs_build_corpus.h \
            test-hnsw-build test-hnsw-build-ipc test-hnsw-owner-lease test-hnsw-ace-quality test-hnsw-admission test-admission-contract \
@@ -455,7 +463,14 @@ EXTRA_CLEAN += test-hnsw-disk-plan
 .PHONY: test-shard-generation
 test-unit: test-shard-generation
 test-shard-generation: test/unit/test_shard_generation.c src/cuvs_shard_generation.h src/cuvs_util.c src/cuvs_util.h
-	$(CC) -std=gnu11 -O2 -Wall -Wextra -I src -o $@ test/unit/test_shard_generation.c src/cuvs_util.c -lcrypto $(TEST_RT_LIB)
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -I src -o $@ test/unit/test_shard_generation.c src/cuvs_util.c $(TEST_RT_LIB)
+	./$@
+
+EXTRA_CLEAN += test-replay-digest
+.PHONY: test-replay-digest
+test-unit: test-replay-digest
+test-replay-digest: test/unit/test_replay_digest.c src/cuvs_replay_digest.c src/cuvs_util.c src/cuvs_util.h
+	$(CC) -std=gnu11 -O2 -Wall -Wextra -Werror -I src -o $@ test/unit/test_replay_digest.c src/cuvs_replay_digest.c src/cuvs_util.c -lcrypto $(TEST_RT_LIB)
 	./$@
 
 EXTRA_CLEAN += test-shard-generation
@@ -1636,7 +1651,7 @@ EXTRA_CLEAN += test-shard-bf-source-daemon
 .PHONY: test-shard-bf-source-daemon
 test-shard-bf-source-daemon:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-		test/unit/test_shard_bf_source_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		test/unit/test_shard_bf_source_daemon.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-shard-bf-source-daemon
@@ -1649,7 +1664,7 @@ EXTRA_CLEAN += test-lw-daemon
 .PHONY: test-lw-daemon
 test-lw-daemon:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-		test/unit/test_lw_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		test/unit/test_lw_daemon.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-lw-daemon
@@ -1661,7 +1676,7 @@ EXTRA_CLEAN += test-shard-parallel-daemon
 .PHONY: test-shard-parallel-daemon
 test-shard-parallel-daemon:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-		test/unit/test_shard_parallel_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		test/unit/test_shard_parallel_daemon.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-shard-parallel-daemon
@@ -1674,7 +1689,7 @@ test-unit: test-page-fold-lifetime test-page-fold-events
 endif
 test-page-fold-lifetime:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-	    test/unit/test_page_fold_lifetime.c src/cuvs_ipc.c src/cuvs_util.c \
+	    test/unit/test_page_fold_lifetime.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 	    src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 	    src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 	    -Wl,--gc-sections -Wl,--wrap=cuvs_cagra_free -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
@@ -1687,7 +1702,7 @@ test-unit: test-page-checkpoint-thread
 endif
 test-page-checkpoint-thread:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-	    test/unit/test_page_checkpoint_thread.c src/cuvs_ipc.c src/cuvs_util.c \
+	    test/unit/test_page_checkpoint_thread.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 	    src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 	    src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 	    -Wl,--gc-sections -Wl,--wrap=cuvs_cagra_serialize -Wl,--wrap=cuvs_cagra_free \
@@ -1704,7 +1719,7 @@ endif
 # evictions, discarded folds, missed checks and scans ask for another.
 test-page-sweep:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_CAGRA_FOLD_ENABLED -ffunction-sections -fdata-sections -I src \
-	    test/unit/test_page_sweep.c src/cuvs_ipc.c src/cuvs_util.c \
+	    test/unit/test_page_sweep.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 	    src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 	    src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 	    -Wl,--gc-sections -Wl,--wrap=cuvs_cagra_free -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
@@ -1717,7 +1732,7 @@ test-unit: test-page-recovery-lifetime
 endif
 test-page-recovery-lifetime:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_CAGRA_FOLD_ENABLED -ffunction-sections -fdata-sections -I src \
-	    test/unit/test_page_fold_lifetime.c src/cuvs_ipc.c src/cuvs_util.c \
+	    test/unit/test_page_fold_lifetime.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 	    src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 	    src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 	    -Wl,--gc-sections -Wl,--wrap=cuvs_cagra_free -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
@@ -1725,7 +1740,7 @@ test-page-recovery-lifetime:
 
 test-page-fold-events:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-	    test/unit/test_page_fold_events.c src/cuvs_ipc.c src/cuvs_util.c \
+	    test/unit/test_page_fold_events.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 	    src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 	    src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 	    -Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
@@ -1737,7 +1752,7 @@ EXTRA_CLEAN += test-shm-nofallocate
 .PHONY: test-shm-map-read
 test-shm-map-read:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-		test/unit/test_shm_map_read.c src/cuvs_ipc.c src/cuvs_util.c \
+		test/unit/test_shm_map_read.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-shm-map-read
@@ -1775,7 +1790,7 @@ test-build-identity-mutations:
 	python3 -I test/build_identity_mutations.py
 test-build-identity-daemon:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-		test/unit/test_build_identity_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		test/unit/test_build_identity_daemon.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
@@ -1787,7 +1802,7 @@ test-admission-contract-mutations: test-physical-build-mutations
 endif
 test-physical-build-guard:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-		test/unit/test_physical_build_guard.c src/cuvs_ipc.c src/cuvs_util.c \
+		test/unit/test_physical_build_guard.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
@@ -1807,7 +1822,7 @@ EXTRA_CLEAN += test-legacy-bf-sidecar
 .PHONY: test-legacy-bf-sidecar
 test-legacy-bf-sidecar:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_TEST_HOOKS -ffunction-sections -fdata-sections -I src \
-		test/unit/test_legacy_bf_sidecar.c src/cuvs_ipc.c src/cuvs_util.c \
+		test/unit/test_legacy_bf_sidecar.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
@@ -1823,7 +1838,7 @@ EXTRA_CLEAN += test-delta-cache-daemon
 .PHONY: test-delta-cache-daemon
 test-delta-cache-daemon:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-		test/unit/test_delta_cache_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		test/unit/test_delta_cache_daemon.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
@@ -1834,7 +1849,7 @@ test-delta-cache-daemon:
 # shim; the build entry points and the RMM pool reader are fixtures).
 test-i3e-observation:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-		test/unit/test_i3e_observation.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_status_text.c \
+		test/unit/test_i3e_observation.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c src/cuvs_status_text.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-i3e-observation
@@ -1851,7 +1866,7 @@ test-i3e-sql:
 # Linux, non-root. The daemon binary is built here without PGXS.
 EXTRA_CLEAN += test-lw-startup test-lw-startup-server
 .PHONY: test-lw-startup
-LW_SHIM_DAEMON_SRCS = src/pg_cuvs_server.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_objstore.c \
+LW_SHIM_DAEMON_SRCS = src/pg_cuvs_server.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c src/cuvs_objstore.c \
                       src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
                       src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c
 test-lw-startup:
@@ -1866,7 +1881,7 @@ EXTRA_CLEAN += test-rmm-pending
 .PHONY: test-rmm-pending
 test-rmm-pending:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-		test/unit/test_rmm_pending.c src/cuvs_ipc.c src/cuvs_util.c \
+		test/unit/test_rmm_pending.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-rmm-pending
@@ -1880,7 +1895,7 @@ EXTRA_CLEAN += test-gpu-devices-daemon
 .PHONY: test-gpu-devices-daemon
 test-gpu-devices-daemon:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-		test/unit/test_gpu_devices_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		test/unit/test_gpu_devices_daemon.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-gpu-devices-daemon
@@ -1890,7 +1905,7 @@ EXTRA_CLEAN += test-ar8-daemon
 .PHONY: test-ar8-daemon
 test-ar8-daemon:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-		test/unit/test_ar8_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		test/unit/test_ar8_daemon.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-ar8-daemon
@@ -1903,7 +1918,7 @@ EXTRA_CLEAN += test-hnsw-route-daemon
 .PHONY: test-hnsw-route-daemon
 test-hnsw-route-daemon:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
-		test/unit/test_hnsw_route_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		test/unit/test_hnsw_route_daemon.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-hnsw-route-daemon
@@ -1918,7 +1933,7 @@ test-unit: test-page-fold-admission
 endif
 test-page-fold-admission:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_CAGRA_FOLD_ENABLED -ffunction-sections -fdata-sections -I src \
-		test/unit/test_hnsw_route_daemon.c src/cuvs_ipc.c src/cuvs_util.c \
+		test/unit/test_hnsw_route_daemon.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
 		src/cuvs_cagra_fold_unavailable.c \
@@ -1934,7 +1949,7 @@ endif
 test-page-overlay-gpu-admission:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_CAGRA_FOLD_ENABLED -DCUVS_PAGE_OVERLAY_GPU \
 		-ffunction-sections -fdata-sections -I src test/unit/test_hnsw_route_daemon.c \
-		src/cuvs_ipc.c src/cuvs_util.c src/cuvs_objstore.c src/cuvs_build_corpus.c \
+		src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c src/cuvs_objstore.c src/cuvs_build_corpus.c \
 		src/cuvs_wrapper_shim_cpu.c src/cuvs_cache_policy.c src/cuvs_peak_meter.c \
 		src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c src/cuvs_cagra_fold_unavailable.c \
 		-Wl,--gc-sections -lm -lpthread -lrt -lcurl -lssl -lcrypto -o $@
