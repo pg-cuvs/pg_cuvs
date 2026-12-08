@@ -10,6 +10,43 @@ exists for 0.9.0.
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-08
+
+Shared-GPU maintenance continuity, transactional legacy REINDEX recovery with immutable shard generations, opt-in fold prefix headroom, separate page checkpoint worker threads, and GPU-trained IVF-Flat export.
+
+### Upgrade notes
+
+- Standard patch upgrade from `0.9.4`: install the updated library and daemon, restart `pg_cuvs_server` and PostgreSQL, and run `ALTER EXTENSION pg_cuvs UPDATE TO '0.9.5';`. No `REINDEX` is required for existing legacy, sharded, or page-format indexes.
+- `sql/pg_cuvs--0.9.4--0.9.5.sql` adds `pg_cuvs_build_ivfflat`. No existing SQL objects, GUCs, or defaults are removed or renamed.
+- Existing fixed-name sharded legacy CAGRA indexes (`<db>_<idx>.shards`) remain readable in place; subsequent `REINDEX` operations publish immutable per-`relfilenode` generations under `<db>_<idx>.generations/g<relfilenode>`.
+- `CUVS_PAGE_FOLD_HEADROOM_PERCENT` defaults to `0` (unchanged default behavior). Write-heavy page-format workloads can opt in to `CUVS_PAGE_FOLD_HEADROOM_PERCENT=10` in the daemon environment and `REINDEX` existing graphs.
+
+### Added
+
+- **GPU-trained IVF-Flat export (`pg_cuvs_build_ivfflat`)**: builds standard `pgvector` `ivfflat` indexes using GPU IVF-Flat training for `vector`, `halfvec`, and `bit` columns/expressions on verified pgvector 0.7/0.8 formats (#381).
+- **Opt-in fold prefix headroom (`CUVS_PAGE_FOLD_HEADROOM_PERCENT`, default `0`)**: setting `CUVS_PAGE_FOLD_HEADROOM_PERCENT=10` reserves extra row capacity at `CREATE INDEX` / `REINDEX` (e.g., 307,200,000 B / ~293 MiB for 1M × 768 FP32) so append-only page folds reuse the prefix without growing the RMM pool. Logs capacity and usage under `[fold_prefix]`.
+- **Immutable shard generations for sharded legacy CAGRA `REINDEX`**: preserves the active fixed-name sharded index during `REINDEX` and publishes each replacement into `<db>_<idx>.generations/g<relfilenode>` with strict `fsync` ordering, mixed-version fail-closed manifest checks, `SAVEPOINT` / `PREPARE TRANSACTION` / `cuvs.shard_count=0` auto-sharding safety, and `DROP INDEX` / GC cleanup (`docs/shard-generation-lifecycle.md`).
+- **Daemon flag `--legacy-reader-priority high|normal` (default `high`)**: selects CUDA stream priority for resident legacy CAGRA graph replay and its public BF prefix.
+
+### Changed
+
+- **Shared-GPU maintenance continuity**:
+  - Resident page-format and eligible legacy CAGRA searches continue serving during unrelated HNSW file builds, dirty legacy eviction saves, background reclaim victim sets, logical-budget multi-victim evictions, and shutdown dirty saves.
+  - Cold legacy CAGRA `SELECT`s during unrelated HNSW builds can fall back to exact sequential scan + sort (`hnsw_cold_exact`) instead of blocking behind the HNSW owner.
+  - Legacy CAGRA scans refill shortlists after snapshot or filter candidate loss (including partial/expression indexes, RLS, views, and generic prepared `LIMIT` plans) and expose per-scan source diagnostics in `cuvs.debug`.
+- **Transactional legacy CAGRA `REINDEX` rollback recovery (same-UID and split-UID)**: preserves and automatically restores prior legacy single-graph and sharded CAGRA artifacts on `ROLLBACK` or crash, including deployments where PostgreSQL and `pg_cuvs_server` run under different OS UIDs.
+- **Separate page checkpoint worker thread (`page_checkpoint_thread`)**: decouples periodic `[page_checkpoint]` serialization/fsync from `page_fold_thread` so background folding continues without stalling during checkpoints, while preserving per-index `scope->gate` serialization with `DROP`/`REINDEX`/recovery, `saved_head` lineage advancement, `fold_pins` lifetime, and `graceful_shutdown` join ordering.
+  - Measured on NVIDIA A100 80GB PCIe (PostgreSQL 16.16, Wiki 1M × 768, 889 QPS open-loop reader + ~1,005 TPS writer, `CUVS_PAGE_FOLD_HEADROOM_PERCENT=10` + `REINDEX`): `[page_checkpoint]` fold stall dropped from `10,243 ms` to `72.6 ms`, eliminating reader queue saturation (`p99 = 230.01 ms`, `saturated = False`, `errors = 0`, 128-QID active recall `0.9867` = `1,263/1,280`, 0 RMM OOM).
+- **Partial page recovery search resumption**: searches recheck a partially recovered page-format CAGRA graph against their PostgreSQL snapshot and fall back to exact search when the snapshot cannot use it (#382).
+
+### Known limitations
+
+- **Page-format search gap during concurrent HNSW build (~515 ms)**: in A100 80GB PCIe acceptance (Wiki 1M × 768, 2 resident page-format tenants + concurrent 1M HNSW build, 6 pairs), resident page searches remained 100% exact but observed max completion gaps of `514.13–516.66 ms` (attributed to default CUDA stream synchronization and per-query `map_page_shm` `mmap` contention; tracked under WBS 1.4.1).
+- **Page-format 1M hot reload latency (~2.97 s)**: in A100 80GB PCIe acceptance (Wiki 1M × 768, 5 pairs), hot `pg_cuvs_load` median was `2.9691 s` for page-format (comparable to `0.9.4` baseline `2.9537 s`, above the `2.100 s` target; legacy 1M hot reload passed at `1.9837 s`).
+- **Fold RMM pool fragmentation at default `CUVS_PAGE_FOLD_HEADROOM_PERCENT=0`**: under sustained writes (~1,005 TPS) with long-lived snapshots holding older graph generations, the default `0%` setting can hit `CAGRA fold cannot grow the RMM pool backing` (`std::bad_alloc: out_of_memory`) and trigger `statement_timeout` (`57014`). Use `CUVS_PAGE_FOLD_HEADROOM_PERCENT=10` for write-heavy workloads.
+- **Prefix headroom applies only to `CREATE INDEX` / `REINDEX` graphs**: after a daemon restart, eviction reload, or compaction rebuild, a page-format index loads into ordinary storage without prefix headroom (behaving like `0%`) until the next `REINDEX`.
+- **Transient `pg_cuvs_load` failure during post-restart recovery**: an explicit `pg_cuvs_load` issued immediately after a daemon restart while background page recovery is still in flight can fail transiently until recovery completes (tracked under WBS 1.4.7).
+
 ## [0.9.4] - 2026-12-03
 
 CAGRA defaults to PostgreSQL page storage, with exact recovery for incomplete legacy searches.
