@@ -2,10 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main, "release/**", "pr/**", "design/**"]
+    branches: [main, "release/**"]
   pull_request:
     branches: [main, "release/**"]
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 # ── Job 1: CPU-only unit tests ────────────────────────────────────────────
 # Runs on standard GitHub-hosted runners. No CUDA, no GPU, no daemon, no PG.
@@ -278,16 +282,6 @@ jobs:
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 pg_cuvs_server_test
           sudo env "PATH=$PATH" make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 test-legacy-split-uid
-
-      - name: Linux source and mutation checks
-        timeout-minutes: 35
-        env:
-          PGCUVS_CUVS_GIT: ${{ runner.temp }}/pgcuvs-sdk-check.git
-          PGCUVS_MANUAL_CHECKS_OUTPUT: ${{ runner.temp }}/pgcuvs-manual-checks
-        run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
-          scripts/check-sdk-patch-path.sh --manual-checks
-
       # The ACE receipt / readback mutations (Makefile: test-hnsw-ace-quality-mutations)
       # build test-hnsw-converter, which needs the PostgreSQL server headers and Linux libc
       # (posix_fallocate, mkdtemp): it is red on macOS and the CPU-only job above has no
@@ -382,14 +376,6 @@ jobs:
             test/*.diffs
             /tmp/shim_daemon.log
             /tmp/pg_cuvs_fault_daemon.log
-            ${{ runner.temp }}/pgcuvs-manual-checks/*.log
-            ${{ runner.temp }}/pgcuvs-manual-checks/summary.tsv
-            ${{ runner.temp }}/pgcuvs-manual-checks/**/COMMANDS.jsonl
-            ${{ runner.temp }}/pgcuvs-manual-checks/**/compile.log
-            ${{ runner.temp }}/pgcuvs-manual-checks/**/result.json
-            ${{ runner.temp }}/pgcuvs-manual-checks/**/server.log
-            ${{ runner.temp }}/pgcuvs-manual-checks/**/initdb.log
-            ${{ runner.temp }}/pgcuvs-manual-checks/**/postgres.log
           retention-days: 7
 
       - name: Stale scan integration (fresh shim daemon)
@@ -491,6 +477,72 @@ jobs:
         with:
           name: cagra-page-format-logs
           path: ${{ runner.temp }}/pgcuvs-pages-logs
+          retention-days: 7
+
+  # ── Job 2: Linux source and mutation checks (sharded, page-format-independent) ──
+  # None of the 49 checks in test/unit/run_manual_checks.py depend on CUVS_PAGE_FORMAT
+  # or a running PostgreSQL cluster; only test_hnsw_ace_quality_mutations needs PG 16
+  # server headers (pg_config). Running them once in 4 time-balanced shards removes
+  # duplicate execution across the two tier1-shim matrix entries. Coverage (union == 49,
+  # each check exactly once) is enforced by test/unit/check_ci_shards.py.
+  manual-checks:
+    name: Linux source & mutation checks (${{ matrix.shard }})
+    needs: scope
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: lw
+            need_pg_headers: false
+            checks: test_lw_mutations
+          - shard: ar8
+            need_pg_headers: false
+            checks: test_ar8_mutations
+          - shard: daemon-mut
+            need_pg_headers: false
+            checks: test_i3e_mutations test_ipc_connect_eintr_mutations test_connectivity_pg_interrupt_mutations test_physical_build_mutations
+          - shard: rest
+            need_pg_headers: true
+            checks: check_bf_verdict_source check_cagra_relcache_source check_circuit_source check_hnsw_ace_receipt_source check_hnsw_auto_overflow_source check_hnsw_explicit_source check_hnsw_nn_sdk_source check_i3_logs check_i3b_docs check_i3b_server_source check_i3b_sql_perms check_i3e_sql check_listen_backlog_source check_lw_docs check_metric_propagation_source mutate_cache_policy mutate_i3b_docs mutate_i3b_server_source mutate_peak_meter mutate_status_text test_admission_contract_mutations test_compact_retry_daemon_mutations test_connectivity_pg_workspace_mutations test_hnsw_ace_quality_mutations test_hnsw_auto_overflow_mutations test_hnsw_explicit_mutations test_hnsw_nn_capacity_mutations test_hnsw_nn_center_mutations test_hnsw_nn_policy_mutations test_hnsw_nn_precision_mutations test_hnsw_nn_sdk_params_mutations test_hnsw_nn_upper_consumer test_hnsw_nn_upper_precision_mutations test_hnsw_precision_mutations test_hnsw_row_sort_planner_equivalence test_hnsw_sdk_plan_mutations test_host_free_fence_mutations test_nn_upper_legacy_forwarder test_nn_upper_legacy_forwarder_mutant test_notice_mutations test_page_overlay_mutations test_res_pool_mutations test_vacuum_policy_mutations
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install manual check dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libcurl4-openssl-dev libssl-dev
+          if [ "${{ matrix.need_pg_headers }}" = "true" ]; then
+            sudo apt-get install -y postgresql-common
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            sudo apt-get install -y postgresql-server-dev-16
+          fi
+
+      - name: Run manual check shard (${{ matrix.shard }})
+        timeout-minutes: 25
+        env:
+          PGCUVS_CUVS_GIT: ${{ runner.temp }}/pgcuvs-sdk-check.git
+          PGCUVS_MANUAL_CHECKS_OUTPUT: ${{ runner.temp }}/pgcuvs-manual-checks
+          PGCUVS_MANUAL_CHECKS_ONLY: ${{ matrix.checks }}
+        run: |
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          scripts/check-sdk-patch-path.sh --manual-checks
+
+      - name: Upload manual check logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: manual-checks-logs-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/pgcuvs-manual-checks/*.log
+            ${{ runner.temp }}/pgcuvs-manual-checks/summary.tsv
+            ${{ runner.temp }}/pgcuvs-manual-checks/**/COMMANDS.jsonl
+            ${{ runner.temp }}/pgcuvs-manual-checks/**/compile.log
+            ${{ runner.temp }}/pgcuvs-manual-checks/**/result.json
+            ${{ runner.temp }}/pgcuvs-manual-checks/**/server.log
+            ${{ runner.temp }}/pgcuvs-manual-checks/**/initdb.log
+            ${{ runner.temp }}/pgcuvs-manual-checks/**/postgres.log
           retention-days: 7
 
 # ── Tier 2 (real A100 regression) lives in .github/workflows/gpu.yml ───────
