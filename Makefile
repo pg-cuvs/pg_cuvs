@@ -1650,8 +1650,17 @@ gpu-cycle: gpu-deploy gpu-test
 # Where a sharded index's brute-force rows come from, through the actual daemon source (Linux CPU shim):
 # no .vectors from a sharded build, each shard's rows read from its own file, an older index's .vectors
 # still served, REINDEX retiring it, an unusable shard file failing closed.
-EXTRA_CLEAN += test-shard-bf-source-daemon
-.PHONY: test-shard-bf-source-daemon
+EXTRA_CLEAN += test-shard-bf-source-daemon test-shard-load-shutdown-daemon
+.PHONY: test-shard-bf-source-daemon test-shard-load-shutdown-daemon
+test-shard-load-shutdown-daemon:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
+		test/unit/test_shard_load_shutdown_daemon.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
+		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+		-Wl,--gc-sections -Wl,--wrap=cuvs_cagra_deserialize -Wl,--wrap=cuvs_cagra_serialize \
+		-lm -lpthread -lrt -lcurl -lssl -lcrypto -o test-shard-load-shutdown-daemon
+	./test-shard-load-shutdown-daemon
+
 test-shard-bf-source-daemon:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -ffunction-sections -fdata-sections -I src \
 		test/unit/test_shard_bf_source_daemon.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
@@ -1765,6 +1774,7 @@ EXTRA_CLEAN += test-physical-build-guard
 .PHONY: test-physical-build-guard test-physical-build-mutations
 ifeq ($(shell uname -s),Linux)
 test-unit: test-shard-bf-source-daemon
+test-unit: test-shard-load-shutdown-daemon
 test-unit: test-physical-build-guard
 test-unit: test-legacy-bf-sidecar
 test-unit: test-delta-cache-daemon
