@@ -129,5 +129,9 @@ if [[ "$manual_checks" == 1 ]]; then
   if [[ -n "${PGCUVS_MANUAL_CHECKS_OUTPUT:-}" ]]; then
     manual_args+=(--output "$PGCUVS_MANUAL_CHECKS_OUTPUT")
   fi
+  if [[ -n "${PGCUVS_MANUAL_CHECKS_ONLY:-}" ]]; then
+    read -r -a only_checks <<< "$PGCUVS_MANUAL_CHECKS_ONLY"
+    manual_args+=(--only "${only_checks[@]}")
+  fi
   python3 -B "$ROOT/test/unit/run_manual_checks.py" "${manual_args[@]}"
 fi
