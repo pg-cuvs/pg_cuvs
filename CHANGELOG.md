@@ -46,6 +46,7 @@ Shared-GPU maintenance continuity, transactional legacy REINDEX recovery with im
 - **Fold RMM pool fragmentation at default `CUVS_PAGE_FOLD_HEADROOM_PERCENT=0`**: under sustained writes (~1,005 TPS) with long-lived snapshots holding older graph generations, the default `0%` setting can hit `CAGRA fold cannot grow the RMM pool backing` (`std::bad_alloc: out_of_memory`) and trigger `statement_timeout` (`57014`). Use `CUVS_PAGE_FOLD_HEADROOM_PERCENT=10` for write-heavy workloads.
 - **Prefix headroom applies only to `CREATE INDEX` / `REINDEX` graphs**: after a daemon restart, eviction reload, or compaction rebuild, a page-format index loads into ordinary storage without prefix headroom (behaving like `0%`) until the next `REINDEX`.
 - **Transient `pg_cuvs_load` failure during post-restart recovery**: an explicit `pg_cuvs_load` issued immediately after a daemon restart while background page recovery is still in flight can fail transiently until recovery completes (a fix is planned for a future release).
+- **GPU CI workflow not run**: the `gpu.yml` workflow was not run on this release. GPU behavior was checked in separate acceptance runs on NVIDIA A100 80GB PCIe, whose numbers are given above with their conditions.
 
 ## [0.9.4] - 2026-12-03
 
