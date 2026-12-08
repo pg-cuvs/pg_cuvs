@@ -1734,6 +1734,8 @@ static unsigned g_fold_waiters[CUVS_MAX_GPUS];
 static pthread_cond_t g_fold_finished = PTHREAD_COND_INITIALIZER;
 static pthread_t g_fold_threads[CUVS_MAX_GPUS];
 static bool g_fold_thread_started[CUVS_MAX_GPUS];
+static pthread_t g_checkpoint_threads[CUVS_MAX_GPUS];
+static bool g_checkpoint_thread_started[CUVS_MAX_GPUS];
 #endif
 static int      g_pending_build_count[CUVS_MAX_GPUS];   /* I3-B: solo flag */
 
@@ -23400,9 +23402,13 @@ page_checkpoint_run(int device)
     PageGraphFoldRef ref = {0};
     CuvsPageManifest manifest;
     CuvsPageRecoveryHead previous;
-    uint64_t now = admission_mono_us();
+    uint64_t now;
     int saved = -1;
     char requested[CUVS_PAGE_INDEX_DIR_SIZE], root[CUVS_PAGE_INDEX_DIR_SIZE];
+
+    if (g_shutdown)
+        return;
+    now = admission_mono_us();
 
     pthread_mutex_lock(&g_index_mutex);
     for (PageCagraGraph *entry = g_page_graphs; entry; entry = entry->next)
@@ -23450,8 +23456,9 @@ page_checkpoint_run(int device)
     pthread_mutex_lock(&scope->gate);
     pthread_mutex_lock(&g_index_mutex);
     bool retired = source->fold_retired;
+    bool already_saved = (source->saved_head.graph_nonce == manifest.head.graph_nonce);
     pthread_mutex_unlock(&g_index_mutex);
-    if (!retired && resolve_page_root(requested, root))
+    if (!retired && !already_saved && !g_shutdown && resolve_page_root(requested, root))
         saved = persist_page_checkpoint(&cmd, root, source->handle, device, &manifest, true);
     if (saved == 0)
     {
@@ -23474,9 +23481,37 @@ page_checkpoint_run(int device)
                  manifest.db_oid, manifest.index_oid, (unsigned long long) manifest.head.graph_nonce,
                  (unsigned long long) manifest.head.n_slots);
     }
+    else if (!retired && !already_saved)
+    {
+        /* Propagate retry backoff to any newer generation of the same lineage
+         * created by concurrent folds while this failed save was running. */
+        uint64_t retry_at = admission_mono_us() + UINT64_C(5000000);
+        pthread_mutex_lock(&g_index_mutex);
+        for (PageCagraGraph *entry = g_page_graphs; entry; entry = entry->next)
+            if (entry->db_oid == manifest.db_oid && entry->index_oid == manifest.index_oid &&
+                entry->system_identifier == manifest.system_identifier &&
+                entry->index_nonce == manifest.index_nonce && entry->base_nonce == manifest.base_nonce &&
+                entry->save_retry_us < retry_at)
+                entry->save_retry_us = retry_at;
+        pthread_mutex_unlock(&g_index_mutex);
+    }
     page_graph_fold_unpin(&ref);
     pthread_mutex_unlock(&scope->gate);
     page_storage_put(scope);
+}
+
+static void *
+page_checkpoint_thread(void *arg)
+{
+    int device = (int) (intptr_t) arg;
+
+    while (!g_shutdown)
+    {
+        const struct timespec delay = {.tv_nsec = 100000000};
+        page_checkpoint_run(device);
+        nanosleep(&delay, NULL);
+    }
+    return NULL;
 }
 
 static void *
@@ -23487,7 +23522,6 @@ page_fold_thread(void *arg)
     while (!g_shutdown)
     {
         const struct timespec delay = {.tv_nsec = 100000000};
-        page_checkpoint_run(device);
 
         page_fold_run(device);
         if (g_page_fold_batch_rows)
@@ -27996,6 +28030,9 @@ graceful_shutdown(void)
     for (int device = 0; device < CUVS_MAX_GPUS; ++device)
         if (g_fold_thread_started[device])
             shutdown_join(g_fold_threads[device], deadline, "page fold worker");
+    for (int device = 0; device < CUVS_MAX_GPUS; ++device)
+        if (g_checkpoint_thread_started[device])
+            shutdown_join(g_checkpoint_threads[device], deadline, "page checkpoint worker");
 #endif
     /* I3-B: stop the reclaim thread before the final saves so no tick
      * evicts concurrently with them (it checks g_shutdown every second). */
@@ -28828,6 +28865,10 @@ main(int argc, char **argv)
             g_fold_thread_started[device] = true;
         else
             LOG_WARN("[page_fold] could not start the producer for gpu=%d\n", device);
+        if (pthread_create(&g_checkpoint_threads[device], NULL, page_checkpoint_thread, (void *) (intptr_t) device) == 0)
+            g_checkpoint_thread_started[device] = true;
+        else
+            LOG_WARN("[page_checkpoint] could not start the worker for gpu=%d\n", device);
     }
 #endif
 

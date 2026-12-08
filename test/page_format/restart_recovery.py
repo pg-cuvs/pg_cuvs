@@ -222,7 +222,7 @@ def check_checkpoint_shutdown(cluster, binary):
                 print(f"held checkpoint shutdown: exit={status} elapsed={elapsed:.3f}s", flush=True)
                 output = log.read_text()
                 if (status != 1 or elapsed < 9.5 or
-                        "shutdown timed out waiting for page fold worker" not in output or
+                        "shutdown timed out waiting for page checkpoint worker" not in output or
                         "shutdown complete" in output):
                     raise RuntimeError("daemon did not fail-stop on a held checkpoint pin")
             finally:
