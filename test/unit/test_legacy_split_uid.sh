@@ -17,13 +17,37 @@ set -u
 BUILD_DIR="${BUILD_DIR:-$(pwd)}"
 PKGLIBDIR=$(pg_config --pkglibdir)
 EXTDIR="$(pg_config --sharedir)/extension"
-cp "$BUILD_DIR/pg_cuvs.so" "$PKGLIBDIR/" || exit 1
-cp "$BUILD_DIR/pg_cuvs.control" "$EXTDIR/" || exit 1
-if [ -d "$BUILD_DIR/sql" ]; then
-  cp "$BUILD_DIR"/sql/*.sql "$EXTDIR/" 2>/dev/null || true
-else
-  cp "$BUILD_DIR"/*.sql "$EXTDIR/" 2>/dev/null || true
+# Never overwrite pg_cuvs.so in place with `cp` (O_TRUNC), which crashes any
+# already-running PostgreSQL cluster that has mmap'd the library. `install`
+# unlinks the destination before writing a new inode; skip altogether if identical.
+if ! cmp -s "$BUILD_DIR/pg_cuvs.so" "$PKGLIBDIR/pg_cuvs.so" 2>/dev/null; then
+  install -m 755 "$BUILD_DIR/pg_cuvs.so" "$PKGLIBDIR/pg_cuvs.so" || exit 1
 fi
+if ! cmp -s "$BUILD_DIR/pg_cuvs.control" "$EXTDIR/pg_cuvs.control" 2>/dev/null; then
+  install -m 644 "$BUILD_DIR/pg_cuvs.control" "$EXTDIR/pg_cuvs.control" || exit 1
+fi
+if [ -d "$BUILD_DIR/sql" ]; then
+  for f in "$BUILD_DIR"/sql/*.sql; do
+    [ -f "$f" ] || continue
+    bn=$(basename "$f")
+    cmp -s "$f" "$EXTDIR/$bn" 2>/dev/null || install -m 644 "$f" "$EXTDIR/$bn" || true
+  done
+else
+  for f in "$BUILD_DIR"/*.sql; do
+    [ -f "$f" ] || continue
+    bn=$(basename "$f")
+    cmp -s "$f" "$EXTDIR/$bn" 2>/dev/null || install -m 644 "$f" "$EXTDIR/$bn" || true
+  done
+fi
+
+# Stage pg_cuvs_server_test into a world-traversable temp dir so unprivileged
+# cuvsd/postgres users can exec it even when BUILD_DIR lives under a 0750 home
+# directory (e.g. /home/runner/work/... on GitHub Actions).
+STAGE_DIR=$(mktemp -d /tmp/cuvs_split_uid_bin.XXXXXX) || exit 1
+chmod 0755 "$STAGE_DIR"
+SERVER_BIN="$STAGE_DIR/pg_cuvs_server_test"
+install -m 755 "$BUILD_DIR/pg_cuvs_server_test" "$SERVER_BIN" || { rm -rf "$STAGE_DIR"; exit 1; }
+trap 'pkill -9 -f "$SERVER_BIN" 2>/dev/null || true; rm -rf "$STAGE_DIR"' EXIT
 
 if command -v groupadd >/dev/null 2>&1; then
   getent group cuvsgrp >/dev/null 2>&1 || groupadd -g 10050 cuvsgrp
@@ -51,7 +75,7 @@ setup_env() {
   IDXDIR="/tmp/idx_${NAME}"
   SOCKDIR="/tmp/sock_${NAME}"
   SOCK="$SOCKDIR/cuvs.sock"
-  rm -rf "$PGDATA" "$IDXDIR" "$SOCKDIR" "/tmp/pg_${NAME}.log" "/tmp/daemon_${NAME}.log"
+  rm -rf "$PGDATA" "$IDXDIR" "$SOCKDIR" "/tmp/pg_${NAME}.log" "/tmp/daemon_${NAME}.log" "/tmp/initdb_${NAME}.log"
   mkdir -p "$PGDATA" "$IDXDIR" "$SOCKDIR"
   touch "/tmp/pg_${NAME}.log" "/tmp/daemon_${NAME}.log"
   chown -R postgres:postgres "$PGDATA" "/tmp/pg_${NAME}.log"
@@ -60,7 +84,11 @@ setup_env() {
   chmod "$DIR_MODE" "$IDXDIR"
   chmod 0770 "$SOCKDIR"
 
-  su -s /bin/sh postgres -c "'$PG_BIN/initdb' -D '$PGDATA' --no-locale --encoding=UTF8 >/dev/null 2>&1" || return 1
+  su -s /bin/sh postgres -c "'$PG_BIN/initdb' -D '$PGDATA' --no-locale --encoding=UTF8 >'/tmp/initdb_${NAME}.log' 2>&1" || {
+    echo "[$NAME] initdb failed:"
+    cat "/tmp/initdb_${NAME}.log" 2>/dev/null || true
+    return 1
+  }
   cat >> "$PGDATA/postgresql.conf" <<EOF
 listen_addresses = ''
 unix_socket_directories = '$PGDATA'
@@ -75,7 +103,7 @@ EOF
 }
 
 kill_daemons() {
-  pkill -9 -f pg_cuvs_server_test 2>/dev/null || true
+  pkill -9 -f "$SERVER_BIN" 2>/dev/null || true
 }
 
 start_d() {
@@ -83,16 +111,22 @@ start_d() {
   kill_daemons
   sleep 0.2
   rm -f "$SOCK"
-  su -s /bin/sh cuvsd -c "umask 007; $EXTRA_ENV '$BUILD_DIR/pg_cuvs_server_test' --socket '$SOCK' --index-dir '$IDXDIR' >>'/tmp/daemon_${NAME}.log' 2>&1 &"
+  su -s /bin/sh cuvsd -c "umask 007; $EXTRA_ENV '$SERVER_BIN' --socket '$SOCK' --index-dir '$IDXDIR' >>'/tmp/daemon_${NAME}.log' 2>&1 &"
   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     [ -S "$SOCK" ] && { chmod 0660 "$SOCK"; return 0; }
     sleep 0.2
   done
+  echo "[$NAME] daemon start failed (socket=$SOCK):"
+  cat "/tmp/daemon_${NAME}.log" 2>/dev/null || true
   return 1
 }
 
 start_pg() {
-  su -s /bin/sh postgres -c "'$PG_BIN/pg_ctl' -D '$PGDATA' -l '/tmp/pg_${NAME}.log' -w start >/dev/null"
+  if ! su -s /bin/sh postgres -c "'$PG_BIN/pg_ctl' -D '$PGDATA' -l '/tmp/pg_${NAME}.log' -w start >/dev/null"; then
+    echo "[$NAME] pg_ctl start failed:"
+    cat "/tmp/pg_${NAME}.log" 2>/dev/null || true
+    return 1
+  fi
 }
 
 stop_env() {
@@ -425,7 +459,7 @@ run_crash_case() {
   IDXDIR="/tmp/idx_${NAME}"
   SOCKDIR="/tmp/sock_${NAME}"
   SOCK="$SOCKDIR/cuvs.sock"
-  rm -rf "$PGDATA" "$IDXDIR" "$SOCKDIR" "/tmp/pg_${NAME}.log" "/tmp/daemon_${NAME}.log"
+  rm -rf "$PGDATA" "$IDXDIR" "$SOCKDIR" "/tmp/pg_${NAME}.log" "/tmp/daemon_${NAME}.log" "/tmp/initdb_${NAME}.log"
   mkdir -p "$PGDATA" "$IDXDIR" "$SOCKDIR"
   touch "/tmp/pg_${NAME}.log" "/tmp/daemon_${NAME}.log"
   chown -R postgres:postgres "$PGDATA" "/tmp/pg_${NAME}.log"
@@ -438,7 +472,9 @@ run_crash_case() {
     chmod 0770 "$IDXDIR" "$SOCKDIR"
     DUID="10001"
   fi
-  su -s /bin/sh postgres -c "'$PG_BIN/initdb' -D '$PGDATA' --no-locale --encoding=UTF8 >/dev/null 2>&1" || {
+  su -s /bin/sh postgres -c "'$PG_BIN/initdb' -D '$PGDATA' --no-locale --encoding=UTF8 >'/tmp/initdb_${NAME}.log' 2>&1" || {
+    echo "[$LABEL] initdb failed:"
+    cat "/tmp/initdb_${NAME}.log" 2>/dev/null || true
     check_case "$LABEL" "0" "initdb failed"; stop_env; return
   }
   cat >> "$PGDATA/postgresql.conf" <<EOF
@@ -452,12 +488,16 @@ cuvs.daemon_uid = $DUID
 cuvs.shard_count = $SHARDS
 EOF
   kill_daemons; sleep 0.2; rm -f "$SOCK"
-  su -s /bin/sh "$DUSER" -c "umask 007; '$BUILD_DIR/pg_cuvs_server_test' --socket '$SOCK' --index-dir '$IDXDIR' >>'/tmp/daemon_${NAME}.log' 2>&1 &"
+  su -s /bin/sh "$DUSER" -c "umask 007; '$SERVER_BIN' --socket '$SOCK' --index-dir '$IDXDIR' >>'/tmp/daemon_${NAME}.log' 2>&1 &"
   READY=0
   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     if [ -S "$SOCK" ]; then chmod 0660 "$SOCK"; READY=1; break; fi
     sleep 0.2
   done
+  if [ "$READY" != "1" ]; then
+    echo "[$LABEL] daemon start failed (user=$DUSER socket=$SOCK):"
+    cat "/tmp/daemon_${NAME}.log" 2>/dev/null || true
+  fi
   if [ "$READY" != "1" ] || ! start_pg; then
     check_case "$LABEL" "0" "daemon/pg start failed"; stop_env; return
   fi
