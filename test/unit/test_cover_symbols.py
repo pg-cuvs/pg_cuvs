@@ -46,7 +46,7 @@ def check(files, c_source):
     i, j, k = (down.find(x) for x in ('SELECT pg_cuvs_cover_invalidate_all();', "'" + OLD + "'", 'DROP FUNCTION pg_cuvs_cover_invalidate_all();'))
     if not (0 <= i < j < k):
         bad.append('downgrade script: expected invalidate call, then old symbol, then DROP FUNCTION, in that order')
-    for name in ('pg_cuvs--0.9.4.sql', 'pg_cuvs--0.9.5.sql', 'pg_cuvs--0.9.3--0.9.4.sql'):
+    for name in ('pg_cuvs--0.9.4.sql', 'pg_cuvs--0.9.5.sql', 'pg_cuvs--0.9.6.sql', 'pg_cuvs--0.9.3--0.9.4.sql'):
         t = files.get(name, '')
         if 'REVOKE ALL ON FUNCTION pg_cuvs_cover_invalidate_all() FROM PUBLIC;' not in t:
             bad.append(f'{name}: the invalidation function is not revoked from PUBLIC')
@@ -94,8 +94,13 @@ def self_test(files, c_source):
     cases = {
         'base 0.9.4 on the old symbol': edit('pg_cuvs--0.9.4.sql', "'" + NEW + "'", "'" + OLD + "'"),
         'base 0.9.5 on the old symbol': edit('pg_cuvs--0.9.5.sql', "'" + NEW + "'", "'" + OLD + "'"),
+        'base 0.9.6 on the old symbol': edit('pg_cuvs--0.9.6.sql', "'" + NEW + "'", "'" + OLD + "'"),
         'upgrade to 0.9.5 on the old symbol': (
             {**files, 'pg_cuvs--0.9.4--0.9.5.sql':
+                files['pg_cuvs--0.9.3--0.9.4.sql'].replace("'" + NEW + "'", "'" + OLD + "'")},
+            c_source),
+        'upgrade to 0.9.6 on the old symbol': (
+            {**files, 'pg_cuvs--0.9.5--0.9.6.sql':
                 files['pg_cuvs--0.9.3--0.9.4.sql'].replace("'" + NEW + "'", "'" + OLD + "'")},
             c_source),
         'upgrade on the old symbol': edit('pg_cuvs--0.9.3--0.9.4.sql', "'" + NEW + "'", "'" + OLD + "'"),
