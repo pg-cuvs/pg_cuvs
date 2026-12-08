@@ -68,7 +68,7 @@ def build_and_run(case, files, ipc):
     argv = ['/usr/bin/cc', '-std=gnu11', '-Wall', '-Wextra', '-I', str(case), '-I', 'src',
             '-o', str(case / 'check'), 'test/unit/' + test]
     if ipc:
-        argv += [str(case / 'cuvs_ipc.c'), 'src/cuvs_util.c', 'src/cuvs_build_corpus.c', '-lm']
+        argv += [str(case / 'cuvs_ipc.c'), 'src/cuvs_util.c', 'src/cuvs_build_corpus.c', '-lm', '-lcrypto']
     argv += ['-lpthread']
     compiled = command(argv, case, 'compile')
     if compiled['exit'] != 0:

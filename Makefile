@@ -426,7 +426,7 @@ install-server-test: server-test
 # No-framework unit tests for the dependency-free helpers in cuvs_util.c.
 # Deliberately independent of PGXS/pg_config/CUDA so it runs on a laptop.
 # librt exists on Linux (CI/VM) but not macOS — link it only where present.
-TEST_RT_LIB := $(shell [ "$$(uname -s)" = "Linux" ] && echo -lrt)
+TEST_RT_LIB := -lcrypto $(shell [ "$$(uname -s)" = "Linux" ] && echo -lrt)
 test-unit: test-gpu-devices-daemon test-compact-retry test-device-norm test-failed-allocation test-build-oom-log test-peak-log-switch test/unit/test_cuvs_util.c src/cuvs_util.c src/cuvs_util.h src/cuvs_ipc.h \
            test/unit/test_build_corpus.c src/cuvs_build_corpus.c src/cuvs_build_corpus.h \
            test-hnsw-build test-hnsw-build-ipc test-hnsw-owner-lease test-hnsw-ace-quality test-hnsw-admission test-admission-contract \
@@ -737,7 +737,6 @@ test-gpu-wrapper-i3: test/gpu/test_wrapper_i3.c src/cuvs_wrapper.o $(CUVS_FOLD_O
 
 # Standalone legacy-only probe against the real wrapper and pinned SDK.
 src/cuvs_wrapper_graph_probe.o: src/cuvs_wrapper.cu src/cuvs_cagra_graph_probe.cuh $(wildcard src/*.h) src/.cuvs-fold-mode
-	$(CUVS_SDK_PLAN_NOTE)
 	$(NVCC) $(NVCC_FLAGS) $(CUVS_SDK_PLAN_FLAGS) -DPGCUVS_CAGRA_GRAPH_PROBE -I$(CUVS_INCLUDE) -I$(CUVS_RAPIDS_INCLUDE) -I./src -c $< -o $@
 ifneq ($(strip $(CUVS_SDK_SOURCE_INCLUDE)),)
 src/cuvs_wrapper_graph_probe.o: | verify-hnsw-sdk-plan

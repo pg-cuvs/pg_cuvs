@@ -3018,7 +3018,7 @@ cuvs_test_replay_stamp(const char *dir, const char *name, CuvsReplayStamp *stamp
     int len = snprintf(path, sizeof(path), "%s/%s", dir, name);
 
     memset(stamp, 0, sizeof(*stamp));
-    if (len < 0 || len >= sizeof(path))
+    if (len < 0 || (size_t) len >= sizeof(path))
         return -1;
     if (lstat(path, &st) != 0)
         return errno == ENOENT ? 0 : -1;

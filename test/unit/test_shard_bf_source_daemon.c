@@ -37,7 +37,7 @@ fill(uint32_t seed)
 }
 
 static int
-build(uint32_t index_oid)
+build_rfn(uint32_t index_oid, uint32_t relfilenode)
 {
     int sv[2];
     CuvsReplyHeader hdr;
@@ -54,6 +54,7 @@ build(uint32_t index_oid)
     cmd.op = CUVS_OP_BUILD;
     cmd.db_oid = 1;
     cmd.index_oid = index_oid;
+    cmd.index_relfilenode = relfilenode;
     cmd.n_vecs = N;
     cmd.dim = DIM;
     cmd.metric = CUVS_METRIC_L2;
@@ -69,11 +70,23 @@ build(uint32_t index_oid)
 }
 
 static int
-has_vectors(uint32_t index_oid)
+build(uint32_t index_oid)
+{
+    return build_rfn(index_oid, index_oid);
+}
+
+static int
+has_vectors_in(const char *d, uint32_t index_oid)
 {
     char p[512];
-    vectors_file_path(p, sizeof(p), dir, 1, index_oid);
+    vectors_file_path(p, sizeof(p), d, 1, index_oid);
     return access(p, F_OK) == 0;
+}
+
+static int
+has_vectors(uint32_t index_oid)
+{
+    return has_vectors_in(dir, index_oid);
 }
 
 /* Every row of every shard finds itself first, at distance 0, in its shard's brute-force index. */
@@ -180,11 +193,12 @@ main(void)
     CHECK(refresh(302, 0, &e) == 1);
     CHECK(e && e->main_bf_mtime != CUVS_SHARD_BF_FROM_SHARD_FILES && e->main_bf_mtime != 0 && rows_match(e));
 
-    /* Rebuilding it (REINDEX) retires that `.vectors`; brute force then reads the new shard files. */
+    /* Rebuilding it (REINDEX, new relfilenode) publishes a new generation with no `.vectors`;
+     * brute force then reads the new shard files (prior fixed-name generation stays intact for rollback). */
     fill(13);
-    CHECK(build(302) == CUVS_STATUS_OK);
-    CHECK(!has_vectors(302));
+    CHECK(build_rfn(302, 3022) == CUVS_STATUS_OK);
     CHECK(refresh(302, 0, &e) == 1);
+    CHECK(e && !has_vectors_in(shard_entry_dir(e), 302));
     CHECK(e && e->main_bf_mtime == CUVS_SHARD_BF_FROM_SHARD_FILES && rows_match(e));
 
     if (failures)
