@@ -16,7 +16,7 @@ The GPU acts as a **candidate generator**: it returns the top-K TID candidates a
 
 ![How pg_cuvs connects PostgreSQL backends to a GPU sidecar daemon](docs/assets/pg-cuvs-overview.svg)
 
-> **Release status.** Current extension version: **0.9.5** (in development on `main`). The latest
+> **Release status.** Current extension version: **0.9.6** (in development on `main`). The latest
 > release is [v0.9.4](https://github.com/pg-cuvs/pg_cuvs/releases/tag/v0.9.4). This overview is not
 > re-verified against every commit: for current behavior, the code, [`docs/reference.md`](docs/reference.md)
 > and [`ARCHITECTURE.md`](ARCHITECTURE.md) take precedence. Historical GPU measurements below retain
@@ -146,7 +146,7 @@ In the target database, as an extension-installing role:
 ```sql
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION pg_cuvs;
-SELECT extversion FROM pg_extension WHERE extname = 'pg_cuvs'; -- 0.9.5
+SELECT extversion FROM pg_extension WHERE extname = 'pg_cuvs'; -- 0.9.6
 ```
 
 Existing installations use the [upgrade playbook](docs/playbooks/release-upgrade.md)
