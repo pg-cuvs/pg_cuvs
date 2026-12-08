@@ -41,11 +41,11 @@ Shared-GPU maintenance continuity, transactional legacy REINDEX recovery with im
 
 ### Known limitations
 
-- **Page-format search gap during concurrent HNSW build (~515 ms)**: in A100 80GB PCIe acceptance (Wiki 1M × 768, 2 resident page-format tenants + concurrent 1M HNSW build, 6 pairs), resident page searches remained 100% exact but observed max completion gaps of `514.13–516.66 ms` (attributed to default CUDA stream synchronization and per-query `map_page_shm` `mmap` contention; tracked under WBS 1.4.1).
+- **Page-format search gap during concurrent HNSW build (~515 ms)**: in A100 80GB PCIe acceptance (Wiki 1M × 768, 2 resident page-format tenants + concurrent 1M HNSW build, 6 pairs), resident page searches remained 100% exact but observed max completion gaps of `514.13–516.66 ms` (attributed to default CUDA stream synchronization and per-query `map_page_shm` `mmap` contention; a fix is planned for a future release).
 - **Page-format 1M hot reload latency (~2.97 s)**: in A100 80GB PCIe acceptance (Wiki 1M × 768, 5 pairs), hot `pg_cuvs_load` median was `2.9691 s` for page-format (comparable to `0.9.4` baseline `2.9537 s`, above the `2.100 s` target; legacy 1M hot reload passed at `1.9837 s`).
 - **Fold RMM pool fragmentation at default `CUVS_PAGE_FOLD_HEADROOM_PERCENT=0`**: under sustained writes (~1,005 TPS) with long-lived snapshots holding older graph generations, the default `0%` setting can hit `CAGRA fold cannot grow the RMM pool backing` (`std::bad_alloc: out_of_memory`) and trigger `statement_timeout` (`57014`). Use `CUVS_PAGE_FOLD_HEADROOM_PERCENT=10` for write-heavy workloads.
 - **Prefix headroom applies only to `CREATE INDEX` / `REINDEX` graphs**: after a daemon restart, eviction reload, or compaction rebuild, a page-format index loads into ordinary storage without prefix headroom (behaving like `0%`) until the next `REINDEX`.
-- **Transient `pg_cuvs_load` failure during post-restart recovery**: an explicit `pg_cuvs_load` issued immediately after a daemon restart while background page recovery is still in flight can fail transiently until recovery completes (tracked under WBS 1.4.7).
+- **Transient `pg_cuvs_load` failure during post-restart recovery**: an explicit `pg_cuvs_load` issued immediately after a daemon restart while background page recovery is still in flight can fail transiently until recovery completes (a fix is planned for a future release).
 
 ## [0.9.4] - 2026-12-03
 
