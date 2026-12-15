@@ -16,10 +16,16 @@ exists for 0.9.0.
   - When PostgreSQL plans to read all rows (`root->tuple_fraction <= 0`), it excludes `cagra` (page-format, legacy, or sharded), `flat`, `ivfpq`, and `CuvsFilteredScan`, even with `enable_seqscan = off`. PostgreSQL ranks the visible rows before returning the first row. `WITH TIES` also uses exact ordering to determine the tie boundary. An outer `LIMIT` above a materialized CTE can still require a full sort inside it.
   - When only the executor discovers it needs more than the initial `cuvs.k` shortlist, index scans continue over the remaining visible rows, including unindexed NULL vectors, without returning emitted rows again. This covers generic `LIMIT NULL`, a hashed `NOT IN` subplan that drains an index scan, `MOVE ALL` or `FETCH ALL` on a fast-start cursor, reuse of a cached bounded plan, and `LIMIT > cuvs.k`. The emitted prefix is retained. Rows in the continuation are ranked exactly among themselves, so a closer row can appear after a farther row at the shortlist boundary.
   - Ordinary positive `LIMIT <= cuvs.k` queries retain their existing paths. `CuvsFilteredScan` remains eligible for supported bounded top-k shapes and can use its collected filtered rows if `cuvs.k` is lowered after planning. Neither plan-time exclusion nor continuing after the shortlist increments `pg_stat_gpu_fallback`.
+- Updated the `ivfpq` write-rejection `HINT` (`SQLSTATE 0A000`) to instruct building a replacement `pgvector` IVFFlat index with `pg_cuvs_build_ivfflat(...)` and then running `DROP INDEX` on the existing `ivfpq` index (alongside replacing it with a single-GPU CAGRA index), pointing to `docs/reference.md` for signature and prerequisites.
 
 ### Fixed
 
 - **`CuvsFilteredScan` `SIGSEGV` on legacy CAGRA (`CUVS_PAGE_FORMAT=0`) when `ps_ProjInfo` is `NULL`**: `cuvs_cs_exec` now returns the populated virtual scan slot directly whenever `ps_ProjInfo == NULL` on both page-format and legacy CAGRA indexes (matching `cuvs_tbf_exec` and `cuvs_more_exec`), preventing a backend crash when PostgreSQL places a `Result` node above `CuvsFilteredScan`.
+
+### Documentation
+
+- Added an index MVCC, write support, and constraints matrix to `README.md` covering CAGRA (page format and legacy, including actual format selection rules), sharded CAGRA, `mg` (replicated, not in `main`), `ivfpq`, `flat`, `pg_cuvs_hnsw`, and exported IVFFlat (`pg_cuvs_build_ivfflat`), with verified `0A000`/`25006`/`40001`/`55000` and build-time SQLSTATEs, runtime `HINT`s, `SAVEPOINT`/2PC semantics, and migration paths.
+- Documented `pg_cuvs_build_ivfflat(...)` signature, opclasses, prerequisites, SQLSTATEs, WAL semantics, and the create-then-`DROP INDEX` migration order in `docs/reference.md` (§ 1 and § 5), and qualified sharded write-lock / page-format shard-count notes in § 3.
 
 ## [0.9.5] - 2026-12-08
 
