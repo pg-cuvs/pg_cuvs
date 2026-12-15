@@ -21,6 +21,7 @@
 --      - REINDEX inside SAVEPOINT after a top-level REINDEX of same index raises 0A000.
 --      - standalone SAVEPOINT REINDEX + ROLLBACK TO SAVEPOINT follows legacy CAGRA
 --        fallback contract safely and recovers on next committed REINDEX.
+--   8. Same-transaction INSERT after REINDEX on flat (COMMIT and ROLLBACK).
 \set ON_ERROR_STOP on
 SET client_min_messages = WARNING;
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -350,6 +351,45 @@ SELECT index_used, like_heap, id_current FROM rr_check('rr_contract_q', 'rr_cont
 (1 row)
 
 DROP TABLE rr_contract_q;
+-- 8. Same-transaction INSERT after REINDEX on flat (COMMIT and ROLLBACK)
+CREATE TABLE rr_flat_ins (id int, v vector(4));
+INSERT INTO rr_flat_ins SELECT g, ARRAY[g, 0, 0, 0]::real[]::vector FROM generate_series(1, 50) g;
+CREATE INDEX rr_flat_ins_i ON rr_flat_ins USING flat (v vector_l2_ops);
+BEGIN;
+REINDEX INDEX rr_flat_ins_i;
+INSERT INTO rr_flat_ins VALUES (99, '[0.2,0,0,0]');
+COMMIT;
+SELECT rr_sidecar_exists('rr_flat_ins_i', 'delta') AS delta_after_commit,
+       rr_intent_exists('rr_flat_ins_i') AS intent_left;
+ delta_after_commit | intent_left 
+--------------------+-------------
+ t                  | f
+(1 row)
+
+SELECT * FROM rr_check('rr_flat_ins', 'rr_flat_ins_i', '[0.2,0,0,0]', 5);
+ index_used | like_heap | id_current | id_reason | fb_count | fb_reason |   answer   
+------------+-----------+------------+-----------+----------+-----------+------------
+ t          | t         | t          | current   |        0 | none      | 99,1,2,3,4
+(1 row)
+
+BEGIN;
+REINDEX INDEX rr_flat_ins_i;
+INSERT INTO rr_flat_ins VALUES (98, '[0.1,0,0,0]');
+ROLLBACK;
+SELECT rr_sidecar_exists('rr_flat_ins_i', 'delta') AS delta_after_rb,
+       rr_intent_exists('rr_flat_ins_i') AS intent_left;
+ delta_after_rb | intent_left 
+----------------+-------------
+ t              | f
+(1 row)
+
+SELECT * FROM rr_check('rr_flat_ins', 'rr_flat_ins_i', '[0.1,0,0,0]', 5);
+ index_used | like_heap | id_current | id_reason | fb_count | fb_reason |   answer   
+------------+-----------+------------+-----------+----------+-----------+------------
+ t          | t         | t          | current   |        0 | none      | 99,1,2,3,4
+(1 row)
+
+DROP TABLE rr_flat_ins;
 DROP FUNCTION rr_check(text, regclass, text, int),
               rr_sidecar_exists(regclass, text),
               rr_intent_exists(regclass);

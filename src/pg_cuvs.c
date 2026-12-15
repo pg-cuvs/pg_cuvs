@@ -656,15 +656,83 @@ typedef struct CuvsPendingLegacyReindex
     uint32_t new_rfn, heap_rfn;
     uint64_t xid;
     bool restore_pg_sidecars;
+    bool discard_on_commit;
     struct CuvsPendingLegacyReindex *next;
 } CuvsPendingLegacyReindex;
 
 static CuvsPendingLegacyReindex *cuvs_pending_legacy_reindexes;
 static bool cuvs_am_has_daemon_entry(Oid relam);
+static bool cuvs_replay_legacy_reindex_rfn(Relation index, uint32_t expected_index_rfn);
 
 /* These files are written by PostgreSQL, not by the daemon. Preserve
  * them below a PG-owned 0700 name before the daemon swaps the base. */
 static const char *const legacy_pg_parts[] = {"delta", "deltaproof", "tombstone"};
+
+#define CUVS_LEGACY_PG_MANIFEST_MAGIC 0x50474c524d4e4631ULL
+
+typedef struct CuvsLegacyPgManifest {
+    uint64_t magic;
+    uint64_t xid;
+    uint32_t db;
+    uint32_t index;
+    uint32_t old_rfn;
+    uint32_t new_rfn;
+    uint32_t heap_rfn;
+    uint32_t present_mask;
+} CuvsLegacyPgManifest;
+
+#ifdef CUVS_TEST_HOOKS
+static void
+cuvs_test_latch_gate(const char *env_name)
+{
+    const char *dir = getenv(env_name);
+    char armed[MAXPGPATH], entered[MAXPGPATH], release[MAXPGPATH];
+
+    if (!dir || !dir[0])
+        return;
+    if (snprintf(armed, sizeof(armed), "%s/armed", dir) >= (int)sizeof(armed) ||
+        snprintf(entered, sizeof(entered), "%s/entered", dir) >= (int)sizeof(entered) ||
+        snprintf(release, sizeof(release), "%s/release", dir) >= (int)sizeof(release))
+        return;
+    if (rename(armed, entered) != 0)
+        return;
+    for (int i = 0; i < 500; i++)
+    {
+        if (access(release, F_OK) == 0)
+            break;
+        pg_usleep(20000L);
+    }
+}
+#endif
+
+static uint32_t
+cuvs_legacy_xid_status(uint64_t xid)
+{
+    FullTransactionId full_xid = FullTransactionIdFromU64(xid);
+    Datum value;
+    char *status;
+    uint32_t phase = 0;
+    LOCAL_FCINFO(status_fcinfo, 1);
+
+    if (!TransactionIdIsNormal(XidFromFullTransactionId(full_xid)) ||
+        !FullTransactionIdPrecedes(full_xid, ReadNextFullTransactionId()))
+        return 0;
+    /* Use PostgreSQL's CLOG truncation and epoch checks. It returns NULL
+     * when the full XID is too old to determine. */
+    InitFunctionCallInfoData(*status_fcinfo, NULL, 1, InvalidOid, NULL, NULL);
+    status_fcinfo->args[0].value = UInt64GetDatum(xid);
+    status_fcinfo->args[0].isnull = false;
+    value = pg_xact_status(status_fcinfo);
+    if (status_fcinfo->isnull)
+        return 0;
+    status = TextDatumGetCString(value);
+    if (strcmp(status, "committed") == 0)
+        phase = CUVS_LEGACY_REINDEX_COMMIT;
+    else if (strcmp(status, "aborted") == 0)
+        phase = CUVS_LEGACY_REINDEX_ABORT;
+    pfree(status);
+    return phase;
+}
 
 static void
 cuvs_legacy_pg_archive(char *path, size_t n, Oid index, uint64_t xid)
@@ -675,6 +743,7 @@ cuvs_legacy_pg_archive(char *path, size_t n, Oid index, uint64_t xid)
 
 typedef struct CuvsLegacyPendingWrite {
     uint64_t xid;
+    uint32_t old_rfn;
     uint32_t new_rfn;
     uint32_t heap_rfn;
     bool old_sharded;
@@ -692,34 +761,38 @@ cuvs_legacy_pg_pending_read(Oid index, CuvsLegacyPendingWrite *pending)
 {
     char path[MAXPGPATH];
     struct stat st;
+    int fd;
+    bool ok;
+
     cuvs_legacy_pg_pending_path(path, sizeof(path), index);
-    int fd = OpenTransientFile(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return false;
-    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+    ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
         st.st_size == sizeof(*pending) && pread(fd, pending, sizeof(*pending), 0) == sizeof(*pending) &&
-        pending->xid != 0 && pending->new_rfn != 0 && pending->heap_rfn != 0;
-    CloseTransientFile(fd);
+        pending->xid != 0 && pending->old_rfn != 0 && pending->new_rfn != 0 && pending->heap_rfn != 0;
+    close(fd);
     return ok;
 }
 
 static bool
 cuvs_legacy_pg_sync_dir(const char *path)
 {
-    int fd = OpenTransientFile(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    bool ok;
+
     if (fd < 0)
         return false;
-    bool ok = pg_fsync(fd) == 0;
-    CloseTransientFile(fd);
+    ok = fsync(fd) == 0;
+    close(fd);
     return ok;
 }
 
 static void
-cuvs_legacy_pg_clear(Oid index, uint64_t xid)
+cuvs_legacy_pg_clear_dir(const char *dir)
 {
-    char dir[MAXPGPATH], path[MAXPGPATH];
+    char path[MAXPGPATH];
 
-    cuvs_legacy_pg_archive(dir, sizeof(dir), index, xid);
     for (size_t i = 0; i < lengthof(legacy_pg_parts); i++)
     {
         snprintf(path, sizeof(path), "%s/%s", dir, legacy_pg_parts[i]);
@@ -731,8 +804,23 @@ cuvs_legacy_pg_clear(Oid index, uint64_t xid)
     unlink(path);
     snprintf(path, sizeof(path), "%s/sealed", dir);
     unlink(path);
+    snprintf(path, sizeof(path), "%s/manifest.tmp", dir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/manifest", dir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/restore.lock", dir);
+    unlink(path);
     (void) rmdir(dir);
+}
+
+static void
+cuvs_legacy_pg_clear(Oid index, uint64_t xid)
+{
+    char dir[MAXPGPATH], path[MAXPGPATH];
     CuvsLegacyPendingWrite pending;
+
+    cuvs_legacy_pg_archive(dir, sizeof(dir), index, xid);
+    cuvs_legacy_pg_clear_dir(dir);
     if (cuvs_legacy_pg_pending_read(index, &pending) && pending.xid == xid)
     {
         cuvs_legacy_pg_pending_path(path, sizeof(path), index);
@@ -741,12 +829,56 @@ cuvs_legacy_pg_clear(Oid index, uint64_t xid)
     (void) cuvs_legacy_pg_sync_dir(cuvs_index_dir);
 }
 
+/* Allocation-free sweep of every PG-owned legacy REINDEX journal for index.
+ * Safe to invoke from XACT_EVENT_COMMIT (DROP INDEX, committed TRUNCATE, or
+ * superseded heap-rewrite REINDEX). */
+static void
+cuvs_legacy_pg_clear_any(Oid index)
+{
+    char prefix[128], full[MAXPGPATH];
+    DIR *d;
+    struct dirent *ent;
+    bool removed = false;
+    size_t plen;
+
+    if (!cuvs_index_dir || !cuvs_index_dir[0])
+        return;
+    snprintf(prefix, sizeof(prefix), ".legacy-pg-reindex-%u-%u-", MyDatabaseId, index);
+    plen = strlen(prefix);
+    d = opendir(cuvs_index_dir);
+    if (!d)
+        return;
+    while ((ent = readdir(d)) != NULL)
+    {
+        struct stat st;
+        if (strncmp(ent->d_name, prefix, plen) != 0)
+            continue;
+        if (snprintf(full, sizeof(full), "%s/%s", cuvs_index_dir, ent->d_name) >= (int)sizeof(full))
+            continue;
+        if (lstat(full, &st) != 0 || st.st_uid != geteuid())
+            continue;
+        if (S_ISDIR(st.st_mode))
+        {
+            cuvs_legacy_pg_clear_dir(full);
+            removed = true;
+        }
+        else if (S_ISREG(st.st_mode) && unlink(full) == 0)
+            removed = true;
+    }
+    closedir(d);
+    if (removed)
+        (void) cuvs_legacy_pg_sync_dir(cuvs_index_dir);
+}
+
 
 static bool
-cuvs_legacy_pg_preserve(Oid index, uint64_t xid, uint32_t new_rfn, uint32_t heap_rfn)
+cuvs_legacy_pg_preserve(Oid index, uint64_t xid, uint32_t old_rfn, uint32_t new_rfn, uint32_t heap_rfn)
 {
     char dir[MAXPGPATH], from[MAXPGPATH], to[MAXPGPATH];
     struct stat st;
+    uint32_t present_mask = 0;
+    int fd;
+    bool ok;
 
     cuvs_legacy_pg_archive(dir, sizeof(dir), index, xid);
     if (mkdir(dir, 0700) != 0)
@@ -763,6 +895,35 @@ cuvs_legacy_pg_preserve(Oid index, uint64_t xid, uint32_t new_rfn, uint32_t heap
         }
         if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || link(from, to) != 0)
             goto fail;
+        present_mask |= (1u << i);
+    }
+    snprintf(to, sizeof(to), "%s/restore.lock", dir);
+    fd = open(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0)
+        goto fail;
+    close(fd);
+    {
+        CuvsLegacyPgManifest manifest = {
+            .magic = CUVS_LEGACY_PG_MANIFEST_MAGIC,
+            .xid = xid,
+            .db = MyDatabaseId,
+            .index = index,
+            .old_rfn = old_rfn,
+            .new_rfn = new_rfn,
+            .heap_rfn = heap_rfn,
+            .present_mask = present_mask
+        };
+        snprintf(from, sizeof(from), "%s/manifest.tmp", dir);
+        snprintf(to, sizeof(to), "%s/manifest", dir);
+        fd = open(from, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0)
+            goto fail;
+        ok = write(fd, &manifest, sizeof(manifest)) == sizeof(manifest) && fsync(fd) == 0;
+        if (close(fd) != 0 || !ok || rename(from, to) != 0)
+        {
+            unlink(from);
+            goto fail;
+        }
     }
     if (!cuvs_legacy_pg_sync_dir(dir))
         goto fail;
@@ -770,15 +931,14 @@ cuvs_legacy_pg_preserve(Oid index, uint64_t xid, uint32_t new_rfn, uint32_t heap
     int shard_stat = lstat(from, &st);
     if (shard_stat != 0 && errno != ENOENT)
         goto fail;
-    CuvsLegacyPendingWrite pending = {.xid = xid, .new_rfn = new_rfn, .heap_rfn = heap_rfn,
-        .old_sharded = shard_stat == 0};
+    CuvsLegacyPendingWrite pending = {.xid = xid, .old_rfn = old_rfn, .new_rfn = new_rfn,
+        .heap_rfn = heap_rfn, .old_sharded = shard_stat == 0};
     cuvs_legacy_pg_pending_path(from, sizeof(from), index);
-    int fd = OpenTransientFile(from, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW);
+    fd = open(from, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0)
         goto fail;
-    bool ok = write(fd, &pending, sizeof(pending)) == sizeof(pending) && pg_fsync(fd) == 0;
-    CloseTransientFile(fd);
-    if (ok && cuvs_legacy_pg_sync_dir(cuvs_index_dir))
+    ok = write(fd, &pending, sizeof(pending)) == sizeof(pending) && fsync(fd) == 0;
+    if (close(fd) == 0 && ok && cuvs_legacy_pg_sync_dir(cuvs_index_dir))
         return true;
     unlink(from);   /* This invocation created the failed record. */
 fail:
@@ -787,14 +947,19 @@ fail:
 }
 
 static bool
-cuvs_legacy_pg_restore_file(const char *saved, const char *stage, const char *path)
+cuvs_legacy_pg_restore_file(const char *saved, const char *stage, const char *path, bool expected_present)
 {
     struct stat st, canonical;
 
+    if (!expected_present)
+        return unlink(path) == 0 || errno == ENOENT;
     if (unlink(stage) != 0 && errno != ENOENT)
         return false;
+#ifdef CUVS_TEST_HOOKS
+    cuvs_test_latch_gate("CUVS_TEST_LEGACY_PG_RESTORE_GATE");
+#endif
     if (link(saved, stage) != 0)
-        return errno == ENOENT ? (unlink(path) == 0 || errno == ENOENT) : false;
+        return false;   /* expected_present: never unlink live sidecar on ENOENT */
     if (rename(stage, path) != 0)
     {
         unlink(stage);
@@ -808,27 +973,105 @@ cuvs_legacy_pg_restore_file(const char *saved, const char *stage, const char *pa
     return true;
 }
 
-static bool
-cuvs_legacy_pg_restore(Oid index, uint64_t xid)
+/* Acquire the per-intent restore.lock without O_CREAT, verify lock inode, live
+ * daemon intent, and manifest, then restore PG-owned sidecars once.
+ * Returns:
+ *   1: lock acquired (*lock_fd_out >= 0) and sidecars restored/synced; caller
+ *      completes daemon ABORT, calls cuvs_legacy_pg_clear while holding
+ *      *lock_fd_out, then closes *lock_fd_out.
+ *   0: recovery already completed elsewhere (.legacy-reindex-* is ENOENT);
+ *      live files were untouched and *lock_fd_out == -1.
+ *  -1: busy (another backend holds restore.lock), corrupt/missing manifest,
+ *      identity mismatch, or I/O error; caller must fence to exact heap. */
+static int
+cuvs_legacy_pg_restore_locked(Oid index, uint64_t xid, uint32_t expected_new_rfn,
+                              uint32_t expected_heap_rfn, int *lock_fd_out)
 {
-    char dir[MAXPGPATH], saved[MAXPGPATH], stage[MAXPGPATH], live[MAXPGPATH];
-    struct stat st;
+    char dir[MAXPGPATH], intent[MAXPGPATH], lock_path[MAXPGPATH], mpath[MAXPGPATH];
+    char saved[MAXPGPATH], stage[MAXPGPATH], live[MAXPGPATH];
+    struct stat st, fd_st, path_st;
+    CuvsLegacyPgManifest manifest;
+    int lock_fd = -1, mfd;
+    bool ok;
 
+    *lock_fd_out = -1;
     cuvs_legacy_pg_archive(dir, sizeof(dir), index, xid);
-    if (lstat(dir, &st) != 0)
-        return errno == ENOENT;
-    if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid())
-        return false;
+    snprintf(intent, sizeof(intent), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, index);
+    snprintf(lock_path, sizeof(lock_path), "%s/restore.lock", dir);
+    lock_fd = open(lock_path, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (lock_fd < 0)
+    {
+        if (errno == ENOENT && lstat(intent, &st) != 0 && errno == ENOENT)
+            return 0;
+        return -1;
+    }
+    if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0)
+    {
+        close(lock_fd);
+        return -1;
+    }
+    if (fstat(lock_fd, &fd_st) != 0 || !S_ISREG(fd_st.st_mode) || fd_st.st_uid != geteuid() ||
+        lstat(lock_path, &path_st) != 0 ||
+        fd_st.st_dev != path_st.st_dev || fd_st.st_ino != path_st.st_ino)
+    {
+        int saved_errno = errno;
+        close(lock_fd);
+        if (saved_errno == ENOENT && lstat(intent, &st) != 0 && errno == ENOENT)
+            return 0;
+        return -1;
+    }
+    if (lstat(intent, &st) != 0)
+    {
+        int saved_errno = errno;
+        close(lock_fd);
+        return saved_errno == ENOENT ? 0 : -1;
+    }
+    if (!S_ISDIR(st.st_mode))
+    {
+        close(lock_fd);
+        return -1;
+    }
+    snprintf(mpath, sizeof(mpath), "%s/manifest", dir);
+    mfd = open(mpath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (mfd < 0)
+    {
+        close(lock_fd);
+        return -1;
+    }
+    ok = fstat(mfd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+        st.st_size == sizeof(manifest) &&
+        pread(mfd, &manifest, sizeof(manifest), 0) == sizeof(manifest) &&
+        manifest.magic == CUVS_LEGACY_PG_MANIFEST_MAGIC &&
+        manifest.xid == xid && manifest.db == MyDatabaseId &&
+        manifest.index == index && manifest.new_rfn == expected_new_rfn &&
+        manifest.heap_rfn == expected_heap_rfn &&
+        (manifest.present_mask & ~((1u << lengthof(legacy_pg_parts)) - 1u)) == 0;
+    close(mfd);
+    if (!ok)
+    {
+        close(lock_fd);
+        return -1;
+    }
     for (size_t i = 0; i < lengthof(legacy_pg_parts); i++)
     {
+        bool expected_present = (manifest.present_mask & (1u << i)) != 0;
         snprintf(saved, sizeof(saved), "%s/%s", dir, legacy_pg_parts[i]);
         snprintf(stage, sizeof(stage), "%s/%s.restore", dir, legacy_pg_parts[i]);
         snprintf(live, sizeof(live), "%s/%u_%u.%s", cuvs_index_dir,
                  MyDatabaseId, index, legacy_pg_parts[i]);
-        if (!cuvs_legacy_pg_restore_file(saved, stage, live))
-            return false;
+        if (!cuvs_legacy_pg_restore_file(saved, stage, live, expected_present))
+        {
+            close(lock_fd);
+            return -1;
+        }
     }
-    return cuvs_legacy_pg_sync_dir(cuvs_index_dir);
+    if (!cuvs_legacy_pg_sync_dir(cuvs_index_dir))
+    {
+        close(lock_fd);
+        return -1;
+    }
+    *lock_fd_out = lock_fd;
+    return 1;
 }
 
 
@@ -849,13 +1092,40 @@ cuvs_finish_legacy_reindexes(XactEvent event)
     {
         CuvsPendingLegacyReindex *pending = cuvs_pending_legacy_reindexes;
         cuvs_pending_legacy_reindexes = pending->next;
-        if (phase == CUVS_LEGACY_REINDEX_ABORT && pending->restore_pg_sidecars &&
-            !cuvs_legacy_pg_restore(pending->index, pending->xid))
+        if (pending->discard_on_commit)
         {
-            elog(WARNING, "pg_cuvs: could not restore PG-owned sidecars for legacy REINDEX abort on index %u",
-                 pending->index);
+            if (phase == CUVS_LEGACY_REINDEX_COMMIT)
+            {
+                int result = cuvs_ipc_legacy_reindex(cuvs_socket_path, CUVS_LEGACY_REINDEX_DISCARD,
+                                                    MyDatabaseId, pending->index,
+                                                    pending->new_rfn, pending->heap_rfn, pending->xid,
+                                                    GetSystemIdentifier(), NULL, 0);
+                if (result == CUVS_STATUS_OK)
+                    cuvs_legacy_pg_clear_any(pending->index);
+                else
+                    elog(WARNING, "pg_cuvs: could not discard superseded legacy REINDEX intent for index %u",
+                         pending->index);
+            }
             pfree(pending);
             continue;
+        }
+        int lock_fd = -1;
+        if (phase == CUVS_LEGACY_REINDEX_ABORT && pending->restore_pg_sidecars)
+        {
+            int rrc = cuvs_legacy_pg_restore_locked(pending->index, pending->xid,
+                                                    pending->new_rfn, pending->heap_rfn, &lock_fd);
+            if (rrc == 0)
+            {
+                pfree(pending);
+                continue;
+            }
+            if (rrc < 0)
+            {
+                elog(WARNING, "pg_cuvs: could not restore PG-owned sidecars for legacy REINDEX abort on index %u",
+                     pending->index);
+                pfree(pending);
+                continue;
+            }
         }
         int result = cuvs_ipc_legacy_reindex(cuvs_socket_path, phase, MyDatabaseId, pending->index,
                                             pending->new_rfn, pending->heap_rfn, pending->xid,
@@ -865,12 +1135,14 @@ cuvs_finish_legacy_reindexes(XactEvent event)
         else if (result != CUVS_STATUS_LEGACY_REINDEX_DEFERRED || phase != CUVS_LEGACY_REINDEX_ABORT)
             elog(WARNING, "pg_cuvs: legacy REINDEX outcome for index %u was not applied by the daemon",
                  pending->index);
+        if (lock_fd >= 0)
+            close(lock_fd);
         pfree(pending);
     }
 }
 
 static void
-cuvs_prepare_legacy_reindex(Oid index, uint32_t new_rfn, uint32_t heap_rfn, bool restore_pg_sidecars)
+cuvs_prepare_legacy_reindex(Oid index, uint32_t old_rfn, uint32_t new_rfn, uint32_t heap_rfn, bool restore_pg_sidecars)
 {
     CuvsPendingLegacyReindex *pending;
     uint64_t xid;
@@ -881,7 +1153,7 @@ cuvs_prepare_legacy_reindex(Oid index, uint32_t new_rfn, uint32_t heap_rfn, bool
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                         errmsg("transactional legacy REINDEX does not support savepoints")));
     for (pending = cuvs_pending_legacy_reindexes; pending; pending = pending->next)
-        if (pending->index == index)
+        if (pending->index == index && !pending->discard_on_commit)
             ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                             errmsg("only one legacy REINDEX per index is supported in a transaction")));
     xid = U64FromFullTransactionId(GetTopFullTransactionId());
@@ -906,12 +1178,8 @@ cuvs_prepare_legacy_reindex(Oid index, uint32_t new_rfn, uint32_t heap_rfn, bool
     struct stat existing;
     snprintf(intent, sizeof(intent), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, index);
     if (lstat(intent, &existing) != 0 && errno == ENOENT)
-    {
-        CuvsLegacyPendingWrite prior;
-        if (cuvs_legacy_pg_pending_read(index, &prior))
-            cuvs_legacy_pg_clear(index, prior.xid);
-    }
-    if (!cuvs_legacy_pg_preserve(index, xid, new_rfn, heap_rfn))
+        cuvs_legacy_pg_clear_any(index);
+    if (!cuvs_legacy_pg_preserve(index, xid, old_rfn, new_rfn, heap_rfn))
         ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                         errmsg("could not establish a writable legacy REINDEX recovery journal")));
     pending = MemoryContextAlloc(TopMemoryContext, sizeof(*pending));
@@ -928,16 +1196,39 @@ cuvs_prepare_legacy_reindex(Oid index, uint32_t new_rfn, uint32_t heap_rfn, bool
     }
     *pending = (CuvsPendingLegacyReindex) {.index = index, .new_rfn = new_rfn,
         .heap_rfn = heap_rfn, .xid = xid, .restore_pg_sidecars = restore_pg_sidecars,
-        .next = cuvs_pending_legacy_reindexes};
+        .discard_on_commit = false, .next = cuvs_pending_legacy_reindexes};
+    cuvs_pending_legacy_reindexes = pending;
+}
+
+static void
+cuvs_queue_legacy_discard(Oid index, uint32_t new_rfn, uint32_t heap_rfn)
+{
+    uint64_t xid = U64FromFullTransactionId(GetTopFullTransactionId());
+    for (CuvsPendingLegacyReindex *p = cuvs_pending_legacy_reindexes; p; p = p->next)
+    {
+        if (p->index == index && p->discard_on_commit)
+        {
+            p->new_rfn = new_rfn;
+            p->heap_rfn = heap_rfn;
+            p->xid = xid;
+            return;
+        }
+    }
+    CuvsPendingLegacyReindex *pending = MemoryContextAlloc(TopMemoryContext, sizeof(*pending));
+    *pending = (CuvsPendingLegacyReindex) {.index = index, .new_rfn = new_rfn,
+        .heap_rfn = heap_rfn, .xid = xid, .restore_pg_sidecars = false,
+        .discard_on_commit = true, .next = cuvs_pending_legacy_reindexes};
     cuvs_pending_legacy_reindexes = pending;
 }
 
 static void
 cuvs_prepare_legacy_build(Relation heap, Relation index, Oid build_oid, bool concurrent)
 {
-    char path[MAXPGPATH];
+    char path[MAXPGPATH], intent[MAXPGPATH];
+    struct stat ist;
     unsigned saved_heap, saved_table, saved_index;
     bool is_cagra;
+    bool own_pending = false;
 
     /* A replacement of the same legacy generation (cagra, flat, or ivfpq) can
      * retain the old build. A heap rewrite, a standalone savepoint, or a
@@ -952,13 +1243,57 @@ cuvs_prepare_legacy_build(Relation heap, Relation index, Oid build_oid, bool con
         strcmp(cuvs_resolve_index_dir_rel(index), cuvs_index_dir) != 0)
         return;
     is_cagra = (index->rd_rel->relam == get_am_oid("cagra", true));
+    for (CuvsPendingLegacyReindex *p = cuvs_pending_legacy_reindexes; p; p = p->next)
+        if (p->index == build_oid && !p->discard_on_commit)
+        {
+            own_pending = true;
+            break;
+        }
     if (IsSubTransaction())
     {
-        for (CuvsPendingLegacyReindex *p = cuvs_pending_legacy_reindexes; p; p = p->next)
-            if (p->index == build_oid)
-                cuvs_prepare_legacy_reindex(build_oid, index->rd_rel->relfilenode,
-                                            heap->rd_rel->relfilenode, !is_cagra);
+        snprintf(intent, sizeof(intent), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, build_oid);
+        if (own_pending || lstat(intent, &ist) == 0 || errno != ENOENT)
+            cuvs_prepare_legacy_reindex(build_oid, 0, index->rd_rel->relfilenode,
+                                        heap->rd_rel->relfilenode, !is_cagra);
         return;
+    }
+    /* If a prior transaction crashed leaving an unsettled .legacy-reindex-*
+     * intent on disk, settle it before preparing the new build (same heap), or
+     * schedule commit-only discard if this transaction rewrote the heap. */
+    snprintf(intent, sizeof(intent), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, build_oid);
+    if (!own_pending && (lstat(intent, &ist) == 0 || errno != ENOENT))
+    {
+        CuvsLegacyPendingWrite prior;
+        bool have_prior = cuvs_legacy_pg_pending_read(build_oid, &prior);
+        if (have_prior && prior.heap_rfn == heap->rd_rel->relfilenode)
+        {
+            uint32_t prior_phase = cuvs_legacy_xid_status(prior.xid);
+            uint32_t prior_rfn = prior_phase == CUVS_LEGACY_REINDEX_COMMIT ? prior.new_rfn :
+                prior_phase == CUVS_LEGACY_REINDEX_ABORT ? prior.old_rfn : 0;
+            if (!prior_rfn || cuvs_replay_legacy_reindex_rfn(index, prior_rfn))
+                ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                errmsg("could not settle prior legacy REINDEX recovery before REINDEX")));
+        }
+        else if (have_prior && prior.heap_rfn != heap->rd_rel->relfilenode)
+        {
+            cuvs_queue_legacy_discard(build_oid, index->rd_rel->relfilenode, heap->rd_rel->relfilenode);
+            return;
+        }
+        else
+        {
+            snprintf(path, sizeof(path), "%s/%u_%u.relfilenode", cuvs_index_dir, MyDatabaseId, build_oid);
+            FILE *rec = fopen(path, "r");
+            int cnt = rec ? fscanf(rec, "%u %u %u", &saved_heap, &saved_table, &saved_index) : 0;
+            if (rec)
+                fclose(rec);
+            if (cnt == 3 && saved_heap != heap->rd_rel->relfilenode)
+            {
+                cuvs_queue_legacy_discard(build_oid, index->rd_rel->relfilenode, heap->rd_rel->relfilenode);
+                return;
+            }
+            ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                            errmsg("could not settle prior legacy REINDEX recovery before REINDEX")));
+        }
     }
     /* WBS 1.3.19: a sharded-to-sharded REINDEX preserves the fixed-name
      * generation in place and publishes into an immutable *.generations/g<rfn>
@@ -978,7 +1313,7 @@ cuvs_prepare_legacy_build(Relation heap, Relation index, Oid build_oid, bool con
     fclose(record);
     if (count == 3 && saved_index && saved_index != index->rd_rel->relfilenode &&
         saved_heap == heap->rd_rel->relfilenode && saved_table == RelationGetRelid(heap))
-        cuvs_prepare_legacy_reindex(build_oid, index->rd_rel->relfilenode,
+        cuvs_prepare_legacy_reindex(build_oid, saved_index, index->rd_rel->relfilenode,
                                     heap->rd_rel->relfilenode, !is_cagra);
 }
 
@@ -1173,8 +1508,10 @@ cuvs_xact_callback(XactEvent event, void *arg)
             }
 #endif
             rc = cuvs_ipc_drop(cuvs_socket_path, MyDatabaseId, pd->oid);
-            if (rc != CUVS_STATUS_OK && !pd->empty_rebuild)   /* an old build left by a rebuild with no rows is not used (its
-                                                               * record no longer matches); it is only not reclaimed until REINDEX */
+            if (rc == CUVS_STATUS_OK)
+                cuvs_legacy_pg_clear_any(pd->oid);
+            else if (!pd->empty_rebuild)   /* an old build left by a rebuild with no rows is not used (its
+                                            * record no longer matches); it is only not reclaimed until REINDEX */
                 ereport(WARNING,
                         (errmsg("pg_cuvs: daemon DROP-notify failed for index %u (status %d)",
                                 pd->oid, rc),
@@ -3251,23 +3588,72 @@ static bool cuvs_build_refused(Relation indexRel);
 #include "cuvs_legacy_replay_test.h"
 
 
+/* Serialize same-UID flat/ivfpq legacy REINDEX abort recovery per index.
+ * Holds ShareLock(heap) and restore.lock across PG sidecar restore, daemon
+ * ABORT publication, and archive cleanup; concurrent readers hit EWOULDBLOCK
+ * and are fenced to the exact heap scan. */
+static bool
+cuvs_replay_legacy_pg_abort(Relation index, unsigned old_rfn, unsigned new_rfn,
+                            uint32 heap_rfn, uint64_t xid, bool check_index_rfn)
+{
+    Oid oid = RelationGetRelid(index);
+    Oid heap = index->rd_index->indrelid;
+    volatile int lock_fd = -1;
+    volatile bool fence = true;
+
+#ifdef CUVS_TEST_HOOKS
+    cuvs_test_latch_gate("CUVS_TEST_LEGACY_REPLAY_PRELOCK_GATE");
+#endif
+    if (!ConditionalLockRelationOid(heap, ShareLock))
+        return true;
+    PG_TRY();
+    {
+        if ((!check_index_rfn || index->rd_rel->relfilenode == old_rfn) &&
+            cuvs_heap_rfn_of(index) == heap_rfn)
+        {
+            int lfd = -1;
+            int rrc = cuvs_legacy_pg_restore_locked(oid, xid, new_rfn, heap_rfn, &lfd);
+            lock_fd = lfd;
+            if (rrc == 0)
+                fence = false;
+            else if (rrc > 0)
+            {
+                int rc = cuvs_ipc_legacy_reindex(cuvs_socket_path, CUVS_LEGACY_REINDEX_ABORT,
+                                                 MyDatabaseId, oid, new_rfn, heap_rfn, xid,
+                                                 GetSystemIdentifier(), NULL, 0);
+                if (rc == CUVS_STATUS_OK)
+                {
+                    cuvs_legacy_pg_clear(oid, xid);
+                    fence = false;
+                }
+            }
+        }
+    }
+    PG_FINALLY();
+    {
+        if (lock_fd >= 0)
+            close(lock_fd);
+        UnlockRelationOid(heap, ShareLock);
+    }
+    PG_END_TRY();
+    return fence;
+}
+
 /* Return true while the intent must still fence the index path. Only a
  * backend with the matching catalog identity and a definite full-XID
  * outcome can request replay. The caller holds an index relation lock. */
 static bool
-cuvs_replay_legacy_reindex(Relation index, CuvsIndexAmCache *cache)
+cuvs_replay_legacy_reindex_rfn(Relation index, uint32_t expected_index_rfn)
 {
     char dir[MAXPGPATH], description[128], extra;
     struct stat st;
     unsigned old_rfn, new_rfn;
     unsigned long long xid;
-    uint32_t index_rfn, heap_rfn, phase;
+    uint32_t index_rfn, heap_rfn, phase, xid_phase;
+    bool check_index_rfn = (expected_index_rfn == 0);
     Oid oid = RelationGetRelid(index);
-    FullTransactionId full_xid;
-    char *status;
-    Datum value;
+    CuvsIndexAmCache *cache;
     int rc;
-    LOCAL_FCINFO(status_fcinfo, 1);
 
     if (!cuvs_index_dir || !cuvs_index_dir[0] || !cuvs_socket_path || !cuvs_socket_path[0])
         return false;
@@ -3284,11 +3670,12 @@ cuvs_replay_legacy_reindex(Relation index, CuvsIndexAmCache *cache)
     if (index->rd_rel->relam == get_am_oid("cagra", true) && cuvs_cagra_has_pages(index))
         return false;
 #endif
+    cache = cuvs_index_amcache(index);
     cache->identity_checked = false;
     if (rc != 0 || !S_ISDIR(st.st_mode) || RecoveryInProgress())
         return true;
 
-    index_rfn = index->rd_rel->relfilenode;
+    index_rfn = check_index_rfn ? index->rd_rel->relfilenode : expected_index_rfn;
     heap_rfn = cuvs_heap_rfn_of(index);
     rc = cuvs_ipc_legacy_reindex(cuvs_socket_path, CUVS_LEGACY_REINDEX_QUERY,
                                 MyDatabaseId, oid, index_rfn, heap_rfn, 0,
@@ -3299,25 +3686,12 @@ cuvs_replay_legacy_reindex(Relation index, CuvsIndexAmCache *cache)
         sscanf(description, "%u %u %llu %c", &old_rfn, &new_rfn, &xid, &extra) != 3)
         return true;
 
-    full_xid = FullTransactionIdFromU64(xid);
-    if (!TransactionIdIsNormal(XidFromFullTransactionId(full_xid)) ||
-        !FullTransactionIdPrecedes(full_xid, ReadNextFullTransactionId()))
-        return true;
-    /* Use PostgreSQL's CLOG truncation and epoch checks. It returns NULL
-     * when the full XID is too old to determine. */
-    InitFunctionCallInfoData(*status_fcinfo, NULL, 1, InvalidOid, NULL, NULL);
-    status_fcinfo->args[0].value = UInt64GetDatum(xid);
-    status_fcinfo->args[0].isnull = false;
-    value = pg_xact_status(status_fcinfo);
-    if (status_fcinfo->isnull)
-        return true;
-    status = TextDatumGetCString(value);
+    xid_phase = cuvs_legacy_xid_status(xid);
     phase = 0;
-    if (index_rfn == new_rfn && strcmp(status, "committed") == 0)
+    if (index_rfn == new_rfn && xid_phase == CUVS_LEGACY_REINDEX_COMMIT)
         phase = CUVS_LEGACY_REINDEX_COMMIT;
-    else if (index_rfn == old_rfn && strcmp(status, "aborted") == 0)
+    else if (index_rfn == old_rfn && xid_phase == CUVS_LEGACY_REINDEX_ABORT)
         phase = CUVS_LEGACY_REINDEX_ABORT;
-    pfree(status);
     if (!phase)
         return true;
     if (phase == CUVS_LEGACY_REINDEX_ABORT)
@@ -3325,13 +3699,12 @@ cuvs_replay_legacy_reindex(Relation index, CuvsIndexAmCache *cache)
         char path[MAXPGPATH];
         if (st.st_uid != geteuid() ||
             (cuvs_daemon_uid >= 0 && (uid_t)cuvs_daemon_uid != geteuid()))
-            return cuvs_test_replay_split(index, old_rfn, new_rfn, heap_rfn, xid);
+            return cuvs_test_replay_split(index, old_rfn, new_rfn, heap_rfn, xid, check_index_rfn);
         snprintf(path, sizeof(path), "%s/needs-selection", dir);
         if (lstat(path, &st) == 0)
-            return cuvs_test_replay_dirty(index, dir, old_rfn, new_rfn, heap_rfn, xid);
-        if (index->rd_rel->relam != get_am_oid("cagra", true) &&
-            !cuvs_legacy_pg_restore(oid, xid))
-            return true;
+            return cuvs_test_replay_dirty(index, dir, old_rfn, new_rfn, heap_rfn, xid, check_index_rfn);
+        if (index->rd_rel->relam != get_am_oid("cagra", true))
+            return cuvs_replay_legacy_pg_abort(index, old_rfn, new_rfn, heap_rfn, xid, check_index_rfn);
     }
 
     rc = cuvs_ipc_legacy_reindex(cuvs_socket_path, phase, MyDatabaseId, oid, new_rfn,
@@ -3339,6 +3712,13 @@ cuvs_replay_legacy_reindex(Relation index, CuvsIndexAmCache *cache)
     if (rc == CUVS_STATUS_OK)
         cuvs_legacy_pg_clear(oid, xid);
     return rc != CUVS_STATUS_OK;
+}
+
+static bool
+cuvs_replay_legacy_reindex(Relation index, CuvsIndexAmCache *cache)
+{
+    (void) cache;
+    return cuvs_replay_legacy_reindex_rfn(index, 0);
 }
 
 static bool
@@ -9926,10 +10306,27 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
         struct stat st;
         Oid oid = RelationGetRelid(indexRel);
         snprintf(path, sizeof(path), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, oid);
-        if ((lstat(path, &st) == 0 || errno != ENOENT) &&
-            cuvs_replay_legacy_reindex(indexRel, cuvs_index_amcache(indexRel)))
-            ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-                            errmsg("pg_cuvs: awaiting a legacy REINDEX outcome")));
+        if (lstat(path, &st) == 0 || errno != ENOENT)
+        {
+            CuvsLegacyPendingWrite pending;
+            bool have_pending = cuvs_legacy_pg_pending_read(oid, &pending);
+            if (have_pending && pending.heap_rfn == heapRel->rd_rel->relfilenode &&
+                pending.new_rfn == indexRel->rd_rel->relfilenode)
+            {
+                /* Same-transaction INSERT after REINDEX on the new generation. */
+                if (!cuvs_build_current_ex(indexRel, false))
+                    ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                    errmsg("pg_cuvs: the new REINDEX generation is unavailable")));
+            }
+            else if (have_pending && pending.heap_rfn != heapRel->rd_rel->relfilenode)
+            {
+                /* Heap was rewritten (e.g. TRUNCATE + INSERT before REINDEX): the
+                 * prior-heap build is already mismatched and ignored below. */
+            }
+            else if (cuvs_replay_legacy_reindex(indexRel, cuvs_index_amcache(indexRel)))
+                ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                errmsg("pg_cuvs: awaiting a legacy REINDEX outcome")));
+        }
     }
 
     /* the build is not the catalog's index (rebuilt, truncated or rolled back since, or no record): nothing to add to it. The
@@ -10453,6 +10850,26 @@ cuvs_cagra_report_compact_width(Relation index, bool keep_width, int degree,
 }
 #endif
 
+static void
+cuvs_vacuum_settle_legacy_reindex(Relation indexRel)
+{
+    Oid index_oid = RelationGetRelid(indexRel);
+    char intent_path[MAXPGPATH];
+    struct stat intent_st;
+
+    if (!cuvs_am_has_daemon_entry(indexRel->rd_rel->relam) || !cuvs_index_dir || !cuvs_index_dir[0] ||
+        strcmp(cuvs_resolve_index_dir_rel(indexRel), cuvs_index_dir) != 0)
+        return;
+    snprintf(intent_path, sizeof(intent_path), "%s/.legacy-reindex-%u-%u",
+             cuvs_index_dir, MyDatabaseId, index_oid);
+    if ((lstat(intent_path, &intent_st) == 0 || errno != ENOENT) &&
+        cuvs_replay_legacy_reindex(indexRel, cuvs_index_amcache(indexRel)))
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pg_cuvs: cannot vacuum while legacy REINDEX recovery is pending"),
+                 errhint("Ensure the pg_cuvs daemon is running and retry VACUUM after legacy REINDEX recovery completes.")));
+}
+
 /* ambulkdelete: Phase 3A-4 records dead TIDs as tombstones instead of
  * unconditionally marking stale. Falls back to mark-stale if tombstone
  * append fails or exceeds the cap. */
@@ -10471,6 +10888,8 @@ cuvs_ambulkdelete(IndexVacuumInfo *info, IndexBulkDeleteResult *stats,
         cuvs_cagra_require_legacy(info->index);
 #endif
     }
+
+    cuvs_vacuum_settle_legacy_reindex(indexRel);
 
 
     if (stats == NULL)
@@ -10633,6 +11052,8 @@ cuvs_amvacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
         cuvs_cagra_require_legacy(info->index);
 #endif
     }
+
+    cuvs_vacuum_settle_legacy_reindex(indexRel);
 
 
     if (!cuvs_vacuum_cleanup_considers_compact(info->analyze_only,

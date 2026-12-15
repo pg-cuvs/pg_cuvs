@@ -34,8 +34,24 @@ fi
 STAGE_DIR=$(mktemp -d /tmp/cuvs_wbs1323_bin.XXXXXX) || exit 1
 chmod 0755 "$STAGE_DIR"
 SERVER_BIN="$STAGE_DIR/pg_cuvs_server_test"
+DAEMON_PIDFILE="$STAGE_DIR/daemon.pid"
 install -m 755 "$BUILD_DIR/pg_cuvs_server_test" "$SERVER_BIN" || { rm -rf "$STAGE_DIR"; exit 1; }
-trap 'pkill -9 -f "$SERVER_BIN" 2>/dev/null || true; rm -rf "$STAGE_DIR"' EXIT
+kill_daemons() {
+  if [ -f "$DAEMON_PIDFILE" ]; then
+    dpid=$(cat "$DAEMON_PIDFILE" 2>/dev/null || true)
+    [ -n "$dpid" ] && kill -9 "$dpid" 2>/dev/null || true
+    rm -f "$DAEMON_PIDFILE"
+  fi
+  for p in /proc/[0-9]*/cmdline; do
+    [ -r "$p" ] || continue
+    if tr '\0' ' ' < "$p" 2>/dev/null | grep -Fq "$SERVER_BIN"; then
+      pid=${p#/proc/}; pid=${pid%/cmdline}
+      kill -9 "$pid" 2>/dev/null || true
+    fi
+  done
+  [ -n "${SOCK:-}" ] && rm -f "$SOCK"
+}
+trap 'kill_daemons; rm -rf "$STAGE_DIR"' EXIT
 
 if command -v groupadd >/dev/null 2>&1; then
   getent group cuvsgrp >/dev/null 2>&1 || groupadd -g 10050 cuvsgrp
@@ -57,10 +73,6 @@ run_pg_cmd() {
   su -s /bin/sh postgres -c "PATH='$PG_BIN':\$PATH PGHOST='$PGDATA' PGPORT='$PG_PORT' $1"
 }
 PSQL="run_pg_cmd"
-
-kill_daemons() {
-  pkill -9 -f "$SERVER_BIN" 2>/dev/null || true
-}
 
 setup_env() {
   NAME="$1"; DUSER="$2"; DIR_OWNER="$3"; DIR_MODE="$4"; DUID="$5"; MAX_PREP="${6:-0}"
@@ -99,8 +111,9 @@ start_d() {
   NAME="$1"; DUSER="$2"
   kill_daemons
   sleep 0.2
-  rm -f "$SOCK"
-  su -s /bin/sh "$DUSER" -c "umask 007; '$SERVER_BIN' --socket '$SOCK' --index-dir '$IDXDIR' >>'/tmp/daemon_1323_${NAME}.log' 2>&1 &"
+  rm -f "$SOCK" "$DAEMON_PIDFILE"
+  touch "$DAEMON_PIDFILE" && chown "$DUSER" "$DAEMON_PIDFILE"
+  su -s /bin/sh "$DUSER" -c "umask 007; echo \$\$ > '$DAEMON_PIDFILE'; exec '$SERVER_BIN' --socket '$SOCK' --index-dir '$IDXDIR' >>'/tmp/daemon_1323_${NAME}.log' 2>&1" &
   for _ in $(seq 1 25); do
     [ -S "$SOCK" ] && { chmod 0660 "$SOCK"; return 0; }
     sleep 0.2

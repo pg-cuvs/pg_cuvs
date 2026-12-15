@@ -187,6 +187,9 @@ PG_CPPFLAGS    = -I$(CUVS_INCLUDE) -I$(CUVS_RAPIDS_INCLUDE) -I./src
 ifeq ($(CUVS_PAGE_FORMAT),1)
 PG_CPPFLAGS += -DCUVS_PAGE_FORMAT
 endif
+ifeq ($(CUVS_TEST_HOOKS),1)
+PG_CPPFLAGS += -DCUVS_TEST_HOOKS
+endif
 PG_CPPFLAGS += $(CUVS_FOLD_PRODUCT_CPPFLAGS)
 # A statement added before the body of an unbraced if silently moves out of it; -Wall warns, this fails.
 PG_CFLAGS     += -Werror=misleading-indentation
@@ -1186,6 +1189,10 @@ test-legacy-split-uid: all $(SERVER_TEST_BIN)
 test-flat-ivfpq-reindex-recovery: all $(SERVER_TEST_BIN)
 	BUILD_DIR=$(CURDIR) sh test/unit/test_flat_ivfpq_reindex_recovery.sh
 .PHONY: test-flat-ivfpq-reindex-recovery
+
+test-flat-ivfpq-reindex-race: all $(SERVER_TEST_BIN)
+	BUILD_DIR=$(CURDIR) sh test/unit/test_flat_ivfpq_reindex_race.sh
+.PHONY: test-flat-ivfpq-reindex-race
 
 # Focused source-conversion regression. Also runs in both regression tiers.
 installcheck-hnsw-source:
