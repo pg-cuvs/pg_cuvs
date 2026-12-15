@@ -176,8 +176,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          # pgvector is pinned to 0.8.x: pgdg now ships 1.0.0, whose on-disk HNSW/IVFFlat
+          # formats pg_cuvs does not support yet (export refuses it by design).
           sudo apt-get install -y postgresql-16 postgresql-server-dev-16 \
-              postgresql-16-pgvector gcc make ccache \
+              'postgresql-16-pgvector=0.8.*' gcc make ccache \
               libcurl4-openssl-dev libssl-dev   # daemon objstore client (curl/ssl)
 
       - name: Build + install (CPU shim, no CUDA)
@@ -451,8 +453,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          # pgvector pinned to 0.8.x, see the Tier 1 install step.
           sudo apt-get install -y postgresql-16 postgresql-server-dev-16 \
-              postgresql-16-pgvector gcc make strace libcurl4-openssl-dev libssl-dev
+              'postgresql-16-pgvector=0.8.*' gcc make strace libcurl4-openssl-dev libssl-dev
 
       - name: Page format, WAL mutations and mixed-build regression
         timeout-minutes: 25
