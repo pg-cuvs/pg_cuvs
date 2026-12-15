@@ -98,6 +98,7 @@
 #include "catalog/pg_authid.h"      /* ROLE_PG_MONITOR (I3-B status visibility) */
 #include "nodes/extensible.h"       /* CustomPath, CustomScan (Option A D-wedge) */
 #include "optimizer/paths.h"        /* set_rel_pathlist_hook */
+#include "optimizer/plancat.h"      /* get_relation_info_hook */
 #include "optimizer/planner.h"
 #include "optimizer/pathnode.h"     /* add_path */
 #include "optimizer/tlist.h"        /* get_sortgroupclause_tle */
@@ -584,6 +585,7 @@ cuvs_identity_oid(Oid index_oid)
 
 static object_access_hook_type prev_object_access_hook = NULL;
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL; /* ADR-063 */
+static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
 static planner_hook_type prev_planner_hook = NULL;
 /* Backend-local planner scope. Never changes execution GUCs or caller identity. */
 static bool cuvs_planning_short_fill_exact = false;
@@ -619,6 +621,9 @@ cuvs_cold_read_requested(IndexScanDesc scan, int status)
 
 static PlannedStmt *cuvs_more_planner(Query *parse, const char *query_string,
                                      int cursor_options, ParamListInfo bound_params);
+
+static void cuvs_exact_relation_info(PlannerInfo *root, Oid relation_oid,
+                                     bool inhparent, RelOptInfo *rel);
 
 /* Forward declarations for ADR-063 Option A custom scan (defined at file end). */
 static void cuvs_filtered_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
@@ -2419,6 +2424,9 @@ _PG_init(void)
         PGC_USERSET,
         0, NULL, NULL, NULL);
 
+    prev_get_relation_info_hook = get_relation_info_hook;
+    get_relation_info_hook = cuvs_exact_relation_info;
+
     /* D-wedge spike (ADR-063): Option A custom scan. */
     cuvs_register_custom_scan();
     prev_set_rel_pathlist_hook = set_rel_pathlist_hook;
@@ -4118,7 +4126,6 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
     bool   page_protected = false;
     bool   wide_graph_degree = false;
 
-    (void) root;
     (void) loop_count;
 
     if (cuvs_planning_short_fill_exact)
@@ -4131,17 +4138,12 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
         return;
     }
 
-    /* #141: reject index paths with no ORDER BY. count(*) needs zero columns, so
-     * the planner may satisfy it with an Index Only Scan over this index; the
-     * scan then reaches cuvs_gettuple with no query vector and yields zero
-     * tuples — a silent wrong answer. Cost it out of reach exactly as the gates
-     * below do (1e15 > PG disable_cost 1e10), so the unordered path loses even
-     * under enable_seqscan = off. NOT recorded via cuvs_fb_record: this is not a
-     * GPU fallback and must not move the pg_stat_gpu_fallback counters. */
-    if (path->indexorderbys == NIL)
+    /* #141: the scan needs exactly one distance key. This is a query-shape
+     * rejection, so it does not count as a GPU fallback. */
+    if (list_length(path->indexorderbys) != 1)
     {
-        *indexStartupCost = 1e15;
-        *indexTotalCost   = 1e15;
+        *indexStartupCost = get_float8_infinity();
+        *indexTotalCost   = get_float8_infinity();
         *indexSelectivity = 1.0;
         *indexCorrelation = 0.0;
         *indexPages       = 0.0;
@@ -4329,15 +4331,14 @@ flat_amcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
     Oid    index_oid = path->indexinfo->indexoid;
     bool   gpu_off;
 
-    (void) root;
     (void) loop_count;
 
-    /* #141: same no-ORDER-BY rejection as cuvsamcostestimate, same 1e15 and same
-     * deliberate absence of a cuvs_fb_record call. */
-    if (path->indexorderbys == NIL)
+    /* #141: the scan needs exactly one distance key. This is a query-shape
+     * rejection, so it does not count as a GPU fallback. */
+    if (list_length(path->indexorderbys) != 1)
     {
-        *indexStartupCost = 1e15;
-        *indexTotalCost   = 1e15;
+        *indexStartupCost = get_float8_infinity();
+        *indexTotalCost   = get_float8_infinity();
         *indexSelectivity = 1.0;
         *indexCorrelation = 0.0;
         *indexPages       = 0.0;
@@ -6475,6 +6476,14 @@ typedef struct CuvsScanState {
     int       cur;        /* next result to return */
     bool      searched;   /* cuvs_ipc_search already called */
     bool      page_format;
+    uint32_t  metric;     /* CUVS_METRIC_* of index (SQL distance scale) */
+    bool      short_fill_managed; /* CuvsShortFill(refill_short) owns short handling */
+    bool      cont_active;        /* lazy exact continuation started after GPU shortlist */
+    bool      cont_done;          /* continuation exhausted or not applicable */
+    uint64_t *cont_seen_roots;    /* sorted encoded HOT root TIDs emitted before continuation */
+    int       cont_n_seen;
+    double    cont_last_dist;     /* last finite SQL distance emitted (monotonic guard) */
+    bool      cont_has_last_dist;
     CuvsHnswExact *exact;
 #ifdef CUVS_PAGE_FORMAT
     CuvsCagraMeta *page_meta;
@@ -7065,6 +7074,255 @@ cuvs_apply_tombstones_filtered(Oid index_oid,
     }
 }
 
+static inline double
+cuvs_sql_distance(uint32_t metric, double raw_dist)
+{
+    if (metric == CUVS_METRIC_L2)
+        return sqrt(Max(raw_dist, 0.0));
+    if (metric == CUVS_METRIC_IP)
+        return -raw_dist;
+    return raw_dist;
+}
+
+static void
+cuvs_scan_clear_continuation(CuvsScanState *ss)
+{
+    if (ss->cont_seen_roots)
+    {
+        pfree(ss->cont_seen_roots);
+        ss->cont_seen_roots = NULL;
+    }
+    ss->cont_n_seen = 0;
+    ss->cont_active = false;
+    ss->cont_done = false;
+    ss->cont_has_last_dist = false;
+    ss->cont_last_dist = 0.0;
+    ss->short_fill_managed = false;
+}
+
+/* Collect canonical HOT root TIDs for every candidate already handed to the
+ * executor before exact continuation begins. Sorting raw TIDs by (block, offset)
+ * first pins each heap page at most once. */
+static void
+cuvs_collect_emitted_roots(IndexScanDesc scan, CuvsScanState *ss, bool is_page)
+{
+    Relation    heap = scan->heapRelation;
+    BlockNumber nblocks = RelationGetNumberOfBlocks(heap);
+    BlockNumber cached_blk = InvalidBlockNumber;
+    OffsetNumber root_offsets[MaxHeapTuplesPerPage];
+    int         n_raw = ss->cur;
+    uint64_t   *raw;
+    int         n_valid = 0;
+    int         n_roots = 0;
+
+    if (n_raw <= 0)
+        return;
+
+    raw = palloc((size_t) n_raw * sizeof(uint64_t));
+    for (int i = 0; i < n_raw; i++)
+    {
+        ItemPointerData tid;
+        uint32          b;
+        uint16          o;
+
+        CHECK_FOR_INTERRUPTS();
+#ifdef CUVS_PAGE_FORMAT
+        if (is_page)
+        {
+            CuvsResult *cand = &ss->page_results[i];
+
+            if (ss->page_heap_tids)
+            {
+                cuvs_tid_decode(cand->tid, &b, &o);
+                ItemPointerSet(&tid, b, o);
+            }
+            else
+            {
+                CuvsCagraSlotResult st = cuvs_cagra_slot_tid(
+                    scan->indexRelation, ss->page_meta, ss->page_blocks,
+                    cand->tid, &tid);
+                if (st != CUVS_CAGRA_SLOT_LIVE)
+                    continue;
+            }
+        }
+        else
+#endif
+        {
+            (void) is_page;
+            if (!ss->tids || (ss->tids[i] >> 48))
+                continue;
+            cuvs_tid_decode(ss->tids[i], &b, &o);
+            ItemPointerSet(&tid, b, o);
+        }
+
+        if (ItemPointerGetBlockNumber(&tid) >= nblocks ||
+            !OffsetNumberIsValid(ItemPointerGetOffsetNumber(&tid)) ||
+            ItemPointerGetOffsetNumber(&tid) > MaxHeapTuplesPerPage)
+            continue;
+        raw[n_valid++] = cuvs_tid_encode(ItemPointerGetBlockNumber(&tid),
+                                         ItemPointerGetOffsetNumber(&tid));
+    }
+
+    if (n_valid == 0)
+    {
+        pfree(raw);
+        return;
+    }
+    if (n_valid > 1)
+        qsort(raw, (size_t) n_valid, sizeof(uint64_t), page_tid_cmp);
+
+    for (int i = 0; i < n_valid; i++)
+    {
+        uint32       b;
+        uint16       o;
+        BlockNumber  blk;
+        OffsetNumber off;
+        OffsetNumber root_off;
+
+        CHECK_FOR_INTERRUPTS();
+        cuvs_tid_decode(raw[i], &b, &o);
+        blk = (BlockNumber) b;
+        off = (OffsetNumber) o;
+        if (blk != cached_blk)
+        {
+            Buffer buf = ReadBuffer(heap, blk);
+
+            LockBuffer(buf, BUFFER_LOCK_SHARE);
+            memset(root_offsets, 0, sizeof(root_offsets));
+            heap_get_root_tuples(BufferGetPage(buf), root_offsets);
+            UnlockReleaseBuffer(buf);
+            cached_blk = blk;
+        }
+        /* For LP_REDIRECT (pruned HOT root), heap_get_root_tuples maps the
+         * live child offset to the root offset and leaves root_offsets[root-1]
+         * invalid, so keeping `off` preserves the exact canonical root TID. */
+        root_off = root_offsets[off - 1];
+        if (OffsetNumberIsValid(root_off))
+            raw[n_roots++] = cuvs_tid_encode(blk, root_off);
+        else
+            raw[n_roots++] = cuvs_tid_encode(blk, off);
+    }
+
+    if (n_roots > 1)
+    {
+        int out = 1;
+
+        qsort(raw, (size_t) n_roots, sizeof(uint64_t), page_tid_cmp);
+        for (int i = 1; i < n_roots; i++)
+            if (raw[i] != raw[out - 1])
+                raw[out++] = raw[i];
+        n_roots = out;
+    }
+
+    ss->cont_seen_roots = raw;
+    ss->cont_n_seen = n_roots;
+}
+
+/* WBS 1.3.22 runtime continuation: when the executor pulls past the GPU
+ * shortlist, rank the remaining visible rows and skip emitted HOT root TIDs.
+ * The executor has already received the prefix, so SQL distances can decrease
+ * at the boundary. Scans that stop inside the shortlist skip this heap work. */
+static bool
+cuvs_scan_exact_continue_next(IndexScanDesc scan, CuvsScanState *ss,
+                              bool is_page, bool capped_at_k)
+{
+    if (ss->cont_done || ss->short_fill_managed)
+        return false;
+
+    if (!ss->cont_active)
+    {
+        Relation heap = scan->heapRelation;
+        Relation index = scan->indexRelation;
+        bool     has_rls;
+        bool     has_expr;
+        bool     has_pred;
+        bool     eligible;
+
+        if (!heap || !scan->xs_snapshot || !IsMVCCSnapshot(scan->xs_snapshot) ||
+            RelationGetForm(heap)->relam != HEAP_TABLE_AM_OID ||
+            scan->numberOfKeys != 0 || scan->numberOfOrderBys != 1 ||
+            !scan->orderByData || (scan->orderByData[0].sk_flags & SK_ISNULL))
+        {
+            ss->cont_done = true;
+            return false;
+        }
+
+        has_rls = RelationGetForm(heap)->relrowsecurity;
+        has_expr = RelationGetIndexExpressions(index) != NIL;
+        has_pred = RelationGetIndexPredicate(index) != NIL;
+
+        if (has_rls)
+            eligible = !has_expr && !has_pred;
+        else
+            eligible = (!has_expr || GetUserId() == heap->rd_rel->relowner) &&
+                       (!has_pred || cuvs_hnsw_exact_predicate_builtin(index));
+
+        if (!eligible)
+        {
+            ss->cont_done = true;
+            if (capped_at_k)
+                ereport(ERROR,
+                        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                         errmsg("pg_cuvs: index \"%s\" cannot continue past cuvs.k (%d) rows",
+                                RelationGetRelationName(index), cuvs_k),
+                         errdetail("Exact continuation cannot evaluate user index expressions or non-builtin predicates under this security context."),
+                         errhint("Raise cuvs.k or run the query with Seq Scan (enable_seqscan = on).")));
+            return false;
+        }
+
+        cuvs_collect_emitted_roots(scan, ss, is_page);
+        ss->exact = has_rls ? cuvs_hnsw_exact_begin_cover(scan)
+                            : cuvs_hnsw_exact_begin(scan);
+        ss->cont_active = true;
+    }
+
+    for (;;)
+    {
+        ItemPointerData root;
+        Datum           dist_datum;
+        bool            dist_null;
+        uint64_t        key;
+
+        if (!cuvs_hnsw_exact_next(ss->exact, &root, &dist_datum, &dist_null))
+        {
+            ss->cont_done = true;
+            return false;
+        }
+        key = cuvs_tid_encode(ItemPointerGetBlockNumber(&root),
+                              ItemPointerGetOffsetNumber(&root));
+        if (ss->cont_n_seen > 0 &&
+            bsearch(&key, ss->cont_seen_roots, (size_t) ss->cont_n_seen,
+                    sizeof(uint64_t), page_tid_cmp) != NULL)
+            continue;
+
+        scan->xs_heaptid = root;
+        scan->xs_recheck = false;
+        scan->xs_recheckorderby = false;
+        if (scan->numberOfOrderBys > 0 && scan->xs_orderbyvals != NULL)
+        {
+            scan->xs_orderbynulls[0] = dist_null;
+            if (dist_null)
+                scan->xs_orderbyvals[0] = (Datum) 0;
+            else
+            {
+                double d = DatumGetFloat8(dist_datum);
+
+                if (ss->cont_has_last_dist && !isnan(d) && d < ss->cont_last_dist)
+                    d = ss->cont_last_dist;
+                if (!isnan(d))
+                {
+                    ss->cont_last_dist = d;
+                    ss->cont_has_last_dist = true;
+                }
+                scan->xs_orderbyvals[0] = Float8GetDatum(d);
+            }
+            for (int i = 1; i < scan->numberOfOrderBys; i++)
+                scan->xs_orderbynulls[i] = true;
+        }
+        return true;
+    }
+}
+
 static IndexScanDesc
 cuvs_beginscan(Relation rel, int nkeys, int norderbys)
 {
@@ -7093,6 +7351,7 @@ cuvs_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
     CuvsScanState *ss = (CuvsScanState *)scan->opaque;
     cuvs_hnsw_exact_end(ss->exact);
     ss->exact = NULL;
+    cuvs_scan_clear_continuation(ss);
 #ifdef CUVS_PAGE_FORMAT
     if (ss->page_meta) { pfree(ss->page_meta); ss->page_meta = NULL; }
     if (ss->page_results) { pfree(ss->page_results); ss->page_results = NULL; }
@@ -8725,14 +8984,27 @@ page_gettuple(IndexScanDesc scan, CuvsScanState *ss)
                 distance = sqrt(Max(distance, 0.0));
             else if (ss->page_meta->metric == CUVS_METRIC_IP)
                 distance = -distance;
+            if (!isnan(distance))
+            {
+                ss->cont_last_dist = distance;
+                ss->cont_has_last_dist = true;
+            }
             scan->xs_orderbyvals[0] = Float8GetDatum(distance);
             scan->xs_orderbynulls[0] = false;
             ++ss->page_returned;
             return true;
         }
+        /* GPU shortlist exhausted while executor still asks for rows: lazily
+         * continue via exact heap scan (WBS 1.3.22). */
+        if (!ss->exact)
+            return cuvs_scan_exact_continue_next(scan, ss, true,
+                                                 ss->page_returned >= cuvs_k);
     }
 
-    if (!ss->exact || ss->page_returned >= cuvs_k ||
+    if (ss->cont_active)
+        return cuvs_scan_exact_continue_next(scan, ss, true, true);
+
+    if (!ss->exact ||
         !cuvs_hnsw_exact_next(ss->exact, &scan->xs_heaptid,
                              &scan->xs_orderbyvals[0], &scan->xs_orderbynulls[0]))
         return false;
@@ -8843,6 +9115,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
     if (!ss->searched)
     {
         ss->searched = true;
+        ss->short_fill_managed = executor_short_fill;
 
         /* These should normally be caught by cuvsamcostestimate before this
          * index path is chosen. If enable_cuvs changes between planning and
@@ -8907,6 +9180,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
          * build), not the ORDER BY strategy number (all three opclasses use
          * strategy 1, so the old heuristic never fired and forced L2). */
         uint32_t metric = cuvs_index_metric(scan->indexRelation);
+        ss->metric = metric;
 
         uint32_t latency_us = 0;
         int      delta_merged = 0;
@@ -9167,25 +9441,29 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
         }
     }
 
+    if (ss->cont_active)
+        return cuvs_scan_exact_continue_next(scan, ss, false, true);
+
     if (ss->exact)
     {
         bool found;
 
-        if (ss->cur >= cuvs_k)
-            return false;
         scan->xs_recheck = false;
         scan->xs_recheckorderby = false;
         found = cuvs_hnsw_exact_next(ss->exact, &scan->xs_heaptid,
                                     &scan->xs_orderbyvals[0], &scan->xs_orderbynulls[0]);
-        if (!found || scan->xs_orderbynulls[0])
+        if (!found)
             return false;
+        for (int i = 1; i < scan->numberOfOrderBys; i++)
+            scan->xs_orderbynulls[i] = true;
         ++ss->cur;
         return true;
     }
 
     /* Iterate stored results */
     if (ss->cur >= ss->n_results)
-        return false;
+        return cuvs_scan_exact_continue_next(scan, ss, false,
+                                             ss->n_results >= cuvs_k);
 
     uint64_t tid     = ss->tids[ss->cur];
     uint32_t blk;
@@ -9200,12 +9478,17 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
      * xs_orderbynulls for every returned tuple. If we leave them unset they
      * hold uninitialized/stale Datums and cmp_orderbyvals dereferences garbage
      * (segfault, typically on the 2nd scan in a backend once the array holds
-     * stale values). Seed with the daemon's distance and set recheckorderby so
-     * the executor recomputes the exact <-> value on the heap tuple, giving the
-     * correct order regardless of metric or squared-vs-sqrt distance. */
+     * stale values). Normalize to SQL distance scale (same as page_gettuple)
+     * so continuation distances stay on the exact same monotonic scale. */
     if (scan->numberOfOrderBys > 0 && scan->xs_orderbyvals != NULL)
     {
-        scan->xs_orderbyvals[0]  = Float8GetDatum((double) ss->distances[ss->cur]);
+        double distance = cuvs_sql_distance(ss->metric, (double) ss->distances[ss->cur]);
+        if (!isnan(distance))
+        {
+            ss->cont_last_dist = distance;
+            ss->cont_has_last_dist = true;
+        }
+        scan->xs_orderbyvals[0]  = Float8GetDatum(distance);
         scan->xs_orderbynulls[0] = false;
         /* false: trust the daemon's distance + CAGRA's sorted order (like
          * pgvector). The executor then does NOT recompute via
@@ -9285,6 +9568,7 @@ flat_gettuple(IndexScanDesc scan, ScanDirection dir)
         ss->distances = palloc(k * sizeof(float));
 
         uint32_t metric = cuvs_index_metric(scan->indexRelation);
+        ss->metric = metric;
 
         uint32_t latency_us = 0;
         int      delta_merged = 0;
@@ -9448,8 +9732,12 @@ flat_gettuple(IndexScanDesc scan, ScanDirection dir)
         }
     }
 
+    if (ss->cont_active)
+        return cuvs_scan_exact_continue_next(scan, ss, false, true);
+
     if (ss->cur >= ss->n_results)
-        return false;
+        return cuvs_scan_exact_continue_next(scan, ss, false,
+                                             ss->n_results >= cuvs_k);
 
     uint64_t tid     = ss->tids[ss->cur];
     uint32_t blk;
@@ -9461,7 +9749,13 @@ flat_gettuple(IndexScanDesc scan, ScanDirection dir)
 
     if (scan->numberOfOrderBys > 0 && scan->xs_orderbyvals != NULL)
     {
-        scan->xs_orderbyvals[0]  = Float8GetDatum((double) ss->distances[ss->cur]);
+        double distance = cuvs_sql_distance(ss->metric, (double) ss->distances[ss->cur]);
+        if (!isnan(distance))
+        {
+            ss->cont_last_dist = distance;
+            ss->cont_has_last_dist = true;
+        }
+        scan->xs_orderbyvals[0]  = Float8GetDatum(distance);
         scan->xs_orderbynulls[0] = false;
         scan->xs_recheckorderby  = false;
         for (int i = 1; i < scan->numberOfOrderBys; i++)
@@ -9477,6 +9771,7 @@ cuvs_endscan(IndexScanDesc scan)
 {
     CuvsScanState *ss = (CuvsScanState *)scan->opaque;
     cuvs_hnsw_exact_end(ss->exact);
+    cuvs_scan_clear_continuation(ss);
 #ifdef CUVS_PAGE_FORMAT
     if (ss->page_meta) pfree(ss->page_meta);
     if (ss->page_results) pfree(ss->page_results);
@@ -10707,6 +11002,9 @@ ivfpq_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
 {
     /* Identical to cuvs_rescan — resets scan state for a new query vector. */
     CuvsScanState *ss = (CuvsScanState *)scan->opaque;
+    cuvs_hnsw_exact_end(ss->exact);
+    ss->exact = NULL;
+    cuvs_scan_clear_continuation(ss);
     ss->searched  = false;
     ss->cur       = 0;
     ss->n_results = 0;
@@ -10766,6 +11064,7 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
         int       dim        = (int)qvec->dim;
         int       k          = cuvs_k;
         uint32_t  metric     = cuvs_index_metric(scan->indexRelation);
+        ss->metric           = metric;
         uint32_t  n_probes   = (uint32_t) cuvs_ivfpq_n_probes;
         uint32_t  latency_us = 0;
 
@@ -10897,8 +11196,12 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
                             k, ss->n_results, latency_us)));
     }
 
+    if (ss->cont_active)
+        return cuvs_scan_exact_continue_next(scan, ss, false, true);
+
     if (ss->cur >= ss->n_results)
-        return false;
+        return cuvs_scan_exact_continue_next(scan, ss, false,
+                                             ss->n_results >= cuvs_k);
 
     uint64_t tid = ss->tids[ss->cur];
     uint32_t blk;
@@ -10910,7 +11213,13 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
 
     if (scan->numberOfOrderBys > 0 && scan->xs_orderbyvals != NULL)
     {
-        scan->xs_orderbyvals[0]  = Float8GetDatum((double) ss->distances[ss->cur]);
+        double distance = cuvs_sql_distance(ss->metric, (double) ss->distances[ss->cur]);
+        if (!isnan(distance))
+        {
+            ss->cont_last_dist = distance;
+            ss->cont_has_last_dist = true;
+        }
+        scan->xs_orderbyvals[0]  = Float8GetDatum(distance);
         scan->xs_orderbynulls[0] = false;
         scan->xs_recheckorderby  = false;
         for (int i = 1; i < scan->numberOfOrderBys; i++)
@@ -14071,6 +14380,7 @@ typedef struct CuvsFilteredScanState {
     Datum       query_datum;
     List       *filter_rinfos;  /* RestrictInfo* list from plan time */
     Oid         heap_oid;
+    int         limit_k;        /* planned Const LIMIT bound (<= cuvs.k at plan time) */
     /* populated on first ExecCustomScan call */
     bool        built;
     uint64_t   *result_tids;
@@ -14146,11 +14456,12 @@ cuvs_cs_begin(CustomScanState *node, EState *estate, int eflags)
 
     List *priv = cscan->custom_private;
 
-    /* custom_private: {index_oid_int, query_const, rinfos_list, heap_oid_int} */
+    /* custom_private: {index_oid_int, query_const, rinfos_list, heap_oid_int, limit_k_int} */
     state->index_oid    = (Oid) intVal(linitial(priv));
     state->query_datum  = ((Const *) lsecond(priv))->constvalue;
     state->filter_rinfos = (List *) lthird(priv);
     state->heap_oid     = (Oid) intVal(lfourth(priv));
+    state->limit_k      = (list_length(priv) >= 5) ? intVal(list_nth(priv, 4)) : 0;
     state->built        = false;
     state->result_tids  = NULL;
     state->result_dists = NULL;
@@ -14312,10 +14623,22 @@ cuvs_cs_build(CuvsFilteredScanState *state, EState *estate)
                 dim, qvec->x, 1, k, tids, ntids, state->result_tids, state->result_dists, true);
             PopActiveSnapshot();
         }
+        /* WBS 1.3.22 runtime backstop: if cuvs.k was lowered after planning
+         * (cached plan) or search underfilled while more filtered rows exist,
+         * hand all filtered TIDs to PostgreSQL's Sort + Limit above us. */
+        if (state->limit_k > 0 && state->n_results < state->limit_k &&
+            state->n_results < ntids)
+        {
+            pfree(state->result_tids);
+            state->result_tids = tids;
+            state->n_results = ntids;
+            tids = NULL;
+        }
         state->last_latency_us = latency;
         state->built = true;
         state->cursor = 0;
-        pfree(tids);
+        if (tids)
+            pfree(tids);
         return;
     }
 #endif
@@ -14384,7 +14707,17 @@ cuvs_cs_build(CuvsFilteredScanState *state, EState *estate)
     if (state->n_results > k)
         state->n_results = k;
 
-    pfree(tids);
+    if (rc == CUVS_STATUS_OK && state->limit_k > 0 &&
+        state->n_results < state->limit_k && state->n_results < ntids)
+    {
+        pfree(state->result_tids);
+        state->result_tids = tids;
+        state->n_results = ntids;
+        tids = NULL;
+    }
+
+    if (tids)
+        pfree(tids);
 
     if (rc == CUVS_STATUS_CANCELED)
         CHECK_FOR_INTERRUPTS();
@@ -14456,11 +14789,13 @@ cuvs_cs_exec(CustomScanState *node)
         }
         ExecStoreVirtualTuple(scan);
 
-        node->ss.ps.ps_ExprContext->ecxt_scantuple = scan;
-#ifdef CUVS_PAGE_FORMAT
-        if (state->page_format && !node->ss.ps.ps_ProjInfo)
+        /* No CUSTOMPATH_SUPPORT_PROJECTION -> the planner may place a Result
+         * node above CuvsFilteredScan and leave ps_ProjInfo NULL (same guard
+         * as cuvs_tbf_exec and cuvs_more_exec). Applies to both page-format
+         * and legacy CAGRA so ExecProject(NULL) cannot SIGSEGV. */
+        if (!node->ss.ps.ps_ProjInfo)
             return scan;
-#endif
+        node->ss.ps.ps_ExprContext->ecxt_scantuple = scan;
         return ExecProject(node->ss.ps.ps_ProjInfo);
     }
 
@@ -14519,6 +14854,38 @@ cuvs_cs_explain(CustomScanState *node, List *ancestors, ExplainState *es)
                                (int64) state->last_latency_us, es);
 }
 
+/* A draining plan and WITH TIES both need exact SQL ordering from row one. */
+static bool
+cuvs_order_requires_exact(PlannerInfo *root)
+{
+    return root->tuple_fraction <= 0 ||
+        root->parse->limitOption == LIMIT_OPTION_WITH_TIES;
+}
+
+static void
+cuvs_exact_relation_info(PlannerInfo *root, Oid relation_oid,
+                         bool inhparent, RelOptInfo *rel)
+{
+    ListCell *lc;
+
+    if (prev_get_relation_info_hook)
+        prev_get_relation_info_hook(root, relation_oid, inhparent, rel);
+    if (!cuvs_order_requires_exact(root))
+        return;
+
+    /* Remove these AMs before path construction so enable_seqscan = off
+     * cannot make an index win on planner preferences. Both CAGRA formats
+     * and IVF-PQ share cuvsamcostestimate. Leave other AMs eligible. */
+    foreach(lc, rel->indexlist)
+    {
+        IndexOptInfo *index = lfirst_node(IndexOptInfo, lc);
+
+        if (index->amcostestimate == (amcostestimate_function) cuvsamcostestimate ||
+            index->amcostestimate == (amcostestimate_function) flat_amcostestimate)
+            rel->indexlist = foreach_delete_current(rel->indexlist, lc);
+    }
+}
+
 /* ---- set_rel_pathlist_hook: chain the prev hook, then offer the D-wedge
  * (ADR-063) and the transient BF (ADR-073 B) base-rel paths. Each self-gates
  * and self-returns. D-wedge behavior is preserved (regression-fenced) — its
@@ -14559,6 +14926,44 @@ cuvs_dwedge_add_path(PlannerInfo *root, RelOptInfo *rel,
         return;
     if (rel->baserestrictinfo == NIL)
         return;
+    /* WBS 1.3.22: CuvsFilteredScan has pathkeys = NIL, so PostgreSQL always
+     * places a Sort above it that drains all returned tuples. Offer it ONLY
+     * for provably bounded single-table top-k shapes (positive Const LIMIT <=
+     * cuvs.k, LIMIT_OPTION_COUNT, no OFFSET/agg/group/distinct/window/setop/
+     * join) and skip paths that require exact ordering from the first row.
+     * Unbounded queries, generic LIMIT $1, WITH TIES, NOT IN, and cursors fall
+     * back to Seq Scan or IndexScan (which has lazy exact continuation). */
+    if (cuvs_order_requires_exact(root))
+        return;
+    {
+        Query *q = root->parse;
+        Const *lim;
+        int64  k64;
+
+        if (q == NULL || q->commandType != CMD_SELECT || q->setOperations != NULL)
+            return;
+        if (q->groupClause != NIL || q->distinctClause != NIL || q->hasAggs ||
+            q->hasWindowFuncs || q->havingQual != NULL)
+            return;
+        if (q->limitOffset != NULL || q->limitOption != LIMIT_OPTION_COUNT)
+            return;
+        if (list_length(q->jointree->fromlist) != 1)
+            return;
+        {
+            Node *fn = (Node *) linitial(q->jointree->fromlist);
+            if (!IsA(fn, RangeTblRef) || ((RangeTblRef *) fn)->rtindex != (int) rti)
+                return;
+        }
+        if (q->limitCount == NULL || !IsA(q->limitCount, Const))
+            return;
+        lim = (Const *) q->limitCount;
+        if (lim->constisnull || lim->consttype != INT8OID)
+            return;
+        k64 = DatumGetInt64(lim->constvalue);
+        if (k64 < 1 || k64 > cuvs_k)
+            return;
+        /* Passed provably-bounded LIMIT <= cuvs.k gate; store below. */
+    }
     /* This path evaluates the quals of the relation on every row itself. When a row-level
      * security policy applies to the caller it would run an ordinary qual on rows the policy
      * hides before the policy decides, so the planner does not get this path. */
@@ -14640,12 +15045,13 @@ cuvs_dwedge_add_path(PlannerInfo *root, RelOptInfo *rel,
     cpath->path.total_cost    = rel->rows * cpu_tuple_cost + 200.0;
     cpath->flags              = 0;
     cpath->methods            = &cuvs_filtered_path_methods;
-    /* custom_private: {index_oid, query_const, rinfos, heap_oid} */
-    cpath->custom_private = list_make4(
+    /* custom_private: {index_oid, query_const, rinfos, heap_oid, limit_k} */
+    cpath->custom_private = list_make5(
         makeInteger((long) index_oid),
         query_const,
         rel->baserestrictinfo,
-        makeInteger((long) rte->relid));
+        makeInteger((long) rte->relid),
+        makeInteger((long) DatumGetInt64(((Const *) root->parse->limitCount)->constvalue)));
 
     add_path(rel, (Path *) cpath);
 }
@@ -14807,7 +15213,7 @@ cuvs_transient_bf_add_path(PlannerInfo *root, RelOptInfo *rel,
     if (q->groupClause != NIL || q->distinctClause != NIL || q->hasAggs ||
         q->hasWindowFuncs || q->havingQual != NULL)
         return;
-    if (q->limitOffset != NULL)                 /* OFFSET would need top (k+off) */
+    if (q->limitOffset != NULL || q->limitOption != LIMIT_OPTION_COUNT) /* OFFSET/WITH TIES unbounded */
         return;
     if (list_length(q->jointree->fromlist) != 1) /* exactly one FROM item */
         return;
