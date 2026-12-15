@@ -1162,7 +1162,7 @@ LANGUAGE C VOLATILE STRICT;
 COMMENT ON FUNCTION pg_cuvs_build_ivfflat(regclass, text, text, integer, text) IS
   'Build a standard pgvector ivfflat index using GPU IVF-Flat training. '
   'Supports vector (l2/ip/cosine), halfvec (l2/ip/cosine), and bit (hamming, '
-  'column or expression) on verified pgvector 0.7/0.8 formats. Requires table ownership.';
+  'column or expression) on verified pgvector 0.7/0.8/1.0 formats. Requires table ownership.';
 
 -- IVF-PQ exact rerank observability columns on pg_cuvs_index_status()
 -- (append-only after the I3-E column list; EXECUTE stays with PUBLIC and C filters rows).

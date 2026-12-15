@@ -50,3 +50,8 @@ COMMENT ON FUNCTION pg_cuvs_index_status() IS
   'rerank/fallback counters, and the latest fallback reason (NULL for non-ivfpq '
   'kinds; counters and reason are NULL when not resident). Empty when the daemon '
   'is unavailable.';
+
+COMMENT ON FUNCTION pg_cuvs_build_ivfflat(regclass, text, text, integer, text) IS
+  'Build a standard pgvector ivfflat index using GPU IVF-Flat training. '
+  'Supports vector (l2/ip/cosine), halfvec (l2/ip/cosine), and bit (hamming, '
+  'column or expression) on verified pgvector 0.7/0.8/1.0 formats. Requires table ownership.';

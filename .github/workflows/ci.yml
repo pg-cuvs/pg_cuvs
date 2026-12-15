@@ -18,7 +18,7 @@ concurrency:
 #
 # This job used to also run `gcc -fsyntax-only` over three sources, which
 # required installing PostgreSQL solely to obtain `pg_config --cflags`. That
-# check was a strict subset of tier1-shim below (which compiles AND links the
+# check was a strict subset of tier1-shim-matrix below (which compiles AND links the
 # whole tree), and its file list had gone stale — src/pg_cuvs_compaction.c is in
 # OBJS but was never checked. Both it and the PG install are gone; `make
 # test-unit` uses plain $(CC) and never touches PGXS, so an absent pg_config
@@ -31,7 +31,8 @@ jobs:
   # ── Job 0: CI scope ──────────────────────────────────────────────────────
   # On a pull request whose changed files are all documentation (Markdown at the
   # top level, under docs/ and under design/, minus files a test reads; see
-  # .github/scripts/ci-scope.sh), tier1-shim and page-format are skipped. A push
+  # .github/scripts/ci-scope.sh), tier1-shim-matrix, tier1-shim, page-format, and
+  # manual-checks are skipped. A push
   # always runs every job, so main gets a full run after each merge. The heavy
   # jobs skip only when this job succeeded and printed docs_only=true: when it
   # fails, or cannot classify the change, they run.
@@ -136,9 +137,12 @@ jobs:
 # labeling, fail-closed rejects, rev-map build, manifest contract, VRAM-budget
 # control flow) — all GPU-kernel-independent. Approximate-recall regression and
 # real VRAM behavior are Tier 2 only. See design/ci-strategy.md (ADR-067).
-  tier1-shim:
-    # The default build has page format on and keeps the required check name.
-    # The legacy-only build stays covered by a second entry.
+  tier1-shim-matrix:
+    # Matrix rows cover default page-format builds on pgvector 0.8 and 1.0 plus
+    # the legacy (page format off) build on pgvector 0.8. The fixed-name
+    # `tier1-shim` gate job below aggregates all three rows under the required
+    # check name (`Tier 1 — CPU shim (installcheck)`) enforced by main ruleset
+    # 27305110.
     name: Tier 1 — CPU shim (installcheck)${{ matrix.name_suffix }}
     strategy:
       fail-fast: false
@@ -396,7 +400,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: shim-regression-diffs${{ matrix.make_flags && '-page-off' || '' }}
+          name: shim-regression-diffs${{ matrix.cache_suffix }}
           path: |
             test/regression.diffs
             test/*.diffs
@@ -461,6 +465,27 @@ jobs:
         run: |
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           make $PAGE_MAKE_FLAGS test-hnsw-disk-plan-live
+
+  # ── Job 1c: Tier 1 required-check gate (main ruleset 27305110) ────────────
+  # Aggregates all three tier1-shim-matrix rows (pgvector 0.8, pgvector 1.0,
+  # page format off) under the fixed required status check name. Fails if any
+  # matrix row fails, is cancelled, or is unexpectedly skipped; skipped only on
+  # docs-only pull requests (matching tier1-shim-matrix's skip condition).
+  tier1-shim:
+    name: Tier 1 — CPU shim (installcheck)
+    needs: [scope, tier1-shim-matrix]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require all Tier 1 matrix rows to pass
+        env:
+          MATRIX_RESULT: ${{ needs.tier1-shim-matrix.result }}
+        run: |
+          echo "tier1-shim-matrix result: ${MATRIX_RESULT}"
+          if [ "${MATRIX_RESULT}" != "success" ]; then
+            echo "::error::Tier 1 matrix did not succeed (result=${MATRIX_RESULT}); all rows (pgvector 0.8, pgvector 1.0, page format off) must pass."
+            exit 1
+          fi
 
   page-format:
     name: CAGRA page format (CPU shim — pgvector ${{ matrix.pgvector }})
