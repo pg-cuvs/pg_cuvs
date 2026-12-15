@@ -193,7 +193,28 @@ FROM (SELECT id FROM ec_big ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 250
         100
 (1 row)
 
+-- No LIMIT with enable_seqscan = off: escape hatch still routes to index, capped at cuvs.k.
+SELECT count(*) AS no_limit_noseqscan_rows
+FROM (SELECT id FROM ec_big ORDER BY embedding <-> '[1,0,0,0]'::vector) s;
+ no_limit_noseqscan_rows 
+-------------------------
+                     100
+(1 row)
+
 RESET enable_seqscan;
+-- No LIMIT with enable_seqscan = on (N = 300 > cuvs.k = 100): cost estimate
+-- routes to Seq Scan + Sort so all 300 rows are returned (matching pgvector 1.0).
+-- Raise cpu_operator_cost so Seq Scan + Sort would lose to the index without the guard.
+ANALYZE ec_big;
+SET cpu_operator_cost = 5;
+SELECT count(*) AS no_limit_default_rows
+FROM (SELECT id FROM ec_big ORDER BY embedding <-> '[1,0,0,0]'::vector) s;
+ no_limit_default_rows 
+-----------------------
+                   300
+(1 row)
+
+RESET cpu_operator_cost;
 -- ============================================================================
 -- Empty table and single-row table.
 -- ============================================================================

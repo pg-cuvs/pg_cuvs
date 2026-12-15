@@ -10,6 +10,12 @@ exists for 0.9.0.
 
 ## [Unreleased]
 
+### Changed
+
+- **No-`LIMIT` `ORDER BY` planner routing for `cagra`, `ivfpq`, and `flat`**: `cuvsamcostestimate` and `flat_amcostestimate` now cost index paths at `1e15` when `root->tuple_fraction <= 0 && enable_seqscan`, routing distance-ordered queries without `LIMIT` (and queries whose `LIMIT` sits outside a `MATERIALIZED` CTE or barrier subquery) to `Seq Scan + Sort` instead of silently truncating results at `cuvs.k` (default 100). This matches pgvector 1.0's `hnswcostestimate` / `ivfflatcostestimate` rule (`54f7c15`) and aligns `cagra`, `ivfpq`, and `flat` with `pg_cuvs_hnsw`.
+  - **Preserved paths**: queries with `LIMIT` (`ORDER BY ... LIMIT k`), cursors (`cursor_tuple_fraction > 0`), `NOT MATERIALIZED` CTEs / subqueries with propagated `LIMIT`, and `#141` unordered scans keep their existing plans. The query-shape reject does not increment `pg_stat_gpu_fallback`.
+  - **Impact & escape hatch**: queries that previously relied on an outer `LIMIT` above a `MATERIALIZED` CTE or wrapper subquery will switch from truncated GPU index scans to exact `Seq Scan + Sort` (higher latency on large tables); move `LIMIT` inside the ordered subquery/CTE to keep GPU index execution, or set `enable_seqscan = off` when intentionally forcing a `cuvs.k`-capped index scan without `LIMIT`.
+
 ## [0.9.5] - 2026-12-08
 
 Shared-GPU maintenance continuity, transactional legacy REINDEX recovery with immutable shard generations, opt-in fold prefix headroom, separate page checkpoint worker threads, and GPU-trained IVF-Flat export.

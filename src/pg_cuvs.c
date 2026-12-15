@@ -4118,7 +4118,6 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
     bool   page_protected = false;
     bool   wide_graph_degree = false;
 
-    (void) root;
     (void) loop_count;
 
     if (cuvs_planning_short_fill_exact)
@@ -4139,6 +4138,22 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
      * under enable_seqscan = off. NOT recorded via cuvs_fb_record: this is not a
      * GPU fallback and must not move the pg_stat_gpu_fallback counters. */
     if (path->indexorderbys == NIL)
+    {
+        *indexStartupCost = 1e15;
+        *indexTotalCost   = 1e15;
+        *indexSelectivity = 1.0;
+        *indexCorrelation = 0.0;
+        *indexPages       = 0.0;
+        return;
+    }
+
+    /* WBS 1.3.22: reject no-LIMIT ORDER BY index paths when enable_seqscan is on
+     * (matching pgvector 1.0 commit 54f7c15). cagra/ivfpq stop returning rows at
+     * cuvs.k (default 100), so picking an index scan without LIMIT silently
+     * truncates the SQL result. Leaving enable_seqscan = off untouched preserves
+     * the explicit escape hatch, and NOT calling cuvs_fb_record keeps this out of
+     * pg_stat_gpu_fallback (query-shape reject, same convention as #141). */
+    if (root != NULL && root->tuple_fraction <= 0 && enable_seqscan)
     {
         *indexStartupCost = 1e15;
         *indexTotalCost   = 1e15;
@@ -4329,12 +4344,26 @@ flat_amcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
     Oid    index_oid = path->indexinfo->indexoid;
     bool   gpu_off;
 
-    (void) root;
     (void) loop_count;
 
     /* #141: same no-ORDER-BY rejection as cuvsamcostestimate, same 1e15 and same
      * deliberate absence of a cuvs_fb_record call. */
     if (path->indexorderbys == NIL)
+    {
+        *indexStartupCost = 1e15;
+        *indexTotalCost   = 1e15;
+        *indexSelectivity = 1.0;
+        *indexCorrelation = 0.0;
+        *indexPages       = 0.0;
+        return;
+    }
+
+    /* WBS 1.3.22: same no-LIMIT ORDER BY rejection as cuvsamcostestimate
+     * (DUP-SIBLING(cost), matching pgvector 1.0 commit 54f7c15). flat_gettuple
+     * also caps results at cuvs.k, so a no-LIMIT query must route to Seq Scan
+     * when enable_seqscan = on; enable_seqscan = off remains an escape hatch,
+     * and cuvs_fb_record is deliberately not called. */
+    if (root != NULL && root->tuple_fraction <= 0 && enable_seqscan)
     {
         *indexStartupCost = 1e15;
         *indexTotalCost   = 1e15;
