@@ -7,7 +7,7 @@
  * ReadBuffer(P_NEW) + MarkBufferDirty + log_newpage_buffer, following the
  * same page-publishing pattern as src/hnsw_export.c.
  *
- * Supported formats and opclasses (verified against pgvector 0.7/0.8):
+ * Supported formats and opclasses (verified against pgvector 0.7/0.8/1.0):
  *   - vector  : vector_l2_ops, vector_ip_ops, vector_cosine_ops (dim <= 2000)
  *   - halfvec : halfvec_l2_ops, halfvec_ip_ops, halfvec_cosine_ops (dim <= 4000)
  *   - bit     : bit_hamming_ops (column or expression e.g. binary_quantize(v)::bit(D))
@@ -221,6 +221,17 @@ ivf_float_to_half(float f)
 
 /* ---- pgvector extension version & opclass verification ---- */
 
+static bool
+ivf_pgvector_version_supported(const char *version)
+{
+    int major = -1;
+    int minor = -1;
+
+    return version && sscanf(version, "%d.%d", &major, &minor) == 2 &&
+        ((major == 0 && (minor == 7 || minor == 8)) ||
+         (major == 1 && minor == 0));
+}
+
 static void
 ivf_check_pgvector_version(void)
 {
@@ -249,12 +260,12 @@ ivf_check_pgvector_version(void)
     char *ver = TextDatumGetCString(vdatum);
     ReleaseSysCache(ext_tup);
 
-    int major = 0, minor = 0;
-    if (sscanf(ver, "%d.%d", &major, &minor) < 2 || major != 0 || (minor != 7 && minor != 8))
+    if (!ivf_pgvector_version_supported(ver))
         ereport(ERROR,
                 (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                  errmsg("pg_cuvs_build_ivfflat: unsupported pgvector version \"%s\"", ver),
-                 errdetail("Verified IVFFlat on-disk compatibility covers pgvector 0.7.x and 0.8.x (IVFFLAT_VERSION = 1).")));
+                 errdetail("Verified IVFFlat on-disk compatibility covers pgvector 0.7.x, 0.8.x, and 1.0.x (IVFFLAT_VERSION = 1)."),
+                 errhint("Install a verified pgvector 0.7.x, 0.8.x, or 1.0.x release.")));
     pfree(ver);
 }
 

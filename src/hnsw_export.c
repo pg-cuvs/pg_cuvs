@@ -24,7 +24,7 @@
  *     legacy import paths may retain one page per pair.
  *
  * We do NOT include pgvector's hnsw.h (not installed).  All structs are
- * defined locally matching the pgvector 0.8.x binary layout.
+ * defined locally matching the pgvector 0.8.x / 1.0.x binary layout.
  */
 
 #include "postgres.h"
@@ -4286,8 +4286,8 @@ write_elem_pages_packed(Relation rel,
 }
 
 /* pg_cuvs writes pgvector on-disk HNSW_VERSION=1 pages, tested with pgvector
- * 0.5.x–0.8.x. Existing import callers retain warning-only behavior; the new
- * source-less converter rejects versions outside that range before touching
+ * 0.5.x–0.8.x and 1.0.x. Existing import callers retain warning-only behavior;
+ * the source-less converter rejects versions outside that range before touching
  * target pages. */
 static bool
 hnsw_pgvector_version_supported(const char *version)
@@ -4296,7 +4296,8 @@ hnsw_pgvector_version_supported(const char *version)
     int minor = -1;
 
     return version && sscanf(version, "%d.%d", &major, &minor) == 2 &&
-        major == 0 && minor >= 5 && minor <= 8;
+        ((major == 0 && minor >= 5 && minor <= 8) ||
+         (major == 1 && minor == 0));
 }
 
 static bool
@@ -4327,13 +4328,13 @@ cuvs_warn_pgvector_version(void)
         {
             char *ver = text_to_cstring(DatumGetTextPP(d));
 
-            /* known-good: pgvector 0.5.x – 0.8.x (HNSW_VERSION=1). */
+            /* known-good: pgvector 0.5.x–0.8.x and 1.0.x (HNSW_VERSION=1). */
             if (hnsw_pgvector_version_supported(ver))
                 supported = true;
             else
                 ereport(WARNING,
                         (errmsg("pg_cuvs: pgvector %s is outside the tested range "
-                                "(0.5.x–0.8.x) for HNSW page export", ver),
+                                "(0.5.x–0.8.x, 1.0.x) for HNSW page export", ver),
                          errhint("pg_cuvs writes pgvector HNSW_VERSION=1 on-disk pages; "
                                  "a pgvector on-disk format change could make exported "
                                  "indexes unreadable. Verify compatibility before "
@@ -7095,7 +7096,7 @@ hnsw_validate_build_target(Relation indexRel,
     if (!cuvs_warn_pgvector_version())
         ereport(ERROR,
                 (errmsg("pg_cuvs: unsupported pgvector HNSW page format version"),
-                 errhint("Source-less conversion requires pgvector 0.5.x–0.8.x.")));
+                 errhint("Source-less conversion requires pgvector 0.5.x–0.8.x or 1.0.x.")));
     if (index_form->relkind != RELKIND_INDEX ||
         (index_form->relam != hnsw_am && index_form->relam != cuvs_hnsw_am))
         ereport(ERROR,

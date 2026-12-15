@@ -144,12 +144,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name_suffix: ''
+          - name_suffix: ' — pgvector 0.8'
+            cache_suffix: '-pgv08'
             make_flags: ''
-          - name_suffix: ' — page format off'
+            pgvector_pkg: 'postgresql-16-pgvector=0.8.*'
+          - name_suffix: ' — pgvector 1.0'
+            cache_suffix: '-pgv10'
+            make_flags: ''
+            pgvector_pkg: 'postgresql-16-pgvector=1.0.*'
+          - name_suffix: ' — page format off (pgvector 0.8)'
+            cache_suffix: '-page-off-pgv08'
             make_flags: 'CUVS_PAGE_FORMAT=0'
+            pgvector_pkg: 'postgresql-16-pgvector=0.8.*'
     env:
       PAGE_MAKE_FLAGS: ${{ matrix.make_flags }}
+      PGVECTOR_PKG: ${{ matrix.pgvector_pkg }}
     needs: scope
     # Skipped only for a documentation-only pull request (job 0). !cancelled()
     # keeps the job running when the scope job failed.
@@ -167,19 +176,17 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .ccache
-          key: ccache-tier1${{ matrix.make_flags && '-page-off' || '' }}-${{ github.sha }}
+          key: ccache-tier1${{ matrix.cache_suffix }}-${{ github.sha }}
           restore-keys: |
-            ccache-tier1${{ matrix.make_flags && '-page-off' || '' }}-
+            ccache-tier1${{ matrix.cache_suffix }}-
 
       - name: Install PostgreSQL 16 + pgvector
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          # pgvector is pinned to 0.8.x: pgdg now ships 1.0.0, whose on-disk HNSW/IVFFlat
-          # formats pg_cuvs does not support yet (export refuses it by design).
           sudo apt-get install -y postgresql-16 postgresql-server-dev-16 \
-              'postgresql-16-pgvector=0.8.*' gcc make ccache \
+              "$PGVECTOR_PKG" gcc make ccache \
               libcurl4-openssl-dev libssl-dev   # daemon objstore client (curl/ssl)
 
       - name: Build + install (CPU shim, no CUDA)
@@ -456,12 +463,22 @@ jobs:
           make $PAGE_MAKE_FLAGS test-hnsw-disk-plan-live
 
   page-format:
-    name: CAGRA page format (CPU shim)
+    name: CAGRA page format (CPU shim — pgvector ${{ matrix.pgvector }})
     needs: scope
     # Skipped only for a documentation-only pull request (job 0). !cancelled()
     # keeps the job running when the scope job failed.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.docs_only != 'true') }}
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pgvector: '0.8'
+            pgvector_pkg: 'postgresql-16-pgvector=0.8.*'
+          - pgvector: '1.0'
+            pgvector_pkg: 'postgresql-16-pgvector=1.0.*'
+    env:
+      PGVECTOR_PKG: ${{ matrix.pgvector_pkg }}
     steps:
       - uses: actions/checkout@v4
 
@@ -470,9 +487,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          # pgvector pinned to 0.8.x, see the Tier 1 install step.
           sudo apt-get install -y postgresql-16 postgresql-server-dev-16 \
-              'postgresql-16-pgvector=0.8.*' gcc make strace libcurl4-openssl-dev libssl-dev
+              "$PGVECTOR_PKG" gcc make strace libcurl4-openssl-dev libssl-dev
 
       - name: Page format, WAL mutations and mixed-build regression (includes bg_spool_overlap)
         timeout-minutes: 25
@@ -495,7 +511,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cagra-page-format-logs
+          name: cagra-page-format-logs-pgvector-${{ matrix.pgvector }}
           path: ${{ runner.temp }}/pgcuvs-pages-logs
           retention-days: 7
 
@@ -574,7 +590,7 @@ jobs:
 # ── Compatibility matrix (informational) ──────────────────────────────────
 # Component        Tested       Minimum
 # PostgreSQL       16.3         16
-# pgvector         0.8.x        0.5.0
+# pgvector         0.8.x, 1.0.x 0.5.0
 # NVIDIA CUDA      12.4         12.0
 # cuVS / RAPIDS    26.04        24.12
 # NVIDIA driver    550.x        525

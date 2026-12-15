@@ -1388,9 +1388,12 @@ test_pgvector_page_version_range(void)
 {
     assert(hnsw_pgvector_version_supported("0.5.0"));
     assert(hnsw_pgvector_version_supported("0.8.7"));
+    assert(hnsw_pgvector_version_supported("1.0.0"));
+    assert(hnsw_pgvector_version_supported("1.0.3"));
     assert(!hnsw_pgvector_version_supported("0.4.9"));
     assert(!hnsw_pgvector_version_supported("0.9.0"));
-    assert(!hnsw_pgvector_version_supported("1.0.0"));
+    assert(!hnsw_pgvector_version_supported("1.1.0"));
+    assert(!hnsw_pgvector_version_supported("2.0.0"));
     assert(!hnsw_pgvector_version_supported("unknown"));
 }
 
