@@ -798,6 +798,7 @@ int cuvs_ipc_page_reconcile(const char *socket_path, uint32_t db_oid, uint32_t i
 #define CUVS_STATUS_GPU_SEARCH_FAILED 33
 #define CUVS_STATUS_HNSW_COLD_EXACT 34 /* opted-in SELECT should use its native exact plan */
 #define CUVS_STATUS_LEGACY_REINDEX_DEFERRED 35 /* backend will choose rows on subsequent access */
+#define CUVS_STATUS_PAGE_RECOVERY_BUSY 36 /* another page recovery or GPU build holds the GPU; retry */
 /* EXPORT_PAGE_HNSW_FILE: the head has no build-time hnswlib file, or the
  * file no longer matches the identity, size and CRC-32 its build recorded. */
 #define CUVS_STATUS_PAGE_HNSW_FILE_ABSENT 29

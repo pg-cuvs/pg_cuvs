@@ -637,7 +637,7 @@ authorize_index_recovery(Relation index, const CuvsCagraMeta *meta,
  * Returns true when the index needs nothing: the sweep cannot recover it,
  * or the daemon holds its head. */
 static bool
-recover_index(Relation index, bool *loaded)
+recover_index(Relation index, bool *loaded, int *status_out)
 {
     CuvsCagraMeta meta;
     CuvsPageRecoveryRequest request = {
@@ -647,7 +647,7 @@ recover_index(Relation index, bool *loaded)
     CuvsPageRecoveryHead *lineage;
     uint32 remaining, algo;
     XLogRecPtr lsn;
-    int degree, intermediate, status;
+    int degree, intermediate, status = CUVS_STATUS_ERROR;
     Oid db = MyDatabaseId, oid = RelationGetRelid(index);
     const char *root;
     File corpus = -1;
@@ -656,6 +656,8 @@ recover_index(Relation index, bool *loaded)
 
     if (loaded)
         *loaded = false;
+    if (status_out)
+        *status_out = CUVS_STATUS_ERROR;
     if (!RelationNeedsWAL(index) || !cuvs_cagra_has_pages(index) ||
         !cuvs_cagra_read_meta(index, &meta) || !meta.graph_nonce || meta.n_slots < 2)
         return loaded == NULL;
@@ -677,7 +679,11 @@ recover_index(Relation index, bool *loaded)
     if (reconcile_due)
         reconcile_index_checkpoints(index, &meta, request, root, degree, intermediate, algo);
     if (status != CUVS_STATUS_NOT_FOUND)
+    {
+        if (status_out)
+            *status_out = status;
         return status == CUVS_STATUS_OK;
+    }
     lineage = cuvs_cagra_read_lineage(index, &meta, &remaining, &lsn);
     if (!lineage)
         return false;
@@ -694,6 +700,8 @@ recover_index(Relation index, bool *loaded)
                                       algo, -1, lsn, 0);
     if (status != CUVS_STATUS_OK)
     {
+        if (status_out)
+            *status_out = status;
         pfree(lineage);
         return false;
     }
@@ -768,8 +776,21 @@ recover_index(Relation index, bool *loaded)
         }
         if (!recovery_head_matches(index, &meta))
             break;
-        status = authorize_index_recovery(index, &meta, &request, root, degree, intermediate,
-                                        algo, corpus, lsn, physical_dead_slots);
+        for (int attempt = 0;; ++attempt)
+        {
+            status = authorize_index_recovery(index, &meta, &request, root, degree, intermediate,
+                                              algo, corpus, lsn, physical_dead_slots);
+            if (!loaded || status != CUVS_STATUS_PAGE_RECOVERY_BUSY || attempt >= 3)
+                break;
+            CHECK_FOR_INTERRUPTS();
+            pg_usleep(100000L);
+            CHECK_FOR_INTERRUPTS();
+            if (!recovery_head_matches(index, &meta))
+            {
+                status = CUVS_STATUS_NOT_CURRENT;
+                break;
+            }
+        }
         if (corpus >= 0)
         {
             FileClose(corpus);
@@ -781,6 +802,8 @@ recover_index(Relation index, bool *loaded)
     if (corpus >= 0)
         FileClose(corpus);
     pfree(lineage);
+    if (status_out)
+        *status_out = status;
     if (loaded && status == CUVS_STATUS_OK)
     {
         *loaded = true;
@@ -791,9 +814,15 @@ recover_index(Relation index, bool *loaded)
 }
 
 bool
+cuvs_cagra_load_committed_status(Relation index, bool *loaded, int *status_out)
+{
+    return recover_index(index, loaded, status_out);
+}
+
+bool
 cuvs_cagra_load_committed(Relation index, bool *loaded)
 {
-    return recover_index(index, loaded);
+    return recover_index(index, loaded, NULL);
 }
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -884,7 +913,7 @@ cuvs_cagra_recovery_worker_main(Datum arg)
                 InvalidateCatalogSnapshot();
                 if (index && index->rd_rel->relkind == RELKIND_INDEX && index->rd_rel->relam == am &&
                     index->rd_index->indisvalid && index->rd_index->indisready &&
-                    index->rd_index->indislive && !recover_index(index, NULL))
+                    index->rd_index->indislive && !recover_index(index, NULL, NULL))
                     settled = false;
                 if (index)
                     relation_close(index, NoLock);

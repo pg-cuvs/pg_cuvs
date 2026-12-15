@@ -359,6 +359,7 @@ cuvs_status_str(int status)
         case CUVS_STATUS_SEARCH_RETRY:   return "search_retry";
         case CUVS_STATUS_PROTO_MISMATCH: return "proto_mismatch";
         case CUVS_STATUS_GRAPH_DEGREE:   return "graph_degree";
+        case CUVS_STATUS_PAGE_RECOVERY_BUSY: return "page_recovery_busy";
         default:                       return "unknown";
     }
 }

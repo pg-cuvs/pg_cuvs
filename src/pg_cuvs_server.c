@@ -1729,6 +1729,7 @@ static _Thread_local bool t_exclusive_command;
 static pthread_cond_t g_registry_owner_finished = PTHREAD_COND_INITIALIZER;
 static unsigned g_page_bf_waiters[CUVS_MAX_GPUS];
 static pthread_cond_t g_page_bf_finished = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_page_recovery_finished = PTHREAD_COND_INITIALIZER;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 /* One producer per device. Admission waits with the registry unlocked. */
 static bool g_fold_active[CUVS_MAX_GPUS];
@@ -7283,6 +7284,8 @@ release_build_vram(size_t needed, int device_id)
         g_pending_build_count[device_id]--;
     if (g_rmm_pool_limits[device_id] > 0)
         g_pending_rmm_build_vram[device_id] -= needed;
+    if (g_pending_build_vram[device_id] == 0)
+        pthread_cond_broadcast(&g_page_recovery_finished);
 }
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -25812,21 +25815,54 @@ page_recovery_resident_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryReq
 }
 
 static int
-page_recovery_device_locked(size_t needed)
+page_recovery_device_status_locked(size_t needed, bool *recovery_busy, bool *build_busy)
 {
+    bool saw_recovery_busy = false;
+    bool saw_build_busy = false;
+
+    if (recovery_busy)
+        *recovery_busy = false;
+    if (build_busy)
+        *build_busy = false;
     for (int i = 0; i < n_usable_gpus(); ++i)
     {
         int dev = usable_gpu(i);
         size_t limit = budget_eff_bytes(dev);
         size_t used = total_vram_used(dev);
 
-        if (!g_page_recovery_active[dev] && !g_pending_build_vram[dev] &&
-            needed < CUVS_ADMISSION_BYTES_SATURATED &&
-            (!limit || (used < limit && needed <= limit - used)) &&
-            needed <= gpu_free_vram_bytes(dev))
-            return dev;
+        if (needed >= CUVS_ADMISSION_BYTES_SATURATED)
+            continue;
+        if (!g_page_recovery_active[dev] && !g_pending_build_vram[dev])
+        {
+            if ((!limit || (used < limit && needed <= limit - used)) &&
+                needed <= gpu_free_vram_bytes(dev))
+                return dev;
+            continue;
+        }
+        /* Another recovery or build transiently occupies this GPU. Report busy
+         * only when resident usage leaves room once pending claims settle;
+         * statically oversized requests still fail fast as no_capacity. */
+        size_t resident_used = used >= g_pending_build_vram[dev] ?
+            used - g_pending_build_vram[dev] : 0;
+        if (!limit || (resident_used < limit && needed <= limit - resident_used))
+        {
+            if (g_page_recovery_active[dev])
+                saw_recovery_busy = true;
+            else
+                saw_build_busy = true;
+        }
     }
+    if (recovery_busy)
+        *recovery_busy = saw_recovery_busy;
+    if (build_busy)
+        *build_busy = saw_build_busy;
     return -1;
+}
+
+static __attribute__((unused)) int
+page_recovery_device_locked(size_t needed)
+{
+    return page_recovery_device_status_locked(needed, NULL, NULL);
 }
 
 /* Recovery uses the usual build reservation. Promotion and refund each
@@ -25844,6 +25880,7 @@ page_recovery_finish_claim_locked(int device, size_t needed, size_t retained)
     g_page_graph_bytes[device] += retained;
     release_build_vram(needed, device);
     g_page_recovery_active[device] = false;
+    pthread_cond_broadcast(&g_page_recovery_finished);
 }
 
 /* A compaction rebuild replaces the base within an incarnation. A graph of
@@ -26078,6 +26115,22 @@ handle_page_recovery_retire(int client_fd, const CuvsCmdFrame *cmd,
         LOG_INFO("[page_recovery_retire] db=%u index=%u retired=%u\n", cmd->db_oid, cmd->index_oid, retired);
 }
 
+static uint64_t
+page_recovery_wait_ms(void)
+{
+#ifdef CUVS_TEST_HOOKS
+    const char *env = getenv("CUVS_TEST_PAGE_RECOVERY_WAIT_MS");
+    if (env && env[0])
+    {
+        char *end = NULL;
+        unsigned long long parsed = strtoull(env, &end, 10);
+        if (end && *end == '\0' && parsed <= 600000ULL)
+            return (uint64_t) parsed;
+    }
+#endif
+    return 15000ULL;
+}
+
 static uint32_t
 install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
                       const CuvsPageRecoveryRequest *request, const CuvsPageRecoveryAuthority *authority, int fd)
@@ -26188,28 +26241,90 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
         status = CUVS_STATUS_OK;
         goto done;
     }
-    device = page_recovery_device_locked(needed);
+    bool recovery_busy = false, build_busy = false, waited = false;
+    device = page_recovery_device_status_locked(needed, &recovery_busy, &build_busy);
+    if (device < 0 && page_recovery_has_slot_locked(cmd, request) &&
+        (recovery_busy || build_busy))
+    {
+        uint64_t wait_ms = page_recovery_wait_ms();
+        uint64_t wait_deadline = wait_ms ? admission_mono_us() + wait_ms * UINT64_C(1000) : 0;
+
+        while (device < 0 && page_recovery_has_slot_locked(cmd, request) &&
+               (recovery_busy || build_busy) && !g_shutdown &&
+               scope->authority_epoch == authority_epoch && !client_gone(&client_fd))
+        {
+            uint64_t now = admission_mono_us();
+            if (now >= wait_deadline)
+                break;
+            if (!waited)
+            {
+                LOG_INFO("[page_recovery_wait] db=%u index=%u reason=%s needed=%zu\n",
+                         cmd->db_oid, cmd->index_oid,
+                         recovery_busy ? "recovery_busy" : "build_busy", needed);
+                waited = true;
+            }
+            uint64_t rem_us = wait_deadline - now;
+            uint64_t slice_us = rem_us < 50000ULL ? rem_us : 50000ULL;
+            struct timespec wake;
+            clock_gettime(CLOCK_REALTIME, &wake);
+            wake.tv_nsec += (long) (slice_us * 1000ULL);
+            if (wake.tv_nsec >= 1000000000L)
+            {
+                wake.tv_sec += wake.tv_nsec / 1000000000L;
+                wake.tv_nsec %= 1000000000L;
+            }
+            pthread_cond_timedwait(&g_page_recovery_finished, &g_index_mutex, &wake);
+            if (g_shutdown || scope->authority_epoch != authority_epoch || client_gone(&client_fd))
+                break;
+            if (page_recovery_serving_locked(cmd, request))
+            {
+                pthread_mutex_unlock(&g_index_mutex);
+                status = CUVS_STATUS_OK;
+                goto done;
+            }
+            device = page_recovery_device_status_locked(needed, &recovery_busy, &build_busy);
+        }
+        if (g_shutdown || scope->authority_epoch != authority_epoch || client_gone(&client_fd))
+        {
+            pthread_mutex_unlock(&g_index_mutex);
+            status = CUVS_STATUS_ERROR;
+            goto done;
+        }
+    }
     if (device < 0 || !page_recovery_has_slot_locked(cmd, request))
     {
+        bool has_slot = page_recovery_has_slot_locked(cmd, request);
+        bool busy_defer = (device < 0 && has_slot && (recovery_busy || build_busy));
+        const char *reason = !busy_defer ? "no_capacity" :
+            (recovery_busy ? "recovery_busy" : "build_busy");
+        int reason_code = !busy_defer ? 0 : (recovery_busy ? 1 : 2);
         {
             /* Searches answer from the heap meanwhile; say why, once a
-             * minute per index rather than on every recovery sweep.
+             * minute per index/reason rather than on every recovery sweep.
              * g_index_mutex guards the remembered index. */
             static uint32_t last_db, last_index;
+            static int last_reason;
             static time_t last_at;
             time_t now = time(NULL);
 
-            if (last_db != cmd->db_oid || last_index != cmd->index_oid || now - last_at >= 60)
+            if (last_db != cmd->db_oid || last_index != cmd->index_oid ||
+                last_reason != reason_code || now - last_at >= 60)
             {
-                LOG_INFO("[page_recovery_defer] db=%u index=%u no_capacity=1 needed=%zu\n",
-                         cmd->db_oid, cmd->index_oid, needed);
+                LOG_INFO("[page_recovery_defer] db=%u index=%u no_capacity=%d "
+                         "recovery_busy=%d build_busy=%d reason=%s needed=%zu\n",
+                         cmd->db_oid, cmd->index_oid,
+                         busy_defer ? 0 : 1,
+                         (busy_defer && recovery_busy) ? 1 : 0,
+                         (busy_defer && !recovery_busy && build_busy) ? 1 : 0,
+                         reason, needed);
                 last_db = cmd->db_oid;
                 last_index = cmd->index_oid;
+                last_reason = reason_code;
                 last_at = now;
             }
         }
         pthread_mutex_unlock(&g_index_mutex);
-        status = CUVS_STATUS_OOM_FALLBACK;
+        status = busy_defer ? CUVS_STATUS_PAGE_RECOVERY_BUSY : CUVS_STATUS_OOM_FALLBACK;
         goto done;
     }
     page_recovery_reserve_locked(device, needed);
@@ -26237,6 +26352,8 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
 #ifdef CUVS_TEST_HOOKS
     if (usable && proxy)
         page_overlay_test_gate("CUVS_TEST_PAGE_RECOVERY_INSTALL_FIFO");
+    if (usable)
+        page_overlay_test_gate("CUVS_TEST_PAGE_RECOVERY_HOLD_FIFO");
 #endif
     uint64_t grant_deadline = admission_mono_us() + UINT64_C(5000000);
     bool granted = usable && !g_shutdown && page_recovery_grant(client_fd, cmd, request, authority);
@@ -28281,6 +28398,7 @@ graceful_shutdown(void)
     if (deadline)
     {
         shutdown_lock(&g_index_mutex, deadline, "index registry before save");
+        pthread_cond_broadcast(&g_page_recovery_finished);
         /* Before HNSW dropped the registry lock for its native call, the
          * initial save waited on that call using the longer save deadline. */
         while (g_hnsw_build_active || g_saving_victim)
@@ -28336,6 +28454,7 @@ graceful_shutdown(void)
     /* A slow join does not consume the GPU owners' drain window. */
     deadline = shutdown_deadline(SHUTDOWN_OWNER_SECONDS);
     shutdown_lock(&g_index_mutex, deadline, "index registry lock");
+    pthread_cond_broadcast(&g_page_recovery_finished);
     if (g_legacy_graph_jobs)
         drain_shutdown_gpu_owners_locked(&g_legacy_graph_jobs, "legacy graph preparation",
             cuvs_hnsw_monotonic_us() + SHUTDOWN_OWNER_SECONDS * UINT64_C(1000000));
