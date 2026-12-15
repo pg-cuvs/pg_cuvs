@@ -113,8 +113,8 @@ RESET enable_bitmapscan;
 -- ============================================================================
 -- k shortlist + runtime continuation (WBS 1.3.22): the GPU search fetches an
 -- initial shortlist of cuvs.k candidates (default 100), and if the executor
--- requests more rows (LIMIT > cuvs.k, no LIMIT under enable_seqscan = off,
--- WITH TIES, cursor MOVE ALL, generic LIMIT NULL), amgettuple lazily continues
+-- requests more rows (LIMIT > cuvs.k, cursor MOVE ALL, generic LIMIT NULL),
+-- amgettuple lazily continues
 -- via the exact heap path instead of silently truncating at cuvs.k.
 -- ============================================================================
 CREATE TABLE ec_big (id bigint, embedding vector(4));
@@ -127,7 +127,7 @@ SET enable_seqscan = off;
 -- LIMIT 250 > default cuvs.k (100): runtime continuation completes all 250 rows.
 SELECT count(*) AS k_cap_rows
 FROM (SELECT id FROM ec_big ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 250) s;
--- No LIMIT with enable_seqscan = off: index scan + runtime continuation returns all 300 rows.
+-- No LIMIT with enable_seqscan = off: exact PostgreSQL sort returns all 300 rows.
 SELECT count(*) AS no_limit_noseqscan_rows
 FROM (SELECT id FROM ec_big ORDER BY embedding <-> '[1,0,0,0]'::vector) s;
 RESET enable_seqscan;

@@ -1,14 +1,10 @@
 -- no_limit_continuation.sql — WBS 1.3.22 runtime continuation ("실행 시점 이어 답하기").
 --
--- Plan-time cost guards cannot prevent every unbounded or >cuvs.k execution
--- from reaching an IndexScan (generic LIMIT NULL, NOT IN hashed SubPlan,
--- FETCH FIRST ... WITH TIES, cursor MOVE ALL, cached plan across enable_seqscan
--- change, explicit enable_seqscan = off, or LIMIT > cuvs.k). When the executor
--- requests rows beyond the initial GPU shortlist (cuvs.k), cagra (page/legacy),
--- flat, and ivfpq lazily continue via the exact heap path (cuvs_hnsw_exact),
--- preserving non-decreasing distance order, zero duplicates, MVCC visibility,
--- HOT chains, and ties, without affecting normal LIMIT <= cuvs.k fast paths or
--- pg_stat_gpu_fallback.
+-- A generic LIMIT parameter, hashed SubPlan, fast-start cursor, or LIMIT
+-- above cuvs.k can ask an IndexScan for more than the initial shortlist.
+-- Continuation ranks the remaining visible rows but keeps the emitted
+-- shortlist, so distance order across the boundary can differ from SQL sort.
+-- Queries that need all rows at planning time use exact PostgreSQL ordering.
 
 \set ON_ERROR_STOP on
 SET client_min_messages = warning;
@@ -333,16 +329,16 @@ DROP TABLE _nlc_cur;
 -- ============================================================
 SET plan_cache_mode = force_generic_plan;
 SET enable_seqscan = off;
-PREPARE pc_cagra(vector) AS SELECT id, embedding <-> $1 AS d FROM nlc_cagra ORDER BY embedding <-> $1;
-PREPARE pc_flat(vector)  AS SELECT id, embedding <-> $1 AS d FROM nlc_flat  ORDER BY embedding <-> $1;
-PREPARE pc_ivfpq(vector) AS SELECT id, embedding <-> $1 AS d FROM nlc_ivfpq ORDER BY embedding <-> $1;
+PREPARE pc_cagra(vector, int) AS SELECT id, embedding <-> $1 AS d FROM nlc_cagra ORDER BY embedding <-> $1 LIMIT $2;
+PREPARE pc_flat(vector, int)  AS SELECT id, embedding <-> $1 AS d FROM nlc_flat  ORDER BY embedding <-> $1 LIMIT $2;
+PREPARE pc_ivfpq(vector, int) AS SELECT id, embedding <-> $1 AS d FROM nlc_ivfpq ORDER BY embedding <-> $1 LIMIT $2;
 -- Materialize generic IndexScan plans while enable_seqscan = off
-SELECT nlc_plan_has($q$EXECUTE pc_cagra('[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]')$q$, 'nlc_cagra_idx') AS pc_cagra_cached_idx;
-SELECT nlc_plan_has($q$EXECUTE pc_flat('[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]')$q$, 'nlc_flat_idx')  AS pc_flat_cached_idx;
-SELECT nlc_plan_has($q$EXECUTE pc_ivfpq('[0.5,0.3,0.1,0.7]')$q$, 'nlc_ivfpq_idx') AS pc_ivfpq_cached_idx;
+SELECT nlc_plan_has($q$EXECUTE pc_cagra('[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]', 5)$q$, 'nlc_cagra_idx') AS pc_cagra_cached_idx;
+SELECT nlc_plan_has($q$EXECUTE pc_flat('[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]', 5)$q$, 'nlc_flat_idx')  AS pc_flat_cached_idx;
+SELECT nlc_plan_has($q$EXECUTE pc_ivfpq('[0.5,0.3,0.1,0.7]', 5)$q$, 'nlc_ivfpq_idx') AS pc_ivfpq_cached_idx;
 SET enable_seqscan = on;
--- Still cached as IndexScan, yet must return all 200 rows exact!
-SELECT nlc_plan_has($q$EXECUTE pc_cagra('[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]')$q$, 'nlc_cagra_idx') AS pc_cagra_still_idx;
+-- The cached plan still uses IndexScan. With LIMIT NULL it must return 200 rows.
+SELECT nlc_plan_has($q$EXECUTE pc_cagra('[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]', 5)$q$, 'nlc_cagra_idx') AS pc_cagra_still_idx;
 DO $$
 DECLARE
     rec record;
@@ -360,7 +356,7 @@ BEGIN
     CREATE TEMP TABLE _nlc_pc (label text, ok boolean);
     FOREACH t SLICE 1 IN ARRAY cases LOOP
         ids := '{}';
-        FOR rec IN EXECUTE format('EXECUTE %I(%L::vector)', t[2], t[3]) LOOP
+        FOR rec IN EXECUTE format('EXECUTE %I(%L::vector, NULL)', t[2], t[3]) LOOP
             ids := ids || rec.id;
         END LOOP;
         SELECT count(DISTINCT x) INTO ndist FROM unnest(ids) x;
@@ -473,7 +469,7 @@ DROP TABLE nlc_tbf_tie;
 SET cpu_operator_cost = 5;
 
 -- ============================================================
--- 7. Distance metrics (Cosine <=> and IP <#>) across cuvs.k boundary
+-- 7. Exact full-result ordering for cosine <=> and inner product <#>
 -- ============================================================
 CREATE TABLE nlc_cos (id int, embedding vector(4));
 INSERT INTO nlc_cos
@@ -487,19 +483,19 @@ ANALYZE nlc_cos; ANALYZE nlc_ip;
 
 SET enable_seqscan = off;
 WITH s AS (
-    SELECT row_number() OVER () AS ord, id, embedding <=> '[1,0,0,0]' AS d
-    FROM nlc_cos ORDER BY embedding <=> '[1,0,0,0]'
+    SELECT row_number() OVER () AS ord, id, d
+    FROM (SELECT id, embedding <=> '[1,0,0,0]' AS d FROM nlc_cos ORDER BY d) ordered
 )
 SELECT count(*) = 200 AND count(DISTINCT id) = 200
-   AND bool_and(prev_d IS NULL OR d >= prev_d - 1e-5) AS cosine_cont_exact_mono
+   AND bool_and(prev_d IS NULL OR d >= prev_d) AS cosine_planned_exact_mono
 FROM (SELECT id, d, lag(d) OVER (ORDER BY ord) AS prev_d FROM s) x;
 
 WITH s AS (
-    SELECT row_number() OVER () AS ord, id, embedding <#> '[1,0,0,0]' AS d
-    FROM nlc_ip ORDER BY embedding <#> '[1,0,0,0]'
+    SELECT row_number() OVER () AS ord, id, d
+    FROM (SELECT id, embedding <#> '[1,0,0,0]' AS d FROM nlc_ip ORDER BY d) ordered
 )
 SELECT count(*) = 200 AND count(DISTINCT id) = 200
-   AND bool_and(prev_d IS NULL OR d >= prev_d - 1e-5) AS ip_cont_exact_mono
+   AND bool_and(prev_d IS NULL OR d >= prev_d) AS ip_planned_exact_mono
 FROM (SELECT id, d, lag(d) OVER (ORDER BY ord) AS prev_d FROM s) x;
 RESET enable_seqscan;
 DROP TABLE nlc_cos, nlc_ip;
@@ -528,16 +524,17 @@ INSERT INTO nlc_flat  VALUES (999, 0, 'aborted', '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0
 ROLLBACK TO SAVEPOINT sp1;
 COMMIT;
 
--- Compare IndexScan + continuation (enable_seqscan = off) vs SeqScan oracle
-CREATE TEMP TABLE _nlc_idx_cagra AS
-SELECT id, note FROM (
-    SELECT id, note FROM nlc_cagra ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'
-) s WHERE false;
+-- Compare generic LIMIT NULL continuation against an independent SeqScan oracle.
 SET enable_seqscan = off;
-INSERT INTO _nlc_idx_cagra
-SELECT id, note FROM nlc_cagra ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]';
-CREATE TEMP TABLE _nlc_idx_flat AS
-SELECT id, note FROM nlc_flat ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]';
+SET plan_cache_mode = force_generic_plan;
+PREPARE nlc_mvcc_cagra(int) AS
+SELECT id, note FROM nlc_cagra ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]' LIMIT $1;
+PREPARE nlc_mvcc_flat(int) AS
+SELECT id, note FROM nlc_flat ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]' LIMIT $1;
+SELECT nlc_plan_has($q$EXECUTE nlc_mvcc_cagra(NULL)$q$, 'nlc_cagra_idx') AS mvcc_cagra_uses_index;
+SELECT nlc_plan_has($q$EXECUTE nlc_mvcc_flat(NULL)$q$, 'nlc_flat_idx') AS mvcc_flat_uses_index;
+CREATE TEMP TABLE _nlc_idx_cagra AS EXECUTE nlc_mvcc_cagra(NULL);
+CREATE TEMP TABLE _nlc_idx_flat AS EXECUTE nlc_mvcc_flat(NULL);
 RESET enable_seqscan;
 
 SET enable_indexscan = off;
@@ -572,12 +569,16 @@ VACUUM nlc_flat;
 VACUUM nlc_ivfpq;
 
 SET enable_seqscan = off;
-CREATE TEMP TABLE _nlc_pruned_cagra AS
-SELECT id, note FROM nlc_cagra ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]';
-CREATE TEMP TABLE _nlc_pruned_flat AS
-SELECT id, note FROM nlc_flat  ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]';
-CREATE TEMP TABLE _nlc_pruned_ivfpq AS
-SELECT id, note FROM nlc_ivfpq ORDER BY embedding <-> '[0.5,0.3,0.1,0.7]';
+PREPARE nlc_mvcc_ivfpq(int) AS
+SELECT id, note FROM nlc_ivfpq ORDER BY embedding <-> '[0.5,0.3,0.1,0.7]' LIMIT $1;
+SELECT nlc_plan_has($q$EXECUTE nlc_mvcc_ivfpq(NULL)$q$, 'nlc_ivfpq_idx') AS mvcc_ivfpq_uses_index;
+CREATE TEMP TABLE _nlc_pruned_cagra AS EXECUTE nlc_mvcc_cagra(NULL);
+CREATE TEMP TABLE _nlc_pruned_flat AS EXECUTE nlc_mvcc_flat(NULL);
+CREATE TEMP TABLE _nlc_pruned_ivfpq AS EXECUTE nlc_mvcc_ivfpq(NULL);
+DEALLOCATE nlc_mvcc_cagra;
+DEALLOCATE nlc_mvcc_flat;
+DEALLOCATE nlc_mvcc_ivfpq;
+RESET plan_cache_mode;
 RESET enable_seqscan;
 
 SET enable_indexscan = off;
@@ -614,17 +615,17 @@ DROP TABLE _nlc_pruned_cagra, _nlc_pruned_flat, _nlc_pruned_ivfpq,
 -- ============================================================
 SET enable_seqscan = off;
 SELECT count(*) = 392 AS rescan_continuation_twice
-FROM (VALUES ('[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'::vector),
-             ('[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8]'::vector)) q(v),
-     LATERAL (SELECT id FROM nlc_cagra ORDER BY embedding <-> q.v) s;
+FROM (VALUES ('[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'::vector, 300),
+             ('[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8]'::vector, 400)) q(v, n),
+     LATERAL (SELECT id FROM nlc_cagra ORDER BY embedding <-> q.v LIMIT q.n) s;
 SELECT count(*) = 396 AS rescan_ivfpq_continuation_twice
-FROM (VALUES ('[0.5,0.3,0.1,0.7]'::vector),
-             ('[0.1,0.2,0.3,0.4]'::vector)) q(v),
-     LATERAL (SELECT id FROM nlc_ivfpq ORDER BY embedding <-> q.v) s;
+FROM (VALUES ('[0.5,0.3,0.1,0.7]'::vector, 300),
+             ('[0.1,0.2,0.3,0.4]'::vector, 400)) q(v, n),
+     LATERAL (SELECT id FROM nlc_ivfpq ORDER BY embedding <-> q.v LIMIT q.n) s;
 RESET enable_seqscan;
 
 -- ============================================================
--- 10. RLS plain-column index across cuvs.k boundary
+-- 10. RLS with a plain-column index
 -- ============================================================
 CREATE ROLE nlc_alice;
 CREATE TABLE nlc_rls (id int, owner_name text, embedding vector(4));
@@ -641,9 +642,18 @@ CREATE POLICY own ON nlc_rls USING (owner_name = current_user);
 SET ROLE nlc_alice;
 SET cuvs.k = 50;
 SET enable_seqscan = off;
+SELECT ARRAY(SELECT id FROM nlc_rls ORDER BY embedding <-> '[0,0,0,0]')
+       = ARRAY(SELECT g FROM generate_series(2, 300, 2) g) AS rls_planned_exact;
+SET plan_cache_mode = force_generic_plan;
+PREPARE nlc_rls_cont(int) AS
 SELECT count(*) = 150 AND count(DISTINCT id) = 150
-   AND count(*) FILTER (WHERE owner_name <> 'nlc_alice') = 0 AS rls_cont_all_visible_zero_hidden
-FROM (SELECT id, owner_name FROM nlc_rls ORDER BY embedding <-> '[0,0,0,0]') s;
+   AND count(*) FILTER (WHERE owner_name <> 'nlc_alice') = 0 AS rls_generic_all_visible_zero_hidden
+FROM (SELECT id, owner_name FROM nlc_rls ORDER BY embedding <-> '[0,0,0,0]' LIMIT $1) s;
+-- Page-format CAGRA excludes a protected index at cost estimation.
+-- Legacy CAGRA can still serve the generic query through an IndexScan.
+EXECUTE nlc_rls_cont(NULL);
+DEALLOCATE nlc_rls_cont;
+RESET plan_cache_mode;
 RESET enable_seqscan;
 RESET cuvs.k;
 RESET ROLE;
@@ -655,15 +665,42 @@ INSERT INTO nlc_rounded_ties VALUES
     (2, '[0.9999991655349731,0.9999991655349731,0.9999991655349731,0.9999992847442627]'),
     (3, '[0.9999991655349731,0.9999991655349731,0.9999991655349731,0.9999992251396179]'),
     (4, '[0.9999991655349731,0.9999991655349731,0.9999991655349731,0.9999992251396179]');
+CREATE TABLE nlc_rounded_cagra AS TABLE nlc_rounded_ties;
+CREATE TABLE nlc_rounded_ivfpq AS TABLE nlc_rounded_ties;
 CREATE INDEX nlc_rounded_ties_i ON nlc_rounded_ties USING flat (v vector_l2_ops);
+CREATE INDEX nlc_rounded_cagra_i ON nlc_rounded_cagra USING cagra (v vector_l2_ops);
+CREATE INDEX nlc_rounded_ivfpq_i ON nlc_rounded_ivfpq USING ivfpq (v vector_l2_ops)
+    WITH (n_lists = 2, pq_bits = 8, pq_dim = 2);
 SET enable_seqscan = off;
 SET cuvs.k = 2;
+
+-- The two closer rows must come first. Order within a distance tie is unspecified.
+SELECT ARRAY(SELECT id > 2 FROM nlc_rounded_ties ORDER BY v <-> '[0,0,0,0]')
+       = ARRAY[true,true,false,false] AS flat_exact_from_first;
+SELECT ARRAY(SELECT id > 2 FROM nlc_rounded_cagra ORDER BY v <-> '[0,0,0,0]')
+       = ARRAY[true,true,false,false] AS cagra_exact_from_first;
+SELECT ARRAY(SELECT id > 2 FROM nlc_rounded_ivfpq ORDER BY v <-> '[0,0,0,0]')
+       = ARRAY[true,true,false,false] AS ivfpq_exact_from_first;
+
+SET cuvs.filtered_knn_hook = on;
+SELECT ARRAY(SELECT id > 2 FROM nlc_rounded_cagra WHERE id <> 4 ORDER BY v <-> '[0,0,0,0]')
+       = ARRAY[true,false,false] AS filtered_exact_from_first;
+RESET cuvs.filtered_knn_hook;
+
+SET cursor_tuple_fraction = 1;
+BEGIN;
+DECLARE nlc_exact_scroll SCROLL CURSOR FOR
+    SELECT id > 2 AS nearer FROM nlc_rounded_ties ORDER BY v <-> '[0,0,0,0]';
+MOVE ALL IN nlc_exact_scroll;
+FETCH BACKWARD ALL IN nlc_exact_scroll;
+ROLLBACK;
+RESET cursor_tuple_fraction;
 SELECT array_agg(id ORDER BY id) = ARRAY[3,4] AS with_ties_uses_exact_boundary
 FROM (SELECT id FROM nlc_rounded_ties ORDER BY v <-> '[0,0,0,0]'
       FETCH FIRST 1 ROWS WITH TIES) AS tied;
 RESET cuvs.k;
 RESET enable_seqscan;
-DROP TABLE nlc_rounded_ties;
+DROP TABLE nlc_rounded_ties, nlc_rounded_cagra, nlc_rounded_ivfpq;
 
 -- Unindexed NULLs belong at the end of an ascending distance scan.
 CREATE TABLE nlc_null_cagra (id int, v vector(4));
@@ -679,18 +716,39 @@ CREATE INDEX nlc_null_ivfpq_i ON nlc_null_ivfpq USING ivfpq (v vector_l2_ops)
     WITH (n_lists = 2, pq_bits = 8, pq_dim = 2);
 SET enable_seqscan = off;
 SET cuvs.k = 2;
-SELECT nlc_plan_has($q$SELECT id FROM nlc_null_cagra ORDER BY v <-> '[0,0,0,0]'$q$,
-                    'nlc_null_cagra_i') AS cagra_null_uses_index;
-SELECT nlc_plan_has($q$SELECT id FROM nlc_null_flat ORDER BY v <-> '[0,0,0,0]'$q$,
-                    'nlc_null_flat_i') AS flat_null_uses_index;
-SELECT nlc_plan_has($q$SELECT id FROM nlc_null_ivfpq ORDER BY v <-> '[0,0,0,0]'$q$,
-                    'nlc_null_ivfpq_i') AS ivfpq_null_uses_index;
 SELECT ARRAY(SELECT v IS NULL FROM nlc_null_cagra ORDER BY v <-> '[0,0,0,0]')
        = ARRAY[false,false,false,true,true] AS cagra_includes_nulls_last;
 SELECT ARRAY(SELECT v IS NULL FROM nlc_null_flat ORDER BY v <-> '[0,0,0,0]')
        = ARRAY[false,false,false,true,true] AS flat_includes_nulls_last;
 SELECT ARRAY(SELECT v IS NULL FROM nlc_null_ivfpq ORDER BY v <-> '[0,0,0,0]')
        = ARRAY[false,false,false,true,true] AS ivfpq_includes_nulls_last;
+SELECT ARRAY(SELECT v IS NULL FROM nlc_null_flat ORDER BY v <-> '[0,0,0,0]' NULLS FIRST)
+       = ARRAY[true,true,false,false,false] AS planned_nulls_first;
+
+-- The same NULL tail must survive a generic index plan that drains at execution.
+SET plan_cache_mode = force_generic_plan;
+DO $$
+DECLARE
+    am text;
+    got boolean[];
+BEGIN
+    FOREACH am IN ARRAY ARRAY['cagra', 'flat', 'ivfpq'] LOOP
+        EXECUTE format('PREPARE null_tail(int) AS SELECT v IS NULL AS missing
+                        FROM %I ORDER BY v <-> %L LIMIT $1', 'nlc_null_' || am, '[0,0,0,0]');
+        IF NOT nlc_plan_has('EXECUTE null_tail(NULL)', 'nlc_null_' || am || '_i') THEN
+            RAISE EXCEPTION '% did not use its index for generic LIMIT NULL', am;
+        END IF;
+        CREATE TEMP TABLE nlc_null_got AS EXECUTE null_tail(NULL);
+        SELECT array_agg(missing ORDER BY ctid) INTO got FROM nlc_null_got;
+        IF got IS DISTINCT FROM ARRAY[false,false,false,true,true] THEN
+            RAISE EXCEPTION '% returned wrong NULL tail: %', am, got;
+        END IF;
+        DROP TABLE nlc_null_got;
+        DEALLOCATE null_tail;
+    END LOOP;
+END $$;
+RESET plan_cache_mode;
+
 BEGIN;
 DECLARE nlc_null_scroll SCROLL CURSOR FOR
     SELECT v IS NULL AS null_vector FROM nlc_null_flat ORDER BY v <-> '[0,0,0,0]';

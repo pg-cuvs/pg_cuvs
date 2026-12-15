@@ -350,7 +350,7 @@ Defaults and ranges are from source. "Set by" is the minimum role/scope: `USERSE
 | `cuvs.socket_path` | string | `/tmp/.s.pg_cuvs` | — | SUSET | UDS path to the daemon |
 | `cuvs.daemon_uid` | int | `-1` | -1– | SUSET | Expected owner uid of `cuvs.socket_path`; backend refuses to connect if the socket is owned by a different uid. `-1` disables the check. See playbooks/daemon-restart-recovery.md § Security / hardening |
 | `cuvs.index_dir` | string | `$PGDATA/cuvs_indexes` | — | SUSET | Artifact directory (empty = resolved at runtime) |
-| `cuvs.k` | int | `100` | 1–2000 | USERSET | Initial GPU shortlist size fetched per `cagra`/`flat`/`ivfpq` index scan; the AM does not read SQL `LIMIT`, which the executor applies afterward. Set high enough for the desired LIMIT and recall so normal top-k queries finish inside the GPU shortlist. If the executor keeps requesting rows past the shortlist (e.g., `LIMIT > cuvs.k`, `LIMIT NULL`, cursor `MOVE ALL`, `NOT IN`, or `enable_seqscan = off`), `amgettuple` lazily continues via the exact heap path instead of stopping at the shortlist. Distance order across the boundary depends on the prefix the index already emitted. A query that specifies `WITH TIES` uses PostgreSQL's exact sort to determine the boundary before returning rows. A single CAGRA GPU search returns at most 1024: above that the daemon answers the scan exactly from the brute-force data of the index (an error that names the limit if that data is missing or stale) |
+| `cuvs.k` | int | `100` | 1–2000 | USERSET | Initial GPU shortlist size for each `cagra`/`flat`/`ivfpq` index scan. The executor applies SQL `LIMIT`. Set this large enough for the desired LIMIT and recall. A single CAGRA GPU search returns at most 1024 candidates. Above that the daemon uses the index's exact brute-force data, or reports an error if that data is missing or stale. See the ordering contract below. |
 | `cuvs.search_more` | bool | `off` | — | USERSET | Experimental. For eligible CAGRA L2 queries, try one additional candidate search before returning the first row when the first results have too few visible rows |
 | `cuvs.search_more_max_components` | int | `8388608` | 0–8388608 | USERSET | Maximum row-by-dimension evaluations in the additional GPU pass. Zero permits only the initial CAGRA search |
 | `cuvs.rmm_pool_mb` | int/status | daemon value | 0–INT_MAX, or `unavailable` | read-only (INTERNAL) | Applied initial RMM pool reservation per GPU, queried from the daemon. `0` = disabled; `unavailable` = no compatible daemon reply. Set using the daemon CLI and restart, not SQL SET. Record with each benchmark run |
@@ -358,6 +358,25 @@ Defaults and ranges are from source. "Set by" is the minimum role/scope: `USERSE
 | `cuvs.rmm_pool_status` | string/status | daemon value | JSON, or `unavailable` | read-only (INTERNAL) | Applied initial MiB, quota percentage, per-device maximum/reserved/used pool bytes, and `hnsw_auto_overflow` (`ace` or `error`, from `--hnsw-auto-overflow`). Counters cover RMM pool allocations; they are live snapshots, not process-wide GPU memory |
 | `cuvs.circuit_breaker_threshold` | int | `3` | 1–100 | USERSET | Consecutive GPU errors before the (per-backend) breaker trips |
 | `cuvs.circuit_breaker_transient_ttl_s` | int | `30` | 0–3600 | USERSET | Seconds before a breaker opened by a transient reason half-opens and allows one GPU attempt. `0` = half-open immediately. Breakers opened by a permanent reason ignore it. See § 5 `pg_cuvs_reset_circuit` |
+
+**Full-result ordering.** When PostgreSQL knows at planning time it must read
+all rows (`root->tuple_fraction <= 0`), it leaves `cagra` (page-format, legacy,
+and sharded), `flat`, `ivfpq`, and `CuvsFilteredScan` out of the plan, even
+when `enable_seqscan = off`. PostgreSQL sorts the visible rows by SQL
+distance before returning any row. `WITH TIES` also uses exact sorting to
+determine the tie boundary. Native sorts can spill to disk under `work_mem`.
+
+If an index plan goes past its initial shortlist at execution time, it
+continues with the remaining visible rows. Examples include a generic
+prepared plan with `LIMIT NULL` (including reuse of a cached plan first run
+with a non-NULL limit), a hashed `NOT IN` subplan that drains an index scan,
+`MOVE ALL` or `FETCH ALL` on a fast-start cursor, and `LIMIT > cuvs.k`. The
+continuation ranks its rows exactly among themselves and keeps the already
+emitted prefix. A closer row can therefore follow a farther row at the
+boundary. Continuation can raise a feature-not-supported error when it
+cannot safely evaluate an index expression or predicate under the current
+security context. The planner exclusion and the continuation do not increment
+`pg_stat_gpu_fallback`.
 
 `cuvs.search_more` applies to a forward L2 scan of a clean, resident, unsharded
 legacy CAGRA index in the daemon's default index directory. Use a single heap

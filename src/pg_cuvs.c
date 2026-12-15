@@ -98,6 +98,7 @@
 #include "catalog/pg_authid.h"      /* ROLE_PG_MONITOR (I3-B status visibility) */
 #include "nodes/extensible.h"       /* CustomPath, CustomScan (Option A D-wedge) */
 #include "optimizer/paths.h"        /* set_rel_pathlist_hook */
+#include "optimizer/plancat.h"      /* get_relation_info_hook */
 #include "optimizer/planner.h"
 #include "optimizer/pathnode.h"     /* add_path */
 #include "optimizer/tlist.h"        /* get_sortgroupclause_tle */
@@ -584,6 +585,7 @@ cuvs_identity_oid(Oid index_oid)
 
 static object_access_hook_type prev_object_access_hook = NULL;
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL; /* ADR-063 */
+static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
 static planner_hook_type prev_planner_hook = NULL;
 /* Backend-local planner scope. Never changes execution GUCs or caller identity. */
 static bool cuvs_planning_short_fill_exact = false;
@@ -619,6 +621,9 @@ cuvs_cold_read_requested(IndexScanDesc scan, int status)
 
 static PlannedStmt *cuvs_more_planner(Query *parse, const char *query_string,
                                      int cursor_options, ParamListInfo bound_params);
+
+static void cuvs_exact_relation_info(PlannerInfo *root, Oid relation_oid,
+                                     bool inhparent, RelOptInfo *rel);
 
 /* Forward declarations for ADR-063 Option A custom scan (defined at file end). */
 static void cuvs_filtered_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
@@ -2419,6 +2424,9 @@ _PG_init(void)
         PGC_USERSET,
         0, NULL, NULL, NULL);
 
+    prev_get_relation_info_hook = get_relation_info_hook;
+    get_relation_info_hook = cuvs_exact_relation_info;
+
     /* D-wedge spike (ADR-063): Option A custom scan. */
     cuvs_register_custom_scan();
     prev_set_rel_pathlist_hook = set_rel_pathlist_hook;
@@ -4130,19 +4138,9 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
         return;
     }
 
-    /* #141 & WBS 1.3.22: reject index paths with no ORDER BY, and no-LIMIT
-     * ORDER BY paths when enable_seqscan is on (matching pgvector 1.0 commit
-     * 54f7c15). Use get_float8_infinity() rather than a finite 1e15 so extreme
-     * planner cost GUCs (e.g. cpu_operator_cost = 1e13 or seq_page_cost = 1e15)
-     * can never make the rejected index beat Seq Scan + Sort. Leaving
-     * enable_seqscan = off untouched for the no-LIMIT branch preserves the
-     * explicit escape hatch. NOT recorded via cuvs_fb_record: these are query-
-     * shape rejects, not GPU fallbacks, and must not move pg_stat_gpu_fallback. */
-    /* The scan can order by only one distance. WITH TIES also needs the
-     * true boundary before emitting the first row. */
-    if (list_length(path->indexorderbys) != 1 ||
-        (root != NULL && (root->parse->limitOption == LIMIT_OPTION_WITH_TIES ||
-                          (root->tuple_fraction <= 0 && enable_seqscan))))
+    /* #141: the scan needs exactly one distance key. This is a query-shape
+     * rejection, so it does not count as a GPU fallback. */
+    if (list_length(path->indexorderbys) != 1)
     {
         *indexStartupCost = get_float8_infinity();
         *indexTotalCost   = get_float8_infinity();
@@ -4335,16 +4333,9 @@ flat_amcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 
     (void) loop_count;
 
-    /* #141 & WBS 1.3.22: same unordered / no-LIMIT ORDER BY rejection as
-     * cuvsamcostestimate (DUP-SIBLING(cost), matching pgvector 1.0 commit
-     * 54f7c15). Uses get_float8_infinity() so extreme cost GUCs cannot beat it,
-     * preserves enable_seqscan = off as an escape hatch for no-LIMIT ORDER BY,
-     * and deliberately does not call cuvs_fb_record. */
-    /* The scan can order by only one distance. WITH TIES also needs the
-     * true boundary before emitting the first row. */
-    if (list_length(path->indexorderbys) != 1 ||
-        (root != NULL && (root->parse->limitOption == LIMIT_OPTION_WITH_TIES ||
-                          (root->tuple_fraction <= 0 && enable_seqscan))))
+    /* #141: the scan needs exactly one distance key. This is a query-shape
+     * rejection, so it does not count as a GPU fallback. */
+    if (list_length(path->indexorderbys) != 1)
     {
         *indexStartupCost = get_float8_infinity();
         *indexTotalCost   = get_float8_infinity();
@@ -7227,12 +7218,10 @@ cuvs_collect_emitted_roots(IndexScanDesc scan, CuvsScanState *ss, bool is_page)
     ss->cont_n_seen = n_roots;
 }
 
-/* WBS 1.3.22 runtime continuation: when the executor keeps pulling tuples past
- * the initial GPU shortlist (generic LIMIT NULL, NOT IN hashed SubPlan, WITH
- * TIES, cursor MOVE ALL, cached plan across GUC change, enable_seqscan = off,
- * or LIMIT > cuvs.k), lazily continue via cuvs_hnsw_exact skipping already
- * emitted HOT root TIDs and keeping xs_orderbyvals non-decreasing. Zero work
- * runs on ordinary LIMIT <= cuvs.k scans that stop before exhaustion. */
+/* WBS 1.3.22 runtime continuation: when the executor pulls past the GPU
+ * shortlist, rank the remaining visible rows and skip emitted HOT root TIDs.
+ * The executor has already received the prefix, so SQL distances can decrease
+ * at the boundary. Scans that stop inside the shortlist skip this heap work. */
 static bool
 cuvs_scan_exact_continue_next(IndexScanDesc scan, CuvsScanState *ss,
                               bool is_page, bool capped_at_k)
@@ -14862,6 +14851,38 @@ cuvs_cs_explain(CustomScanState *node, List *ancestors, ExplainState *es)
                                (int64) state->last_latency_us, es);
 }
 
+/* A draining plan and WITH TIES both need exact SQL ordering from row one. */
+static bool
+cuvs_order_requires_exact(PlannerInfo *root)
+{
+    return root->tuple_fraction <= 0 ||
+        root->parse->limitOption == LIMIT_OPTION_WITH_TIES;
+}
+
+static void
+cuvs_exact_relation_info(PlannerInfo *root, Oid relation_oid,
+                         bool inhparent, RelOptInfo *rel)
+{
+    ListCell *lc;
+
+    if (prev_get_relation_info_hook)
+        prev_get_relation_info_hook(root, relation_oid, inhparent, rel);
+    if (!cuvs_order_requires_exact(root))
+        return;
+
+    /* Remove these AMs before path construction so enable_seqscan = off
+     * cannot make an index win on planner preferences. Both CAGRA formats
+     * and IVF-PQ share cuvsamcostestimate. Leave other AMs eligible. */
+    foreach(lc, rel->indexlist)
+    {
+        IndexOptInfo *index = lfirst_node(IndexOptInfo, lc);
+
+        if (index->amcostestimate == (amcostestimate_function) cuvsamcostestimate ||
+            index->amcostestimate == (amcostestimate_function) flat_amcostestimate)
+            rel->indexlist = foreach_delete_current(rel->indexlist, lc);
+    }
+}
+
 /* ---- set_rel_pathlist_hook: chain the prev hook, then offer the D-wedge
  * (ADR-063) and the transient BF (ADR-073 B) base-rel paths. Each self-gates
  * and self-returns. D-wedge behavior is preserved (regression-fenced) — its
@@ -14906,10 +14927,10 @@ cuvs_dwedge_add_path(PlannerInfo *root, RelOptInfo *rel,
      * places a Sort above it that drains all returned tuples. Offer it ONLY
      * for provably bounded single-table top-k shapes (positive Const LIMIT <=
      * cuvs.k, LIMIT_OPTION_COUNT, no OFFSET/agg/group/distinct/window/setop/
-     * join) and never when root->tuple_fraction <= 0 && enable_seqscan.
+     * join) and skip paths that require exact ordering from the first row.
      * Unbounded queries, generic LIMIT $1, WITH TIES, NOT IN, and cursors fall
      * back to Seq Scan or IndexScan (which has lazy exact continuation). */
-    if (root == NULL || (root->tuple_fraction <= 0 && enable_seqscan))
+    if (cuvs_order_requires_exact(root))
         return;
     {
         Query *q = root->parse;
