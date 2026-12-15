@@ -111,12 +111,13 @@ FROM (SELECT id FROM nl_cagra_tbl
       ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]') s;
 SELECT nl_fallback_total('nl_cagra_idx'::regclass) = 0 AS cagra_nolimit_no_fallback_stat;
 
--- Escape hatch: enable_seqscan = off keeps index scan (truncated at cuvs.k = 100).
+-- Escape hatch: enable_seqscan = off keeps index scan, and WBS 1.3.22 runtime
+-- continuation serves all 200 rows beyond cuvs.k = 100 without silent truncation.
 SET enable_seqscan = off;
 SELECT nl_uses_index(
     $q$SELECT id FROM nl_cagra_tbl ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
     'nl_cagra_idx') AS cagra_noseqscan_uses_index;
-SELECT count(*) = 100 AS cagra_noseqscan_capped_at_k
+SELECT count(*) = 200 AS cagra_noseqscan_all_rows
 FROM (SELECT id FROM nl_cagra_tbl ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]') s;
 RESET enable_seqscan;
 
@@ -170,7 +171,7 @@ SET enable_seqscan = off;
 SELECT nl_uses_index(
     $q$SELECT id FROM nl_flat_tbl ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
     'nl_flat_idx') AS flat_noseqscan_uses_index;
-SELECT count(*) = 100 AS flat_noseqscan_capped_at_k
+SELECT count(*) = 200 AS flat_noseqscan_all_rows
 FROM (SELECT id FROM nl_flat_tbl ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]') s;
 RESET enable_seqscan;
 
@@ -215,7 +216,7 @@ SET enable_seqscan = off;
 SELECT nl_uses_index(
     $q$SELECT id FROM nl_ivfpq_tbl ORDER BY embedding <-> '[1,0,0,0]'$q$,
     'nl_ivfpq_idx') AS ivfpq_noseqscan_uses_index;
-SELECT count(*) = 100 AS ivfpq_noseqscan_capped_at_k
+SELECT count(*) = 200 AS ivfpq_noseqscan_all_rows
 FROM (SELECT id FROM nl_ivfpq_tbl ORDER BY embedding <-> '[1,0,0,0]') s;
 RESET enable_seqscan;
 
@@ -326,9 +327,11 @@ SELECT nl_exec_rowcount(
     AS filtered_hook_extreme_cost_all_rows;
 RESET jit;
 
--- With LIMIT 5 and default cpu_operator_cost (and under enable_seqscan = off escape hatch),
--- CuvsFilteredScan is still usable and executes without SIGSEGV when ps_ProjInfo is NULL
--- on both page-format and legacy CAGRA builds.
+-- With LIMIT 5 and default cpu_operator_cost, CuvsFilteredScan is still usable
+-- and executes without SIGSEGV when ps_ProjInfo is NULL on both page-format and
+-- legacy CAGRA builds. Without LIMIT (even under enable_seqscan = off),
+-- CuvsFilteredScan is omitted because PostgreSQL puts a draining Sort above it;
+-- IndexScan + runtime continuation returns all 199 matching rows instead.
 RESET cpu_operator_cost;
 SET enable_seqscan = off;
 SELECT nl_plan_has(
@@ -337,12 +340,15 @@ SELECT nl_plan_has(
 SELECT nl_exec_rowcount(
     $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]' LIMIT 5$q$) = 5
     AS filtered_hook_limit5_returns_5;
-SELECT nl_plan_has(
+SELECT NOT nl_plan_has(
     $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
-    'CuvsFilteredScan') AS filtered_hook_noseqscan_uses_custom;
+    'CuvsFilteredScan')
+   AND nl_uses_index(
+    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
+    'nl_cagra_idx') AS filtered_hook_noseqscan_uses_index_cont;
 SELECT nl_exec_rowcount(
-    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$) = 100
-    AS filtered_hook_noseqscan_capped_at_k;
+    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$) = 199
+    AS filtered_hook_noseqscan_all_rows;
 RESET enable_seqscan;
 RESET cuvs.filtered_knn_hook;
 RESET max_parallel_workers_per_gather;

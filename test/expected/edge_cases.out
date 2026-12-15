@@ -174,10 +174,11 @@ DEALLOCATE ec_knn;
 RESET enable_seqscan;
 RESET enable_bitmapscan;
 -- ============================================================================
--- k cap: the GPU search returns at most cuvs.k candidates (default 100), so a
--- larger LIMIT still yields <=100 rows at the default. This test LOCKS the
--- default-cuvs.k behavior. (Step 2 replaced the old hardcoded k=100 with the
--- cuvs.k GUC; the default keeps this contract.)
+-- k shortlist + runtime continuation (WBS 1.3.22): the GPU search fetches an
+-- initial shortlist of cuvs.k candidates (default 100), and if the executor
+-- requests more rows (LIMIT > cuvs.k, no LIMIT under enable_seqscan = off,
+-- WITH TIES, cursor MOVE ALL, generic LIMIT NULL), amgettuple lazily continues
+-- via the exact heap path instead of silently truncating at cuvs.k.
 -- ============================================================================
 CREATE TABLE ec_big (id bigint, embedding vector(4));
 INSERT INTO ec_big
@@ -185,20 +186,20 @@ SELECT g, ('[' || g || ',' || (g%7) || ',' || (g%5) || ',' || (g%3) || ']')::vec
 FROM generate_series(1, 300) g;
 CREATE INDEX ec_big_cagra ON ec_big USING cagra (embedding vector_l2_ops);
 SET enable_seqscan = off;
--- LIMIT 250 but k is capped at 100 internally -> at most 100 rows.
+-- LIMIT 250 > default cuvs.k (100): runtime continuation completes all 250 rows.
 SELECT count(*) AS k_cap_rows
 FROM (SELECT id FROM ec_big ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 250) s;
  k_cap_rows 
 ------------
-        100
+        250
 (1 row)
 
--- No LIMIT with enable_seqscan = off: escape hatch still routes to index, capped at cuvs.k.
+-- No LIMIT with enable_seqscan = off: index scan + runtime continuation returns all 300 rows.
 SELECT count(*) AS no_limit_noseqscan_rows
 FROM (SELECT id FROM ec_big ORDER BY embedding <-> '[1,0,0,0]'::vector) s;
  no_limit_noseqscan_rows 
 -------------------------
-                     100
+                     300
 (1 row)
 
 RESET enable_seqscan;
