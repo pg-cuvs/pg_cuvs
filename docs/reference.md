@@ -24,14 +24,21 @@ pg_cuvs registers four index AMs. All reuse pgvector's `vector` type and operato
 | `ivfpq` | `CREATE INDEX i ON t USING ivfpq (col vector_l2_ops)` | `n_lists`, `pq_bits`, `pq_dim`, `index_dir` | GPU daemon | `.ivfpq`, `.tids` |
 | `pg_cuvs_hnsw` | `CREATE INDEX i ON t USING pg_cuvs_hnsw (col vector_l2_ops) WITH (source='my_cagra', mode='nsw')` | `source`, `mode`, `m`, `ef_construction`, `build_algo` | **pgvector** (CPU) | pgvector-format pages in this index's PostgreSQL relation; optional `.hnsw` hnswlib conversion sidecar, not the index storage |
 
-**IVF-PQ writes.** An INSERT, COPY, or UPDATE that PostgreSQL sends to an
-`ivfpq` index fails with SQLSTATE `0A000`, including for an empty index.
-HOT updates, DELETE, VACUUM, and searches work. Rows that fail a partial
-index's predicate do not reach the index. Load rows before creating an IVF-PQ
-index. `REINDEX INDEX` rebuilds it from existing rows. Replace it with a
-single-GPU CAGRA index to keep the table writable. Concurrent CREATE INDEX or
-REINDEX can fail with the same SQLSTATE if PostgreSQL needs to add a tuple
-while validating the new index. A committed non-empty `REINDEX INDEX` removes
+**IVF-PQ writes.** `ivfpq_aminsert` aborts before checking NULLs: every INSERT,
+COPY, or non-HOT UPDATE that PostgreSQL sends to an `ivfpq` index fails with
+SQLSTATE `0A000`, including `NULL`-vector inserts and empty or truncated
+indexes. HOT updates, DELETE, VACUUM, and searches work. Rows that fail a
+partial index's predicate do not reach the index. Load rows before creating an
+IVF-PQ index. `REINDEX INDEX` rebuilds it from existing rows. To enable writes,
+either replace the `ivfpq` index with a single-GPU CAGRA index, or build a
+replacement CPU-served pgvector `ivfflat` index with
+[`pg_cuvs_build_ivfflat(...)`](#5-sql-functions) and then `DROP INDEX` the
+existing `ivfpq` index. Calling `pg_cuvs_build_ivfflat(...)` creates an
+additional `ivfflat` index (storing the input type's original datum, not PQ
+compression) and does **not** drop the `ivfpq` index; writes remain refused with
+`0A000` until the `ivfpq` index is dropped. Concurrent CREATE INDEX or REINDEX
+can fail with the same SQLSTATE if PostgreSQL needs to add a tuple while
+validating the new index. A committed non-empty `REINDEX INDEX` removes
 any obsolete `.tombstone` sidecar; a rolled-back `REINDEX INDEX` on the same
 heap restores the prior IVF-PQ generation and its `.tombstone` sidecar.
 
@@ -454,14 +461,17 @@ shards than GPUs, a GPU builds its next shard after the round ends. A shard that
 the index after the rest of its round finishes; a shard refused admission ends the build before its
 round is built. Either way no shard file is kept.
 
-**A sharded index is read-only.** Until pg_cuvs supports MVCC for sharded indexes, a sharded CAGRA
-index takes no new rows. INSERT, COPY and an UPDATE that adds an index entry stop with SQLSTATE
-`0A000` and the message `pg_cuvs: sharded index "..." does not accept new rows`. An UPDATE adds an
-index entry whenever it is not HOT, whichever column it changes. The HINT says how to make the
-table writable again: `SET cuvs.shard_count = 1; REINDEX INDEX ...` rebuilds the index as a
-single-GPU CAGRA index. The following still work: a HOT update, a row whose vector is NULL (it
-adds no index entry), DELETE, VACUUM and searches. Rows that an earlier version kept in a sharded
-index's `.delta` sidecar are still searched until the next REINDEX.
+**A sharded index is read-only while its build is current.** Until pg_cuvs supports MVCC for sharded
+indexes, a current sharded CAGRA build takes no new rows. INSERT, COPY and an UPDATE that adds an
+index entry stop with SQLSTATE `0A000` and the message `pg_cuvs: sharded index "..." does not accept
+new rows`. An UPDATE adds an index entry whenever it is not HOT, whichever column it changes. Because
+index build-identity validation runs before the sharded write check, a non-current sharded index
+(for example right after `TRUNCATE` empties the build) does not raise `0A000` on insert and answers
+searches from the heap until the next `REINDEX`. The HINT says how to make the table writable again:
+`SET cuvs.shard_count = 1; REINDEX INDEX ...` rebuilds the index as a single-GPU CAGRA index. The
+following still work while current: a HOT update, a row whose vector is NULL (it adds no index
+entry), DELETE, VACUUM and searches. Rows that an earlier version kept in a sharded index's `.delta`
+sidecar are still searched until the next REINDEX.
 
 **What else a sharded index does not support.** Each refusal has SQLSTATE `0A000`, a message that
 names the path and the index, the cause in `DETAIL`, and the way out in `HINT`. A path that keeps
@@ -473,7 +483,7 @@ working without the feature says so with a NOTICE.
 | `CREATE INDEX ... USING pg_cuvs_hnsw ... WITH (source = ...)`, `pg_cuvs_build_hnsw` | ERROR `0A000` | `pg_cuvs_hnsw: source index "..." is sharded`; the HINT rebuilds the source with `cuvs.shard_count = 1`. REINDEX of an existing HNSW index whose source became sharded builds it from the heap, with the reason in its NOTICE |
 | `pg_cuvs_compact`, and VACUUM's compaction | NOTICE, once per call or VACUUM; the deleted rows stay as tombstones, which searches skip | `pg_cuvs: sharded index "..." is not compacted`; the HINT is `REINDEX INDEX ...` |
 | `cuvs.search_more` | the normal search answers; `EXPLAIN ANALYZE` shows `Extra Reason: sharded`; NOTICE once per backend | `pg_cuvs: cuvs.search_more is not used for sharded index "..."` |
-| `cuvs.shard_count > 1` on a page-format build | ERROR `0A000` | `the experimental CAGRA page format is not sharded`; the DETAIL gives the setting, the HINT says to set it to 0 or 1 |
+| `cuvs.shard_count > 1` on a page-format build path (plain vector columns and page-eligible typed expressions on `CUVS_PAGE_FORMAT=1`; non-page-eligible expressions use the legacy build path) | ERROR `0A000` | `the experimental CAGRA page format is not sharded`; the DETAIL gives the setting, the HINT says to set it to 0 or 1 |
 
 Before, a filtered search ended as `XX000` `search failed (status 1)`, a sharded `source` as an
 `XX000` export failure, and compaction and `cuvs.search_more` did nothing without a word.
@@ -1447,6 +1457,7 @@ an index does the same. Build such an index without `CONCURRENTLY` at a quiet ti
 | `pg_cuvs_hnsw_layer_counts(index regclass)` | record (elements bigint, upper_elements bigint, m integer, entry_level integer, built_hierarchy integer, level1_unlinked bigint) | One `pg_cuvs_hnsw` index that is ready (`indisready`; an index a concurrent build or reindex has not finished writing, failed while writing, or that is being dropped concurrently is refused with SQLSTATE 55000): elements not marked deleted, how many are above level 0, the metapage `m` and entry level, the hierarchy flag its heap build recorded (NULL when none, e.g. a CAGRA-source build), and how many elements above level 0 have no level-1 link (0 when the upper layer is connected; a search descending through level 1 stops at such an element). Reads every page; requires SELECT on the table |
 | `pg_cuvs_hnsw_layer_status()` | SETOF (index regclass, access_method name, current boolean, reason text) | Every `pg_cuvs_hnsw` index the caller can read that is ready (`indisready`; one a concurrent build or reindex is still writing is left out): whether it has upper layers, and why not. `mode='nsw'` before 0.9.3 wrote level 0 only, so rows inserted afterwards held the upper layers alone and searches could miss the built rows; such an index needs `REINDEX INDEX`. A heap build is judged from its recorded hierarchy flag; a CAGRA-source build from the share of elements above level 0 (about 1/m expected, under a quarter of that means none), and NULL below 16 × m elements. With two or more elements above level 0, any of them without a level-1 link makes an index not current, whatever built it (a single upper element, the entry point, has nobody to link to) |
 | `pg_cuvs_build_hnsw(cagra regclass, mode text DEFAULT 'nsw')` | regclass | Build a pgvector HNSW from a CAGRA index without pgvector's CPU build. Holds a `ShareLock` on the table until the transaction ends, as `CREATE INDEX` does (writes to the table wait). **Deprecated** in favor of `CREATE INDEX ... USING pg_cuvs_hnsw`; the older two-step `pg_cuvs_import_hnsw` form (empty `USING hnsw` target + import) is removed |
+| `pg_cuvs_build_ivfflat(table_oid regclass, col_or_expr text, index_name text, lists int DEFAULT 100, opclass text DEFAULT 'vector_l2_ops')` | oid | (0.9.5) Train IVF clusters on the GPU daemon and write a **new** standard CPU-served `pgvector` `ivfflat` index on `table_oid` (storing each row's original input datum, not PQ compression; WAL-logged when `RelationNeedsWAL(index_rel)` holds, skipped on unlogged tables). Holds `ShareLock` on `table_oid` until transaction end. Does **not** drop an existing `ivfpq` index: to unlock writes on a table with an `ivfpq` index, run `pg_cuvs_build_ivfflat(...)` and then `DROP INDEX` the `ivfpq` index. Supported opclasses & max dimensions: `vector_l2_ops` / `vector_ip_ops` / `vector_cosine_ops` (≤ 2000), `halfvec_l2_ops` / `halfvec_ip_ops` / `halfvec_cosine_ops` (≤ 4000), `bit_hamming_ops` (≤ 64000); pass the opclass matching the column/expression type (`halfvec` or `bit` reduces storage size relative to `vector`, while search recall depends on `lists` and `ivfflat.probes`). Prerequisites & SQLSTATEs: table owner (`42501`); `vector` extension installed (`42704`) at verified version `0.7.x` or `0.8.x` (`0A000`); allowlisted opclass (`0A000`) visible in `search_path` (`42704`); key type matches opclass (`42804`); non-system column (`0A000`) and immutable expression (`42P17`); `lists` in `1..32768` (`22023`); uniform vector dimension (`22000`) within type limit and page capacity (`54000`); configured and reachable `cuvs.socket_path` daemon when the table has live non-NULL rows (`08006`; daemon training failure `XX000`; empty typed tables build without calling the daemon). |
 | `pg_cuvs_compact(index regclass)` | void | Remove tombstoned vectors via `cuvsCagraMerge`, rebuild `.cagra`/`.tids` at the index's `graph_degree` and `intermediate_graph_degree`, drop `.tombstone`. The rebuild uses fp32 IVF-PQ kNN distances under the `build_algo` fp16 rule. If the initial NN-descent or auto merge runs out of memory, retry once with explicit IVF-PQ under that same rule. A pinned IVF-PQ failure is not retried |
 | `pg_cuvs_batch_search(rel regclass, queries vector[], k int)` | SETOF (query_idx int, ctid tid, distance real) | Q queries in one IPC/GPU dispatch; JOIN on `ctid` for visible rows, which drops HOT-updated rows (see the note below the table); honors `search_mode`/`bf_precision`. `k` is 1–2000; a CAGRA search returns at most 1024, so a call for more is answered exactly from the brute-force data of the index (an error that names the limit if that data is missing or stale) |
 | `cuvs_filtered_knn(index regclass, query vector, filter_tids bigint[], k int)` | TABLE (ctid tid, distance float4) | Exact GPU BF restricted to a sorted TID set (`block<<16\|off`); NULL = unfiltered. Locks the index's table (`AccessShareLock`) until the transaction ends, as a scan of it does. A `ctid` join drops HOT-updated rows (see the note below the table) |

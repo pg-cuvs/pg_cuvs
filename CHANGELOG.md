@@ -10,10 +10,19 @@ exists for 0.9.0.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the `ivfpq` write-rejection `HINT` (`SQLSTATE 0A000`) to instruct building a replacement `pgvector` IVFFlat index with `pg_cuvs_build_ivfflat(...)` and then running `DROP INDEX` on the existing `ivfpq` index (alongside replacing it with a single-GPU CAGRA index), pointing to `docs/reference.md` for signature and prerequisites.
+
 ### Fixed
 
 - Connected `flat` and `ivfpq` builds to the shared transactional legacy `REINDEX` recovery path (`cuvs_prepare_legacy_build` / `CUVS_OP_LEGACY_REINDEX`) so rolled-back or crash-interrupted `REINDEX` transactions on the same heap automatically restore the prior GPU generation and its PG-owned `.delta`/`.tombstone` sidecars instead of falling back to heap scans until the next committed `REINDEX` (matching legacy CAGRA's duplicate-`REINDEX`, savepoint, and `PREPARE TRANSACTION` contract).
 - Unlinked obsolete `.tombstone` sidecars on non-empty `ivfpq` rebuilds (`ivfpq_ambuild`), preventing stale tombstones from blocking GPU scans after committed `REINDEX`.
+
+### Documentation
+
+- Added an index MVCC, write support, and constraints matrix to `README.md` covering CAGRA (page format and legacy, including actual format selection rules), sharded CAGRA, `mg` (replicated, not in `main`), `ivfpq`, `flat`, `pg_cuvs_hnsw`, and exported IVFFlat (`pg_cuvs_build_ivfflat`), with verified `0A000`/`25006`/`40001`/`55000` and build-time SQLSTATEs, runtime `HINT`s, `SAVEPOINT`/2PC semantics, and migration paths.
+- Documented `pg_cuvs_build_ivfflat(...)` signature, opclasses, prerequisites, SQLSTATEs, WAL semantics, and the create-then-`DROP INDEX` migration order in `docs/reference.md` (§ 1 and § 5), and qualified sharded write-lock / page-format shard-count notes in § 3.
 
 ## [0.9.5] - 2026-12-08
 

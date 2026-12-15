@@ -11336,6 +11336,7 @@ ivfpq_aminsert(Relation indexRel, Datum *values, bool *isnull,
                bool indexUnchanged, IndexInfo *indexInfo)
 {
     const char *name = RelationGetRelationName(indexRel);
+    const char *qname = quote_qualified_identifier(get_namespace_name(RelationGetNamespace(indexRel)), name);
 
     ereport(ERROR,
             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -11343,8 +11344,10 @@ ivfpq_aminsert(Relation indexRel, Datum *values, bool *isnull,
              errdetail("An IVF-PQ index is read-only until pg_cuvs supports MVCC for it: INSERT, COPY and an UPDATE "
                        "that adds an index entry are refused; DELETE, VACUUM and searches work."),
              errhint("Use REINDEX INDEX %s to rebuild from existing rows. "
-                     "To enable writes, replace the index with a single-GPU CAGRA index.",
-                     quote_qualified_identifier(get_namespace_name(RelationGetNamespace(indexRel)), name))));
+                     "To enable writes, replace this index with a single-GPU CAGRA index, "
+                     "or build a replacement pgvector IVFFlat index with pg_cuvs_build_ivfflat(...) "
+                     "and then DROP INDEX %s (see docs/reference.md).",
+                     qname, qname)));
     return false;
 }
 
