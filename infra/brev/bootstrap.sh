@@ -127,7 +127,11 @@ yes | sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh || true
 wait_for_apt
 sudo apt-get update -qq
 wait_for_apt
-sudo apt-get install -y -qq postgresql-16 postgresql-server-dev-16 postgresql-16-pgvector
+# Matches CI policy (.github/workflows/ci.yml): pg_cuvs supports pgvector 0.8.x and 1.0.x.
+# Install pgvector 1.0.x by default (current pgdg default) while guarding against unverified
+# future majors; override with PGVECTOR_PKG='postgresql-16-pgvector=0.8.*' if needed.
+PGVECTOR_PKG="${PGVECTOR_PKG:-postgresql-16-pgvector=1.0.*}"
+sudo apt-get install -y -qq postgresql-16 postgresql-server-dev-16 "$PGVECTOR_PKG"
 # Hard gate. Everything downstream (PGXS, the .so, installcheck) needs pg_config;
 # without `set -e` this line used to just print an error and let the run continue
 # to a "DONE" that had never built the extension at all.

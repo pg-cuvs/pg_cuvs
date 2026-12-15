@@ -18,6 +18,30 @@
 static bool force_exact = false;
 static IndexAmRoutine delegate;
 
+int
+cuvs_hnsw_iterative_scan_pin_off(void)
+{
+    const char *cur = GetConfigOption("hnsw.iterative_scan", true, false);
+    int nestlevel;
+
+    /* pgvector < 0.8.0 does not define hnsw.iterative_scan; 0.8.x defaults to
+     * "off". Skip creating a GUC nest level when no override is needed. */
+    if (cur == NULL || strcmp(cur, "off") == 0)
+        return 0;
+    nestlevel = NewGUCNestLevel();
+    (void) set_config_option("hnsw.iterative_scan", "off",
+                             PGC_USERSET, PGC_S_SESSION,
+                             GUC_ACTION_SAVE, true, 0, false);
+    return nestlevel;
+}
+
+void
+cuvs_hnsw_iterative_scan_restore(int nestlevel)
+{
+    if (nestlevel > 0)
+        AtEOXact_GUC(true, nestlevel);
+}
+
 typedef struct CuvsHnswScanState {
     IndexAmRoutine original;
     void *original_opaque;
@@ -254,6 +278,7 @@ cover_build_merge(IndexScanDesc scan, CuvsHnswScanState *state)
     Size nann = 0, capann = 0, nledger = 0, nall, i, w;
     MemoryContext cxt = AllocSetContextCreate(CurrentMemoryContext, "HNSW cover merge", ALLOCSET_DEFAULT_SIZES);
     MemoryContext previous = MemoryContextSwitchTo(cxt);
+    int nestlevel;
 
     state->merge_cxt = cxt;
     cuvs_cover_scan_classify(scan->indexRelation, &res);
@@ -265,7 +290,11 @@ cover_build_merge(IndexScanDesc scan, CuvsHnswScanState *state)
         state->exact = cuvs_hnsw_exact_begin_cover(scan);
         return;
     }
-    /* the graph's own answers, in whatever order pgvector produces them */
+    /* the graph's own answers, in whatever order pgvector produces them;
+     * pin hnsw.iterative_scan=off for this internal drain so pgvector 1.0+'s
+     * default strict_order does not expand the merge candidate set up to
+     * hnsw.max_scan_tuples (20,000), while preserving the caller's GUC. */
+    nestlevel = cuvs_hnsw_iterative_scan_pin_off();
     scan->opaque = state->original_opaque;
     PG_TRY();
     {
@@ -279,6 +308,7 @@ cover_build_merge(IndexScanDesc scan, CuvsHnswScanState *state)
     }
     PG_FINALLY();
     {
+        cuvs_hnsw_iterative_scan_restore(nestlevel);
         state->original_opaque = scan->opaque;
         scan->opaque = state;
     }
@@ -302,6 +332,7 @@ cover_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
              ScanKey orderbys, int norderbys)
 {
     CuvsHnswScanState *state = scan->opaque;
+    int nestlevel = 0;
 
     if (state->exact) {
         cuvs_hnsw_exact_end(state->exact);
@@ -336,6 +367,8 @@ cover_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
         state->exact_mode = true;
     }
     cover_choose_mode(scan, state);
+    if (state->merge_mode)
+        nestlevel = cuvs_hnsw_iterative_scan_pin_off();
     scan->opaque = state->original_opaque;
     PG_TRY();
     {
@@ -343,6 +376,7 @@ cover_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
     }
     PG_FINALLY();
     {
+        cuvs_hnsw_iterative_scan_restore(nestlevel);
         state->original_opaque = scan->opaque;
         scan->opaque = state;
     }

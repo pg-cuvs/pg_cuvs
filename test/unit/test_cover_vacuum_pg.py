@@ -273,7 +273,7 @@ def main():
                         time.sleep(0.1)
                     held_e = (gate / 'vacuum_reached').exists()
                     q_e = f"SELECT id FROM {t} ORDER BY v <-> (SELECT v FROM {t} WHERE id = 1) LIMIT 50"
-                    rc_m, res_m = c.q(f'SET enable_seqscan = off; SET hnsw.ef_search = 1; {q_e}')
+                    rc_m, res_m = c.q(f'SET enable_seqscan = off; SET hnsw.ef_search = 1; SET hnsw.iterative_scan = off; {q_e}')
                     rc_o, res_o = c.q(f'SET enable_indexscan = off; SET enable_bitmapscan = off; {q_e}')
                     (gate / 'vacuum_go').write_text('')
                     th_e.join()

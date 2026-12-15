@@ -88,7 +88,9 @@ def main():
         q50 = "SELECT id FROM t ORDER BY v <-> (SELECT v FROM t WHERE id = 1) LIMIT 50"
 
         def merged(c):
-            rc, res = c.q(f'SET enable_seqscan = off; SET hnsw.ef_search = 1; {q50}')
+            # Pin hnsw.iterative_scan = off so pgvector 1.0+'s default strict_order cannot
+            # fill 50 rows from the unwrapped graph alone when hnsw.ef_search = 1.
+            rc, res = c.q(f'SET enable_seqscan = off; SET hnsw.ef_search = 1; SET hnsw.iterative_scan = off; {q50}')
             rco, reso = c.q(f'SET enable_indexscan = off; SET enable_bitmapscan = off; {q50}')
             ids = [x for x in res.split('\n') if x.isdigit()]
             return rc == 0 and 'answers from the heap' not in res and len(ids) == 50 and ids == [x for x in reso.split('\n') if x.isdigit()], res[-200:]

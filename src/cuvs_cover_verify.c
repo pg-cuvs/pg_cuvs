@@ -20,7 +20,7 @@
 #include "cuvs_cover_verify.h"
 #include "cuvs_hnsw_scan.h"
 
-#define VERIFY_SEARCH_MAX_RESULTS 200	/* the rows a verification search reads at most (hnsw.ef_search is 40 unless a session raised it) */
+#define VERIFY_SEARCH_MAX_RESULTS 200	/* the rows a verification search reads at most (hnsw.ef_search is 40 unless a session raised it; hnsw.iterative_scan is pinned off) */
 
 /*
  * The search runs in a memory context of its own that is deleted at the end: the scan descriptor (pgvector's ambeginscan allocates it and
@@ -38,27 +38,41 @@ cuvs_cover_insert_searchable(Relation index, Datum *values, bool *isnull, ItemPo
 	ScanKeyData order;
 	bool		found = false;
 	int			n = 0;
+	int			nestlevel;
 
 	if (isnull[0] || d->ambeginscan == NULL || !ActiveSnapshotSet())
 		return false;
 	cxt = AllocSetContextCreate(CurrentMemoryContext, "cover verify search", ALLOCSET_DEFAULT_SIZES);
 	old = MemoryContextSwitchTo(cxt);
-	scan = d->ambeginscan(index, 0, 1);
-	scan->xs_snapshot = GetActiveSnapshot();
-	/* the value of an insert can still be a toasted datum of another table (INSERT ... SELECT); a scan key holds a plain one, as pgvector's insert does */
-	ScanKeyEntryInitialize(&order, 0, 1, 1, InvalidOid, InvalidOid, InvalidOid, PointerGetDatum(PG_DETOAST_DATUM(values[0])));
-	d->amrescan(scan, NULL, 0, &order, 1);
-	while (n < VERIFY_SEARCH_MAX_RESULTS && d->amgettuple(scan, ForwardScanDirection))
+	/* Pin hnsw.iterative_scan=off so pgvector 1.0+ does not expand verification
+	 * past hnsw.ef_search (which would add per-insert latency and leave rows
+	 * unkeyed that an iterative_scan=off reader cannot find), while preserving
+	 * the caller's session setting. */
+	nestlevel = cuvs_hnsw_iterative_scan_pin_off();
+	PG_TRY();
 	{
-		n++;
-		if (ItemPointerEquals(&scan->xs_heaptid, heap_tid))
+		scan = d->ambeginscan(index, 0, 1);
+		scan->xs_snapshot = GetActiveSnapshot();
+		/* the value of an insert can still be a toasted datum of another table (INSERT ... SELECT); a scan key holds a plain one, as pgvector's insert does */
+		ScanKeyEntryInitialize(&order, 0, 1, 1, InvalidOid, InvalidOid, InvalidOid, PointerGetDatum(PG_DETOAST_DATUM(values[0])));
+		d->amrescan(scan, NULL, 0, &order, 1);
+		while (n < VERIFY_SEARCH_MAX_RESULTS && d->amgettuple(scan, ForwardScanDirection))
 		{
-			found = true;
-			break;
+			n++;
+			if (ItemPointerEquals(&scan->xs_heaptid, heap_tid))
+			{
+				found = true;
+				break;
+			}
 		}
+		d->amendscan(scan);
 	}
-	d->amendscan(scan);
-	MemoryContextSwitchTo(old);
+	PG_FINALLY();
+	{
+		cuvs_hnsw_iterative_scan_restore(nestlevel);
+		MemoryContextSwitchTo(old);
+	}
+	PG_END_TRY();
 	MemoryContextDelete(cxt);
 	return found;
 }
