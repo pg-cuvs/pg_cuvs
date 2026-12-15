@@ -10,6 +10,10 @@ exists for 0.9.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Sharded legacy CAGRA searches no longer stall during unrelated HNSW builds**: resident sharded legacy CAGRA indexes now take the legacy warm lease for all shards together (all shards or none) and use per-shard CUDA graph slots, so their searches keep serving while another table's HNSW index builds instead of waiting for the build to finish (stalls of 1.38–1.64 s before this change). Single-graph legacy indexes behave as before.
+
 ## [0.9.5] - 2026-12-08
 
 Shared-GPU maintenance continuity, transactional legacy REINDEX recovery with immutable shard generations, opt-in fold prefix headroom, separate page checkpoint worker threads, and GPU-trained IVF-Flat export.
