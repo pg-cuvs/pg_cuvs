@@ -12,11 +12,12 @@ exists for 0.9.0.
 
 ### Changed
 
-- Updated the `ivfpq` write-rejection `HINT` (`SQLSTATE 0A000`) to mention `pg_cuvs_build_ivfflat()` alongside replacing the index with a single-GPU CAGRA index.
+- Updated the `ivfpq` write-rejection `HINT` (`SQLSTATE 0A000`) to instruct building a replacement `pgvector` IVFFlat index with `pg_cuvs_build_ivfflat(...)` and then running `DROP INDEX` on the existing `ivfpq` index (alongside replacing it with a single-GPU CAGRA index), pointing to `docs/reference.md` for signature and prerequisites.
 
 ### Documentation
 
-- Added an index MVCC, write support, and constraints matrix to `README.md` covering CAGRA (page format and legacy), sharded CAGRA, `mg` (replicated, not yet in `main`), `ivfpq`, `flat`, `pg_cuvs_hnsw`, and exported IVFFlat (`pg_cuvs_build_ivfflat`), including actual `0A000`/`40001`/`55000` error behavior, runtime `HINT`s, and migration paths.
+- Added an index MVCC, write support, and constraints matrix to `README.md` covering CAGRA (page format and legacy, including actual format selection rules), sharded CAGRA, `mg` (replicated, not in `main`), `ivfpq`, `flat`, `pg_cuvs_hnsw`, and exported IVFFlat (`pg_cuvs_build_ivfflat`), with verified `0A000`/`25006`/`40001`/`55000` and build-time SQLSTATEs, runtime `HINT`s, `SAVEPOINT`/2PC semantics, and migration paths.
+- Documented `pg_cuvs_build_ivfflat(...)` signature, opclasses, prerequisites, SQLSTATEs, WAL semantics, and the create-then-`DROP INDEX` migration order in `docs/reference.md` (§ 1 and § 5), and qualified sharded write-lock / page-format shard-count notes in § 3.
 
 ## [0.9.5] - 2026-12-08
 
