@@ -10,6 +10,10 @@ exists for 0.9.0.
 
 ## [Unreleased]
 
+### Documentation
+
+- Added an index MVCC, write support, and constraints matrix to `README.md` covering CAGRA (page format and legacy), sharded CAGRA, `mg` (replicated, not yet in `main`), `ivfpq`, `flat`, `pg_cuvs_hnsw`, and exported IVFFlat (`pg_cuvs_build_ivfflat`), including actual `0A000`/`40001`/`55000` error behavior, runtime `HINT`s, and migration paths.
+
 ## [0.9.5] - 2026-12-08
 
 Shared-GPU maintenance continuity, transactional legacy REINDEX recovery with immutable shard generations, opt-in fold prefix headroom, separate page checkpoint worker threads, and GPU-trained IVF-Flat export.
