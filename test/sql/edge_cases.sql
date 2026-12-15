@@ -208,7 +208,7 @@ SELECT count(*) AS dup_rows
 FROM (SELECT id FROM ec_dup ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 10) s;
 RESET enable_seqscan;
 
--- NULL embeddings in the indexed column (build skips NULLs).
+-- NULL embeddings are not indexed. A request past the shortlist returns them last.
 CREATE TABLE ec_null (id bigint, embedding vector(4));
 INSERT INTO ec_null VALUES (1, '[1,0,0,0]'), (2, NULL), (3, '[0,1,0,0]'), (4, NULL);
 CREATE INDEX ec_null_cagra ON ec_null USING cagra (embedding vector_l2_ops);

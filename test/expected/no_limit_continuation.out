@@ -279,11 +279,12 @@ CREATE INDEX nlc_tie_flat_idx  ON nlc_tie_flat  USING flat  (embedding vector_l2
 CREATE INDEX nlc_tie_ivfpq_idx ON nlc_tie_ivfpq USING ivfpq (embedding vector_l2_ops)
     WITH (n_lists = 4, pq_bits = 8, pq_dim = 2);
 ANALYZE nlc_tie_cagra; ANALYZE nlc_tie_flat; ANALYZE nlc_tie_ivfpq;
-SELECT nlc_plan_has(
+SELECT NOT nlc_plan_has(
     $q$SELECT id FROM nlc_tie_cagra ORDER BY embedding <-> '[1,0,0,0]' FETCH FIRST 5 ROWS WITH TIES$q$,
-    'nlc_tie_cagra_idx') AS cagra_ties_uses_index;
- cagra_ties_uses_index 
------------------------
+    'nlc_tie_cagra_idx')
+    AS cagra_ties_avoids_index;
+ cagra_ties_avoids_index 
+-------------------------
  t
 (1 row)
 
@@ -294,11 +295,12 @@ FROM (SELECT id FROM nlc_tie_cagra ORDER BY embedding <-> '[1,0,0,0]' FETCH FIRS
  t
 (1 row)
 
-SELECT nlc_plan_has(
+SELECT NOT nlc_plan_has(
     $q$SELECT id FROM nlc_tie_flat ORDER BY embedding <-> '[1,0,0,0]' FETCH FIRST 5 ROWS WITH TIES$q$,
-    'nlc_tie_flat_idx') AS flat_ties_uses_index;
- flat_ties_uses_index 
-----------------------
+    'nlc_tie_flat_idx')
+    AS flat_ties_avoids_index;
+ flat_ties_avoids_index 
+------------------------
  t
 (1 row)
 
@@ -309,11 +311,12 @@ FROM (SELECT id FROM nlc_tie_flat ORDER BY embedding <-> '[1,0,0,0]' FETCH FIRST
  t
 (1 row)
 
-SELECT nlc_plan_has(
+SELECT NOT nlc_plan_has(
     $q$SELECT id FROM nlc_tie_ivfpq ORDER BY embedding <-> '[1,0,0,0]' FETCH FIRST 5 ROWS WITH TIES$q$,
-    'nlc_tie_ivfpq_idx') AS ivfpq_ties_uses_index;
- ivfpq_ties_uses_index 
------------------------
+    'nlc_tie_ivfpq_idx')
+    AS ivfpq_ties_avoids_index;
+ ivfpq_ties_avoids_index 
+-------------------------
  t
 (1 row)
 
@@ -865,6 +868,115 @@ FROM (SELECT id, owner_name FROM nlc_rls ORDER BY embedding <-> '[0,0,0,0]') s;
 RESET enable_seqscan;
 RESET cuvs.k;
 RESET ROLE;
+-- The shortlist's rounded distances can choose the wrong WITH TIES boundary.
+CREATE TABLE nlc_rounded_ties (id int, v vector(4));
+INSERT INTO nlc_rounded_ties VALUES
+    (1, '[0.9999991655349731,0.9999991655349731,0.9999991655349731,0.9999992847442627]'),
+    (2, '[0.9999991655349731,0.9999991655349731,0.9999991655349731,0.9999992847442627]'),
+    (3, '[0.9999991655349731,0.9999991655349731,0.9999991655349731,0.9999992251396179]'),
+    (4, '[0.9999991655349731,0.9999991655349731,0.9999991655349731,0.9999992251396179]');
+CREATE INDEX nlc_rounded_ties_i ON nlc_rounded_ties USING flat (v vector_l2_ops);
+SET enable_seqscan = off;
+SET cuvs.k = 2;
+SELECT array_agg(id ORDER BY id) = ARRAY[3,4] AS with_ties_uses_exact_boundary
+FROM (SELECT id FROM nlc_rounded_ties ORDER BY v <-> '[0,0,0,0]'
+      FETCH FIRST 1 ROWS WITH TIES) AS tied;
+ with_ties_uses_exact_boundary 
+-------------------------------
+ t
+(1 row)
+
+RESET cuvs.k;
+RESET enable_seqscan;
+DROP TABLE nlc_rounded_ties;
+-- Unindexed NULLs belong at the end of an ascending distance scan.
+CREATE TABLE nlc_null_cagra (id int, v vector(4));
+INSERT INTO nlc_null_cagra VALUES
+    (1, '[1,0,0,0]'), (2, '[2,0,0,0]'), (3, '[3,0,0,0]'), (4, NULL), (5, NULL);
+CREATE TABLE nlc_null_flat (LIKE nlc_null_cagra);
+INSERT INTO nlc_null_flat SELECT * FROM nlc_null_cagra;
+CREATE TABLE nlc_null_ivfpq (LIKE nlc_null_cagra);
+INSERT INTO nlc_null_ivfpq SELECT * FROM nlc_null_cagra;
+CREATE INDEX nlc_null_cagra_i ON nlc_null_cagra USING cagra (v vector_l2_ops);
+CREATE INDEX nlc_null_flat_i ON nlc_null_flat USING flat (v vector_l2_ops);
+CREATE INDEX nlc_null_ivfpq_i ON nlc_null_ivfpq USING ivfpq (v vector_l2_ops)
+    WITH (n_lists = 2, pq_bits = 8, pq_dim = 2);
+SET enable_seqscan = off;
+SET cuvs.k = 2;
+SELECT nlc_plan_has($q$SELECT id FROM nlc_null_cagra ORDER BY v <-> '[0,0,0,0]'$q$,
+                    'nlc_null_cagra_i') AS cagra_null_uses_index;
+ cagra_null_uses_index 
+-----------------------
+ t
+(1 row)
+
+SELECT nlc_plan_has($q$SELECT id FROM nlc_null_flat ORDER BY v <-> '[0,0,0,0]'$q$,
+                    'nlc_null_flat_i') AS flat_null_uses_index;
+ flat_null_uses_index 
+----------------------
+ t
+(1 row)
+
+SELECT nlc_plan_has($q$SELECT id FROM nlc_null_ivfpq ORDER BY v <-> '[0,0,0,0]'$q$,
+                    'nlc_null_ivfpq_i') AS ivfpq_null_uses_index;
+ ivfpq_null_uses_index 
+-----------------------
+ t
+(1 row)
+
+SELECT ARRAY(SELECT v IS NULL FROM nlc_null_cagra ORDER BY v <-> '[0,0,0,0]')
+       = ARRAY[false,false,false,true,true] AS cagra_includes_nulls_last;
+ cagra_includes_nulls_last 
+---------------------------
+ t
+(1 row)
+
+SELECT ARRAY(SELECT v IS NULL FROM nlc_null_flat ORDER BY v <-> '[0,0,0,0]')
+       = ARRAY[false,false,false,true,true] AS flat_includes_nulls_last;
+ flat_includes_nulls_last 
+--------------------------
+ t
+(1 row)
+
+SELECT ARRAY(SELECT v IS NULL FROM nlc_null_ivfpq ORDER BY v <-> '[0,0,0,0]')
+       = ARRAY[false,false,false,true,true] AS ivfpq_includes_nulls_last;
+ ivfpq_includes_nulls_last 
+---------------------------
+ t
+(1 row)
+
+BEGIN;
+DECLARE nlc_null_scroll SCROLL CURSOR FOR
+    SELECT v IS NULL AS null_vector FROM nlc_null_flat ORDER BY v <-> '[0,0,0,0]';
+MOVE ALL IN nlc_null_scroll;
+FETCH BACKWARD 2 IN nlc_null_scroll;
+ null_vector 
+-------------
+ t
+ t
+(2 rows)
+
+ROLLBACK;
+-- An AM path with two distance keys cannot provide that ordering or continue.
+SELECT NOT nlc_plan_has(
+    $q$SELECT id FROM nlc_null_flat ORDER BY v <-> '[0,0,0,0]', v <-> '[6,0,0,0]'$q$,
+    'nlc_null_flat_i') AS two_distance_keys_avoid_index;
+ two_distance_keys_avoid_index 
+-------------------------------
+ t
+(1 row)
+
+SELECT count(*) = 5 AS two_distance_keys_return_all
+FROM (SELECT id FROM nlc_null_flat
+      ORDER BY v <-> '[0,0,0,0]', v <-> '[6,0,0,0]') s;
+ two_distance_keys_return_all 
+------------------------------
+ t
+(1 row)
+
+RESET cuvs.k;
+RESET enable_seqscan;
+DROP TABLE nlc_null_cagra, nlc_null_flat, nlc_null_ivfpq;
 -- Cleanup
 RESET cpu_operator_cost;
 RESET cuvs.ivfpq_n_probes;

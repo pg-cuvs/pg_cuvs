@@ -4138,8 +4138,11 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
      * enable_seqscan = off untouched for the no-LIMIT branch preserves the
      * explicit escape hatch. NOT recorded via cuvs_fb_record: these are query-
      * shape rejects, not GPU fallbacks, and must not move pg_stat_gpu_fallback. */
-    if (path->indexorderbys == NIL ||
-        (root != NULL && root->tuple_fraction <= 0 && enable_seqscan))
+    /* The scan can order by only one distance. WITH TIES also needs the
+     * true boundary before emitting the first row. */
+    if (list_length(path->indexorderbys) != 1 ||
+        (root != NULL && (root->parse->limitOption == LIMIT_OPTION_WITH_TIES ||
+                          (root->tuple_fraction <= 0 && enable_seqscan))))
     {
         *indexStartupCost = get_float8_infinity();
         *indexTotalCost   = get_float8_infinity();
@@ -4337,8 +4340,11 @@ flat_amcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
      * 54f7c15). Uses get_float8_infinity() so extreme cost GUCs cannot beat it,
      * preserves enable_seqscan = off as an escape hatch for no-LIMIT ORDER BY,
      * and deliberately does not call cuvs_fb_record. */
-    if (path->indexorderbys == NIL ||
-        (root != NULL && root->tuple_fraction <= 0 && enable_seqscan))
+    /* The scan can order by only one distance. WITH TIES also needs the
+     * true boundary before emitting the first row. */
+    if (list_length(path->indexorderbys) != 1 ||
+        (root != NULL && (root->parse->limitOption == LIMIT_OPTION_WITH_TIES ||
+                          (root->tuple_fraction <= 0 && enable_seqscan))))
     {
         *indexStartupCost = get_float8_infinity();
         *indexTotalCost   = get_float8_infinity();
@@ -7293,14 +7299,6 @@ cuvs_scan_exact_continue_next(IndexScanDesc scan, CuvsScanState *ss,
             ss->cont_done = true;
             return false;
         }
-        /* cagra/flat/ivfpq skip NULL vectors at build/insert time; exact sorts
-         * NULL distances strictly last. */
-        if (dist_null)
-        {
-            ss->cont_done = true;
-            return false;
-        }
-
         key = cuvs_tid_encode(ItemPointerGetBlockNumber(&root),
                               ItemPointerGetOffsetNumber(&root));
         if (ss->cont_n_seen > 0 &&
@@ -7313,17 +7311,22 @@ cuvs_scan_exact_continue_next(IndexScanDesc scan, CuvsScanState *ss,
         scan->xs_recheckorderby = false;
         if (scan->numberOfOrderBys > 0 && scan->xs_orderbyvals != NULL)
         {
-            double d = DatumGetFloat8(dist_datum);
-
-            if (ss->cont_has_last_dist && !isnan(d) && d < ss->cont_last_dist)
-                d = ss->cont_last_dist;
-            if (!isnan(d))
+            scan->xs_orderbynulls[0] = dist_null;
+            if (dist_null)
+                scan->xs_orderbyvals[0] = (Datum) 0;
+            else
             {
-                ss->cont_last_dist = d;
-                ss->cont_has_last_dist = true;
+                double d = DatumGetFloat8(dist_datum);
+
+                if (ss->cont_has_last_dist && !isnan(d) && d < ss->cont_last_dist)
+                    d = ss->cont_last_dist;
+                if (!isnan(d))
+                {
+                    ss->cont_last_dist = d;
+                    ss->cont_has_last_dist = true;
+                }
+                scan->xs_orderbyvals[0] = Float8GetDatum(d);
             }
-            scan->xs_orderbyvals[0] = Float8GetDatum(d);
-            scan->xs_orderbynulls[0] = false;
             for (int i = 1; i < scan->numberOfOrderBys; i++)
                 scan->xs_orderbynulls[i] = true;
         }
@@ -9460,7 +9463,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
         scan->xs_recheckorderby = false;
         found = cuvs_hnsw_exact_next(ss->exact, &scan->xs_heaptid,
                                     &scan->xs_orderbyvals[0], &scan->xs_orderbynulls[0]);
-        if (!found || scan->xs_orderbynulls[0])
+        if (!found)
             return false;
         for (int i = 1; i < scan->numberOfOrderBys; i++)
             scan->xs_orderbynulls[i] = true;
