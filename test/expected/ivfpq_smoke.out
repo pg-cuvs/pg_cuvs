@@ -125,7 +125,10 @@ EXCEPTION WHEN feature_not_supported THEN
        AND SQLERRM = 'pg_cuvs: IVF-PQ index "ivfpq_idx" does not accept new rows'
        AND detail LIKE '%INSERT, COPY and an UPDATE that adds an index entry%'
        AND hint LIKE 'Use REINDEX INDEX %ivfpq_idx to rebuild from existing rows.%'
-       AND hint LIKE '%single-GPU CAGRA index%';
+       AND hint LIKE '%single-GPU CAGRA index%'
+       AND hint LIKE '%pg_cuvs_build_ivfflat(...)%'
+       AND hint LIKE '%and then DROP INDEX %ivfpq_idx%'
+       AND hint LIKE '%docs/reference.md%';
 END;
 $$;
 SELECT pg_temp.ivfpq_write_refused('INSERT INTO ivfpq_items VALUES (21, ''[0,0,0,0]'')') AS insert_refused;
@@ -183,5 +186,41 @@ COMMIT;
 DELETE FROM ivfpq_items WHERE id = 20;
 VACUUM ivfpq_items;
 REINDEX INDEX ivfpq_idx;
+-- Follow the HINT migration order: build a replacement pgvector IVFFlat index
+-- with pg_cuvs_build_ivfflat(...), verify writes remain refused while ivfpq_idx
+-- still exists, then DROP INDEX ivfpq_idx and verify writes succeed.
+SELECT pg_cuvs_build_ivfflat('ivfpq_items'::regclass, 'embedding', 'ivfpq_items_ivfflat_repl', 4)::regclass::text = 'ivfpq_items_ivfflat_repl' AS ivfflat_exported;
+ ivfflat_exported 
+------------------
+ t
+(1 row)
+
+SELECT pg_temp.ivfpq_write_refused('INSERT INTO ivfpq_items VALUES (21, ''[0,0,0,0]'')') AS insert_still_refused_before_drop;
+ insert_still_refused_before_drop 
+----------------------------------
+ t
+(1 row)
+
+DROP INDEX ivfpq_idx;
+INSERT INTO ivfpq_items VALUES (21, '[9,9,9,9]', 'unlocked');
+SELECT id = 21 AND note = 'unlocked' AS write_unlocked_after_drop FROM ivfpq_items WHERE id = 21;
+ write_unlocked_after_drop 
+---------------------------
+ t
+(1 row)
+
+SET ivfflat.probes = 4;
+SET enable_seqscan = off;
+SELECT id = 21 AS repl_ivfflat_finds_new_row
+FROM ivfpq_items
+ORDER BY embedding <-> '[9,9,9,9]'::vector
+LIMIT 1;
+ repl_ivfflat_finds_new_row 
+----------------------------
+ t
+(1 row)
+
+RESET enable_seqscan;
+RESET ivfflat.probes;
 -- Cleanup
 DROP TABLE ivfpq_items;
