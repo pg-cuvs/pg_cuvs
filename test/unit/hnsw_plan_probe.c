@@ -25,12 +25,22 @@ static PlannerGlobal *first_glob = NULL;
  * so only the first planning of a statement reaches here: its PlannerGlobal is the one
  * whose paths this probe puts back. */
 static PlannedStmt *
-probe_planner(Query *parse, const char *query_string, int cursorOptions, ParamListInfo boundParams)
+probe_planner(Query *parse, const char *query_string, int cursorOptions, ParamListInfo boundParams
+#if PG_VERSION_NUM >= 190000
+              , ExplainState *es
+#endif
+              )
 {
     first_glob = NULL;
+#if PG_VERSION_NUM >= 190000
+    if (previous_planner)
+        return previous_planner(parse, query_string, cursorOptions, boundParams, es);
+    return standard_planner(parse, query_string, cursorOptions, boundParams, es);
+#else
     if (previous_planner)
         return previous_planner(parse, query_string, cursorOptions, boundParams);
     return standard_planner(parse, query_string, cursorOptions, boundParams);
+#endif
 }
 
 static void

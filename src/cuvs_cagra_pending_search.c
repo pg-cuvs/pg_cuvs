@@ -1,4 +1,5 @@
 #include "postgres.h"
+#include "cuvs_pg_compat.h"
 
 #include "cuvs_cagra_pending_search.h"
 #include "cuvs_util.h"
@@ -89,7 +90,7 @@ copy_supplement(Relation index, Relation heap, Snapshot snapshot,
 
     if (ok)
     {
-        IndexFetchTableData *fetch = table_index_fetch_begin(heap);
+        IndexFetchTableData *fetch = cuvs_pg_table_index_fetch_begin(heap);
         TupleTableSlot *slot = table_slot_create(heap, NULL);
 
         for (uint32 i = 0; i < count; ++i)
@@ -272,7 +273,7 @@ cuvs_cagra_spool_recovery(Relation index, Relation heap, const CuvsCagraMeta *me
     sample = palloc(row_bytes);
     batch = palloc(batch_rows * row_bytes);
     TupleTableSlot *slot = table_slot_create(heap, NULL);
-    IndexFetchTableData *fetch = table_index_fetch_begin(heap);
+    IndexFetchTableData *fetch = cuvs_pg_table_index_fetch_begin(heap);
     InitNonVacuumableSnapshot(older, GlobalVisTestFor(heap));
 
     GetUserIdAndSecContext(&saved_user, &saved_sec);

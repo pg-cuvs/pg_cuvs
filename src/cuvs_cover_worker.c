@@ -1,5 +1,6 @@
 /* cuvs_cover_worker.c - background recertification of a cover index whose ledger has grown past the threshold. */
 #include "postgres.h"
+#include "cuvs_pg_compat.h"
 #include "access/genam.h"
 #include "access/xact.h"
 #include "catalog/pg_class.h"
@@ -101,7 +102,7 @@ typedef struct CandSlot
 	Oid			index;
 	uint32		seq;			/* goes up at every note; a sweep takes the entry off only if nothing noted it since the sweep looked */
 	int			vac_pid;		/* the VACUUM that took the guarantee off (its leader in a parallel VACUUM); 0: none recorded */
-	BackendId	vac_backend;	/* with vac_lxid its virtual transaction id (the search merges only while that transaction runs) */
+	cuvs_pg_proc_number_t vac_backend;	/* with vac_lxid its virtual transaction id (the search merges only while that transaction runs) */
 	LocalTransactionId vac_lxid;
 } CandSlot;
 
@@ -434,8 +435,8 @@ cuvs_cover_note_vacuum(Oid index_oid)
 {
 	PGPROC	   *leader = MyProc->lockGroupLeader != NULL ? MyProc->lockGroupLeader : MyProc;
 	int			pid = leader->pid;
-	BackendId	backend = leader->backendId;
-	LocalTransactionId lxid = leader->lxid;	/* the leader's transaction: it runs as long as this VACUUM does */
+	cuvs_pg_proc_number_t backend = cuvs_pg_proc_number(leader);
+	LocalTransactionId lxid = cuvs_pg_proc_lxid(leader);	/* the leader's transaction: it runs as long as this VACUUM does */
 	int			i, at = -1, free_at = -1;
 
 	if (g_req == NULL || !OidIsValid(MyDatabaseId))
@@ -486,7 +487,7 @@ bool
 cuvs_cover_vacuum_running(Oid index_oid)
 {
 	int			i, pid = 0;
-	BackendId	backend = InvalidBackendId;
+	cuvs_pg_proc_number_t backend = CUVS_PG_INVALID_PROC_NUMBER;
 	LocalTransactionId lxid = InvalidLocalTransactionId;
 	PGPROC	   *proc;
 
@@ -505,7 +506,7 @@ cuvs_cover_vacuum_running(Oid index_oid)
 	if (pid == 0 || lxid == InvalidLocalTransactionId)
 		return false;
 	proc = BackendPidGetProc(pid);
-	return proc != NULL && proc->backendId == backend && proc->lxid == lxid;
+	return proc != NULL && cuvs_pg_proc_number(proc) == backend && cuvs_pg_proc_lxid(proc) == lxid;
 }
 
 /*
@@ -528,7 +529,7 @@ cuvs_cover_db_command_waits(void)
 	VirtualTransactionId *v;
 	int			n = 0;
 
-	if (!IsBackgroundWorker || !OidIsValid(MyDatabaseId))
+	if (!cuvs_pg_is_bgworker() || !OidIsValid(MyDatabaseId))
 		return false;
 	now = GetCurrentTimestamp();
 	if (answer || now - last < 100 * 1000)
@@ -661,7 +662,11 @@ worker_sigterm(SIGNAL_ARGS)
 	/* The usual terminate request (die): it is served at the next CHECK_FOR_INTERRUPTS, which the walk makes every few hundred pages, so that
 	 * a fast shutdown does not wait for a recertification to end. The flag keeps the loops below from starting new work. */
 	got_sigterm = true;
+#if PG_VERSION_NUM >= 190000
+	die(postgres_signal_arg, pg_siginfo);
+#else
 	die(postgres_signal_arg);
+#endif
 	errno = save_errno;
 }
 

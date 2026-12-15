@@ -416,7 +416,11 @@ statement_has_marker(PlannedStmt *statement)
 }
 
 static PlannedStmt *
-plan_once(Query *query, const char *text, int options, ParamListInfo params, bool exact, bool cover, bool security)
+plan_once(Query *query, const char *text, int options, ParamListInfo params,
+#if PG_VERSION_NUM >= 190000
+          ExplainState *es,
+#endif
+          bool exact, bool cover, bool security)
 {
     bool saved = protected_planning;
     bool saved_exact = exact_planning;
@@ -427,8 +431,13 @@ plan_once(Query *query, const char *text, int options, ParamListInfo params, boo
         protected_planning = security;
         exact_planning = exact;
         cover_planning = cover;
+#if PG_VERSION_NUM >= 190000
+        if (previous_planner) result = previous_planner(query, text, options, params, es);
+        else result = standard_planner(query, text, options, params, es);
+#else
         if (previous_planner) result = previous_planner(query, text, options, params);
         else result = standard_planner(query, text, options, params);
+#endif
     }
     PG_FINALLY();
     {
@@ -575,7 +584,11 @@ cuvs_hnsw_rls_statement_has_rls_relation(void)
 }
 
 static PlannedStmt *
-protected_plan(Query *query, const char *text, int options, ParamListInfo params)
+protected_plan(Query *query, const char *text, int options, ParamListInfo params
+#if PG_VERSION_NUM >= 190000
+               , ExplainState *es
+#endif
+               )
 {
     bool exact = cuvs_hnsw_scan_exact_requested();
     Oid am = get_am_oid("pg_cuvs_hnsw", true);
@@ -595,7 +608,11 @@ protected_plan(Query *query, const char *text, int options, ParamListInfo params
      * (planning the planned Query again gave the same plans for every shape tried), so this
      * rests on the contract, not on an observed difference. */
     Query *pristine = (active && !security) ? copyObject(query) : NULL;
+#if PG_VERSION_NUM >= 190000
+    PlannedStmt *result = plan_once(query, text, options, params, es, exact, cover, security);
+#else
     PlannedStmt *result = plan_once(query, text, options, params, exact, cover, security);
+#endif
 
     if (active && OidIsValid(am)) {
         /* Safety net. Row-level security and security barriers that only appear while
@@ -609,7 +626,11 @@ protected_plan(Query *query, const char *text, int options, ParamListInfo params
          * IMMUTABLE function evaluated on constants, then happen twice. */
         if (pristine && plan_keeps_unsafe_scan(result, am, exact, cover, security)) {
             security = true;
+#if PG_VERSION_NUM >= 190000
+            result = plan_once(pristine, text, options, params, es, exact, cover, security);
+#else
             result = plan_once(pristine, text, options, params, exact, cover, security);
+#endif
         }
         /* Explicit exact mode stops here. Without the setting the scan itself stops a plan that kept the index, with a
          * message that names the cause (cuvs_hnsw_scan.c), so that EXPLAIN of the statement still works. */
@@ -621,12 +642,21 @@ protected_plan(Query *query, const char *text, int options, ParamListInfo params
 }
 
 static PlannedStmt *
-protected_planner(Query *query, const char *text, int options, ParamListInfo params)
+protected_planner(Query *query, const char *text, int options, ParamListInfo params
+#if PG_VERSION_NUM >= 190000
+                  , ExplainState *es
+#endif
+                  )
 {
     /* Nothing to remove and nothing to look ahead for: plan as if this module were not loaded (see cover_known). */
     if (!cuvs_hnsw_scan_exact_requested() && !exprpred_cover_index_exists())
+#if PG_VERSION_NUM >= 190000
+        return previous_planner ? previous_planner(query, text, options, params, es) : standard_planner(query, text, options, params, es);
+    return protected_plan(query, text, options, params, es);
+#else
         return previous_planner ? previous_planner(query, text, options, params) : standard_planner(query, text, options, params);
     return protected_plan(query, text, options, params);
+#endif
 }
 
 /* What the scan needs to know about the statement it runs for: the statement, whether it carries a marker, and (looked at when asked) whether
@@ -690,20 +720,34 @@ protected_start(QueryDesc *desc, int eflags)
 }
 
 static void
+#if PG_VERSION_NUM >= 180000
+protected_run(QueryDesc *desc, ScanDirection direction, uint64 count)
+#else
 protected_run(QueryDesc *desc, ScanDirection direction, uint64 count, bool once)
+#endif
 {
     StatementMark saved;
 
     if (!cover_index_exists()) {
+#if PG_VERSION_NUM >= 180000
+        if (previous_run) previous_run(desc, direction, count);
+        else standard_ExecutorRun(desc, direction, count);
+#else
         if (previous_run) previous_run(desc, direction, count, once);
         else standard_ExecutorRun(desc, direction, count, once);
+#endif
         return;
     }
     mark_enter(desc, &saved);
     PG_TRY();
     {
+#if PG_VERSION_NUM >= 180000
+        if (previous_run) previous_run(desc, direction, count);
+        else standard_ExecutorRun(desc, direction, count);
+#else
         if (previous_run) previous_run(desc, direction, count, once);
         else standard_ExecutorRun(desc, direction, count, once);
+#endif
     }
     PG_FINALLY();
     {

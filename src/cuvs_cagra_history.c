@@ -58,9 +58,15 @@ cuvs_cagra_history_shmem_startup(void)
     if (!found)
     {
         memset(history, 0, sizeof(*history));
+#if PG_VERSION_NUM >= 190000
+        LWLockInitialize(&history->lock, LWLockNewTrancheId("PgCuvsCagraHistory"));
+#else
         LWLockInitialize(&history->lock, LWLockNewTrancheId());
+#endif
     }
+#if PG_VERSION_NUM < 190000
     LWLockRegisterTranche(history->lock.tranche, "PgCuvsCagraHistory");
+#endif
 }
 
 static bool

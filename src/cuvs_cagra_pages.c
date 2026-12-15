@@ -1,4 +1,5 @@
 #include "postgres.h"
+#include "cuvs_pg_compat.h"
 
 #include "cuvs_cagra_pages.h"
 #include "utils/memutils.h"
@@ -1411,7 +1412,7 @@ cuvs_cagra_publish_fold(Relation index, const CuvsCagraFoldCandidate *candidate,
 {
     CuvsCagraFoldStatus status;
 
-    if (!IsBackgroundWorker || !IsTransactionState() || IsTransactionBlock() ||
+    if (!cuvs_pg_is_bgworker() || !IsTransactionState() || IsTransactionBlock() ||
         IsSubTransaction() || IsInParallelMode() || XactReadOnly || RecoveryInProgress() ||
         TransactionIdIsValid(GetTopTransactionIdIfAny()))
         ereport(ERROR, (errmsg("CAGRA fold publication requires a standalone background worker operation")));
@@ -1526,7 +1527,7 @@ cuvs_cagra_publish_rebuild(Relation index, const CuvsCagraMeta *parent, uint64 g
     XLogRecPtr lsn;
 
     *commit_lsn = InvalidXLogRecPtr;
-    if (!IsBackgroundWorker || !IsTransactionState() || IsTransactionBlock() ||
+    if (!cuvs_pg_is_bgworker() || !IsTransactionState() || IsTransactionBlock() ||
         IsSubTransaction() || IsInParallelMode() || XactReadOnly || RecoveryInProgress())
         ereport(ERROR, (errmsg("CAGRA rebuild publication requires a standalone background worker operation")));
     if (!RelationNeedsWAL(index) || live < 2 || live > capacity || !graph_nonce ||
@@ -2052,7 +2053,7 @@ cuvs_cagra_snapshot_filter(Relation index, Relation heap, Snapshot snapshot,
                             bool (*visit)(void *), void *visit_arg)
 {
     ItemPointerData segment[CUVS_CAGRA_TIDS_PER_PAGE];
-    IndexFetchTableData *fetch = table_index_fetch_begin(heap);
+    IndexFetchTableData *fetch = cuvs_pg_table_index_fetch_begin(heap);
     TupleTableSlot *slot = table_slot_create(heap, NULL);
     bool valid = true;
 

@@ -28,6 +28,7 @@
  */
 
 #include "postgres.h"
+#include "cuvs_pg_compat.h"
 #include <sys/mman.h>
 #include <time.h>
 #include "cuvs_connectivity.h"
@@ -140,7 +141,7 @@ hnsw_refuse_sharded_source(Oid cagra_oid)
                      name ? quote_identifier(name) : "?")));
 }
 extern void cuvs_identity_oid(Oid index_oid);
-extern void cuvs_report_not_current(Oid index_oid) pg_attribute_noreturn();
+extern CUVS_PG_NORETURN_PREFIX void cuvs_report_not_current(Oid index_oid) CUVS_PG_NORETURN_SUFFIX;
 
 static uint32_t cagra_index_metric(Oid index_oid);
 
@@ -4064,8 +4065,8 @@ write_elem_pair(Page page,
      * it matches what the layout pass already assigned to e->elem_offno
      * (set_item_ptr()-encoded neighbor references elsewhere depend on that
      * assignment being correct, not on what PageAddItem happens to return). */
-    OffsetNumber eoff = PageAddItem(page, (Item)etup, esize, InvalidOffsetNumber,
-                                    false, false);
+    OffsetNumber eoff = cuvs_pg_page_add_item(page, etup, esize, InvalidOffsetNumber,
+                                              false, false);
     if (eoff == InvalidOffsetNumber)
         ereport(ERROR,
                 (errmsg("pg_cuvs: hnsw_export: element tuple does not fit on page "
@@ -4078,8 +4079,8 @@ write_elem_pair(Page page,
                         eoff, e->elem_offno)));
 
     /* Add neighbor tuple, same assertion. npage is page unless the layout split the pair (then the next page, at offno 1). */
-    OffsetNumber noff = PageAddItem(npage, (Item)ntup, nsize, InvalidOffsetNumber,
-                                    false, false);
+    OffsetNumber noff = cuvs_pg_page_add_item(npage, ntup, nsize, InvalidOffsetNumber,
+                                              false, false);
     if (noff == InvalidOffsetNumber)
         ereport(ERROR,
                 (errmsg("pg_cuvs: hnsw_export: neighbor tuple does not fit on page "
@@ -4579,8 +4580,8 @@ hnsw_check_exported_tids(HnswFillRes *res, int bytes_per_dim, const HnswPageSour
     res->tids = NULL;
 }
 
-static void hnsw_reject_missing_file_binding(void) pg_attribute_noreturn();
-static void hnsw_reject_conflicting_source_tids(void) pg_attribute_noreturn();
+static CUVS_PG_NORETURN_PREFIX void hnsw_reject_missing_file_binding(void) CUVS_PG_NORETURN_SUFFIX;
+static CUVS_PG_NORETURN_PREFIX void hnsw_reject_conflicting_source_tids(void) CUVS_PG_NORETURN_SUFFIX;
 
 static void
 hnsw_reject_conflicting_source_tids(void)
@@ -8265,7 +8266,13 @@ create_empty_hnsw(Relation heap_rel, Relation cagra_rel)
         tablespace,
         &collation,           /* collationObjectId */
         &hnsw_opclass,        /* classObjectId */
+#if PG_VERSION_NUM >= 170000
+        NULL,                 /* opclassOptions */
+#endif
         &coloption,           /* coloptions */
+#if PG_VERSION_NUM >= 170000
+        NULL,                 /* stattargets */
+#endif
         (Datum) 0,            /* reloptions: defaults (m=16, ef=64) */
         INDEX_CREATE_SKIP_BUILD,  /* flags: skip pgvector CPU build */
         0,                    /* constr_flags */
@@ -8429,7 +8436,7 @@ hnsw_page_insert_rows(Relation heap, Relation target, IndexInfo *info,
     econtext->ecxt_scantuple = slot;
     if (info->ii_Concurrent)
         predicate = ExecPrepareQual(info->ii_Predicate, estate);
-    fetch = table_index_fetch_begin(heap);
+    fetch = cuvs_pg_table_index_fetch_begin(heap);
     heap_blocks = RelationGetNumberOfBlocks(heap);
     for (uint64 i = exported; i < page->head.n_slots; ++i)
     {
@@ -8819,7 +8826,11 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
 
         /* Let PostgreSQL run expressions and predicates as the heap owner,
          * with security-restricted operations and command-local GUCs. */
+#if PG_VERSION_NUM >= 190000
+        index_build(heap_rel, target, index_info, false, false, true);
+#else
         index_build(heap_rel, target, index_info, false, false);
+#endif
         ereport(NOTICE,
                 (errmsg("pg_cuvs_hnsw: rebuilt from the heap because the source has redundant entries")));
     }

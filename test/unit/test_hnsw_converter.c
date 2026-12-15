@@ -232,8 +232,13 @@ PageInit(Page page, Size page_size, Size special_size)
 }
 
 OffsetNumber
+#if PG_VERSION_NUM >= 190000
+PageAddItemExtended(Page page, const void *item, Size size,
+                    OffsetNumber offset_number, int flags)
+#else
 PageAddItemExtended(Page page, Item item, Size size,
                     OffsetNumber offset_number, int flags)
+#endif
 {
     PageHeader header = (PageHeader)page;
     OffsetNumber offno;

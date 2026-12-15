@@ -1,4 +1,5 @@
 #include "postgres.h"
+#include "cuvs_pg_compat.h"
 
 #ifdef CUVS_PAGE_FORMAT
 #include "access/genam.h"
@@ -324,7 +325,7 @@ cuvs_cagra_fold_worker_main(Datum arg)
     CuvsFoldWorkerReport outcome = FOLD_WORKER_DEFERRED;
 #endif
 
-    if (!IsBackgroundWorker || !OidIsValid(database) || RecoveryInProgress() ||
+    if (!cuvs_pg_is_bgworker() || !OidIsValid(database) || RecoveryInProgress() ||
         !boot_id || !cuvs_socket_path || !cuvs_socket_path[0])
         return;
 
@@ -1167,7 +1168,7 @@ cuvs_cagra_recovery_worker_main(Datum arg)
     RecoverySweepGrant grant;
     volatile bool settled = true;
 
-    if (!IsBackgroundWorker || !OidIsValid(database) || RecoveryInProgress() ||
+    if (!cuvs_pg_is_bgworker() || !OidIsValid(database) || RecoveryInProgress() ||
         !cuvs_cagra_pg_boot_id() || !cuvs_socket_path || !cuvs_socket_path[0])
         return;
     pqsignal(SIGTERM, die);
@@ -1281,7 +1282,7 @@ cuvs_cagra_recovery_launcher_main(Datum arg)
     MemoryContext pass;
 
     (void) arg;
-    if (!IsBackgroundWorker || RecoveryInProgress() || !cuvs_cagra_pg_boot_id())
+    if (!cuvs_pg_is_bgworker() || RecoveryInProgress() || !cuvs_cagra_pg_boot_id())
         return;
     pqsignal(SIGTERM, die);
     BackgroundWorkerUnblockSignals();

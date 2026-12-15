@@ -122,6 +122,10 @@
 #include <math.h>       /* sqrt (cosine distance) */
 #include <time.h>       /* time(): UC-2 breaker TTL clock */
 
+#include "cuvs_pg_compat.h"
+#if PG_VERSION_NUM >= 180000
+#include "commands/explain_format.h"
+#endif
 #include "cuvs_wrapper.h"
 #include "cuvs_cagra_pages.h"
 #include "cuvs_cagra_history.h"
@@ -626,7 +630,11 @@ cuvs_cold_read_requested(IndexScanDesc scan, int status)
 }
 
 static PlannedStmt *cuvs_more_planner(Query *parse, const char *query_string,
-                                     int cursor_options, ParamListInfo bound_params);
+                                     int cursor_options, ParamListInfo bound_params
+#if PG_VERSION_NUM >= 190000
+                                     , ExplainState *es
+#endif
+                                     );
 
 static void cuvs_exact_relation_info(PlannerInfo *root, Oid relation_oid,
                                      bool inhparent, RelOptInfo *rel);
@@ -4413,7 +4421,7 @@ cuvs_record_empty_in_place(Relation heapRel, Relation indexRel)
 }
 
 /* a function path asked for an index whose build is not the catalog's index; there is no exact path there. */
-void cuvs_report_not_current(Oid index_oid) pg_attribute_noreturn();
+CUVS_PG_NORETURN_PREFIX void cuvs_report_not_current(Oid index_oid) CUVS_PG_NORETURN_SUFFIX;
 void
 cuvs_report_not_current(Oid index_oid)
 {
@@ -6284,7 +6292,7 @@ cuvs_scan_shm_partial(Relation heapRel, Relation indexRel, IndexInfo *indexInfo,
     {
         /* table_index_build_scan needs a TableScanDesc; derive one from the
          * shared parallel scan (it ends the scan internally). */
-        TableScanDesc scan = table_beginscan_parallel(heapRel, pscan);
+        TableScanDesc scan = cuvs_pg_table_beginscan_parallel(heapRel, pscan);
         bs.reltuples = table_index_build_scan(heapRel, indexRel, indexInfo,
                                               true, true, cuvs_build_callback, &bs, scan);
         slot->reltuples = bs.reltuples;
@@ -8895,7 +8903,7 @@ page_resolve_filtered(Relation index, Relation heap, Snapshot snapshot,
                       const uint64 *visible, int nvisible,
                       uint64 *tids, float *dists, int *emitted)
 {
-    IndexFetchTableData *fetch = table_index_fetch_begin(heap);
+    IndexFetchTableData *fetch = cuvs_pg_table_index_fetch_begin(heap);
     TupleTableSlot *slot = table_slot_create(heap, NULL);
     bool valid = true;
 
@@ -9336,7 +9344,7 @@ page_resolve_overlay(IndexScanDesc scan, CuvsScanState *ss, const CuvsCagraMeta 
                      const CuvsPageOverlayResult *results, int count)
 {
     Relation heap = scan->heapRelation;
-    IndexFetchTableData *fetch = table_index_fetch_begin(heap);
+    IndexFetchTableData *fetch = cuvs_pg_table_index_fetch_begin(heap);
     TupleTableSlot *tuple = table_slot_create(heap, NULL);
     bool valid = true;
 #ifdef CUVS_TEST_HOOKS
@@ -9615,7 +9623,7 @@ page_rank_visible_base(IndexScanDesc scan, const CuvsPageSearchRequest *request,
     EState *estate = CreateExecutorState();
     ExprContext *context = GetPerTupleExprContext(estate);
     Relation heap = scan->heapRelation;
-    IndexFetchTableData *fetch = table_index_fetch_begin(heap);
+    IndexFetchTableData *fetch = cuvs_pg_table_index_fetch_begin(heap);
     TupleTableSlot *tuple = table_slot_create(heap, NULL);
     uint32 metric = meta->metric;
     ScanKey order = &scan->orderByData[0];
@@ -10354,7 +10362,7 @@ cuvs_legacy_visible_candidates(IndexScanDesc scan, CuvsScanState *ss)
 {
     Relation heap = scan->heapRelation;
     BlockNumber blocks = RelationGetNumberOfBlocks(heap);
-    IndexFetchTableData *fetch = table_index_fetch_begin(heap);
+    IndexFetchTableData *fetch = cuvs_pg_table_index_fetch_begin(heap);
     TupleTableSlot *slot = table_slot_create(heap, NULL);
     HASHCTL ctl = {
         .keysize = sizeof(uint64_t),
@@ -16307,11 +16315,11 @@ cuvs_cs_build(CuvsFilteredScanState *state, EState *estate)
     slot  = table_slot_create(state->heap_rel, NULL);
     tids  = palloc((size_t)cap * sizeof(uint64_t));
 
-    scan = table_beginscan(state->heap_rel,
+    scan = cuvs_pg_table_beginscan(state->heap_rel,
 #ifdef CUVS_PAGE_FORMAT
-                           state->page_format ? estate->es_snapshot :
+                                   state->page_format ? estate->es_snapshot :
 #endif
-                           GetTransactionSnapshot(), 0, NULL);
+                                   GetTransactionSnapshot(), 0, NULL);
     while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
     {
         ItemPointer iptr;
@@ -17179,7 +17187,7 @@ cuvs_tbf_build(CuvsTransientBFScanState *state, EState *estate)
     ctids  = (uint64_t *) MemoryContextAllocHuge(corpus_cxt, (size_t) cap * sizeof(uint64_t));
 
     slot = table_slot_create(state->heap_rel, NULL);
-    scan = table_beginscan(state->heap_rel, snapshot, 0, NULL);
+    scan = cuvs_pg_table_beginscan(state->heap_rel, snapshot, 0, NULL);
     while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
     {
         Datum     d;
@@ -17560,7 +17568,7 @@ cuvs_more_collect(CuvsMoreState *state, const CuvsResult *candidates, int count,
     BlockNumber      nblocks = RelationGetNumberOfBlocks(heap);
     int              start_count = state->count;
     bool             valid = true;
-    IndexFetchTableData *fetch = table_index_fetch_begin(heap);
+    IndexFetchTableData *fetch = cuvs_pg_table_index_fetch_begin(heap);
 
     for (int i = 0; i < count; i++)
     {
@@ -18271,8 +18279,13 @@ cuvs_short_fill_attach(Query *original, const char *sql, int cursor_options,
     cuvs_planning_short_fill_exact = true;
     PG_TRY();
     {
+#if PG_VERSION_NUM >= 190000
+        exact = prev_planner_hook ? prev_planner_hook(original, sql, cursor_options, params, NULL) :
+            standard_planner(original, sql, cursor_options, params, NULL);
+#else
         exact = prev_planner_hook ? prev_planner_hook(original, sql, cursor_options, params) :
             standard_planner(original, sql, cursor_options, params);
+#endif
     }
     PG_FINALLY();
     {
@@ -18414,16 +18427,26 @@ cuvs_more_attach(PlannedStmt *stmt, bool eligible)
 
 static PlannedStmt *
 cuvs_more_planner(Query *parse, const char *query_string,
-                  int cursor_options, ParamListInfo bound_params)
+                  int cursor_options, ParamListInfo bound_params
+#if PG_VERSION_NUM >= 190000
+                  , ExplainState *es
+#endif
+                  )
 {
     bool eligible = cuvs_search_more && cuvs_more_search_settings() && !bound_params &&
         !(cursor_options & CURSOR_OPT_SCROLL) && cuvs_more_query_shape(parse);
     Query *original = enable_cuvs && !cuvs_planning_short_fill_exact &&
         parse->commandType == CMD_SELECT && parse->limitCount && parse->sortClause &&
         !(cursor_options & CURSOR_OPT_SCROLL) ? copyObject(parse) : NULL;
+#if PG_VERSION_NUM >= 190000
+    PlannedStmt *stmt = prev_planner_hook ?
+        prev_planner_hook(parse, query_string, cursor_options, bound_params, es) :
+        standard_planner(parse, query_string, cursor_options, bound_params, es);
+#else
     PlannedStmt *stmt = prev_planner_hook ?
         prev_planner_hook(parse, query_string, cursor_options, bound_params) :
         standard_planner(parse, query_string, cursor_options, bound_params);
+#endif
     stmt = cuvs_more_attach(stmt, eligible);
     return cuvs_short_fill_attach(original, query_string, cursor_options, bound_params, stmt);
 }
