@@ -692,13 +692,26 @@ test-hnsw-admission: test/unit/test_hnsw_admission.c src/cuvs_hnsw_build_common.
 	./$@
 
 ifeq ($(shell uname -s),Linux)
-test-unit: test-legacy-warm-lease-daemon
+test-unit: test-legacy-warm-lease-daemon test-sharded-legacy-warm-lease-daemon
 endif
-.PHONY: test-legacy-warm-lease-daemon
-EXTRA_CLEAN += test-legacy-warm-lease-daemon
+.PHONY: test-legacy-warm-lease-daemon test-sharded-legacy-warm-lease-daemon
+EXTRA_CLEAN += test-legacy-warm-lease-daemon test-sharded-legacy-warm-lease-daemon
 test-legacy-warm-lease-daemon:
 	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_TEST_HOOKS -ffunction-sections -fdata-sections -I src \
 		test/unit/test_legacy_warm_lease_daemon.c -Wl,--gc-sections -lm -lpthread $(TEST_RT_LIB) -o $@
+	./$@
+test-sharded-legacy-warm-lease-daemon:
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_TEST_HOOKS -ffunction-sections -fdata-sections -I src \
+		test/unit/test_sharded_legacy_warm_lease_daemon.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
+		src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+		-Wl,--gc-sections \
+		-Wl,--wrap=cuvs_vram_free_bytes_on \
+		-Wl,--wrap=cuvs_legacy_graph_prepare \
+		-Wl,--wrap=cuvs_legacy_graph_free \
+		-Wl,--wrap=cuvs_legacy_graph_replay \
+		-Wl,--wrap=cuvs_cagra_search \
+		-lm -lpthread $(TEST_RT_LIB) -lcurl -lssl -lcrypto -o $@
 	./$@
 
 # I3 shared admission contract: the estimate and the I4 hook, built as C11 and
