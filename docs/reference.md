@@ -2113,8 +2113,9 @@ the heap until `REINDEX INDEX` with rows, and the old build is dropped from the 
 at commit; a `TRUNCATE` that rolls back changes nothing. `pg_cuvs_batch_search`,
 `cuvs_filtered_knn` and the filtered custom scan have no exact path: on an index that is
 not current they fail with SQLSTATE 55000 and a `REINDEX` hint. Four cases answer from
-the heap although the build would still be right (known limits): a rolled-back `REINDEX`
-of an unchanged table, `ALTER INDEX ... SET TABLESPACE` (a new relfilenode without a
+the heap although the build would still be right (known limits): a `REINDEX` of an
+unchanged table rolled back inside a `SAVEPOINT` (a top-level rollback restores the prior
+build), `ALTER INDEX ... SET TABLESPACE` (a new relfilenode without a
 build), an `UNLOGGED` table's index after any restart of PostgreSQL (its contents are
 reset after a crash without a new relfilenode, so the record also keeps the postmaster
 start time), and a transaction that runs `ALTER TABLE ... SET TABLESPACE` and then
