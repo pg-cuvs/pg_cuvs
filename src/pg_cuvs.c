@@ -10693,7 +10693,8 @@ ivfpq_aminsert(Relation indexRel, Datum *values, bool *isnull,
              errdetail("An IVF-PQ index is read-only until pg_cuvs supports MVCC for it: INSERT, COPY and an UPDATE "
                        "that adds an index entry are refused; DELETE, VACUUM and searches work."),
              errhint("Use REINDEX INDEX %s to rebuild from existing rows. "
-                     "To enable writes, replace the index with a single-GPU CAGRA index.",
+                     "To enable writes, replace the index with a single-GPU CAGRA index, "
+                     "or export a writable pgvector IVFFlat index with pg_cuvs_build_ivfflat().",
                      quote_qualified_identifier(get_namespace_name(RelationGetNamespace(indexRel)), name))));
     return false;
 }

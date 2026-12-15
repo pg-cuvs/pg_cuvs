@@ -10,6 +10,10 @@ exists for 0.9.0.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the `ivfpq` write-rejection `HINT` (`SQLSTATE 0A000`) to mention `pg_cuvs_build_ivfflat()` alongside replacing the index with a single-GPU CAGRA index.
+
 ### Documentation
 
 - Added an index MVCC, write support, and constraints matrix to `README.md` covering CAGRA (page format and legacy), sharded CAGRA, `mg` (replicated, not yet in `main`), `ivfpq`, `flat`, `pg_cuvs_hnsw`, and exported IVFFlat (`pg_cuvs_build_ivfflat`), including actual `0A000`/`40001`/`55000` error behavior, runtime `HINT`s, and migration paths.

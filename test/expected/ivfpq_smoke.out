@@ -125,7 +125,8 @@ EXCEPTION WHEN feature_not_supported THEN
        AND SQLERRM = 'pg_cuvs: IVF-PQ index "ivfpq_idx" does not accept new rows'
        AND detail LIKE '%INSERT, COPY and an UPDATE that adds an index entry%'
        AND hint LIKE 'Use REINDEX INDEX %ivfpq_idx to rebuild from existing rows.%'
-       AND hint LIKE '%single-GPU CAGRA index%';
+       AND hint LIKE '%single-GPU CAGRA index%'
+       AND hint LIKE '%pg_cuvs_build_ivfflat()%';
 END;
 $$;
 SELECT pg_temp.ivfpq_write_refused('INSERT INTO ivfpq_items VALUES (21, ''[0,0,0,0]'')') AS insert_refused;

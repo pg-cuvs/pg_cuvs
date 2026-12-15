@@ -29,7 +29,8 @@ pg_cuvs registers four index AMs. All reuse pgvector's `vector` type and operato
 HOT updates, DELETE, VACUUM, and searches work. Rows that fail a partial
 index's predicate do not reach the index. Load rows before creating an IVF-PQ
 index. `REINDEX INDEX` rebuilds it from existing rows. Replace it with a
-single-GPU CAGRA index to keep the table writable. Concurrent CREATE INDEX or
+single-GPU CAGRA index, or export a writable pgvector IVFFlat index with
+`pg_cuvs_build_ivfflat()`, to keep the table writable. Concurrent CREATE INDEX or
 REINDEX can fail with the same SQLSTATE if PostgreSQL needs to add a tuple
 while validating the new index. A rebuild can leave an older tombstone
 sidecar. Verify search results after rebuilding an index that had tombstones.
