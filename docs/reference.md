@@ -380,7 +380,11 @@ with a non-NULL limit), a hashed `NOT IN` subplan that drains an index scan,
 `MOVE ALL` or `FETCH ALL` on a fast-start cursor, and `LIMIT > cuvs.k`. The
 continuation ranks its rows exactly among themselves and keeps the already
 emitted prefix. A closer row can therefore follow a farther row at the
-boundary. Continuation can raise a feature-not-supported error when it
+boundary. The same continuation runs when snapshot visibility removes
+shortlist candidates and a query with a positive `LIMIT` still needs rows:
+page-format, legacy and sharded CAGRA, `flat` and `ivfpq` return the next
+visible rows in exact distance order instead of a short result.
+Continuation can raise a feature-not-supported error when it
 cannot safely evaluate an index expression or predicate under the current
 security context. The planner exclusion and the continuation do not increment
 `pg_stat_gpu_fallback`.
