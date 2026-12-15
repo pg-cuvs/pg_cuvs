@@ -1,0 +1,235 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_flat_search s2_flat_begin_reindex s1_flat_search s2_rollback s1_flat_search s1_flat_plan_ok
+step s1_flat_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_flat ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+
+ids      
+---------
+1,2,3,4,5
+(1 row)
+
+step s2_flat_begin_reindex: BEGIN; REINDEX INDEX rrc_flat_i;
+step s1_flat_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_flat ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+ <waiting ...>
+step s2_rollback: ROLLBACK;
+step s1_flat_search: <... completed>
+ids      
+---------
+1,2,3,4,5
+(1 row)
+
+step s1_flat_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_flat ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+
+ids      
+---------
+1,2,3,4,5
+(1 row)
+
+step s1_flat_plan_ok: 
+    SELECT
+        EXISTS (
+            SELECT 1 FROM (SELECT 1) x
+            WHERE (SELECT current FROM pg_cuvs_build_identity_status() WHERE index = 'rrc_flat_i'::regclass)
+        ) AS current,
+        coalesce((SELECT fallback_count FROM pg_stat_gpu_fallback WHERE index_oid = 'rrc_flat_i'::regclass), 0) AS fb_count,
+        coalesce((SELECT last_reason FROM pg_stat_gpu_fallback WHERE index_oid = 'rrc_flat_i'::regclass), 'none') AS last_reason;
+
+current|fb_count|last_reason
+-------+--------+-----------
+t      |       0|none       
+(1 row)
+
+
+starting permutation: s1_flat_search s2_flat_begin_reindex s1_flat_search s2_commit s1_flat_search s1_flat_plan_ok
+step s1_flat_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_flat ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+
+ids      
+---------
+1,2,3,4,5
+(1 row)
+
+step s2_flat_begin_reindex: BEGIN; REINDEX INDEX rrc_flat_i;
+step s1_flat_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_flat ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+ <waiting ...>
+step s2_commit: COMMIT;
+step s1_flat_search: <... completed>
+ids      
+---------
+1,2,3,4,5
+(1 row)
+
+step s1_flat_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_flat ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+
+ids      
+---------
+1,2,3,4,5
+(1 row)
+
+step s1_flat_plan_ok: 
+    SELECT
+        EXISTS (
+            SELECT 1 FROM (SELECT 1) x
+            WHERE (SELECT current FROM pg_cuvs_build_identity_status() WHERE index = 'rrc_flat_i'::regclass)
+        ) AS current,
+        coalesce((SELECT fallback_count FROM pg_stat_gpu_fallback WHERE index_oid = 'rrc_flat_i'::regclass), 0) AS fb_count,
+        coalesce((SELECT last_reason FROM pg_stat_gpu_fallback WHERE index_oid = 'rrc_flat_i'::regclass), 'none') AS last_reason;
+
+current|fb_count|last_reason
+-------+--------+-----------
+t      |       0|none       
+(1 row)
+
+
+starting permutation: s1_ivfpq_search s2_ivfpq_begin_reindex s1_ivfpq_search s2_rollback s1_ivfpq_search s1_ivfpq_plan_ok
+step s1_ivfpq_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_ivfpq ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+
+ids      
+---------
+1,2,3,4,5
+(1 row)
+
+step s2_ivfpq_begin_reindex: BEGIN; REINDEX INDEX rrc_ivfpq_i;
+step s1_ivfpq_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_ivfpq ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+ <waiting ...>
+step s2_rollback: ROLLBACK;
+step s1_ivfpq_search: <... completed>
+ids      
+---------
+1,2,3,4,5
+(1 row)
+
+step s1_ivfpq_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_ivfpq ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+
+ids      
+---------
+1,2,3,4,5
+(1 row)
+
+step s1_ivfpq_plan_ok: 
+    SELECT
+        EXISTS (
+            SELECT 1 FROM (SELECT 1) x
+            WHERE (SELECT current FROM pg_cuvs_build_identity_status() WHERE index = 'rrc_ivfpq_i'::regclass)
+        ) AS current,
+        coalesce((SELECT fallback_count FROM pg_stat_gpu_fallback WHERE index_oid = 'rrc_ivfpq_i'::regclass), 0) AS fb_count,
+        coalesce((SELECT last_reason FROM pg_stat_gpu_fallback WHERE index_oid = 'rrc_ivfpq_i'::regclass), 'none') AS last_reason;
+
+current|fb_count|last_reason
+-------+--------+-----------
+t      |       0|none       
+(1 row)
+
+
+starting permutation: s2_ivfpq_del s2_ivfpq_vac s1_ivfpq_search s2_ivfpq_begin_reindex s1_ivfpq_search s2_rollback s1_ivfpq_search s1_ivfpq_plan_ok
+step s2_ivfpq_del: DELETE FROM rrc_ivfpq WHERE id = 1;
+step s2_ivfpq_vac: VACUUM rrc_ivfpq;
+step s1_ivfpq_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_ivfpq ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+
+ids      
+---------
+2,3,4,5,6
+(1 row)
+
+step s2_ivfpq_begin_reindex: BEGIN; REINDEX INDEX rrc_ivfpq_i;
+step s1_ivfpq_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_ivfpq ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+ <waiting ...>
+step s2_rollback: ROLLBACK;
+step s1_ivfpq_search: <... completed>
+ids      
+---------
+2,3,4,5,6
+(1 row)
+
+step s1_ivfpq_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_ivfpq ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+
+ids      
+---------
+2,3,4,5,6
+(1 row)
+
+step s1_ivfpq_plan_ok: 
+    SELECT
+        EXISTS (
+            SELECT 1 FROM (SELECT 1) x
+            WHERE (SELECT current FROM pg_cuvs_build_identity_status() WHERE index = 'rrc_ivfpq_i'::regclass)
+        ) AS current,
+        coalesce((SELECT fallback_count FROM pg_stat_gpu_fallback WHERE index_oid = 'rrc_ivfpq_i'::regclass), 0) AS fb_count,
+        coalesce((SELECT last_reason FROM pg_stat_gpu_fallback WHERE index_oid = 'rrc_ivfpq_i'::regclass), 'none') AS last_reason;
+
+current|fb_count|last_reason
+-------+--------+-----------
+t      |       0|none       
+(1 row)
+
+
+starting permutation: s2_ivfpq_del s2_ivfpq_vac s1_ivfpq_search s2_ivfpq_begin_reindex s1_ivfpq_search s2_commit s1_ivfpq_search s1_ivfpq_plan_ok
+step s2_ivfpq_del: DELETE FROM rrc_ivfpq WHERE id = 1;
+step s2_ivfpq_vac: VACUUM rrc_ivfpq;
+step s1_ivfpq_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_ivfpq ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+
+ids      
+---------
+2,3,4,5,6
+(1 row)
+
+step s2_ivfpq_begin_reindex: BEGIN; REINDEX INDEX rrc_ivfpq_i;
+step s1_ivfpq_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_ivfpq ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+ <waiting ...>
+step s2_commit: COMMIT;
+step s1_ivfpq_search: <... completed>
+ids      
+---------
+2,3,4,5,6
+(1 row)
+
+step s1_ivfpq_search: 
+    SELECT string_agg(id::text, ',' ORDER BY d, id) AS ids
+    FROM (SELECT id, v <-> '[1,0,0,0]'::vector AS d FROM rrc_ivfpq ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 5) s;
+
+ids      
+---------
+2,3,4,5,6
+(1 row)
+
+step s1_ivfpq_plan_ok: 
+    SELECT
+        EXISTS (
+            SELECT 1 FROM (SELECT 1) x
+            WHERE (SELECT current FROM pg_cuvs_build_identity_status() WHERE index = 'rrc_ivfpq_i'::regclass)
+        ) AS current,
+        coalesce((SELECT fallback_count FROM pg_stat_gpu_fallback WHERE index_oid = 'rrc_ivfpq_i'::regclass), 0) AS fb_count,
+        coalesce((SELECT last_reason FROM pg_stat_gpu_fallback WHERE index_oid = 'rrc_ivfpq_i'::regclass), 'none') AS last_reason;
+
+current|fb_count|last_reason
+-------+--------+-----------
+t      |       0|none       
+(1 row)
+

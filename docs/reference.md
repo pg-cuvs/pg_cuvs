@@ -38,8 +38,9 @@ additional `ivfflat` index (storing the input type's original datum, not PQ
 compression) and does **not** drop the `ivfpq` index; writes remain refused with
 `0A000` until the `ivfpq` index is dropped. Concurrent CREATE INDEX or REINDEX
 can fail with the same SQLSTATE if PostgreSQL needs to add a tuple while
-validating the new index. A rebuild can leave an older tombstone sidecar. Verify
-search results after rebuilding an index that had tombstones.
+validating the new index. A committed non-empty `REINDEX INDEX` removes
+any obsolete `.tombstone` sidecar; a rolled-back `REINDEX INDEX` on the same
+heap restores the prior IVF-PQ generation and its `.tombstone` sidecar.
 
 **IVF-PQ unsupported and fallback paths.** Operations that require a single-GPU
 CAGRA graph report why an `ivfpq` index cannot take that path:
@@ -2112,8 +2113,9 @@ the heap until `REINDEX INDEX` with rows, and the old build is dropped from the 
 at commit; a `TRUNCATE` that rolls back changes nothing. `pg_cuvs_batch_search`,
 `cuvs_filtered_knn` and the filtered custom scan have no exact path: on an index that is
 not current they fail with SQLSTATE 55000 and a `REINDEX` hint. Four cases answer from
-the heap although the build would still be right (known limits): a rolled-back `REINDEX`
-of an unchanged table, `ALTER INDEX ... SET TABLESPACE` (a new relfilenode without a
+the heap although the build would still be right (known limits): a `REINDEX` of an
+unchanged table rolled back inside a `SAVEPOINT` (a top-level rollback restores the prior
+build), `ALTER INDEX ... SET TABLESPACE` (a new relfilenode without a
 build), an `UNLOGGED` table's index after any restart of PostgreSQL (its contents are
 reset after a crash without a new relfilenode, so the record also keeps the postmaster
 start time), and a transaction that runs `ALTER TABLE ... SET TABLESPACE` and then
@@ -2176,10 +2178,10 @@ choose GPU and fail with UNAVAILABLE. Invalidation does not replace an executor
 already running:
 such a scan can fail with `55000`. Roll back the failed transaction (or recover
 to an application-managed savepoint), then retry with a fresh plan. There is no
-automatic replay of the SQL statement. REINDEX normally restores GPU eligibility.
-For IVF-PQ, ordinary REINDEX can leave an old tombstone sidecar that still blocks
-the reader; #202 observed recovery with REINDEX CONCURRENTLY. Check the resulting
-plan and sidecar state rather than assuming ordinary REINDEX restored GPU use.
+automatic replay of the SQL statement. REINDEX normally restores GPU eligibility,
+including for `flat` and `ivfpq` (an IVF-PQ rebuild removes obsolete `.tombstone`
+sidecars, and a rolled-back `REINDEX` on the same heap restores the prior
+generation).
 
 This is an interim correction. Marker IPC remains best-effort; if the daemon is
 down when the marker is sent, its absence can still cause missing rows after

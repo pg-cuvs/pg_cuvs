@@ -14,6 +14,12 @@ exists for 0.9.0.
 
 - Updated the `ivfpq` write-rejection `HINT` (`SQLSTATE 0A000`) to instruct building a replacement `pgvector` IVFFlat index with `pg_cuvs_build_ivfflat(...)` and then running `DROP INDEX` on the existing `ivfpq` index (alongside replacing it with a single-GPU CAGRA index), pointing to `docs/reference.md` for signature and prerequisites.
 
+### Fixed
+
+- Connected `flat` and `ivfpq` builds to the shared transactional legacy `REINDEX` recovery path (`cuvs_prepare_legacy_build` / `CUVS_OP_LEGACY_REINDEX`) so rolled-back or crash-interrupted `REINDEX` transactions on the same heap automatically restore the prior GPU generation and its PG-owned `.delta`/`.tombstone` sidecars instead of falling back to heap scans until the next committed `REINDEX` (matching legacy CAGRA's duplicate-`REINDEX`, savepoint, and `PREPARE TRANSACTION` contract).
+- Serialized recovery of PostgreSQL-owned `.delta`/`.tombstone` sidecars after a rolled-back legacy, `flat` or `ivfpq` `REINDEX` (restore lock and manifest), so two sessions recovering at once can no longer delete a restored `.delta`. Also fixed recovery wedges: a crashed and rolled-back heap rewrite (`TRUNCATE` + `REINDEX`, `CLUSTER`) no longer leaves the index permanently unusable, the `delete_drift`/`no_artifact` planner gates no longer block automatic recovery, `VACUUM` after a `TRUNCATE` committed while the daemon was stopped no longer fails with `55000`, a damaged manifest no longer blocks `REINDEX INDEX`, and `DROP INDEX` or `pg_cuvs_gc_orphans(true)` while the daemon is stopped no longer leaks recovery journals.
+- Unlinked obsolete `.tombstone` sidecars on non-empty `ivfpq` rebuilds (`ivfpq_ambuild`), preventing stale tombstones from blocking GPU scans after committed `REINDEX`.
+
 ### Documentation
 
 - Added an index MVCC, write support, and constraints matrix to `README.md` covering CAGRA (page format and legacy, including actual format selection rules), sharded CAGRA, `mg` (replicated, not in `main`), `ivfpq`, `flat`, `pg_cuvs_hnsw`, and exported IVFFlat (`pg_cuvs_build_ivfflat`), with verified `0A000`/`25006`/`40001`/`55000` and build-time SQLSTATEs, runtime `HINT`s, `SAVEPOINT`/2PC semantics, and migration paths.
