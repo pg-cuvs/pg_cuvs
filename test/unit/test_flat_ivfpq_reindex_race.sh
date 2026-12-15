@@ -13,6 +13,11 @@
 #   7) crash-then-drop-and-truncate: Crash-restart then DROP INDEX, committed TRUNCATE, and TRUNCATE+INSERT+REINDEX
 #   8) manifest-missing-fail-closed: Damaged/missing PG archive manifest must fence to heap without unlinking live .delta
 #   9) crash-then-prepare-and-rb:    Crash-restart then PREPARE TRANSACTION (0A000) and BEGIN; REINDEX; ROLLBACK;
+#  10) crash-then-heap-rewrite-rb:   Crash-restart then rolled-back TRUNCATE+REINDEX (flat) / CLUSTER (ivfpq) must auto-recover
+#  11) crash-delete-drift-recover:   Crash after INSERT+REINDEX then ANALYZE must not let stale delete_drift block recovery
+#  12) crash-daemon-down-trunc-vac:  Crash then daemon-down committed TRUNCATE then daemon-up VACUUM must discard & pass
+#  13) manifest-missing-reindex-rec: Damaged PG archive manifest must fence SELECT yet allow fresh REINDEX INDEX recovery
+#  14) crash-daemon-down-drop-gc:    Crash then daemon-down DROP clears PG journal and pg_cuvs_gc_orphans(true) clears daemon dir
 set -u
 
 BUILD_DIR="${BUILD_DIR:-$(pwd)}"
@@ -512,6 +517,183 @@ SQL
   stop_env
 }
 
+# 10. Crash-restart then rolled-back TRUNCATE+INSERT+REINDEX (flat) and CLUSTER (ivfpq) must not brick the index
+run_crash_then_heap_rewrite_rb() {
+  setup_env "r10" && start_d "r10" && start_pg "r10" || { check_case "crash-then-heap-rewrite-rb" 0 "setup failed"; stop_env; return; }
+  $PSQL "psql -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<'SQL'
+CREATE EXTENSION vector;
+CREATE EXTENSION pg_cuvs;
+CREATE TABLE thf (id int primary key, v vector(4));
+INSERT INTO thf SELECT i, ARRAY[i::float4, 0, 0, 0]::vector(4) FROM generate_series(1, 20) i;
+CREATE INDEX thf_i ON thf USING flat (v vector_l2_ops);
+INSERT INTO thf VALUES (201, '[0.4,0,0,0]');
+CREATE TABLE thq (id int primary key, v vector(4));
+INSERT INTO thq SELECT i, ARRAY[i::float4, 0, 0, 0]::vector(4) FROM generate_series(1, 200) i;
+CREATE INDEX thq_i ON thq USING ivfpq (v vector_l2_ops) WITH (n_lists = 4, pq_bits = 8, pq_dim = 2);
+SQL
+  RC=$?
+  trigger_uncommitted_reindex_crash "thf_i" "r10" "" || RC=1
+  $PSQL "psql -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<'SQL' || RC=1
+BEGIN;
+TRUNCATE thf;
+INSERT INTO thf SELECT 500 + i, ARRAY[i::float4, 0, 0, 0]::vector(4) FROM generate_series(1, 20) i;
+REINDEX INDEX thf_i;
+ROLLBACK;
+SQL
+  IDXF=$(explain_uses_index "thf" "[0.4,0,0,0]")
+  ANSF=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SET cuvs.k = 5; SELECT id FROM thf ORDER BY v <-> '[0.4,0,0,0]'::vector LIMIT 1;\"" 2>/dev/null || echo "err")
+  $PSQL "psql -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<'SQL' || RC=1
+VACUUM thf;
+INSERT INTO thf VALUES (202, '[0.3,0,0,0]');
+REINDEX INDEX thf_i;
+SQL
+  LEFTF=$(ls -d "$IDXDIR"/.legacy-reindex-* "$IDXDIR"/.legacy-pg-reindex-* 2>/dev/null | wc -l | tr -d ' ')
+
+  trigger_uncommitted_reindex_crash "thq_i" "r10" "" || RC=1
+  $PSQL "psql -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<'SQL' || RC=1
+BEGIN;
+CLUSTER thq USING thq_pkey;
+ROLLBACK;
+SQL
+  IDXQ=$(explain_uses_index "thq" "[1,0,0,0]")
+  ANSQ=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SET cuvs.k = 8; SET cuvs.ivfpq_n_probes = 4; SELECT id FROM thq ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 1;\"" 2>/dev/null || echo "err")
+  $PSQL "psql -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<'SQL' || RC=1
+VACUUM thq;
+REINDEX INDEX thq_i;
+SQL
+  LEFTQ=$(ls -d "$IDXDIR"/.legacy-reindex-* "$IDXDIR"/.legacy-pg-reindex-* 2>/dev/null | wc -l | tr -d ' ')
+
+  OK=0
+  [ "$RC" = "0" ] && [ "$IDXF" = "1" ] && [ "$ANSF" = "201" ] && [ "$LEFTF" = "0" ] && \
+    [ "$IDXQ" = "1" ] && [ "$ANSQ" = "1" ] && [ "$LEFTQ" = "0" ] && OK=1
+  check_case "crash-then-heap-rewrite-rb" "$OK" "rc=$RC flat=($IDXF,$ANSF,l=$LEFTF) ivfpq=($IDXQ,$ANSQ,l=$LEFTQ)"
+  stop_env
+}
+
+# 11. Crash after large uncommitted INSERT + REINDEX then ANALYZE must not let fake delete_drift block recovery
+run_crash_delete_drift_recover() {
+  setup_env "r11" && start_d "r11" && start_pg "r11" || { check_case "crash-delete-drift-recover" 0 "setup failed"; stop_env; return; }
+  $PSQL "psql -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<'SQL'
+CREATE EXTENSION vector;
+CREATE EXTENSION pg_cuvs;
+CREATE TABLE tdr (id int primary key, v vector(4));
+INSERT INTO tdr SELECT i, ARRAY[i::float4, 0, 0, 0]::vector(4) FROM generate_series(1, 50) i;
+CREATE INDEX tdr_i ON tdr USING flat (v vector_l2_ops);
+ANALYZE tdr;
+SQL
+  RC=$?
+  su -s /bin/sh postgres -c "PATH='$PG_BIN':\$PATH PGHOST='$PGDATA' PGPORT='$PG_PORT' psql -qAt" >/tmp/urc_r11.out 2>&1 <<'SQL' &
+BEGIN;
+INSERT INTO tdr SELECT 100 + i, ARRAY[(100 + i)::float4, 0, 0, 0]::vector(4) FROM generate_series(1, 200) i;
+REINDEX INDEX tdr_i;
+SELECT 'BUILT';
+SELECT pg_sleep(30);
+SQL
+  HPID=$!
+  BUILT=0
+  for _ in $(seq 1 50); do
+    if grep -q "BUILT" /tmp/urc_r11.out 2>/dev/null; then BUILT=1; break; fi
+    sleep 0.2
+  done
+  kill_daemons
+  su -s /bin/sh postgres -c "'$PG_BIN/pg_ctl' -D '$PGDATA' -m immediate stop >/dev/null" 2>/dev/null || true
+  wait "$HPID" 2>/dev/null || true
+  rm -f /tmp/urc_r11.out
+  [ "$BUILT" = "1" ] && start_d "r11" && start_pg "r11" || RC=1
+
+  $PSQL "psql -v ON_ERROR_STOP=1 -c 'ANALYZE tdr;'" >/dev/null 2>&1 || RC=1
+  IDX_USED=$(explain_uses_index "tdr" "[1,0,0,0]")
+  ANS=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SET cuvs.k = 5; SELECT id FROM tdr ORDER BY v <-> '[1,0,0,0]'::vector LIMIT 1;\"" 2>/dev/null || echo "err")
+  LEFT=$(ls -d "$IDXDIR"/.legacy-reindex-* "$IDXDIR"/.legacy-pg-reindex-* 2>/dev/null | wc -l | tr -d ' ')
+  FB=$($PSQL "psql -qAt -c \"SELECT coalesce(sum(fallback_count), 0) FROM pg_stat_gpu_fallback WHERE index_oid = 'tdr_i'::regclass;\"" 2>/dev/null || echo "err")
+  OK=0
+  [ "$RC" = "0" ] && [ "$IDX_USED" = "1" ] && [ "$ANS" = "1" ] && [ "$LEFT" = "0" ] && [ "$FB" = "0" ] && OK=1
+  check_case "crash-delete-drift-recover" "$OK" "rc=$RC idx_used=$IDX_USED ans=$ANS left=$LEFT fb=$FB"
+  stop_env
+}
+
+# 12. Crash then daemon-down committed TRUNCATE then daemon restart then VACUUM must discard obsolete intent
+run_crash_daemon_down_trunc_vac() {
+  setup_env "r12" && start_d "r12" && start_pg "r12" || { check_case "crash-daemon-down-trunc-vac" 0 "setup failed"; stop_env; return; }
+  $PSQL "psql -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<'SQL'
+CREATE EXTENSION vector;
+CREATE EXTENSION pg_cuvs;
+CREATE TABLE tdt (id int primary key, v vector(4));
+INSERT INTO tdt SELECT i, ARRAY[i::float4, 0, 0, 0]::vector(4) FROM generate_series(1, 20) i;
+CREATE INDEX tdt_i ON tdt USING flat (v vector_l2_ops);
+SQL
+  RC=$?
+  trigger_uncommitted_reindex_crash "tdt_i" "r12" "NO_RESTART" || RC=1
+  start_pg "r12" "" || RC=1
+  $PSQL "psql -v ON_ERROR_STOP=1 -c 'TRUNCATE tdt;'" >/dev/null 2>&1 || RC=1
+  start_d "r12" || RC=1
+  $PSQL "psql -v ON_ERROR_STOP=1 -c 'VACUUM tdt;'" >/dev/null 2>&1 || RC=1
+  LEFT=$(ls -d "$IDXDIR"/.legacy-reindex-* "$IDXDIR"/.legacy-pg-reindex-* 2>/dev/null | wc -l | tr -d ' ')
+  OK=0
+  [ "$RC" = "0" ] && [ "$LEFT" = "0" ] && OK=1
+  check_case "crash-daemon-down-trunc-vac" "$OK" "rc=$RC left=$LEFT"
+  stop_env
+}
+
+# 13. Damaged manifest fences SELECT to exact heap yet allows fresh REINDEX INDEX to recover GPU serving
+run_manifest_missing_reindex_rec() {
+  setup_env "r13" && start_d "r13" && start_pg "r13" || { check_case "manifest-missing-reindex-rec" 0 "setup failed"; stop_env; return; }
+  $PSQL "psql -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<'SQL'
+CREATE EXTENSION vector;
+CREATE EXTENSION pg_cuvs;
+CREATE TABLE tmr (id int primary key, v vector(4));
+INSERT INTO tmr SELECT i, ARRAY[i::float4, 0, 0, 0]::vector(4) FROM generate_series(1, 20) i;
+CREATE INDEX tmr_i ON tmr USING flat (v vector_l2_ops);
+INSERT INTO tmr VALUES (201, '[0.4,0,0,0]');
+SQL
+  RC=$?
+  trigger_uncommitted_reindex_crash "tmr_i" "r13" "" || RC=1
+  MANIFEST_REMOVED=0
+  for m in "$IDXDIR"/.legacy-pg-reindex-*/manifest; do
+    if [ -f "$m" ]; then rm -f "$m"; MANIFEST_REMOVED=1; fi
+  done
+  IDX_BEFORE=$(explain_uses_index "tmr" "[0.4,0,0,0]")
+  ANS_BEFORE=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SET cuvs.k = 5; SELECT id FROM tmr ORDER BY v <-> '[0.4,0,0,0]'::vector LIMIT 1;\"" 2>/dev/null || echo "err")
+  $PSQL "psql -v ON_ERROR_STOP=1 -c 'REINDEX INDEX tmr_i;'" >/dev/null 2>&1 || RC=1
+  IDX_AFTER=$(explain_uses_index "tmr" "[0.4,0,0,0]")
+  ANS_AFTER=$($PSQL "psql -qAt -c \"SET enable_seqscan = off; SET cuvs.k = 5; SELECT id FROM tmr ORDER BY v <-> '[0.4,0,0,0]'::vector LIMIT 1;\"" 2>/dev/null || echo "err")
+  LEFT=$(ls -d "$IDXDIR"/.legacy-reindex-* "$IDXDIR"/.legacy-pg-reindex-* 2>/dev/null | wc -l | tr -d ' ')
+  OK=0
+  [ "$RC" = "0" ] && [ "$MANIFEST_REMOVED" = "1" ] && [ "$IDX_BEFORE" = "0" ] && [ "$ANS_BEFORE" = "201" ] && \
+    [ "$IDX_AFTER" = "1" ] && [ "$ANS_AFTER" = "201" ] && [ "$LEFT" = "0" ] && OK=1
+  check_case "manifest-missing-reindex-rec" "$OK" "rc=$RC removed=$MANIFEST_REMOVED before=($IDX_BEFORE,$ANS_BEFORE) after=($IDX_AFTER,$ANS_AFTER) left=$LEFT"
+  stop_env
+}
+
+# 14. Crash then daemon-down DROP clears PG journals immediately and pg_cuvs_gc_orphans(true) clears daemon journal
+run_crash_daemon_down_drop_gc() {
+  setup_env "r14" && start_d "r14" && start_pg "r14" || { check_case "crash-daemon-down-drop-gc" 0 "setup failed"; stop_env; return; }
+  $PSQL "psql -v ON_ERROR_STOP=1" >/dev/null 2>&1 <<'SQL'
+CREATE EXTENSION vector;
+CREATE EXTENSION pg_cuvs;
+CREATE TABLE tdd (id int primary key, v vector(4));
+INSERT INTO tdd SELECT i, ARRAY[i::float4, 0, 0, 0]::vector(4) FROM generate_series(1, 20) i;
+CREATE INDEX tdd_i ON tdd USING flat (v vector_l2_ops);
+SQL
+  RC=$?
+  trigger_uncommitted_reindex_crash "tdd_i" "r14" "NO_RESTART" || RC=1
+  start_pg "r14" "" || RC=1
+  $PSQL "psql -v ON_ERROR_STOP=1 -c 'DROP INDEX tdd_i;'" >/dev/null 2>&1 || RC=1
+  PG_LEFT=$(ls -d "$IDXDIR"/.legacy-pg-reindex-* 2>/dev/null | wc -l | tr -d ' ')
+  DAEMON_LEFT_PRE=$(ls -d "$IDXDIR"/.legacy-reindex-* 2>/dev/null | wc -l | tr -d ' ')
+  start_d "r14" || RC=1
+  GC_OUT=$($PSQL "psql -qAt" <<'SQL' 2>/dev/null || echo "err"
+SELECT reason || ':' || action FROM pg_cuvs_gc_orphans(true);
+SQL
+)
+  LEFT_POST=$(ls -d "$IDXDIR"/.legacy-reindex-* "$IDXDIR"/.legacy-pg-reindex-* 2>/dev/null | wc -l | tr -d ' ')
+  OK=0
+  [ "$RC" = "0" ] && [ "$PG_LEFT" = "0" ] && [ "$DAEMON_LEFT_PRE" = "1" ] && \
+    echo "$GC_OUT" | grep -q "missing_in_catalog:deleted" && [ "$LEFT_POST" = "0" ] && OK=1
+  check_case "crash-daemon-down-drop-gc" "$OK" "rc=$RC pg_left=$PG_LEFT pre=$DAEMON_LEFT_PRE gc=$GC_OUT post=$LEFT_POST"
+  stop_env
+}
+
 run_race_flat_delta_mid_restore
 run_race_flat_delta_prelock
 run_race_ivfpq_tombstone
@@ -521,6 +703,11 @@ run_crash_then_reindex
 run_crash_then_drop_and_truncate
 run_manifest_missing_fail_closed
 run_crash_then_prepare_and_rb
+run_crash_then_heap_rewrite_rb
+run_crash_delete_drift_recover
+run_crash_daemon_down_trunc_vac
+run_manifest_missing_reindex_rec
+run_crash_daemon_down_drop_gc
 
 TOTAL=$((PASSED + FAILS))
 echo "============================================================"

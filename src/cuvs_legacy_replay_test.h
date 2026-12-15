@@ -548,6 +548,8 @@ cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint3
     int sources[CUVS_TEST_REPLAY_SOURCES];
     volatile int sock = -1, manifest = -1, journal = -1, identity = -1, pg_lock = -1;
     volatile int result = CUVS_STATUS_ERROR;
+    MemoryContext volatile work = NULL;
+    MemoryContext volatile previous = NULL;
     uint32_t mode;
     Oid heap = index->rd_index->indrelid;
     CuvsReplaySelection selection = {.sysid = GetSystemIdentifier(), .xid = xid, .db = MyDatabaseId,
@@ -578,7 +580,7 @@ cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint3
             {
                 int lfd = -1;
                 int rrc = cuvs_legacy_pg_restore_locked(RelationGetRelid(index), xid,
-                                                        new_rfn, heap_rfn, &lfd);
+                                                        old_rfn, new_rfn, heap_rfn, &lfd);
                 pg_lock = lfd;
                 if (rrc == 0)
                     result = CUVS_STATUS_OK;
@@ -610,11 +612,12 @@ cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint3
         if (sock >= 0 && mode == CUVS_LEGACY_EXCHANGE_SELECT &&
             cuvs_split_unlink_pg_deltas(RelationGetRelid(index)))
         {
-            MemoryContext work = AllocSetContextCreate(CurrentMemoryContext, "legacy replay selection", ALLOCSET_DEFAULT_SIZES);
-            MemoryContext previous = MemoryContextSwitchTo(work);
+            work = AllocSetContextCreate(CurrentMemoryContext, "legacy replay selection", ALLOCSET_DEFAULT_SIZES);
+            previous = MemoryContextSwitchTo(work);
             prepared = cuvs_test_prepare_legacy_selection(index, temp, &selection, sources);
             MemoryContextSwitchTo(previous);
             MemoryContextDelete(work);
+            work = NULL;
         }
         if (prepared && (!check_index_rfn || index->rd_rel->relfilenode == old_rfn) && cuvs_heap_rfn_of(index) == heap_rfn)
         {
@@ -632,6 +635,11 @@ cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint3
     }
     PG_FINALLY();
     {
+        if (work)
+        {
+            MemoryContextSwitchTo(previous);
+            MemoryContextDelete(work);
+        }
         if (pg_lock >= 0)
             close(pg_lock);
         if (sock >= 0)

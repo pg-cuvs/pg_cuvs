@@ -14673,8 +14673,13 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len,
         return CUVS_STATUS_ERROR;
     if (cmd->k == CUVS_LEGACY_REINDEX_DISCARD)
     {
-        if (heap_saved == cmd->heap_relfilenode ||
-            current != 1 || active != cmd->index_relfilenode || heap != cmd->heap_relfilenode ||
+        bool xid_ok = (cmd->n_vecs <= 0 || xid_saved == (unsigned long long)cmd->n_vecs);
+        bool heap_moved = (heap_saved != cmd->heap_relfilenode);
+        bool fresh_same_heap = (heap_saved == cmd->heap_relfilenode &&
+                                current == 1 && heap == heap_saved &&
+                                active == cmd->index_relfilenode &&
+                                active != old_saved && active != new_saved);
+        if (!xid_ok || (!heap_moved && !fresh_same_heap) ||
             lstat(marker, &st) == 0 || errno != ENOENT)
             return CUVS_STATUS_ERROR;
         return legacy_reindex_retire_drop_locked(dir, cmd->db_oid, cmd->index_oid,
@@ -14741,8 +14746,13 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len,
         return CUVS_STATUS_ERROR;
     if (current < 0 && identity_fd >= 0 && fstat(identity_fd, &st) == 0 && st.st_size == 0)
         current = 0;  /* a retry after fencing or recreating the PG-owned identity */
+    /* Catalog heap_rfn == heap_saved, old_saved, new_saved, and aborted xid_saved
+     * were verified above under PG relation locks. A valid live .relfilenode
+     * naming another (heap, index) pair can exist when a later uncommitted
+     * TRUNCATE/CLUSTER/ALTER TABLE rewrote the heap and rolled back; allow
+     * ABORT to restore the preserved old_saved generation over that aborted
+     * build instead of permanently wedging recovery. */
     if (cmd->k != CUVS_LEGACY_REINDEX_ABORT ||
-        (current == 1 && (heap != heap_saved || (active != old && active != new_saved))) ||
         (current != 1 && (current < 0 || (identity_fd < 0 && lstat(marker, &st) != 0))))
         return CUVS_STATUS_ERROR;
     snprintf(saved, sizeof(saved), "%s/needs-selection", dir);
