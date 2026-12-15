@@ -4130,33 +4130,19 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
         return;
     }
 
-    /* #141: reject index paths with no ORDER BY. count(*) needs zero columns, so
-     * the planner may satisfy it with an Index Only Scan over this index; the
-     * scan then reaches cuvs_gettuple with no query vector and yields zero
-     * tuples — a silent wrong answer. Cost it out of reach exactly as the gates
-     * below do (1e15 > PG disable_cost 1e10), so the unordered path loses even
-     * under enable_seqscan = off. NOT recorded via cuvs_fb_record: this is not a
-     * GPU fallback and must not move the pg_stat_gpu_fallback counters. */
-    if (path->indexorderbys == NIL)
+    /* #141 & WBS 1.3.22: reject index paths with no ORDER BY, and no-LIMIT
+     * ORDER BY paths when enable_seqscan is on (matching pgvector 1.0 commit
+     * 54f7c15). Use get_float8_infinity() rather than a finite 1e15 so extreme
+     * planner cost GUCs (e.g. cpu_operator_cost = 1e13 or seq_page_cost = 1e15)
+     * can never make the rejected index beat Seq Scan + Sort. Leaving
+     * enable_seqscan = off untouched for the no-LIMIT branch preserves the
+     * explicit escape hatch. NOT recorded via cuvs_fb_record: these are query-
+     * shape rejects, not GPU fallbacks, and must not move pg_stat_gpu_fallback. */
+    if (path->indexorderbys == NIL ||
+        (root != NULL && root->tuple_fraction <= 0 && enable_seqscan))
     {
-        *indexStartupCost = 1e15;
-        *indexTotalCost   = 1e15;
-        *indexSelectivity = 1.0;
-        *indexCorrelation = 0.0;
-        *indexPages       = 0.0;
-        return;
-    }
-
-    /* WBS 1.3.22: reject no-LIMIT ORDER BY index paths when enable_seqscan is on
-     * (matching pgvector 1.0 commit 54f7c15). cagra/ivfpq stop returning rows at
-     * cuvs.k (default 100), so picking an index scan without LIMIT silently
-     * truncates the SQL result. Leaving enable_seqscan = off untouched preserves
-     * the explicit escape hatch, and NOT calling cuvs_fb_record keeps this out of
-     * pg_stat_gpu_fallback (query-shape reject, same convention as #141). */
-    if (root != NULL && root->tuple_fraction <= 0 && enable_seqscan)
-    {
-        *indexStartupCost = 1e15;
-        *indexTotalCost   = 1e15;
+        *indexStartupCost = get_float8_infinity();
+        *indexTotalCost   = get_float8_infinity();
         *indexSelectivity = 1.0;
         *indexCorrelation = 0.0;
         *indexPages       = 0.0;
@@ -4346,27 +4332,16 @@ flat_amcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 
     (void) loop_count;
 
-    /* #141: same no-ORDER-BY rejection as cuvsamcostestimate, same 1e15 and same
-     * deliberate absence of a cuvs_fb_record call. */
-    if (path->indexorderbys == NIL)
+    /* #141 & WBS 1.3.22: same unordered / no-LIMIT ORDER BY rejection as
+     * cuvsamcostestimate (DUP-SIBLING(cost), matching pgvector 1.0 commit
+     * 54f7c15). Uses get_float8_infinity() so extreme cost GUCs cannot beat it,
+     * preserves enable_seqscan = off as an escape hatch for no-LIMIT ORDER BY,
+     * and deliberately does not call cuvs_fb_record. */
+    if (path->indexorderbys == NIL ||
+        (root != NULL && root->tuple_fraction <= 0 && enable_seqscan))
     {
-        *indexStartupCost = 1e15;
-        *indexTotalCost   = 1e15;
-        *indexSelectivity = 1.0;
-        *indexCorrelation = 0.0;
-        *indexPages       = 0.0;
-        return;
-    }
-
-    /* WBS 1.3.22: same no-LIMIT ORDER BY rejection as cuvsamcostestimate
-     * (DUP-SIBLING(cost), matching pgvector 1.0 commit 54f7c15). flat_gettuple
-     * also caps results at cuvs.k, so a no-LIMIT query must route to Seq Scan
-     * when enable_seqscan = on; enable_seqscan = off remains an escape hatch,
-     * and cuvs_fb_record is deliberately not called. */
-    if (root != NULL && root->tuple_fraction <= 0 && enable_seqscan)
-    {
-        *indexStartupCost = 1e15;
-        *indexTotalCost   = 1e15;
+        *indexStartupCost = get_float8_infinity();
+        *indexTotalCost   = get_float8_infinity();
         *indexSelectivity = 1.0;
         *indexCorrelation = 0.0;
         *indexPages       = 0.0;
@@ -14482,11 +14457,13 @@ cuvs_cs_exec(CustomScanState *node)
         }
         ExecStoreVirtualTuple(scan);
 
-        node->ss.ps.ps_ExprContext->ecxt_scantuple = scan;
-#ifdef CUVS_PAGE_FORMAT
-        if (state->page_format && !node->ss.ps.ps_ProjInfo)
+        /* No CUSTOMPATH_SUPPORT_PROJECTION -> the planner may place a Result
+         * node above CuvsFilteredScan and leave ps_ProjInfo NULL (same guard
+         * as cuvs_tbf_exec and cuvs_more_exec). Applies to both page-format
+         * and legacy CAGRA so ExecProject(NULL) cannot SIGSEGV. */
+        if (!node->ss.ps.ps_ProjInfo)
             return scan;
-#endif
+        node->ss.ps.ps_ExprContext->ecxt_scantuple = scan;
         return ExecProject(node->ss.ps.ps_ProjInfo);
     }
 
@@ -14584,6 +14561,11 @@ cuvs_dwedge_add_path(PlannerInfo *root, RelOptInfo *rel,
     if (rte->rtekind != RTE_RELATION || rel->reloptkind != RELOPT_BASEREL)
         return;
     if (rel->baserestrictinfo == NIL)
+        return;
+    /* WBS 1.3.22: CuvsFilteredScan caps output at cuvs.k (default 100). Omit
+     * this custom path whenever the planner expects all tuples and
+     * enable_seqscan is on, matching cuvsamcostestimate and pgvector 54f7c15. */
+    if (root == NULL || (root->tuple_fraction <= 0 && enable_seqscan))
         return;
     /* This path evaluates the quals of the relation on every row itself. When a row-level
      * security policy applies to the caller it would run an ordinary qual on rows the policy

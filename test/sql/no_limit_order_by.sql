@@ -22,14 +22,18 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_cuvs;
 SET cuvs.index_dir = '/tmp/cuvs_indexes';
 
-CREATE FUNCTION nl_uses_index(q text, idx text) RETURNS boolean AS $$
+CREATE FUNCTION nl_plan_has(q text, pat text) RETURNS boolean AS $$
 DECLARE line text;
 BEGIN
   FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
-    IF line LIKE '%' || idx || '%' THEN RETURN true; END IF;
+    IF line LIKE '%' || pat || '%' THEN RETURN true; END IF;
   END LOOP;
   RETURN false;
 END$$ LANGUAGE plpgsql;
+
+CREATE FUNCTION nl_uses_index(q text, idx text) RETURNS boolean AS $$
+  SELECT nl_plan_has(q, idx);
+$$ LANGUAGE sql;
 
 CREATE FUNCTION nl_exec_rowcount(q text) RETURNS int AS $$
 DECLARE n int;
@@ -236,9 +240,128 @@ SELECT NOT nl_uses_index('SELECT count(*) FROM nl_ivfpq_tbl', 'nl_ivfpq_idx') AS
 RESET enable_seqscan;
 
 RESET cpu_operator_cost;
+
+-- ============================================================ BLOCK 1: extreme cost GUCs
+-- Infinite cost (get_float8_infinity()) must exclude no-LIMIT index scans even when
+-- cpu_operator_cost is huge (where a finite 1e15 guard lost to Seq Scan + Sort),
+-- and exclude #141 unordered index scans even under huge seq_page_cost + enable_seqscan = off.
+SET jit = off;
+SET enable_seqscan = on;
+SET cpu_operator_cost = 10000000000000;
+
+SELECT nl_plan_has(
+    $q$SELECT id FROM nl_cagra_tbl ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
+    'Seq Scan')
+   AND NOT nl_plan_has(
+    $q$SELECT id FROM nl_cagra_tbl ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
+    'Index Scan') AS cagra_extreme_cost_seqscan;
+SELECT nl_exec_rowcount(
+    $q$SELECT id FROM nl_cagra_tbl ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$) = 200
+    AS cagra_extreme_cost_all_rows;
+
+SELECT nl_plan_has(
+    $q$SELECT id FROM nl_flat_tbl ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
+    'Seq Scan')
+   AND NOT nl_plan_has(
+    $q$SELECT id FROM nl_flat_tbl ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
+    'Index Scan') AS flat_extreme_cost_seqscan;
+SELECT nl_exec_rowcount(
+    $q$SELECT id FROM nl_flat_tbl ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$) = 200
+    AS flat_extreme_cost_all_rows;
+
+SELECT nl_plan_has(
+    $q$SELECT id FROM nl_ivfpq_tbl ORDER BY embedding <-> '[1,0,0,0]'$q$,
+    'Seq Scan')
+   AND NOT nl_plan_has(
+    $q$SELECT id FROM nl_ivfpq_tbl ORDER BY embedding <-> '[1,0,0,0]'$q$,
+    'Index Scan') AS ivfpq_extreme_cost_seqscan;
+SELECT nl_exec_rowcount(
+    $q$SELECT id FROM nl_ivfpq_tbl ORDER BY embedding <-> '[1,0,0,0]'$q$) = 200
+    AS ivfpq_extreme_cost_all_rows;
+
+RESET cpu_operator_cost;
+SET enable_seqscan = off;
+SET seq_page_cost = 1e15;
+SELECT NOT nl_plan_has('SELECT count(*) FROM nl_cagra_tbl', 'Index')
+   AND NOT nl_plan_has('SELECT count(*) FROM nl_flat_tbl', 'Index')
+   AND NOT nl_plan_has('SELECT count(*) FROM nl_ivfpq_tbl', 'Index') AS unordered_extreme_cost_avoids_index;
+SELECT (SELECT count(*) FROM nl_cagra_tbl) = 200
+   AND (SELECT count(*) FROM nl_flat_tbl) = 200
+   AND (SELECT count(*) FROM nl_ivfpq_tbl) = 200 AS unordered_extreme_cost_all_rows;
+RESET seq_page_cost;
+RESET enable_seqscan;
+RESET jit;
+
+-- ============================================================ BLOCK 2 & SIGSEGV: CuvsFilteredScan hook
+-- cuvs_dwedge_add_path must omit CuvsFilteredScan when root->tuple_fraction <= 0 && enable_seqscan.
+SET enable_seqscan = on;
+SET max_parallel_workers_per_gather = 0;
+SET cpu_operator_cost = 5;
+SET cuvs.filtered_knn_hook = on;
+
+SELECT nl_plan_has(
+    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
+    'Seq Scan')
+   AND NOT nl_plan_has(
+    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
+    'CuvsFilteredScan')
+   AND NOT nl_plan_has(
+    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
+    'Index Scan') AS filtered_hook_nolimit_seqscan;
+SELECT nl_exec_rowcount(
+    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$) = 199
+    AS filtered_hook_nolimit_all_rows;
+
+-- Also verify under extreme cpu_operator_cost = 1e13.
+SET jit = off;
+SET cpu_operator_cost = 10000000000000;
+SELECT nl_plan_has(
+    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
+    'Seq Scan')
+   AND NOT nl_plan_has(
+    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
+    'CuvsFilteredScan') AS filtered_hook_extreme_cost_seqscan;
+SELECT nl_exec_rowcount(
+    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$) = 199
+    AS filtered_hook_extreme_cost_all_rows;
+RESET jit;
+
+-- With LIMIT 5 and default cpu_operator_cost (and under enable_seqscan = off escape hatch),
+-- CuvsFilteredScan is still usable and executes without SIGSEGV when ps_ProjInfo is NULL
+-- on both page-format and legacy CAGRA builds.
+RESET cpu_operator_cost;
+SET enable_seqscan = off;
+SELECT nl_plan_has(
+    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]' LIMIT 5$q$,
+    'CuvsFilteredScan') AS filtered_hook_limit5_uses_custom;
+SELECT nl_exec_rowcount(
+    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]' LIMIT 5$q$) = 5
+    AS filtered_hook_limit5_returns_5;
+SELECT nl_plan_has(
+    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
+    'CuvsFilteredScan') AS filtered_hook_noseqscan_uses_custom;
+SELECT nl_exec_rowcount(
+    $q$SELECT id FROM nl_cagra_tbl WHERE id > 1 ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$) = 100
+    AS filtered_hook_noseqscan_capped_at_k;
+RESET enable_seqscan;
+RESET cuvs.filtered_knn_hook;
+RESET max_parallel_workers_per_gather;
+
+-- ============================================================ Cursor cursor_tuple_fraction = 1.0
+-- PostgreSQL standard_planner converts cursor_tuple_fraction = 1.0 to tuple_fraction = 0,
+-- so it routes to Seq Scan (matching pgvector 1.0) while 0.1 uses the index.
+SET cpu_operator_cost = 5;
+SET cursor_tuple_fraction = 1.0;
+SELECT NOT nl_uses_index(
+    $q$DECLARE c CURSOR FOR SELECT id FROM nl_cagra_tbl ORDER BY embedding <-> '[0.5,0.3,0.1,0.7,0.2,0.4,0.6,0.15]'$q$,
+    'nl_cagra_idx') AS cagra_cursor_frac1_avoids_index;
+RESET cursor_tuple_fraction;
+RESET cpu_operator_cost;
+
 DROP TABLE nl_cagra_tbl;
 DROP TABLE nl_flat_tbl;
 DROP TABLE nl_ivfpq_tbl;
 DROP FUNCTION nl_uses_index(text, text);
+DROP FUNCTION nl_plan_has(text, text);
 DROP FUNCTION nl_exec_rowcount(text);
 DROP FUNCTION nl_fallback_total(regclass);
