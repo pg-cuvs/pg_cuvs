@@ -503,12 +503,13 @@ cuvs_split_open_identity(const char *path)
 static bool
 cuvs_split_unlink_pg_deltas(Oid index_oid)
 {
+    static const char *const delta_parts[] = {"delta", "deltaproof"};
     char path[MAXPGPATH];
     struct stat st;
-    for (size_t i = 0; i < lengthof(legacy_pg_parts); i++)
+    for (size_t i = 0; i < lengthof(delta_parts); i++)
     {
         snprintf(path, sizeof(path), "%s/%u_%u.%s", cuvs_index_dir,
-                 MyDatabaseId, index_oid, legacy_pg_parts[i]);
+                 MyDatabaseId, index_oid, delta_parts[i]);
         if (lstat(path, &st) != 0)
         {
             if (errno == ENOENT)
@@ -557,9 +558,11 @@ cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint3
         if (sock >= 0 && mode == CUVS_LEGACY_EXCHANGE_RESTORE &&
             index->rd_rel->relfilenode == old_rfn && cuvs_heap_rfn_of(index) == heap_rfn)
         {
+            bool pg_ok = (index->rd_rel->relam == get_am_oid("cagra", true)) ||
+                cuvs_legacy_pg_restore(RelationGetRelid(index), xid);
             snprintf(path, sizeof(path), "%s/%u_%u.relfilenode", cuvs_index_dir,
                      MyDatabaseId, RelationGetRelid(index));
-            identity = cuvs_split_open_identity(path);
+            identity = pg_ok ? cuvs_split_open_identity(path) : -1;
             if (identity >= 0)
                 result = cuvs_ipc_legacy_import(sock, -1, -1, identity, -1, -1);
         }

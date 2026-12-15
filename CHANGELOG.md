@@ -10,6 +10,11 @@ exists for 0.9.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- Connected `flat` and `ivfpq` builds to the shared transactional legacy `REINDEX` recovery path (`cuvs_prepare_legacy_build` / `CUVS_OP_LEGACY_REINDEX`) so rolled-back or crash-interrupted `REINDEX` transactions on the same heap automatically restore the prior GPU generation and its PG-owned `.delta`/`.tombstone` sidecars instead of falling back to heap scans until the next committed `REINDEX` (matching legacy CAGRA's duplicate-`REINDEX`, savepoint, and `PREPARE TRANSACTION` contract).
+- Unlinked obsolete `.tombstone` sidecars on non-empty `ivfpq` rebuilds (`ivfpq_ambuild`), preventing stale tombstones from blocking GPU scans after committed `REINDEX`.
+
 ## [0.9.5] - 2026-12-08
 
 Shared-GPU maintenance continuity, transactional legacy REINDEX recovery with immutable shard generations, opt-in fold prefix headroom, separate page checkpoint worker threads, and GPU-trained IVF-Flat export.

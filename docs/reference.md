@@ -31,8 +31,9 @@ index's predicate do not reach the index. Load rows before creating an IVF-PQ
 index. `REINDEX INDEX` rebuilds it from existing rows. Replace it with a
 single-GPU CAGRA index to keep the table writable. Concurrent CREATE INDEX or
 REINDEX can fail with the same SQLSTATE if PostgreSQL needs to add a tuple
-while validating the new index. A rebuild can leave an older tombstone
-sidecar. Verify search results after rebuilding an index that had tombstones.
+while validating the new index. A committed non-empty `REINDEX INDEX` removes
+any obsolete `.tombstone` sidecar; a rolled-back `REINDEX INDEX` on the same
+heap restores the prior IVF-PQ generation and its `.tombstone` sidecar.
 
 **IVF-PQ unsupported and fallback paths.** Operations that require a single-GPU
 CAGRA graph report why an `ivfpq` index cannot take that path:
@@ -2165,10 +2166,10 @@ choose GPU and fail with UNAVAILABLE. Invalidation does not replace an executor
 already running:
 such a scan can fail with `55000`. Roll back the failed transaction (or recover
 to an application-managed savepoint), then retry with a fresh plan. There is no
-automatic replay of the SQL statement. REINDEX normally restores GPU eligibility.
-For IVF-PQ, ordinary REINDEX can leave an old tombstone sidecar that still blocks
-the reader; #202 observed recovery with REINDEX CONCURRENTLY. Check the resulting
-plan and sidecar state rather than assuming ordinary REINDEX restored GPU use.
+automatic replay of the SQL statement. REINDEX normally restores GPU eligibility,
+including for `flat` and `ivfpq` (an IVF-PQ rebuild removes obsolete `.tombstone`
+sidecars, and a rolled-back `REINDEX` on the same heap restores the prior
+generation).
 
 This is an interim correction. Marker IPC remains best-effort; if the daemon is
 down when the marker is sent, its absence can still cause missing rows after
