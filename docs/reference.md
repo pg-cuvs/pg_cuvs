@@ -39,8 +39,10 @@ exactly on the CPU until `REINDEX` replaces the index and restores the write loc
 file. Rolling back TRUNCATE restores the previous file. An empty CREATE INDEX,
 an empty REINDEX, a missing build record or a rolled-back rebuild of an
 ordinary read-only index grants no permission to write. A TRUNCATE performed
-by an older version has no marker. The marker does not add MVCC support to
-GPU storage. For an untyped vector column, enforce consistent dimensions
+by an older version has no marker. Before downgrading, run `REINDEX` on
+each IVF-PQ index still in the refill state. Older libraries can interpret
+the marker page as page-format CAGRA storage. The marker does not add MVCC
+support to GPU storage. For an untyped vector column, enforce consistent dimensions
 during refill or the subsequent REINDEX can fail.
 
 HOT updates, DELETE, VACUUM, and searches work. Rows that fail a
