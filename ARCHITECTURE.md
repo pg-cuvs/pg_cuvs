@@ -614,9 +614,10 @@ Non-obvious choices a reader will otherwise rediscover the hard way. Rationale i
 ## 11. Boundaries and honest limitations
 
 - **Only legacy GPU-serving sidecars are outside PostgreSQL WAL.** Since v0.9.4,
-  new single-GPU CAGRA indexes default to PostgreSQL page storage and WAL
-  (see the page-format folding above). Legacy CAGRA indexes (including all
-  sharded CAGRA indexes and builds with `CUVS_PAGE_FORMAT=0`), flat, and IVF-PQ
+  new single-GPU CAGRA indexes on plain vector columns and page-eligible typed
+  expressions default to PostgreSQL page storage and WAL (see the page-format
+  folding above). Legacy CAGRA indexes (including all sharded CAGRA indexes,
+  non-page-eligible expression indexes, and builds with `CUVS_PAGE_FORMAT=0`), flat, and IVF-PQ
   artifacts keep their own persistence/freshness paths outside WAL until
   rebuilt. `pg_cuvs_hnsw` imports PostgreSQL index pages and WAL-logs page
   writes for logged relations; its CPU search/maintenance delegates to pgvector.
