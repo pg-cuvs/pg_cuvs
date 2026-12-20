@@ -14,6 +14,8 @@
 
 #include "postgres.h"
 #include "access/generic_xlog.h"
+#include "storage/smgr.h"
+#include "access/xloginsert.h"
 #include "tcop/utility.h"
 #include "tcop/pquery.h"
 #include "lib/stringinfo.h"
@@ -1003,6 +1005,65 @@ cuvs_page_pin_publication(const CuvsPendingDrop *pending, uint32 phase)
 }
 #endif
 
+/* heap_truncate_one_rel and ON COMMIT DELETE ROWS can erase block zero
+ * in place before calling ambuild. Remember only that the file was sharded,
+ * never a permission to refill. In-place resets of permanent files are
+ * confined to the creating transaction. Temp indexes can outlive it. */
+typedef struct CuvsLocalShard
+{
+    Oid oid;
+    RelFileLocator locator;
+    bool local;
+    bool committed;
+    bool keep;
+} CuvsLocalShard;
+
+static List *cuvs_local_shards;
+
+static bool
+cuvs_local_shard(Oid oid, RelFileLocator locator)
+{
+    ListCell *cell;
+
+    foreach(cell, cuvs_local_shards)
+    {
+        CuvsLocalShard *s = lfirst(cell);
+
+        if (s->oid == oid && RelFileLocatorEquals(s->locator, locator))
+            return true;
+    }
+    return false;
+}
+
+static void
+cuvs_shard_xact(XactEvent event)
+{
+    ListCell *cell;
+
+    foreach(cell, cuvs_local_shards)
+    {
+        CuvsLocalShard *s = lfirst(cell);
+
+        if (event == XACT_EVENT_PRE_COMMIT && s->local)
+        {
+            HeapTuple t = SearchSysCache1(RELOID, ObjectIdGetDatum(s->oid));
+
+            s->keep = HeapTupleIsValid(t) &&
+                ((Form_pg_class) GETSTRUCT(t))->relfilenode == s->locator.relNumber;
+            if (HeapTupleIsValid(t))
+                ReleaseSysCache(t);
+        }
+        if (event == XACT_EVENT_COMMIT && s->keep)
+            s->committed = true;
+        else if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_PREPARE ||
+                 (event == XACT_EVENT_ABORT && !s->committed))
+        {
+            cuvs_local_shards = foreach_delete_current(cuvs_local_shards, cell);
+            pfree(s);
+        }
+    }
+}
+
 static void
 cuvs_xact_callback(XactEvent event, void *arg)
 {
@@ -1010,6 +1071,7 @@ cuvs_xact_callback(XactEvent event, void *arg)
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                         errmsg("transactional legacy REINDEX does not support prepared transactions")));
     cuvs_finish_legacy_reindexes(event);
+    cuvs_shard_xact(event);
     if (cuvs_pending_drops == NIL)
         return;
 
@@ -3158,7 +3220,7 @@ cuvs_build_identity(Relation indexRel, bool make_readable)
     uint32_t heap_now;
 
     /* a page-format CAGRA index keeps its build in its own pages and names it with its nonces; it has no build record and
-     * no legacy daemon entry to judge. Only legacy builds (no main-fork blocks) are judged here. */
+     * no legacy daemon entry to judge. Only legacy builds, including write-policy pages, are judged here. */
     if (cuvs_cagra_has_pages(indexRel))
         return CUVS_ID_CURRENT;
     heap_now = cuvs_heap_rfn_of(indexRel);
@@ -6066,10 +6128,196 @@ cuvs_build_cagra_from_heap(Relation heapRel, Relation indexRel, IndexInfo *index
                                   out_n_vecs, out_reltuples, false);
 }
 
+/* The marker belongs to the new physical index. PostgreSQL discards it
+ * on rollback or replacement, including a REINDEX with no vectors. A
+ * sidecar keyed by OID would survive rollback. No daemon state is needed. */
+#define IVFPQ_REFILL_MAGIC 0x49565051U
+#define SHARD_LOCK_MAGIC   0x53484c4bU
+#define SHARD_REFILL_MAGIC 0x53485246U
+
+static void
+cuvs_write_policy_page(Relation index, uint32 policy, ForkNumber fork)
+{
+    Buffer buf = ReadBufferExtended(index, fork, P_NEW, RBM_NORMAL, NULL);
+    GenericXLogState *state;
+    Page page;
+
+    LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+    state = GenericXLogStart(index);
+    page = GenericXLogRegisterBuffer(state, buf, GENERIC_XLOG_FULL_IMAGE);
+    PageInit(page, BLCKSZ, MAXALIGN(sizeof(uint32)));
+    *((uint32 *) PageGetSpecialPointer(page)) = policy;
+    GenericXLogFinish(state);
+    if (fork == INIT_FORKNUM)
+    {
+        log_newpage_buffer(buf, true);
+        FlushOneBuffer(buf);
+    }
+    UnlockReleaseBuffer(buf);
+    if (fork == MAIN_FORKNUM && policy != IVFPQ_REFILL_MAGIC &&
+        !cuvs_local_shard(RelationGetRelid(index), index->rd_locator))
+    {
+        MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+        CuvsLocalShard *s = palloc0(sizeof(*s));
+
+        s->oid = RelationGetRelid(index);
+        s->locator = index->rd_locator;
+        s->local = RelationUsesLocalBuffers(index);
+        cuvs_local_shards = lappend(cuvs_local_shards, s);
+        MemoryContextSwitchTo(old);
+    }
+}
+
+static uint32
+cuvs_policy_value(Buffer buf)
+{
+    Page page;
+    uint32 policy = 0;
+
+    LockBuffer(buf, BUFFER_LOCK_SHARE);
+    page = BufferGetPage(buf);
+    if (!PageIsNew(page) && PageGetSpecialSize(page) == MAXALIGN(sizeof(uint32)))
+        policy = *((uint32 *) PageGetSpecialPointer(page));
+    UnlockReleaseBuffer(buf);
+    return policy;
+}
+
+static uint32
+cuvs_index_policy(Relation index)
+{
+    if (RelationGetNumberOfBlocks(index) != 1)
+        return 0;
+    return cuvs_policy_value(ReadBuffer(index, 0));
+}
+
+static bool
+cuvs_is_shard_policy(uint32 policy)
+{
+    return policy == SHARD_LOCK_MAGIC || policy == SHARD_REFILL_MAGIC;
+}
+
+bool
+cuvs_shard_policy_page(Relation index)
+{
+    return cuvs_is_shard_policy(cuvs_index_policy(index));
+}
+
+static bool
+cuvs_in_truncate(void)
+{
+    /* The AM may first load inside a running utility command. */
+    return cuvs_utility_stmt ? IsA(cuvs_utility_stmt, TruncateStmt) :
+        (ActivePortal && ActivePortal->commandTag == CMDTAG_TRUNCATE_TABLE);
+}
+
+/* Pre-policy indexes have only a manifest. A rolled-back conversion
+ * from single GPU to shards may leave a manifest belonging to a different
+ * physical index. Never apply that lock to the surviving single-GPU file.
+ * Missing, malformed and old records cannot disprove an existing manifest. */
+static bool
+cuvs_legacy_shard_lock(Relation index, Oid rfn)
+{
+    char path[MAXPGPATH];
+    unsigned heap, table, file;
+    long long start;
+    FILE *record;
+    int fields;
+
+    if (!cuvs_index_sharded(index))
+        return false;
+    snprintf(path, sizeof(path), "%s/%u_%u.relfilenode",
+             cuvs_resolve_index_dir_rel(index), MyDatabaseId, RelationGetRelid(index));
+    record = fopen(path, "r");
+    if (!record)
+        return true;
+    fields = fscanf(record, "%u %u %u %lld", &heap, &table, &file, &start);
+    fclose(record);
+    if (fields != 4 || file == 0 || file == rfn)
+        return true;
+    if (rfn != index->rd_rel->relfilenode)
+    {
+        /* A previous immutable generation uses its own subdirectory. */
+        const char *dir = cuvs_reloption_index_dir(index);
+        char parent[512], gen[512];
+        CuvsGenManifest m;
+
+        return shard_gen_paths(dir ? dir : get_index_dir(), MyDatabaseId,
+                               RelationGetRelid(index), rfn, parent, gen) &&
+               shard_generation_record(gen, MyDatabaseId, RelationGetRelid(index), rfn, &m, 0) == 0;
+    }
+    return false;
+}
+
+/* After an empty rebuild the daemon has reclaimed even the manifest.
+ * During the next rewrite the index is already open under its new locator.
+ * Find the immediately preceding physical file, still held until commit.
+ * Only consider pg_class versions replaced by this transaction, never a
+ * concurrent or aborted rewrite. No previous file can grant a refill. */
+static bool
+cuvs_previous_shard_policy(Relation index)
+{
+    Relation catalog;
+    ScanKeyData key;
+    SysScanDesc scan;
+    HeapTuple tuple;
+    RelFileLocator previous = index->rd_locator;
+    CommandId latest = InvalidCommandId;
+
+    if (index->rd_firstRelfilelocatorSubid == InvalidSubTransactionId)
+        return cuvs_legacy_shard_lock(index, previous.relNumber);
+
+    catalog = table_open(RelationRelationId, AccessShareLock);
+    ScanKeyInit(&key, Anum_pg_class_oid, BTEqualStrategyNumber, F_OIDEQ,
+                ObjectIdGetDatum(RelationGetRelid(index)));
+    scan = systable_beginscan(catalog, ClassOidIndexId, true, SnapshotAny, 1, &key);
+    while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+    {
+        Form_pg_class row = (Form_pg_class) GETSTRUCT(tuple);
+        CommandId cid;
+
+        if (row->relfilenode == index->rd_rel->relfilenode ||
+            HeapTupleHeaderIsOnlyLocked(tuple->t_data) ||
+            !TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetUpdateXid(tuple->t_data)))
+            continue;
+        cid = HeapTupleHeaderGetCmax(tuple->t_data);
+        if (latest == InvalidCommandId || cid > latest)
+        {
+            latest = cid;
+            previous.relNumber = row->relfilenode;
+            previous.spcOid = row->reltablespace ? row->reltablespace : MyDatabaseTableSpace;
+        }
+    }
+    systable_endscan(scan);
+    table_close(catalog, AccessShareLock);
+    if (cuvs_legacy_shard_lock(index, previous.relNumber))
+        return true;
+    if (latest == InvalidCommandId)
+        return false;
+    if (RelationUsesLocalBuffers(index))
+        return cuvs_local_shard(RelationGetRelid(index), previous);
+    if (smgrnblocks(smgropen(previous, index->rd_backend), MAIN_FORKNUM) != 1)
+        return false;
+    return cuvs_is_shard_policy(cuvs_policy_value(ReadBufferWithoutRelcache(
+        previous, MAIN_FORKNUM, 0, RBM_NORMAL, NULL, RelationIsPermanent(index))));
+}
+
+static void
+cuvs_empty_cagra_policy(Relation index)
+{
+    if (cuvs_local_shard(RelationGetRelid(index), index->rd_locator) ||
+        cuvs_previous_shard_policy(index) ||
+        (index->rd_createSubid != InvalidSubTransactionId && cuvs_shard_count > 1 &&
+         cuvs_utility_stmt && IsA(cuvs_utility_stmt, IndexStmt)))
+        cuvs_write_policy_page(index, cuvs_in_truncate() ? SHARD_REFILL_MAGIC : SHARD_LOCK_MAGIC, MAIN_FORKNUM);
+}
+
 static void
 cuvs_finish_legacy_cagra_build(Relation heapRel, Relation indexRel)
 {
     char gen[512];
+
+    if (cuvs_index_sharded(indexRel))
+        cuvs_write_policy_page(indexRel, SHARD_LOCK_MAGIC, MAIN_FORKNUM);
 
     if (shard_build_directory(indexRel, gen))
     {
@@ -6190,6 +6438,7 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
             else if (n_vecs == 0)
             {
                 /* legacy format, nothing built: as below */
+                cuvs_empty_cagra_policy(indexRel);
                 cuvs_empty_rebuild(indexRel);
                 cuvs_record_empty_in_place(heapRel, indexRel);
             }
@@ -6224,6 +6473,7 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     if (n_vecs == 0)
     {
         /* Nothing built; the old build under this OID must not answer. Its delta and tombstones go with the drop at commit. */
+        cuvs_empty_cagra_policy(indexRel);
         cuvs_empty_rebuild(indexRel);
         cuvs_record_empty_in_place(heapRel, indexRel);   /* an in-place TRUNCATE empties the build: say so in its record */
         return result;
@@ -6477,6 +6727,12 @@ flat_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
 static void
 cuvs_ambuildempty(Relation indexRel)
 {
+    /* Crash reset of an UNLOGGED shard restores the lock, never a refill. */
+    if (cuvs_shard_policy_page(indexRel))
+    {
+        cuvs_write_policy_page(indexRel, SHARD_LOCK_MAGIC, INIT_FORKNUM);
+        return;
+    }
 #ifdef CUVS_PAGE_FORMAT
     if (RelationGetForm(indexRel)->relam == get_am_oid("cagra", true) &&
         cuvs_cagra_has_pages(indexRel))
@@ -10028,11 +10284,6 @@ done:
     return ok;
 }
 
-/* A sharded CAGRA index (a "<db>_<idx>.shards" manifest in its index_dir) is read-only until pg_cuvs supports MVCC for it
- * (decision 2026-12-02: MVCC first for single-GPU CAGRA; sharded and multi-GPU indexes stay write-locked meanwhile). A row added
- * to one went only to its .delta sidecar, outside the WAL and visibility rules the single-GPU path follows, so it is refused here,
- * before it is written anywhere. Every aminsert of a current build comes here: INSERT, COPY, and an UPDATE that adds an index
- * entry (a non-HOT update, whichever column changed). A HOT update, DELETE, VACUUM and searches do not reach it. */
 /* Whether the index's build is sharded: a "<db>_<idx>.shards" manifest in its index_dir (the directory the build-identity check
  * reads). One stat, no daemon round trip. */
 static bool
@@ -10078,14 +10329,12 @@ cuvs_refuse_sharded_write(Relation indexRel)
 {
     const char *name = RelationGetRelationName(indexRel);
 
-    if (!cuvs_index_sharded(indexRel))
-        return;
     ereport(ERROR,
             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
              errmsg("pg_cuvs: sharded index \"%s\" does not accept new rows", name),
-             errdetail("A sharded CAGRA index is read-only until pg_cuvs supports MVCC for it: INSERT, COPY and an UPDATE "
+             errdetail("Outside a TRUNCATE refill, a sharded CAGRA index is read-only: INSERT, COPY and an UPDATE "
                        "that adds an index entry are refused; DELETE, VACUUM and searches work."),
-             errhint("To write to the table, rebuild the index as a single-GPU CAGRA index: SET cuvs.shard_count = 1; "
+             errhint("For ongoing writes, rebuild the index as a single-GPU CAGRA index: SET cuvs.shard_count = 1; "
                      "REINDEX INDEX %s;", quote_identifier(name))));
 }
 
@@ -10168,7 +10417,19 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
         }
     }
 
-    /* the build is not the catalog's index (rebuilt, truncated or rolled back since, or no record): nothing to add to it. The
+    /* A missing or mismatched record selects heap search. It cannot
+     * grant writes to a shard, even if the daemon refused its identity. */
+    if (indexRel->rd_indam->amoptions == cuvs_cagra_amoptions)
+    {
+        uint32 policy = cuvs_index_policy(indexRel);
+
+        if (policy == SHARD_REFILL_MAGIC && !cuvs_build_current_ex(indexRel, false))
+            return false;
+        if (cuvs_is_shard_policy(policy) || cuvs_legacy_shard_lock(indexRel, indexRel->rd_rel->relfilenode))
+            cuvs_refuse_sharded_write(indexRel);
+    }
+
+    /* For an unsharded build, the build is not the catalog's index (rebuilt, truncated or rolled back since, or no record): nothing to add to it. The
      * planner takes the heap for this index until REINDEX, which builds from the heap.
      * A build this backend judges current but the daemon refused (DAEMON_REFUSED) is another case: the refusal is this backend's
      * only, other backends add their rows to the build, and it is released without REINDEX once the record changes
@@ -10186,8 +10447,6 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
         if (cuvs_index_is_stale(oid))
             return false;
     }
-
-    cuvs_refuse_sharded_write(indexRel);
 
     cuvs_check_untyped_index_dimension(indexRel, heapRel, values[0]);
 
@@ -10896,45 +11155,6 @@ cuvs_amvacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
  * Scan state is the same CuvsScanState used by CAGRA (compatible allocation).
  * cuvs_beginscan and cuvs_endscan are reused directly.
  * ---------------------------------------------------------------- */
-/* The marker belongs to the new physical index. PostgreSQL discards it
- * on rollback or replacement, including a REINDEX with no vectors. A
- * sidecar keyed by OID would survive rollback. No daemon state is needed. */
-#define IVFPQ_REFILL_MAGIC 0x49565051U
-
-static void
-ivfpq_mark_refill(Relation index)
-{
-    Buffer buf = ReadBuffer(index, P_NEW);
-    GenericXLogState *state;
-    Page page;
-
-    LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
-    state = GenericXLogStart(index);
-    page = GenericXLogRegisterBuffer(state, buf, GENERIC_XLOG_FULL_IMAGE);
-    PageInit(page, BLCKSZ, MAXALIGN(sizeof(uint32)));
-    *((uint32 *) PageGetSpecialPointer(page)) = IVFPQ_REFILL_MAGIC;
-    GenericXLogFinish(state);
-    UnlockReleaseBuffer(buf);
-}
-
-static bool
-ivfpq_refill_allowed(Relation index)
-{
-    Buffer buf;
-    Page page;
-    bool marked;
-
-    if (RelationGetNumberOfBlocks(index) != 1 || cuvs_build_current_ex(index, false))
-        return false;
-    buf = ReadBuffer(index, 0);
-    LockBuffer(buf, BUFFER_LOCK_SHARE);
-    page = BufferGetPage(buf);
-    marked = !PageIsNew(page) && PageGetSpecialSize(page) == MAXALIGN(sizeof(uint32)) &&
-             *((uint32 *) PageGetSpecialPointer(page)) == IVFPQ_REFILL_MAGIC;
-    UnlockReleaseBuffer(buf);
-    return marked;
-}
-
 static IndexBuildResult *
 ivfpq_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
 {
@@ -11029,11 +11249,8 @@ ivfpq_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     {
         cuvs_empty_rebuild(indexRel);   /* nothing built: the old build is reclaimed at commit */
         cuvs_record_empty_in_place(heapRel, indexRel);   /* an in-place TRUNCATE empties the build: say so in its record */
-        /* A first use can load this AM inside an already running TRUNCATE,
-         * before our utility hook has seen the command. */
-        if (cuvs_utility_stmt ? IsA(cuvs_utility_stmt, TruncateStmt) :
-            (ActivePortal && ActivePortal->commandTag == CMDTAG_TRUNCATE_TABLE))
-            ivfpq_mark_refill(indexRel);
+        if (cuvs_in_truncate())
+            cuvs_write_policy_page(indexRel, IVFPQ_REFILL_MAGIC, MAIN_FORKNUM);
     }
     else
     {
@@ -11059,7 +11276,7 @@ ivfpq_aminsert(Relation indexRel, Datum *values, bool *isnull,
     const char *qname;
 
     /* The planner already excludes this generation by build identity. */
-    if (ivfpq_refill_allowed(indexRel))
+    if (cuvs_index_policy(indexRel) == IVFPQ_REFILL_MAGIC && !cuvs_build_current_ex(indexRel, false))
         return false;
 
     name = RelationGetRelationName(indexRel);

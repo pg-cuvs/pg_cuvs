@@ -12,6 +12,8 @@ exists for 0.9.0.
 
 ### Changed
 
+- Sharded CAGRA now refuses new index entries with `0A000` even when a build record is missing, inconsistent or rejected by the daemon. An empty sharded build is also read-only. Only `TRUNCATE` enables a heap refill. Single-GPU CAGRA keeps its existing write behavior. See the [downgrade precautions](docs/reference.md#1-index-access-methods) for the new index pages.
+
 - After `TRUNCATE`, IVF-PQ now accepts `INSERT`, `COPY` and non-HOT `UPDATE`, matching sharded CAGRA. Distance queries rank visible heap rows exactly on CPU until `REINDEX`. A current build still rejects new index entries with `0A000`. Creating an empty IVF-PQ index does not enable writes.
 
 - **Exact ordering when a distance query is planned to read all rows**:

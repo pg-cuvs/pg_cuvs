@@ -34,14 +34,18 @@ exactly on the CPU until `REINDEX` replaces the index and restores the write loc
 | Current build, including after rolling back a TRUNCATE of that build | Reject | Reject |
 | After TRUNCATE, before REINDEX | Accept, exact heap search | Accept, exact heap search |
 | Current again after REINDEX | Reject | Reject |
+| Empty CREATE or empty rewrite, missing or incompatible build record, or a daemon refusal without TRUNCATE | Reject | Reject |
 
-**Refill limits.** IVF-PQ records a TRUNCATE in block zero of the new index
+**Refill limits.** Sharded CAGRA and IVF-PQ record a TRUNCATE in block zero of the new index
 file. Rolling back TRUNCATE restores the previous file. An empty CREATE INDEX,
 an empty REINDEX, a missing build record or a rolled-back rebuild of an
 ordinary read-only index grants no permission to write. A TRUNCATE performed
 by an older version has no marker. Before downgrading, run `REINDEX` on
-each IVF-PQ index still in the refill state. Older libraries can interpret
-the marker page as page-format CAGRA storage. The marker does not add MVCC
+each IVF-PQ index still in the refill state. Sharded CAGRA also records its
+write lock in block zero. Before using a library that predates these pages,
+replace sharded indexes with single-GPU indexes or drop and recreate them
+on the target version. Older libraries can interpret a policy page as
+page-format CAGRA storage. The marker does not add MVCC
 support to GPU storage. For an untyped vector column, enforce consistent dimensions
 during refill or the subsequent REINDEX can fail.
 
@@ -501,14 +505,16 @@ shards than GPUs, a GPU builds its next shard after the round ends. A shard that
 the index after the rest of its round finishes; a shard refused admission ends the build before its
 round is built. Either way no shard file is kept.
 
-**A sharded index is read-only while its build is current.** Until pg_cuvs supports MVCC for sharded
-indexes, a current sharded CAGRA build takes no new rows. INSERT, COPY and an UPDATE that adds an
-index entry stop with SQLSTATE `0A000` and the message `pg_cuvs: sharded index "..." does not accept
-new rows`. An UPDATE adds an index entry whenever it is not HOT, whichever column it changes. Because
-index build-identity validation runs before the sharded write check, a non-current sharded index
-(for example right after `TRUNCATE` empties the build) accepts INSERT, COPY and non-HOT UPDATE.
-PostgreSQL ranks the heap exactly on CPU until the next `REINDEX`. The HINT says how to make the table writable again:
-`SET cuvs.shard_count = 1; REINDEX INDEX ...` rebuilds the index as a single-GPU CAGRA index. The
+**A sharded index is read-only except during a TRUNCATE refill.** INSERT,
+COPY and an UPDATE that adds an index entry stop with SQLSTATE `0A000` and
+the message `pg_cuvs: sharded index "..." does not accept new rows`.
+After TRUNCATE, these writes succeed and PostgreSQL ranks the heap exactly
+on CPU until REINDEX. A missing record, a failed identity check, and an
+empty rewrite grant no permission to write. Creating an empty legacy index
+with `cuvs.shard_count > 1` records the lock even though there is no graph
+or shard manifest yet. Changing that setting in a writer session does not
+change the policy. For ongoing writes, rebuild a populated index as
+single-GPU CAGRA with `SET cuvs.shard_count = 1; REINDEX INDEX ...`. The
 following still work while current: a HOT update, a row whose vector is NULL (it adds no index
 entry), DELETE, VACUUM and searches. Rows that an earlier version kept in a sharded index's `.delta`
 sidecar are still searched until the next REINDEX.
