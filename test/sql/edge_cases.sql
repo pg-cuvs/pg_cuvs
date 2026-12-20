@@ -111,10 +111,11 @@ RESET enable_seqscan;
 RESET enable_bitmapscan;
 
 -- ============================================================================
--- k cap: the GPU search returns at most cuvs.k candidates (default 100), so a
--- larger LIMIT still yields <=100 rows at the default. This test LOCKS the
--- default-cuvs.k behavior. (Step 2 replaced the old hardcoded k=100 with the
--- cuvs.k GUC; the default keeps this contract.)
+-- k shortlist + runtime continuation (WBS 1.3.22): the GPU search fetches an
+-- initial shortlist of cuvs.k candidates (default 100), and if the executor
+-- requests more rows (LIMIT > cuvs.k, cursor MOVE ALL, generic LIMIT NULL),
+-- amgettuple lazily continues
+-- via the exact heap path instead of silently truncating at cuvs.k.
 -- ============================================================================
 CREATE TABLE ec_big (id bigint, embedding vector(4));
 INSERT INTO ec_big
@@ -123,10 +124,21 @@ FROM generate_series(1, 300) g;
 CREATE INDEX ec_big_cagra ON ec_big USING cagra (embedding vector_l2_ops);
 
 SET enable_seqscan = off;
--- LIMIT 250 but k is capped at 100 internally -> at most 100 rows.
+-- LIMIT 250 > default cuvs.k (100): runtime continuation completes all 250 rows.
 SELECT count(*) AS k_cap_rows
 FROM (SELECT id FROM ec_big ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 250) s;
+-- No LIMIT with enable_seqscan = off: exact PostgreSQL sort returns all 300 rows.
+SELECT count(*) AS no_limit_noseqscan_rows
+FROM (SELECT id FROM ec_big ORDER BY embedding <-> '[1,0,0,0]'::vector) s;
 RESET enable_seqscan;
+-- No LIMIT with enable_seqscan = on (N = 300 > cuvs.k = 100): cost estimate
+-- routes to Seq Scan + Sort so all 300 rows are returned (matching pgvector 1.0).
+-- Raise cpu_operator_cost so Seq Scan + Sort would lose to the index without the guard.
+ANALYZE ec_big;
+SET cpu_operator_cost = 5;
+SELECT count(*) AS no_limit_default_rows
+FROM (SELECT id FROM ec_big ORDER BY embedding <-> '[1,0,0,0]'::vector) s;
+RESET cpu_operator_cost;
 
 -- ============================================================================
 -- Empty table and single-row table.
@@ -196,7 +208,7 @@ SELECT count(*) AS dup_rows
 FROM (SELECT id FROM ec_dup ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 10) s;
 RESET enable_seqscan;
 
--- NULL embeddings in the indexed column (build skips NULLs).
+-- NULL embeddings are not indexed. A request past the shortlist returns them last.
 CREATE TABLE ec_null (id bigint, embedding vector(4));
 INSERT INTO ec_null VALUES (1, '[1,0,0,0]'), (2, NULL), (3, '[0,1,0,0]'), (4, NULL);
 CREATE INDEX ec_null_cagra ON ec_null USING cagra (embedding vector_l2_ops);

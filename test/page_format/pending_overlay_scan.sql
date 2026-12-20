@@ -33,24 +33,26 @@ SET cuvs.k=1;
 DO $$
 BEGIN
     IF ARRAY(SELECT id FROM pending_mvcc ORDER BY v <-> '[0,0,0]' LIMIT 1)
-        IS DISTINCT FROM ARRAY[]::integer[] OR pg_cuvs_last_search_k() IS DISTINCT FROM 1 THEN
-        RAISE EXCEPTION 'base search refilled a shortlist after snapshot visibility';
+        IS DISTINCT FROM ARRAY[2] OR pg_cuvs_last_search_k() IS DISTINCT FROM 1 THEN
+        -- The only GPU candidate (id 1) is deleted; the scan continues exactly
+        -- over the remaining visible rows instead of returning a short result.
+        RAISE EXCEPTION 'base search did not refill an invisible shortlist exactly';
     END IF;
 END $$;
 INSERT INTO pending_mvcc VALUES (3, '[1,0,0]');
 DO $$
 BEGIN
     IF ARRAY(SELECT id FROM pending_mvcc ORDER BY v <-> '[0,0,0]' LIMIT 1)
-        IS DISTINCT FROM ARRAY[]::integer[] OR pg_cuvs_last_search_k() IS DISTINCT FROM 1 THEN
-        RAISE EXCEPTION 'overlay search refilled a shortlist after snapshot visibility';
+        IS DISTINCT FROM ARRAY[3] OR pg_cuvs_last_search_k() IS DISTINCT FROM 1 THEN
+        RAISE EXCEPTION 'overlay search did not refill an invisible shortlist exactly';
     END IF;
 END $$;
 SET cuvs.k=2;
 DO $$
 BEGIN
     IF ARRAY(SELECT id FROM pending_mvcc ORDER BY v <-> '[0,0,0]' LIMIT 2)
-        IS DISTINCT FROM ARRAY[3] OR pg_cuvs_last_search_k() IS DISTINCT FROM 2 THEN
-        RAISE EXCEPTION 'overlay visibility filtering returned a row outside its shortlist';
+        IS DISTINCT FROM ARRAY[3,2] OR pg_cuvs_last_search_k() IS DISTINCT FROM 2 THEN
+        RAISE EXCEPTION 'overlay visibility filtering did not continue past its shortlist in distance order';
     END IF;
 END $$;
 
