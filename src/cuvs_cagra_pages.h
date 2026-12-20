@@ -6,10 +6,13 @@
 #include "storage/bufmgr.h"
 #include "utils/rel.h"
 
+bool cuvs_index_is_ivfpq(Relation indexRel);
+
 static inline bool
 cuvs_cagra_has_pages(Relation index)
 {
-    return RelationGetNumberOfBlocks(index) != 0;
+    /* IVF-PQ may own a TRUNCATE marker in block zero. */
+    return RelationGetNumberOfBlocks(index) != 0 && !cuvs_index_is_ivfpq(index);
 }
 
 typedef struct CuvsCagraRelCache

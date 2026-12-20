@@ -13,6 +13,9 @@
  */
 
 #include "postgres.h"
+#include "access/generic_xlog.h"
+#include "tcop/utility.h"
+#include "tcop/pquery.h"
 #include "lib/stringinfo.h"
 #include "port/atomics.h"
 #include "fmgr.h"
@@ -1860,6 +1863,32 @@ cuvs_rmm_pool_status_show(void)
 static bool cuvs_page_preloaded;
 #endif
 
+/* An empty ambuild alone cannot distinguish TRUNCATE from CREATE,
+ * REINDEX or a table rewrite. Track the innermost utility, including SPI
+ * commands in triggers, and restore the caller even on subtransaction abort. */
+static ProcessUtility_hook_type prev_cuvs_utility;
+static Node *cuvs_utility_stmt;
+
+static void
+cuvs_process_utility(PlannedStmt *stmt, const char *query, bool readOnlyTree,
+                     ProcessUtilityContext context, ParamListInfo params,
+                     QueryEnvironment *env, DestReceiver *dest, QueryCompletion *qc)
+{
+    Node *saved = cuvs_utility_stmt;
+
+    PG_TRY();
+    {
+        cuvs_utility_stmt = stmt->utilityStmt;
+        (prev_cuvs_utility ? prev_cuvs_utility : standard_ProcessUtility)
+            (stmt, query, readOnlyTree, context, params, env, dest, qc);
+    }
+    PG_FINALLY();
+    {
+        cuvs_utility_stmt = saved;
+    }
+    PG_END_TRY();
+}
+
 void
 _PG_init(void)
 {
@@ -2424,6 +2453,8 @@ _PG_init(void)
         PGC_USERSET,
         0, NULL, NULL, NULL);
 
+    prev_cuvs_utility = ProcessUtility_hook;
+    ProcessUtility_hook = cuvs_process_utility;
     prev_get_relation_info_hook = get_relation_info_hook;
     get_relation_info_hook = cuvs_exact_relation_info;
 
@@ -10578,7 +10609,7 @@ cuvs_report_compact_width(Relation indexRel, bool keep_width, int graph_degree,
  * the resident graph's width, and a WARNING says so. A width change (e.g.
  * after ALTER INDEX ... SET (graph_degree)) gets a NOTICE. Other AMs (ivfpq, flat) have different
  * rd_options layouts and send 0 (they have no CAGRA graph to rebuild). */
-static bool
+bool
 cuvs_index_is_ivfpq(Relation indexRel)
 {
     return indexRel != NULL && indexRel->rd_indam != NULL &&
@@ -10860,11 +10891,50 @@ cuvs_amvacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
  *
  * ivfpq_ambuild  — scans the heap and builds an IVF-PQ index via the daemon.
  * ivfpq_gettuple — runs one IVF-PQ search on first call, iterates results.
- * ivfpq_aminsert — reject new index entries until IVF-PQ supports MVCC.
+ * ivfpq_aminsert — allow heap-only refills after TRUNCATE.
  *
  * Scan state is the same CuvsScanState used by CAGRA (compatible allocation).
  * cuvs_beginscan and cuvs_endscan are reused directly.
  * ---------------------------------------------------------------- */
+/* The marker belongs to the new physical index. PostgreSQL discards it
+ * on rollback or replacement, including a REINDEX with no vectors. A
+ * sidecar keyed by OID would survive rollback. No daemon state is needed. */
+#define IVFPQ_REFILL_MAGIC 0x49565051U
+
+static void
+ivfpq_mark_refill(Relation index)
+{
+    Buffer buf = ReadBuffer(index, P_NEW);
+    GenericXLogState *state;
+    Page page;
+
+    LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+    state = GenericXLogStart(index);
+    page = GenericXLogRegisterBuffer(state, buf, GENERIC_XLOG_FULL_IMAGE);
+    PageInit(page, BLCKSZ, MAXALIGN(sizeof(uint32)));
+    *((uint32 *) PageGetSpecialPointer(page)) = IVFPQ_REFILL_MAGIC;
+    GenericXLogFinish(state);
+    UnlockReleaseBuffer(buf);
+}
+
+static bool
+ivfpq_refill_allowed(Relation index)
+{
+    Buffer buf;
+    Page page;
+    bool marked;
+
+    if (RelationGetNumberOfBlocks(index) != 1 || cuvs_build_current_ex(index, false))
+        return false;
+    buf = ReadBuffer(index, 0);
+    LockBuffer(buf, BUFFER_LOCK_SHARE);
+    page = BufferGetPage(buf);
+    marked = !PageIsNew(page) && PageGetSpecialSize(page) == MAXALIGN(sizeof(uint32)) &&
+             *((uint32 *) PageGetSpecialPointer(page)) == IVFPQ_REFILL_MAGIC;
+    UnlockReleaseBuffer(buf);
+    return marked;
+}
+
 static IndexBuildResult *
 ivfpq_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
 {
@@ -10959,6 +11029,11 @@ ivfpq_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     {
         cuvs_empty_rebuild(indexRel);   /* nothing built: the old build is reclaimed at commit */
         cuvs_record_empty_in_place(heapRel, indexRel);   /* an in-place TRUNCATE empties the build: say so in its record */
+        /* A first use can load this AM inside an already running TRUNCATE,
+         * before our utility hook has seen the command. */
+        if (cuvs_utility_stmt ? IsA(cuvs_utility_stmt, TruncateStmt) :
+            (ActivePortal && ActivePortal->commandTag == CMDTAG_TRUNCATE_TABLE))
+            ivfpq_mark_refill(indexRel);
     }
     else
     {
@@ -10980,16 +11055,23 @@ ivfpq_aminsert(Relation indexRel, Datum *values, bool *isnull,
                IndexUniqueCheck checkUnique,
                bool indexUnchanged, IndexInfo *indexInfo)
 {
-    const char *name = RelationGetRelationName(indexRel);
-    const char *qname = quote_qualified_identifier(get_namespace_name(RelationGetNamespace(indexRel)), name);
+    const char *name;
+    const char *qname;
+
+    /* The planner already excludes this generation by build identity. */
+    if (ivfpq_refill_allowed(indexRel))
+        return false;
+
+    name = RelationGetRelationName(indexRel);
+    qname = quote_qualified_identifier(get_namespace_name(RelationGetNamespace(indexRel)), name);
 
     ereport(ERROR,
             (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
              errmsg("pg_cuvs: IVF-PQ index \"%s\" does not accept new rows", name),
-             errdetail("An IVF-PQ index is read-only until pg_cuvs supports MVCC for it: INSERT, COPY and an UPDATE "
+             errdetail("Outside a TRUNCATE refill, an IVF-PQ index is read-only: INSERT, COPY and an UPDATE "
                        "that adds an index entry are refused; DELETE, VACUUM and searches work."),
              errhint("Use REINDEX INDEX %s to rebuild from existing rows. "
-                     "To enable writes, replace this index with a single-GPU CAGRA index, "
+                     "For ongoing writes, replace this index with a single-GPU CAGRA index, "
                      "or build a replacement pgvector IVFFlat index with pg_cuvs_build_ivfflat(...) "
                      "and then DROP INDEX %s (see docs/reference.md).",
                      qname, qname)));

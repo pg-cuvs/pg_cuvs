@@ -24,19 +24,35 @@ pg_cuvs registers four index AMs. All reuse pgvector's `vector` type and operato
 | `ivfpq` | `CREATE INDEX i ON t USING ivfpq (col vector_l2_ops)` | `n_lists`, `pq_bits`, `pq_dim`, `index_dir` | GPU daemon | `.ivfpq`, `.tids` |
 | `pg_cuvs_hnsw` | `CREATE INDEX i ON t USING pg_cuvs_hnsw (col vector_l2_ops) WITH (source='my_cagra', mode='nsw')` | `source`, `mode`, `m`, `ef_construction`, `build_algo` | **pgvector** (CPU) | pgvector-format pages in this index's PostgreSQL relation; optional `.hnsw` hnswlib conversion sidecar, not the index storage |
 
-**IVF-PQ writes.** `ivfpq_aminsert` aborts before checking NULLs: every INSERT,
-COPY, or non-HOT UPDATE that PostgreSQL sends to an `ivfpq` index fails with
-SQLSTATE `0A000`, including `NULL`-vector inserts and empty or truncated
-indexes. HOT updates, DELETE, VACUUM, and searches work. Rows that fail a
+**IVF-PQ writes.** A current IVF-PQ build rejects INSERT, COPY and any UPDATE
+that adds an index entry with SQLSTATE `0A000`, including NULL vectors.
+After `TRUNCATE`, these writes refill the heap. PostgreSQL ranks visible rows
+exactly on the CPU until `REINDEX` replaces the index and restores the write lock.
+
+| State | Sharded CAGRA | IVF-PQ |
+|---|---|---|
+| Current build, including after rolling back a TRUNCATE of that build | Reject | Reject |
+| After TRUNCATE, before REINDEX | Accept, exact heap search | Accept, exact heap search |
+| Current again after REINDEX | Reject | Reject |
+
+**Refill limits.** IVF-PQ records a TRUNCATE in block zero of the new index
+file. Rolling back TRUNCATE restores the previous file. An empty CREATE INDEX,
+an empty REINDEX, a missing build record or a rolled-back rebuild of an
+ordinary read-only index grants no permission to write. A TRUNCATE performed
+by an older version has no marker. The marker does not add MVCC support to
+GPU storage. For an untyped vector column, enforce consistent dimensions
+during refill or the subsequent REINDEX can fail.
+
+HOT updates, DELETE, VACUUM, and searches work. Rows that fail a
 partial index's predicate do not reach the index. Load rows before creating an
-IVF-PQ index. `REINDEX INDEX` rebuilds it from existing rows. To enable writes,
+IVF-PQ index. `REINDEX INDEX` rebuilds it from existing rows. For ongoing writes,
 either replace the `ivfpq` index with a single-GPU CAGRA index, or build a
 replacement CPU-served pgvector `ivfflat` index with
 [`pg_cuvs_build_ivfflat(...)`](#5-sql-functions) and then `DROP INDEX` the
 existing `ivfpq` index. Calling `pg_cuvs_build_ivfflat(...)` creates an
 additional `ivfflat` index (storing the input type's original datum, not PQ
-compression) and does **not** drop the `ivfpq` index; writes remain refused with
-`0A000` until the `ivfpq` index is dropped. Concurrent CREATE INDEX or REINDEX
+compression) and does **not** drop the `ivfpq` index; the current IVF-PQ build still
+rejects writes with `0A000`. Concurrent CREATE INDEX or REINDEX
 can fail with the same SQLSTATE if PostgreSQL needs to add a tuple while
 validating the new index. A rebuild can leave an older tombstone sidecar. Verify
 search results after rebuilding an index that had tombstones.
@@ -488,8 +504,8 @@ indexes, a current sharded CAGRA build takes no new rows. INSERT, COPY and an UP
 index entry stop with SQLSTATE `0A000` and the message `pg_cuvs: sharded index "..." does not accept
 new rows`. An UPDATE adds an index entry whenever it is not HOT, whichever column it changes. Because
 index build-identity validation runs before the sharded write check, a non-current sharded index
-(for example right after `TRUNCATE` empties the build) does not raise `0A000` on insert and answers
-searches from the heap until the next `REINDEX`. The HINT says how to make the table writable again:
+(for example right after `TRUNCATE` empties the build) accepts INSERT, COPY and non-HOT UPDATE.
+PostgreSQL ranks the heap exactly on CPU until the next `REINDEX`. The HINT says how to make the table writable again:
 `SET cuvs.shard_count = 1; REINDEX INDEX ...` rebuilds the index as a single-GPU CAGRA index. The
 following still work while current: a HOT update, a row whose vector is NULL (it adds no index
 entry), DELETE, VACUUM and searches. Rows that an earlier version kept in a sharded index's `.delta`

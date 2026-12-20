@@ -12,6 +12,8 @@ exists for 0.9.0.
 
 ### Changed
 
+- After `TRUNCATE`, IVF-PQ now accepts `INSERT`, `COPY` and non-HOT `UPDATE`, matching sharded CAGRA. Distance queries rank visible heap rows exactly on CPU until `REINDEX`. A current build still rejects new index entries with `0A000`. Creating an empty IVF-PQ index does not enable writes.
+
 - **Exact ordering when a distance query is planned to read all rows**:
   - When PostgreSQL plans to read all rows (`root->tuple_fraction <= 0`), it excludes `cagra` (page-format, legacy, or sharded), `flat`, `ivfpq`, and `CuvsFilteredScan`, even with `enable_seqscan = off`. PostgreSQL ranks the visible rows before returning the first row. `WITH TIES` also uses exact ordering to determine the tie boundary. An outer `LIMIT` above a materialized CTE can still require a full sort inside it.
   - When only the executor discovers it needs more than the initial `cuvs.k` shortlist, index scans continue over the remaining visible rows, including unindexed NULL vectors, without returning emitted rows again. This covers generic `LIMIT NULL`, a hashed `NOT IN` subplan that drains an index scan, `MOVE ALL` or `FETCH ALL` on a fast-start cursor, reuse of a cached bounded plan, and `LIMIT > cuvs.k`. The emitted prefix is retained. Rows in the continuation are ranked exactly among themselves, so a closer row can appear after a farther row at the shortlist boundary.

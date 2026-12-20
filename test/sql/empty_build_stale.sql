@@ -9,8 +9,8 @@
 -- must be equal. Then the control: CREATE INDEX on an empty table and then rows (no
 -- old build exists, the planner avoids the index without its files). Last, a rolled-back
 -- TRUNCATE must change nothing: the index is still used and answers like the heap.
--- The IVF-PQ checks verify the empty heap plan and the absence of a daemon
--- entry after TRUNCATE and empty CREATE. The index refuses a refill in both cases.
+-- The IVF-PQ checks verify the heap plan and the absence of a daemon
+-- entry after TRUNCATE and empty CREATE. Only TRUNCATE permits a refill.
 
 \set ON_ERROR_STOP on
 SET client_min_messages = WARNING;
@@ -74,13 +74,14 @@ SET enable_seqscan = off;
 SELECT count(*) = 5 AS searched FROM (SELECT id FROM ebs_q ORDER BY v <-> '[1,0,0,0]' LIMIT 5) s;
 RESET enable_seqscan;
 TRUNCATE ebs_q;
-\set ON_ERROR_STOP off
 INSERT INTO ebs_q VALUES (1, '[0,0,0,0]');
-\set ON_ERROR_STOP on
-SELECT :'SQLSTATE' = '0A000' AS truncated_write_refused;
 SET enable_seqscan = off;
 SELECT NOT ebs_uses_index('SELECT id FROM ebs_q ORDER BY v <-> ''[1,0,0,0]'' LIMIT 5') AS empty_index_avoided;
-SELECT count(*) = 0 AS empty_answer FROM (SELECT id FROM ebs_q ORDER BY v <-> '[1,0,0,0]' LIMIT 5) s;
+DO $$ BEGIN
+  IF (SELECT id FROM ebs_q ORDER BY v <-> '[1,0,0,0]' LIMIT 1) IS DISTINCT FROM 1 THEN
+    RAISE EXCEPTION 'missing refill row';
+  END IF;
+END $$;
 RESET enable_seqscan;
 SELECT count(*) = 0 AS no_daemon_entry FROM pg_cuvs_index_status() WHERE index_oid = 'ebs_q_i'::regclass;
 DROP TABLE ebs_q;
