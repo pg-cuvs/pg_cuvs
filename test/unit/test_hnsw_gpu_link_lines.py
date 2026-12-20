@@ -26,7 +26,12 @@ def links(makefile_text, *args):
     with tempfile.TemporaryDirectory(prefix='pgcuvs-links-') as tmp:
         mk, probe = Path(tmp) / 'Makefile', Path(tmp) / 'probe.mk'
         mk.write_text(makefile_text); probe.write_text(PROBE)
-        env = {k: v for k, v in os.environ.items() if k not in ('CUVS_SDK_SOURCE_INCLUDE', 'PGCUVS_CPU_SHIM')}
+        # The parent Makefile exports its settings and GNU make also passes
+        # command-line overrides through MAKEFLAGS. Each probe sets its own.
+        env = os.environ.copy()
+        for key in ('CUVS_SDK_SOURCE_INCLUDE', 'PGCUVS_CPU_SHIM', 'CUVS_PAGE_FORMAT',
+                    'PGCUVS_BETA3A_GPU_FOLD', 'MAKEFLAGS', 'MAKEOVERRIDES', 'GNUMAKEFLAGS', 'MFLAGS'):
+            env.pop(key, None)
         r = subprocess.run(['make', '-s', '-f', str(mk), '-f', str(probe), 'pgcuvs-print-links'] + list(args),
                            cwd=root, env=env, capture_output=True, text=True)
         out = dict(line.split(':', 1) for line in r.stdout.splitlines() if line.startswith(('SHLIB:', 'SERVER:')))
