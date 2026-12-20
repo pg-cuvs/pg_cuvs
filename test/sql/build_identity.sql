@@ -130,7 +130,14 @@ CREATE TABLE bi6 (id int, v vector(4));
 SELECT bi_fill_old('bi6');
 CREATE INDEX bi6_i ON bi6 USING ivfpq (v vector_l2_ops) WITH (n_lists = 4, pq_bits = 8, pq_dim = 2);
 BEGIN; DELETE FROM bi6 WHERE id <= 50; REINDEX INDEX bi6_i; ROLLBACK;
+-- Refresh the live-row estimate left by REINDEX (150 vs 200 restored rows)
+-- so delete_drift does not mask recovery or change the plan after EXPLAIN.
+ANALYZE bi6;
 SELECT * FROM bi_case('bi6');
+SELECT s.current, coalesce(f.fallback_count, 0) AS fallbacks
+FROM pg_cuvs_build_identity_status() s
+LEFT JOIN pg_stat_gpu_fallback f ON f.index_oid = s.index
+WHERE s.index = 'bi6_i'::regclass;
 DROP TABLE bi6;
 
 -- 6. A build with no record (an ivfpq index built before the record existed): the heap answers until REINDEX.
