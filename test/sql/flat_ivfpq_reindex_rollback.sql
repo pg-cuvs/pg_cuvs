@@ -97,6 +97,8 @@ CREATE FUNCTION rr_intent_exists(idx regclass) RETURNS boolean LANGUAGE sql AS $
         true)).size IS NOT NULL;
 $$;
 
+-- PG restores its sidecars at abort. With separate OS users the daemon
+-- defers recovery until first access, so check the intent after rr_check.
 -- 1. flat: clean BEGIN; REINDEX; ROLLBACK; -> GPU path restored, 0 fallbacks
 CREATE TABLE rr_flat1 (id int, v vector(4));
 INSERT INTO rr_flat1 SELECT g, ARRAY[g, 0, 0, 0]::real[]::vector FROM generate_series(1, 100) g;
@@ -121,9 +123,9 @@ BEGIN;
 REINDEX INDEX rr_flat2_i;
 ROLLBACK;
 SELECT rr_sidecar_exists('rr_flat2_i', 'delta') AS delta_after_rb,
-       rr_sidecar_exists('rr_flat2_i', 'tombstone') AS tomb_after_rb,
-       rr_intent_exists('rr_flat2_i') AS intent_left;
+       rr_sidecar_exists('rr_flat2_i', 'tombstone') AS tomb_after_rb;
 SELECT * FROM rr_check('rr_flat2', 'rr_flat2_i', '[0.5,0,0,0]', 5);
+SELECT rr_intent_exists('rr_flat2_i') AS intent_left;
 
 -- 3. flat committed REINDEX cleans obsolete .delta and .tombstone
 REINDEX INDEX rr_flat2_i;
@@ -154,9 +156,9 @@ SELECT rr_sidecar_exists('rr_ivfpq2_i', 'tombstone') AS tomb_before;
 BEGIN;
 REINDEX INDEX rr_ivfpq2_i;
 ROLLBACK;
-SELECT rr_sidecar_exists('rr_ivfpq2_i', 'tombstone') AS tomb_after_rb,
-       rr_intent_exists('rr_ivfpq2_i') AS intent_left;
+SELECT rr_sidecar_exists('rr_ivfpq2_i', 'tombstone') AS tomb_after_rb;
 SELECT * FROM rr_check('rr_ivfpq2', 'rr_ivfpq2_i', '[1,0,0,0]', 5);
+SELECT rr_intent_exists('rr_ivfpq2_i') AS intent_left;
 
 -- 6. ivfpq committed REINDEX cleans obsolete .tombstone (no tombstone fallback!)
 REINDEX INDEX rr_ivfpq2_i;
@@ -250,9 +252,9 @@ BEGIN;
 REINDEX INDEX rr_flat_ins_i;
 INSERT INTO rr_flat_ins VALUES (98, '[0.1,0,0,0]');
 ROLLBACK;
-SELECT rr_sidecar_exists('rr_flat_ins_i', 'delta') AS delta_after_rb,
-       rr_intent_exists('rr_flat_ins_i') AS intent_left;
+SELECT rr_sidecar_exists('rr_flat_ins_i', 'delta') AS delta_after_rb;
 SELECT * FROM rr_check('rr_flat_ins', 'rr_flat_ins_i', '[0.1,0,0,0]', 5);
+SELECT rr_intent_exists('rr_flat_ins_i') AS intent_left;
 DROP TABLE rr_flat_ins;
 
 DROP FUNCTION rr_check(text, regclass, text, int),

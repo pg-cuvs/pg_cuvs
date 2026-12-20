@@ -92,6 +92,8 @@ CREATE FUNCTION rr_intent_exists(idx regclass) RETURNS boolean LANGUAGE sql AS $
                idx::oid),
         true)).size IS NOT NULL;
 $$;
+-- PG restores its sidecars at abort. With separate OS users the daemon
+-- defers recovery until first access, so check the intent after rr_check.
 -- 1. flat: clean BEGIN; REINDEX; ROLLBACK; -> GPU path restored, 0 fallbacks
 CREATE TABLE rr_flat1 (id int, v vector(4));
 INSERT INTO rr_flat1 SELECT g, ARRAY[g, 0, 0, 0]::real[]::vector FROM generate_series(1, 100) g;
@@ -130,17 +132,22 @@ BEGIN;
 REINDEX INDEX rr_flat2_i;
 ROLLBACK;
 SELECT rr_sidecar_exists('rr_flat2_i', 'delta') AS delta_after_rb,
-       rr_sidecar_exists('rr_flat2_i', 'tombstone') AS tomb_after_rb,
-       rr_intent_exists('rr_flat2_i') AS intent_left;
- delta_after_rb | tomb_after_rb | intent_left 
-----------------+---------------+-------------
- t              | t             | f
+       rr_sidecar_exists('rr_flat2_i', 'tombstone') AS tomb_after_rb;
+ delta_after_rb | tomb_after_rb 
+----------------+---------------
+ t              | t
 (1 row)
 
 SELECT * FROM rr_check('rr_flat2', 'rr_flat2_i', '[0.5,0,0,0]', 5);
  index_used | like_heap | id_current | id_reason | fb_count | fb_reason |   answer    
 ------------+-----------+------------+-----------+----------+-----------+-------------
  t          | t         | t          | current   |        0 | none      | 201,2,3,4,5
+(1 row)
+
+SELECT rr_intent_exists('rr_flat2_i') AS intent_left;
+ intent_left 
+-------------
+ f
 (1 row)
 
 -- 3. flat committed REINDEX cleans obsolete .delta and .tombstone
@@ -195,17 +202,22 @@ SELECT rr_sidecar_exists('rr_ivfpq2_i', 'tombstone') AS tomb_before;
 BEGIN;
 REINDEX INDEX rr_ivfpq2_i;
 ROLLBACK;
-SELECT rr_sidecar_exists('rr_ivfpq2_i', 'tombstone') AS tomb_after_rb,
-       rr_intent_exists('rr_ivfpq2_i') AS intent_left;
- tomb_after_rb | intent_left 
----------------+-------------
- t             | f
+SELECT rr_sidecar_exists('rr_ivfpq2_i', 'tombstone') AS tomb_after_rb;
+ tomb_after_rb 
+---------------
+ t
 (1 row)
 
 SELECT * FROM rr_check('rr_ivfpq2', 'rr_ivfpq2_i', '[1,0,0,0]', 5);
  index_used | like_heap | id_current | id_reason | fb_count | fb_reason |  answer   
 ------------+-----------+------------+-----------+----------+-----------+-----------
  t          | t         | t          | current   |        0 | none      | 4,5,6,7,8
+(1 row)
+
+SELECT rr_intent_exists('rr_ivfpq2_i') AS intent_left;
+ intent_left 
+-------------
+ f
 (1 row)
 
 -- 6. ivfpq committed REINDEX cleans obsolete .tombstone (no tombstone fallback!)
@@ -376,17 +388,22 @@ BEGIN;
 REINDEX INDEX rr_flat_ins_i;
 INSERT INTO rr_flat_ins VALUES (98, '[0.1,0,0,0]');
 ROLLBACK;
-SELECT rr_sidecar_exists('rr_flat_ins_i', 'delta') AS delta_after_rb,
-       rr_intent_exists('rr_flat_ins_i') AS intent_left;
- delta_after_rb | intent_left 
-----------------+-------------
- t              | f
+SELECT rr_sidecar_exists('rr_flat_ins_i', 'delta') AS delta_after_rb;
+ delta_after_rb 
+----------------
+ t
 (1 row)
 
 SELECT * FROM rr_check('rr_flat_ins', 'rr_flat_ins_i', '[0.1,0,0,0]', 5);
  index_used | like_heap | id_current | id_reason | fb_count | fb_reason |   answer   
 ------------+-----------+------------+-----------+----------+-----------+------------
  t          | t         | t          | current   |        0 | none      | 99,1,2,3,4
+(1 row)
+
+SELECT rr_intent_exists('rr_flat_ins_i') AS intent_left;
+ intent_left 
+-------------
+ f
 (1 row)
 
 DROP TABLE rr_flat_ins;
