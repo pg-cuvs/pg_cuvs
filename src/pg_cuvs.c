@@ -17,7 +17,7 @@
 #include "storage/smgr.h"
 #include "access/xloginsert.h"
 #include "tcop/utility.h"
-#include "tcop/pquery.h"
+#include "utils/backend_status.h"
 #include "lib/stringinfo.h"
 #include "port/atomics.h"
 #include "fmgr.h"
@@ -942,12 +942,45 @@ cuvs_am_has_daemon_entry(Oid relam)
     return false;
 }
 
+static void cuvs_note_inplace_truncate(Oid relid);
+
+/* Tracks index_create()'s OAT_POST_CREATE right before index_build() so
+ * empty ambuild() recognizes CREATE INDEX (including partitions, ATTACH
+ * PARTITION, and triggers) without ProcessUtility_hook or ActivePortal. */
+static Oid              cuvs_post_create_oid = InvalidOid;
+static CommandId        cuvs_post_create_cid = InvalidCommandId;
+static SubTransactionId cuvs_post_create_subid = InvalidSubTransactionId;
+
+/* Set on XACT_EVENT_PRE_COMMIT and cleared on COMMIT/ABORT/PREPARE.
+ * PreCommit_on_commit_actions() (ON COMMIT DELETE ROWS) runs after
+ * XACT_EVENT_PRE_COMMIT, whereas no user TRUNCATE can run there. */
+static bool             cuvs_in_pre_commit = false;
+
 static void
 cuvs_object_access(ObjectAccessType access, Oid classId, Oid objectId,
                    int subId, void *arg)
 {
+    CommandId post_create_cid = InvalidCommandId;
+
+    if (access == OAT_POST_CREATE && classId == RelationRelationId && subId == 0)
+        post_create_cid = GetCurrentCommandId(false);
+
     if (prev_object_access_hook)
         prev_object_access_hook(access, classId, objectId, subId, arg);
+
+    if (access == OAT_POST_CREATE && classId == RelationRelationId && subId == 0)
+    {
+        cuvs_post_create_oid = objectId;
+        cuvs_post_create_cid = post_create_cid;
+        cuvs_post_create_subid = GetCurrentSubTransactionId();
+        return;
+    }
+
+    if (access == OAT_TRUNCATE && classId == RelationRelationId && subId == 0)
+    {
+        cuvs_note_inplace_truncate(objectId);
+        return;
+    }
 
     if (access == OAT_DROP && classId == RelationRelationId && subId == 0)
     {
@@ -1013,12 +1046,48 @@ typedef struct CuvsLocalShard
 {
     Oid oid;
     RelFileLocator locator;
+    SubTransactionId subid;
     bool local;
     bool committed;
     bool keep;
 } CuvsLocalShard;
 
 static List *cuvs_local_shards;
+
+/* Captures an existing policy page right before ExecuteTruncateGuts() ->
+ * heap_truncate_one_rel() -> RelationTruncate(index, 0) wipes block zero of
+ * a pre-existing physical index file (e.g. ALTER TABLE SET TABLESPACE +
+ * TRUNCATE in the same subtransaction). */
+typedef struct CuvsTruncatePolicy
+{
+    Oid oid;
+    RelFileLocator locator;
+    uint32 policy;
+    SubTransactionId subid;
+} CuvsTruncatePolicy;
+
+static List *cuvs_truncate_policies;
+
+static uint32
+cuvs_take_truncate_policy(Oid oid, RelFileLocator locator)
+{
+    ListCell *cell;
+
+    foreach(cell, cuvs_truncate_policies)
+    {
+        CuvsTruncatePolicy *p = (CuvsTruncatePolicy *) lfirst(cell);
+
+        if (p->oid == oid && RelFileLocatorEquals(p->locator, locator))
+        {
+            uint32 policy = p->policy;
+
+            cuvs_truncate_policies = foreach_delete_current(cuvs_truncate_policies, cell);
+            pfree(p);
+            return policy;
+        }
+    }
+    return 0;
+}
 
 static bool
 cuvs_local_shard(Oid oid, RelFileLocator locator)
@@ -1054,7 +1123,10 @@ cuvs_shard_xact(XactEvent event)
                 ReleaseSysCache(t);
         }
         if (event == XACT_EVENT_COMMIT && s->keep)
+        {
             s->committed = true;
+            s->subid = InvalidSubTransactionId;
+        }
         else if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_PREPARE ||
                  (event == XACT_EVENT_ABORT && !s->committed))
         {
@@ -1067,6 +1139,24 @@ cuvs_shard_xact(XactEvent event)
 static void
 cuvs_xact_callback(XactEvent event, void *arg)
 {
+    if (event == XACT_EVENT_PRE_COMMIT || event == XACT_EVENT_PARALLEL_PRE_COMMIT)
+        cuvs_in_pre_commit = true;
+    else if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
+             event == XACT_EVENT_PREPARE ||
+             event == XACT_EVENT_PARALLEL_COMMIT ||
+             event == XACT_EVENT_PARALLEL_ABORT)
+    {
+        cuvs_in_pre_commit = false;
+        cuvs_post_create_oid = InvalidOid;
+        cuvs_post_create_cid = InvalidCommandId;
+        cuvs_post_create_subid = InvalidSubTransactionId;
+        if (cuvs_truncate_policies != NIL)
+        {
+            list_free_deep(cuvs_truncate_policies);
+            cuvs_truncate_policies = NIL;
+        }
+    }
+
     if (event == XACT_EVENT_PRE_PREPARE && cuvs_pending_legacy_reindexes)
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                         errmsg("transactional legacy REINDEX does not support prepared transactions")));
@@ -1213,11 +1303,34 @@ cuvs_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 {
     ListCell *lc;
 
-    if (cuvs_pending_drops == NIL)
-        return;
-
     if (event == SUBXACT_EVENT_ABORT_SUB)
     {
+        if (cuvs_post_create_subid == mySubid)
+        {
+            cuvs_post_create_oid = InvalidOid;
+            cuvs_post_create_cid = InvalidCommandId;
+            cuvs_post_create_subid = InvalidSubTransactionId;
+        }
+        foreach(lc, cuvs_local_shards)
+        {
+            CuvsLocalShard *s = (CuvsLocalShard *) lfirst(lc);
+
+            if (!s->committed && s->subid == mySubid)
+            {
+                cuvs_local_shards = foreach_delete_current(cuvs_local_shards, lc);
+                pfree(s);
+            }
+        }
+        foreach(lc, cuvs_truncate_policies)
+        {
+            CuvsTruncatePolicy *p = (CuvsTruncatePolicy *) lfirst(lc);
+
+            if (p->subid == mySubid)
+            {
+                cuvs_truncate_policies = foreach_delete_current(cuvs_truncate_policies, lc);
+                pfree(p);
+            }
+        }
         foreach(lc, cuvs_pending_drops)
         {
             CuvsPendingDrop *pd = (CuvsPendingDrop *) lfirst(lc);
@@ -1230,6 +1343,22 @@ cuvs_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
     }
     else if (event == SUBXACT_EVENT_COMMIT_SUB)
     {
+        if (cuvs_post_create_subid == mySubid)
+            cuvs_post_create_subid = parentSubid;
+        foreach(lc, cuvs_local_shards)
+        {
+            CuvsLocalShard *s = (CuvsLocalShard *) lfirst(lc);
+
+            if (!s->committed && s->subid == mySubid)
+                s->subid = parentSubid;
+        }
+        foreach(lc, cuvs_truncate_policies)
+        {
+            CuvsTruncatePolicy *p = (CuvsTruncatePolicy *) lfirst(lc);
+
+            if (p->subid == mySubid)
+                p->subid = parentSubid;
+        }
         foreach(lc, cuvs_pending_drops)
         {
             CuvsPendingDrop *pd = (CuvsPendingDrop *) lfirst(lc);
@@ -6138,7 +6267,8 @@ cuvs_build_cagra_from_heap(Relation heapRel, Relation indexRel, IndexInfo *index
 static void
 cuvs_write_policy_page(Relation index, uint32 policy, ForkNumber fork)
 {
-    Buffer buf = ReadBufferExtended(index, fork, P_NEW, RBM_NORMAL, NULL);
+    BlockNumber blkno = RelationGetNumberOfBlocksInFork(index, fork) == 0 ? P_NEW : 0;
+    Buffer buf = ReadBufferExtended(index, fork, blkno, RBM_NORMAL, NULL);
     GenericXLogState *state;
     Page page;
 
@@ -6162,10 +6292,23 @@ cuvs_write_policy_page(Relation index, uint32 policy, ForkNumber fork)
 
         s->oid = RelationGetRelid(index);
         s->locator = index->rd_locator;
+        s->subid = GetCurrentSubTransactionId();
         s->local = RelationUsesLocalBuffers(index);
         cuvs_local_shards = lappend(cuvs_local_shards, s);
         MemoryContextSwitchTo(old);
     }
+}
+
+static bool
+cuvs_is_shard_policy(uint32 policy)
+{
+    return policy == SHARD_LOCK_MAGIC || policy == SHARD_REFILL_MAGIC;
+}
+
+static bool
+cuvs_is_policy_magic(uint32 policy)
+{
+    return policy == IVFPQ_REFILL_MAGIC || cuvs_is_shard_policy(policy);
 }
 
 static uint32
@@ -6179,7 +6322,7 @@ cuvs_policy_value(Buffer buf)
     if (!PageIsNew(page) && PageGetSpecialSize(page) == MAXALIGN(sizeof(uint32)))
         policy = *((uint32 *) PageGetSpecialPointer(page));
     UnlockReleaseBuffer(buf);
-    return policy;
+    return cuvs_is_policy_magic(policy) ? policy : 0;
 }
 
 static uint32
@@ -6190,24 +6333,270 @@ cuvs_index_policy(Relation index)
     return cuvs_policy_value(ReadBuffer(index, 0));
 }
 
-static bool
-cuvs_is_shard_policy(uint32 policy)
-{
-    return policy == SHARD_LOCK_MAGIC || policy == SHARD_REFILL_MAGIC;
-}
-
 bool
 cuvs_shard_policy_page(Relation index)
 {
     return cuvs_is_shard_policy(cuvs_index_policy(index));
 }
 
+/* True when index's current physical file was created in the current
+ * subtransaction, so PostgreSQL automatically unlinks it on subtransaction or
+ * top-level rollback (and crash before commit). */
 static bool
-cuvs_in_truncate(void)
+cuvs_index_storage_owned_by_subxact(Relation index)
 {
-    /* The AM may first load inside a running utility command. */
-    return cuvs_utility_stmt ? IsA(cuvs_utility_stmt, TruncateStmt) :
-        (ActivePortal && ActivePortal->commandTag == CMDTAG_TRUNCATE_TABLE);
+    SubTransactionId mySubid = GetCurrentSubTransactionId();
+
+    return index->rd_createSubid == mySubid ||
+           index->rd_newRelfilelocatorSubid == mySubid;
+}
+
+static void
+cuvs_note_inplace_truncate(Oid relid)
+{
+    Relation         rel;
+    SubTransactionId mySubid;
+    List            *indexes;
+    ListCell        *lc;
+    Oid              cagra_am;
+    Oid              ivfpq_am;
+
+    if (get_rel_relkind(relid) != RELKIND_RELATION)
+        return;
+
+    /* ExecuteTruncate() / ExecuteTruncateGuts() already holds AccessExclusiveLock
+     * on relid before calling truncate_check_rel() -> InvokeObjectTruncateHook(). */
+    rel = try_table_open(relid, NoLock);
+    if (!rel)
+        return;
+
+    mySubid = GetCurrentSubTransactionId();
+    if (rel->rd_createSubid != mySubid && rel->rd_newRelfilelocatorSubid != mySubid)
+    {
+        table_close(rel, NoLock);
+        return;
+    }
+
+    cagra_am = get_am_oid("cagra", true);
+    ivfpq_am = get_am_oid("ivfpq", true);
+    indexes = RelationGetIndexList(rel);
+    foreach(lc, indexes)
+    {
+        Oid       indexId = lfirst_oid(lc);
+        HeapTuple tup = SearchSysCache1(RELOID, ObjectIdGetDatum(indexId));
+        Oid       relam = InvalidOid;
+
+        if (HeapTupleIsValid(tup))
+        {
+            Form_pg_class cf = (Form_pg_class) GETSTRUCT(tup);
+
+            if (cf->relkind == RELKIND_INDEX)
+                relam = cf->relam;
+            ReleaseSysCache(tup);
+        }
+        if (!OidIsValid(relam) || (relam != cagra_am && relam != ivfpq_am))
+            continue;
+        if (!ConditionalLockRelationOid(indexId, AccessShareLock))
+            continue;
+
+        {
+            Relation idx = try_index_open(indexId, NoLock);
+
+            if (idx != NULL)
+            {
+                if (!cuvs_index_storage_owned_by_subxact(idx))
+                {
+                    uint32 policy = cuvs_index_policy(idx);
+
+                    if (policy != 0)
+                    {
+                        ListCell *pcell;
+                        bool      exists = false;
+
+                        foreach(pcell, cuvs_truncate_policies)
+                        {
+                            CuvsTruncatePolicy *p = (CuvsTruncatePolicy *) lfirst(pcell);
+
+                            if (p->oid == indexId &&
+                                RelFileLocatorEquals(p->locator, idx->rd_locator))
+                            {
+                                exists = true;
+                                break;
+                            }
+                        }
+                        if (!exists)
+                        {
+                            MemoryContext       old = MemoryContextSwitchTo(TopMemoryContext);
+                            CuvsTruncatePolicy *p = palloc0(sizeof(*p));
+
+                            p->oid = indexId;
+                            p->locator = idx->rd_locator;
+                            p->policy = policy;
+                            p->subid = mySubid;
+                            cuvs_truncate_policies = lappend(cuvs_truncate_policies, p);
+                            MemoryContextSwitchTo(old);
+                        }
+                    }
+                }
+                index_close(idx, AccessShareLock);
+            }
+            else
+                UnlockRelationOid(indexId, AccessShareLock);
+        }
+    }
+    list_free(indexes);
+    table_close(rel, NoLock);
+}
+
+/* Consume OAT_POST_CREATE recorded by index_create() right before index_build(). */
+static bool
+cuvs_ambuild_is_create(Relation indexRel)
+{
+    Oid  oid = RelationGetRelid(indexRel);
+    bool is_create = false;
+
+    if (cuvs_post_create_oid == oid)
+    {
+        is_create = (cuvs_post_create_cid != InvalidCommandId &&
+                     GetCurrentCommandId(false) == cuvs_post_create_cid + 1 &&
+                     indexRel->rd_createSubid == GetCurrentSubTransactionId());
+        cuvs_post_create_oid = InvalidOid;
+        cuvs_post_create_cid = InvalidCommandId;
+        cuvs_post_create_subid = InvalidSubTransactionId;
+    }
+    return is_create;
+}
+
+/* True while finish_heap_swap() is rewriting heapRel (CLUSTER, VACUUM FULL,
+ * rewriting ALTER TABLE, REFRESH MATERIALIZED VIEW): make_new_heap() keeps
+ * pg_temp_<heapOid> with relrewrite = heapOid in pg_class until after
+ * reindex_relation() returns. */
+static bool
+cuvs_heap_in_rewrite(Relation heapRel)
+{
+    char      rewrite_name[NAMEDATALEN];
+    HeapTuple tup;
+    bool      rewriting = false;
+
+    snprintf(rewrite_name, sizeof(rewrite_name), "pg_temp_%u",
+             (unsigned) RelationGetRelid(heapRel));
+    tup = SearchSysCache2(RELNAMENSP,
+                          CStringGetDatum(rewrite_name),
+                          ObjectIdGetDatum(RelationGetNamespace(heapRel)));
+    if (HeapTupleIsValid(tup))
+    {
+        rewriting = ((Form_pg_class) GETSTRUCT(tup))->relrewrite == RelationGetRelid(heapRel);
+        ReleaseSysCache(tup);
+    }
+    return rewriting;
+}
+
+/* True when heapRel's most recent relfilenode update in this transaction
+ * changed its tablespace (ATExecSetTableSpace) rather than truncating it
+ * (ExecuteTruncateGuts -> RelationSetNewRelfilenumber). */
+static bool
+cuvs_heap_rfn_from_tablespace_move(Relation heapRel)
+{
+    Relation    catalog;
+    ScanKeyData key;
+    SysScanDesc scan;
+    HeapTuple   tuple;
+    CommandId   latest = InvalidCommandId;
+    Oid         prev_spc = InvalidOid;
+
+    catalog = table_open(RelationRelationId, AccessShareLock);
+    ScanKeyInit(&key, Anum_pg_class_oid, BTEqualStrategyNumber, F_OIDEQ,
+                ObjectIdGetDatum(RelationGetRelid(heapRel)));
+    scan = systable_beginscan(catalog, ClassOidIndexId, true, SnapshotAny, 1, &key);
+    while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+    {
+        Form_pg_class row = (Form_pg_class) GETSTRUCT(tuple);
+        CommandId     cid;
+
+        if (row->relfilenode == heapRel->rd_rel->relfilenode ||
+            HeapTupleHeaderIsOnlyLocked(tuple->t_data) ||
+            !TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetUpdateXid(tuple->t_data)))
+            continue;
+        cid = HeapTupleHeaderGetCmax(tuple->t_data);
+        if (latest == InvalidCommandId || cid > latest)
+        {
+            latest = cid;
+            prev_spc = row->reltablespace;
+        }
+    }
+    systable_endscan(scan);
+    table_close(catalog, AccessShareLock);
+    return latest != InvalidCommandId && prev_spc != heapRel->rd_rel->reltablespace;
+}
+
+/* Classify whether this empty ambuild() was invoked by TRUNCATE, using
+ * PostgreSQL's own execution and catalog state (never ActivePortal->commandTag).
+ * ProcessUtility_hook, when already loaded, narrows the innermost statement;
+ * on an on-demand load (shared_preload_libraries=''), cuvs_utility_stmt is NULL
+ * and the structural checks distinguish TRUNCATE from CREATE INDEX, REINDEX,
+ * CLUSTER, VACUUM FULL, rewriting ALTER TABLE, REFRESH MATVIEW, and ON COMMIT
+ * DELETE ROWS across DO blocks, functions, procedures, triggers, and partitions. */
+static bool
+cuvs_ambuild_is_truncate(Relation heapRel, Relation indexRel,
+                         IndexInfo *indexInfo, bool is_create)
+{
+    Oid              heapOid = RelationGetRelid(heapRel);
+    Oid              indexOid = RelationGetRelid(indexRel);
+    SubTransactionId mySubid = GetCurrentSubTransactionId();
+
+    if (cuvs_utility_stmt != NULL && !IsA(cuvs_utility_stmt, TruncateStmt))
+        return false;
+
+    if (indexInfo->ii_Concurrent || is_create || cuvs_in_pre_commit)
+        return false;
+
+    if (heapRel->rd_rel->relkind == RELKIND_MATVIEW)
+        return false;
+
+    /* Transactional TRUNCATE calls reindex_relation(REINDEX_REL_PROCESS_TOAST,
+     * {0}) -> reindex_index() right after RelationSetNewRelfilenumber(heapRel). */
+    if (ReindexIsProcessingIndex(indexOid))
+    {
+        if (heapRel->rd_newRelfilelocatorSubid != mySubid)
+            return false;
+
+        if (MyBEEntry != NULL && pgstat_track_activities)
+        {
+            if (MyBEEntry->st_progress_command == PROGRESS_COMMAND_CREATE_INDEX &&
+                MyBEEntry->st_progress_param[PROGRESS_CREATEIDX_INDEX_OID] == (int64) indexOid)
+                return false;
+            if (MyBEEntry->st_progress_command == PROGRESS_COMMAND_CLUSTER &&
+                MyBEEntry->st_progress_command_target == heapOid)
+                return false;
+        }
+
+        if (cuvs_heap_in_rewrite(heapRel))
+            return false;
+
+        if (cuvs_heap_rfn_from_tablespace_move(heapRel))
+            return false;
+
+        return true;
+    }
+
+    /* In-place TRUNCATE calls heap_truncate_one_rel() -> RelationTruncateIndexes()
+     * only when heapRel was created or given a new relfilenode in mySubid.
+     * PreCommit_on_commit_actions() (ON COMMIT DELETE ROWS) is excluded above. */
+    return heapRel->rd_createSubid == mySubid ||
+           heapRel->rd_newRelfilelocatorSubid == mySubid;
+}
+
+static bool
+cuvs_ambuild_is_concurrent_create(IndexInfo *indexInfo)
+{
+    if (!indexInfo->ii_Concurrent)
+        return false;
+    if (cuvs_utility_stmt != NULL)
+        return IsA(cuvs_utility_stmt, IndexStmt);
+    return MyBEEntry != NULL && pgstat_track_activities &&
+           MyBEEntry->st_progress_command == PROGRESS_COMMAND_CREATE_INDEX &&
+           MyBEEntry->st_progress_param[PROGRESS_CREATEIDX_COMMAND] ==
+               PROGRESS_CREATEIDX_COMMAND_CREATE_CONCURRENTLY;
 }
 
 /* Pre-policy indexes have only a manifest. A rolled-back conversion
@@ -6302,13 +6691,41 @@ cuvs_previous_shard_policy(Relation index)
 }
 
 static void
-cuvs_empty_cagra_policy(Relation index)
+cuvs_finish_empty_legacy_cagra_build(Relation heapRel, Relation indexRel,
+                                     IndexInfo *indexInfo, bool is_create)
 {
-    if (cuvs_local_shard(RelationGetRelid(index), index->rd_locator) ||
-        cuvs_previous_shard_policy(index) ||
-        (index->rd_createSubid != InvalidSubTransactionId && cuvs_shard_count > 1 &&
-         cuvs_utility_stmt && IsA(cuvs_utility_stmt, IndexStmt)))
-        cuvs_write_policy_page(index, cuvs_in_truncate() ? SHARD_REFILL_MAGIC : SHARD_LOCK_MAGIC, MAIN_FORKNUM);
+    bool   is_truncate = cuvs_ambuild_is_truncate(heapRel, indexRel, indexInfo, is_create);
+    uint32 prior_policy = cuvs_take_truncate_policy(RelationGetRelid(indexRel),
+                                                    indexRel->rd_locator);
+    bool   was_sharded = cuvs_is_shard_policy(prior_policy) ||
+                         cuvs_local_shard(RelationGetRelid(indexRel), indexRel->rd_locator) ||
+                         cuvs_previous_shard_policy(indexRel);
+    bool   is_sharded = was_sharded ||
+                        ((is_create || cuvs_ambuild_is_concurrent_create(indexInfo)) &&
+                         cuvs_shard_count > 1);
+
+    if (is_sharded && is_truncate && !cuvs_index_storage_owned_by_subxact(indexRel))
+    {
+        /* ExecuteTruncateGuts() took heap_truncate_one_rel() because heapRel
+         * changed relfilenode in this subxact (e.g. ALTER TABLE SET TABLESPACE),
+         * while indexRel still points to an older physical file that survives
+         * rollback. Restore its prior policy page if RelationTruncate() cleared
+         * it, then allocate a fresh relfilenode owned by this subxact so rollback
+         * discards the refill marker and preserves the old build record. */
+        if (prior_policy != 0)
+            cuvs_write_policy_page(indexRel, prior_policy, MAIN_FORKNUM);
+        else if (was_sharded)
+            cuvs_write_policy_page(indexRel, SHARD_LOCK_MAGIC, MAIN_FORKNUM);
+        RelationSetNewRelfilenumber(indexRel, indexRel->rd_rel->relpersistence);
+    }
+
+    if (is_sharded)
+        cuvs_write_policy_page(indexRel,
+                               is_truncate ? SHARD_REFILL_MAGIC : SHARD_LOCK_MAGIC,
+                               MAIN_FORKNUM);
+
+    cuvs_empty_rebuild(indexRel);
+    cuvs_record_empty_in_place(heapRel, indexRel);
 }
 
 static void
@@ -6362,6 +6779,7 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     IndexBuildResult *result = palloc0(sizeof(IndexBuildResult));
     int64_t n_vecs    = 0;
     double  reltuples = 0.0;
+    bool    is_create = cuvs_ambuild_is_create(indexRel);
 
     /* Wave 1 release-hardening: build-time advisories (ADR-043 / OBJSTORE-03).
      * Emitted once per CREATE INDEX / REINDEX, for page and legacy storage;
@@ -6438,9 +6856,7 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
             else if (n_vecs == 0)
             {
                 /* legacy format, nothing built: as below */
-                cuvs_empty_cagra_policy(indexRel);
-                cuvs_empty_rebuild(indexRel);
-                cuvs_record_empty_in_place(heapRel, indexRel);
+                cuvs_finish_empty_legacy_cagra_build(heapRel, indexRel, indexInfo, is_create);
             }
             else
             {
@@ -6473,9 +6889,7 @@ cuvs_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     if (n_vecs == 0)
     {
         /* Nothing built; the old build under this OID must not answer. Its delta and tombstones go with the drop at commit. */
-        cuvs_empty_cagra_policy(indexRel);
-        cuvs_empty_rebuild(indexRel);
-        cuvs_record_empty_in_place(heapRel, indexRel);   /* an in-place TRUNCATE empties the build: say so in its record */
+        cuvs_finish_empty_legacy_cagra_build(heapRel, indexRel, indexInfo, is_create);
         return result;
     }
     cuvs_empty_rebuild_cancel(RelationGetRelid(indexRel));
@@ -11161,6 +11575,7 @@ ivfpq_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     IndexBuildResult *result = palloc0(sizeof(IndexBuildResult));
     CuvsBuildState    bs;
     double            reltuples = 0.0;
+    bool              is_create = cuvs_ambuild_is_create(indexRel);
 
     memset(&bs, 0, sizeof(bs));
     bs.metric     = cuvs_index_metric(indexRel);
@@ -11247,9 +11662,20 @@ ivfpq_ambuild(Relation heapRel, Relation indexRel, IndexInfo *indexInfo)
     result->index_tuples = (double) bs.n_vecs;
     if (bs.n_vecs == 0)
     {
+        bool   is_truncate = cuvs_ambuild_is_truncate(heapRel, indexRel, indexInfo, is_create);
+        uint32 prior_policy = cuvs_take_truncate_policy(RelationGetRelid(indexRel),
+                                                        indexRel->rd_locator);
+
+        if (is_truncate && !cuvs_index_storage_owned_by_subxact(indexRel))
+        {
+            if (prior_policy != 0)
+                cuvs_write_policy_page(indexRel, prior_policy, MAIN_FORKNUM);
+            RelationSetNewRelfilenumber(indexRel, indexRel->rd_rel->relpersistence);
+        }
+
         cuvs_empty_rebuild(indexRel);   /* nothing built: the old build is reclaimed at commit */
         cuvs_record_empty_in_place(heapRel, indexRel);   /* an in-place TRUNCATE empties the build: say so in its record */
-        if (cuvs_in_truncate())
+        if (is_truncate)
             cuvs_write_policy_page(indexRel, IVFPQ_REFILL_MAGIC, MAIN_FORKNUM);
     }
     else

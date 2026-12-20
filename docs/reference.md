@@ -21,7 +21,7 @@ pg_cuvs registers four index AMs. All reuse pgvector's `vector` type and operato
 |----|--------|---------------------|-----------|---------------|
 | `cagra` | `CREATE INDEX i ON t USING cagra (col vector_l2_ops)` | `graph_degree`, `intermediate_graph_degree`, `build_algo`, `index_dir` | GPU daemon | `.cagra`, `.tids`, (`.vectors`, `.delta`, `.tombstone`, `.xlog`, `.pair`, `.absorbed`, `.stale`, `.shards`, `.sNNN.cagra`, `.relfilenode`) |
 | `flat` | `CREATE INDEX i ON t USING flat (col vector_l2_ops) WITH (precision='float16')` | `precision`, `index_dir` | GPU daemon | `.tids`, `.vectors` (no `.cagra` graph) |
-| `ivfpq` | `CREATE INDEX i ON t USING ivfpq (col vector_l2_ops)` | `n_lists`, `pq_bits`, `pq_dim`, `index_dir` | GPU daemon | `.ivfpq`, `.tids` |
+| `ivfpq` | `CREATE INDEX i ON t USING ivfpq (col vector_l2_ops)` | `n_lists`, `pq_bits`, `pq_dim`, `index_dir` | GPU daemon | `.ivfpq`, `.tids`, `.relfilenode` (plus a block-zero refill policy page after `TRUNCATE`) |
 | `pg_cuvs_hnsw` | `CREATE INDEX i ON t USING pg_cuvs_hnsw (col vector_l2_ops) WITH (source='my_cagra', mode='nsw')` | `source`, `mode`, `m`, `ef_construction`, `build_algo` | **pgvector** (CPU) | pgvector-format pages in this index's PostgreSQL relation; optional `.hnsw` hnswlib conversion sidecar, not the index storage |
 
 **IVF-PQ writes.** A current IVF-PQ build rejects INSERT, COPY and any UPDATE
@@ -36,16 +36,19 @@ exactly on the CPU until `REINDEX` replaces the index and restores the write loc
 | Current again after REINDEX | Reject | Reject |
 | Empty CREATE or empty rewrite, missing or incompatible build record, or a daemon refusal without TRUNCATE | Reject | Reject |
 
-**Refill limits.** Sharded CAGRA and IVF-PQ record a TRUNCATE in block zero of the new index
-file. Rolling back TRUNCATE restores the previous file. An empty CREATE INDEX,
-an empty REINDEX, a missing build record or a rolled-back rebuild of an
-ordinary read-only index grants no permission to write. A TRUNCATE performed
-by an older version has no marker. Before downgrading, run `REINDEX` on
-each IVF-PQ index still in the refill state. Sharded CAGRA also records its
-write lock in block zero. Before using a library that predates these pages,
-replace sharded indexes with single-GPU indexes or drop and recreate them
-on the target version. Older libraries can interpret a policy page as
-page-format CAGRA storage. The marker does not add MVCC
+**Refill limits.** Sharded CAGRA and IVF-PQ record a TRUNCATE in block zero of a new index
+file owned by the current subtransaction (allocating a new relfilenode even when PostgreSQL
+invokes an in-place truncate after `ALTER TABLE ... SET TABLESPACE`). Rolling back TRUNCATE
+or a savepoint restores the previous file and write lock. An empty CREATE INDEX,
+an empty REINDEX, an empty CLUSTER/VACUUM FULL/ALTER TABLE rewrite, a missing build record,
+or a rolled-back rebuild of an ordinary read-only index grants no permission to write. A
+TRUNCATE performed by an older version has no marker. Before downgrading, run `REINDEX` on
+each IVF-PQ index still in the refill state (including while the table is empty, which also
+clears block zero). Sharded CAGRA also records its write lock in block zero. Before using a
+library that predates these pages, replace sharded indexes with single-GPU indexes or drop
+and recreate them on the target version. Older libraries can interpret a policy page as
+page-format CAGRA storage (on `CUVS_PAGE_FORMAT=0` builds, both searches and `VACUUM` can
+fail with `0A000` until `REINDEX`). The marker does not add MVCC
 support to GPU storage. For an untyped vector column, enforce consistent dimensions
 during refill or the subsequent REINDEX can fail.
 
@@ -2164,8 +2167,10 @@ of an unchanged table, `ALTER INDEX ... SET TABLESPACE` (a new relfilenode witho
 build), an `UNLOGGED` table's index after any restart of PostgreSQL (its contents are
 reset after a crash without a new relfilenode, so the record also keeps the postmaster
 start time), and a transaction that runs `ALTER TABLE ... SET TABLESPACE` and then
-`TRUNCATE` and rolls back (the `TRUNCATE` empties the index in place and rewrites the
-record as empty; the rollback does not bring the record back). A record of an earlier
+`TRUNCATE` and rolls back on a single-GPU legacy CAGRA or `flat` index (the `TRUNCATE`
+empties the index in place and rewrites the record as empty; the rollback does not bring
+the record back; sharded CAGRA and IVF-PQ allocate a new index file on that path so
+rollback preserves both the build and the write lock). A record of an earlier
 version (heap relfilenode and table oid) is accepted when both still match the table;
 its contents are not rewritten, so this also holds on a standby or with a read-only
 `index_dir`: requests carry the table's relfilenode and the daemon accepts a build
