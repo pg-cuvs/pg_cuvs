@@ -96,6 +96,21 @@ test_fault_pread(int fd, void *buffer, size_t length, off_t offset)
 }
 #define pread test_fault_pread
 
+/* Fault-injecting malloc for OOM fallback tests (e.g. HnswLocationTable). */
+static bool test_fail_next_malloc;
+static void *
+test_fault_malloc(size_t size)
+{
+    if (test_fail_next_malloc)
+    {
+        test_fail_next_malloc = false;
+        errno = ENOMEM;
+        return NULL;
+    }
+    return malloc(size);
+}
+#define malloc test_fault_malloc
+
 #include "../../src/hnsw_export.c"
 /* Records what the source-less writer reports to pg_stat_progress_create_index. */
 #define TEST_PROGRESS_PARAMS 32
@@ -250,6 +265,9 @@ palloc0(Size size)
 
 /* A regular-file stand-in for BufFile lets this standalone test exercise the
  * production location-table callbacks without initializing a PG backend. */
+static int make_temp_fd(void);
+static unsigned test_buffile_create_calls;
+
 struct BufFile
 {
     int fd;
@@ -257,7 +275,21 @@ struct BufFile
     uint8_t *logical_bytes;
     size_t logical_size;
     size_t logical_capacity;
+    bool heap_owned;
 };
+
+BufFile *
+BufFileCreateTemp(bool interXact)
+{
+    BufFile *file = (BufFile *)calloc(1, sizeof(*file));
+
+    (void)interXact;
+    assert(file != NULL);
+    file->fd = make_temp_fd();
+    file->heap_owned = true;
+    test_buffile_create_calls++;
+    return file;
+}
 
 size_t
 BufFileRead(BufFile *file, void *buffer, size_t size)
@@ -334,12 +366,17 @@ BufFileSize(BufFile *file)
 void
 BufFileClose(BufFile *file)
 {
+    bool owned = file->heap_owned;
+
     free(file->logical_bytes);
     file->logical_bytes = NULL;
     file->logical_size = 0;
     file->logical_capacity = 0;
-    close(file->fd);
+    if (file->fd >= 0)
+        close(file->fd);
     file->fd = -1;
+    if (owned)
+        free(file);
 }
 
 /* A tiny block store lets the standalone fixture call the production page
@@ -2688,6 +2725,328 @@ test_conc_filter_disk_pages_end_to_end(void)
     puts("PASS concurrent filter disk pages end-to-end (zero dead links, full L0, level1_unlinked=0, entrypoint replaced)");
 }
 
+static void
+test_location_table_memory_and_spill(void)
+{
+    enum { N = 32, DIM = 8, M = 4, MAXM0 = 8, MAXLV = 2 };
+    const int levels[N] = {
+        2, 0, 0, 0, 1, 0, 0, 0,
+        2, 0, 0, 0, 1, 0, 0, 0,
+        1, 0, 0, 0, 1, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0
+    };
+    int saved_mwm = maintenance_work_mem;
+    HnswLocationTable table;
+    HnswNodeLocation loc = {1, 1, 0, 0};
+    HnswNodeLocation got;
+    HnswNodeAddress addr;
+    char error[256] = {0};
+
+    /* 1. Exact maintenance_work_mem boundary: 1 KiB == 128 * sizeof(HnswNodeLocation). */
+    assert(sizeof(HnswNodeLocation) == 8);
+    maintenance_work_mem = 1;
+    test_buffile_create_calls = 0;
+    hnsw_location_table_init(&table, 128);
+    assert(table.rows != NULL && table.file == NULL);
+    assert(test_buffile_create_calls == 0);
+    hnsw_location_table_close(&table);
+    assert(table.rows == NULL && table.file == NULL);
+
+    /* 129 rows = 1032 bytes > 1024 bytes -> must spill to BufFile. */
+    hnsw_location_table_init(&table, 129);
+    assert(table.rows == NULL && table.file != NULL);
+    assert(test_buffile_create_calls == 1);
+    hnsw_location_table_close(&table);
+    assert(table.rows == NULL && table.file == NULL);
+
+    /* Zero / negative budget -> must spill to BufFile. */
+    maintenance_work_mem = 0;
+    hnsw_location_table_init(&table, 1);
+    assert(table.rows == NULL && table.file != NULL);
+    assert(test_buffile_create_calls == 2);
+    hnsw_location_table_close(&table);
+
+    maintenance_work_mem = -1;
+    hnsw_location_table_init(&table, 1);
+    assert(table.rows == NULL && table.file != NULL);
+    assert(test_buffile_create_calls == 3);
+    hnsw_location_table_close(&table);
+
+    /* OOM fallback: malloc() returning NULL within budget must spill to BufFile. */
+    maintenance_work_mem = 65536;
+    test_buffile_create_calls = 0;
+    test_fail_next_malloc = true;
+    hnsw_location_table_init(&table, 128);
+    assert(!test_fail_next_malloc);
+    assert(table.rows == NULL && table.file != NULL);
+    assert(table.mem_bytes == 0);
+    assert(test_buffile_create_calls == 1);
+    for (uint64_t i = 0; i < 128; i++)
+    {
+        HnswNodeLocation row_loc = {(uint32_t)(i + 1), 1, 0, 0};
+        assert(hnsw_location_table_append(&table, i, &row_loc, error, sizeof(error)));
+    }
+    assert(hnsw_location_table_rewind(&table, 128));
+    assert(hnsw_location_table_lookup(&table, 0, &got));
+    assert(got.elem_blkno == 1 && got.elem_offno == 1);
+    assert(hnsw_location_table_lookup(&table, 127, &got));
+    assert(got.elem_blkno == 128 && got.elem_offno == 1);
+    hnsw_location_table_close(&table);
+
+    /* 2. In-memory order, rewind, unwritten, out-of-range, and excluded-node guards. */
+    maintenance_work_mem = 65536;
+    test_buffile_create_calls = 0;
+    hnsw_location_table_init(&table, 3);
+    assert(table.rows != NULL && table.file == NULL);
+    assert(test_buffile_create_calls == 0);
+    assert(!hnsw_location_table_append(&table, 1, &loc, error, sizeof(error)));
+    assert(hnsw_location_table_append(&table, 0, &loc, error, sizeof(error)));
+    assert(!hnsw_location_table_rewind(&table, 3));
+    {
+        HnswNodeLocation excluded = {0, 0, 0, 0};
+        HnswNodeLocation third = {2, 3, 1, 0};
+        assert(hnsw_location_table_append(&table, 1, &excluded, error, sizeof(error)));
+        /* Lookup on unwritten slot 2 must fail loudly. */
+        {
+            pid_t child = fork();
+            int status = 0;
+            assert(child >= 0);
+            if (child == 0)
+            {
+                assert(freopen("/dev/null", "w", stderr) != NULL);
+                (void)hnsw_location_table_lookup(&table, 2, &got);
+                _exit(0);
+            }
+            assert(waitpid(child, &status, 0) == child);
+            assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+        }
+        assert(hnsw_location_table_append(&table, 2, &third, error, sizeof(error)));
+        assert(!hnsw_location_table_rewind(&table, 2));
+        assert(hnsw_location_table_rewind(&table, 3));
+        assert(hnsw_location_table_lookup(&table, 2, &got));
+        assert(got.elem_blkno == 2 && got.elem_offno == 3 && got.level == 1);
+        assert(hnsw_location_table_address_lookup(&table, 2, &addr));
+        assert(addr.elem_blkno == 2 && addr.elem_offno == 3);
+        /* Excluded node (elem_blkno == 0) must fail loudly in in-memory address_lookup. */
+        {
+            pid_t child = fork();
+            int status = 0;
+            assert(child >= 0);
+            if (child == 0)
+            {
+                assert(freopen("/dev/null", "w", stderr) != NULL);
+                (void)hnsw_location_table_address_lookup(&table, 1, &addr);
+                _exit(0);
+            }
+            assert(waitpid(child, &status, 0) == child);
+            assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+        }
+        /* Out-of-range node must fail loudly in in-memory lookup. */
+        {
+            pid_t child = fork();
+            int status = 0;
+            assert(child >= 0);
+            if (child == 0)
+            {
+                assert(freopen("/dev/null", "w", stderr) != NULL);
+                (void)hnsw_location_table_lookup(&table, 3, &got);
+                _exit(0);
+            }
+            assert(waitpid(child, &status, 0) == child);
+            assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+        }
+    }
+    hnsw_location_table_close(&table);
+
+    /* 3. Bit-for-bit identical PG pages between memory-backed and BufFile-backed
+     *    tables for BOTH direct heap builds (conc_filter=NULL, heap_build=true)
+     *    AND concurrent filtered source builds (conc_filter!=NULL, heap_build=false). */
+    {
+        Fixture f = {make_temp_fd(), make_temp_fd()};
+        HnswlibHeader hdr = {0}, parsed;
+        CuvsTidsHeader tids_hdr = {0}, parsed_tids;
+        uint64_t tids[N];
+        size_t row_bytes = (size_t)(1 + MAXM0) * sizeof(int) + (size_t)DIM * sizeof(float) + sizeof(size_t);
+        char *raw = calloc(1, row_bytes);
+        char *mem_pages = calloc(CHAIN_TEST_MAX_BLOCKS, BLCKSZ);
+        size_t mem_nblocks = 0;
+        HnswNodeLocation last_loc;
+        uint32_t data_pages;
+
+        assert(raw != NULL && mem_pages != NULL);
+        hdr.maxElements = hdr.curElementCount = N;
+        hdr.sizeDataPerElement = row_bytes;
+        hdr.offsetLevel0 = 0;
+        hdr.offsetData = (size_t)(1 + MAXM0) * sizeof(int);
+        hdr.labelOffset = hdr.offsetData + (size_t)DIM * sizeof(float);
+        hdr.maxlevel = MAXLV;
+        hdr.enterpointNode = 0;
+        hdr.maxM = hdr.M = M;
+        hdr.maxM0 = MAXM0;
+        hdr.mult = 1.0;
+        hdr.efConstruction = 64;
+        assert(write(f.hnsw_fd, &hdr, sizeof(hdr)) == sizeof(hdr));
+        for (int node = 0; node < N; node++)
+        {
+            int cnt = MAXM0;
+            int links[MAXM0];
+            size_t label = (size_t)node;
+            for (int j = 0; j < MAXM0; j++)
+                links[j] = (node + j + 1) % N;
+            memset(raw, 0, row_bytes);
+            memcpy(raw, &cnt, sizeof(cnt));
+            memcpy(raw + sizeof(cnt), links, sizeof(links));
+            for (int d = 0; d < DIM; d++)
+            {
+                float val = (float)(node * 7 + d);
+                memcpy(raw + hdr.offsetData + (size_t)d * sizeof(float), &val, sizeof(val));
+            }
+            memcpy(raw + hdr.labelOffset, &label, sizeof(label));
+            assert(write(f.hnsw_fd, raw, row_bytes) == (ssize_t)row_bytes);
+            tids[node] = cuvs_tid_encode((uint32_t)(100 + node), (uint16_t)(1 + (node % 5)));
+        }
+        free(raw);
+        for (int node = 0; node < N; node++)
+        {
+            uint32_t bytes = (uint32_t)(levels[node] * (M + 1) * sizeof(int));
+            assert(write(f.hnsw_fd, &bytes, sizeof(bytes)) == sizeof(bytes));
+            if (levels[node] >= 1)
+            {
+                const int lv1_pool[6] = {0, 4, 8, 12, 16, 20};
+                int rec[1 + M];
+                int cnt = 0;
+                memset(rec, 0, sizeof(rec));
+                for (int j = 0; j < 6 && cnt < M; j++)
+                    if (lv1_pool[j] != node)
+                        rec[1 + cnt++] = lv1_pool[j];
+                rec[0] = cnt;
+                assert(write(f.hnsw_fd, rec, sizeof(rec)) == sizeof(rec));
+            }
+            if (levels[node] >= 2)
+            {
+                int rec[1 + M];
+                memset(rec, 0, sizeof(rec));
+                rec[0] = 1;
+                rec[1] = (node == 0) ? 8 : 0;
+                assert(write(f.hnsw_fd, rec, sizeof(rec)) == sizeof(rec));
+            }
+        }
+        tids_hdr.magic = CUVS_TIDS_MAGIC;
+        tids_hdr.version = CUVS_TIDS_VERSION;
+        tids_hdr.n_vecs = N;
+        tids_hdr.dim = DIM;
+        tids_hdr.metric = CUVS_METRIC_L2;
+        tids_hdr.body_crc32 = cuvs_crc32(tids, sizeof(tids));
+        assert(write(f.tids_fd, &tids_hdr, sizeof(tids_hdr)) == sizeof(tids_hdr));
+        assert(write(f.tids_fd, tids, sizeof(tids)) == sizeof(tids));
+
+        /* 3a. Direct heap build (conc_filter = NULL, heap_build = true). */
+        for (int pass = 0; pass < 2; pass++)
+        {
+            maintenance_work_mem = (pass == 0) ? 65536 : 0;
+            test_buffile_create_calls = 0;
+            hnsw_location_table_init(&table, N);
+            if (pass == 0)
+                assert(table.rows != NULL && table.file == NULL && test_buffile_create_calls == 0);
+            else
+                assert(table.rows == NULL && table.file != NULL && test_buffile_create_calls == 1);
+            /* Keep identical filter repair budget across both passes so we test
+             * bit-for-bit parity of the location table itself. */
+            maintenance_work_mem = 65536;
+
+            assert(hnsw_file_preflight(f.hnsw_fd, f.tids_fd, N, DIM, CUVS_METRIC_L2,
+                                       4, false, M, &parsed, &parsed_tids,
+                                       hnsw_location_table_append, &table, NULL,
+                                       error, sizeof(error)));
+            assert(hnsw_location_table_rewind(&table, N));
+            assert(hnsw_location_table_lookup(&table, N - 1, &last_loc));
+            data_pages = hnsw_location_neigh_blkno(&last_loc);
+            chain_test_reset();
+            chain_test_nblocks = 0;
+            hnsw_write_disk_metapage(TEST_OLD_REL, &parsed, M, DIM, data_pages,
+                                     true, &table, NULL, NULL, NULL, NULL);
+            hnsw_write_disk_pages(TEST_OLD_REL, f.hnsw_fd, f.tids_fd, &parsed, M, N,
+                                  DIM, 4, data_pages, true, true, &table);
+            assert_source_data_page_chain(data_pages);
+            hnsw_location_table_close(&table);
+
+            if (pass == 0)
+            {
+                mem_nblocks = chain_test_nblocks;
+                assert(mem_nblocks == (size_t)data_pages + 1);
+                memcpy(mem_pages, chain_test_pages, mem_nblocks * BLCKSZ);
+            }
+            else
+            {
+                assert(chain_test_nblocks == mem_nblocks);
+                assert(memcmp(mem_pages, chain_test_pages, mem_nblocks * BLCKSZ) == 0);
+            }
+        }
+
+        /* 3b. Concurrent filtered source build (conc_filter != NULL, heap_build = false). */
+        for (int pass = 0; pass < 2; pass++)
+        {
+            HnswConcFilter filter;
+
+            maintenance_work_mem = (pass == 0) ? 65536 : 0;
+            test_buffile_create_calls = 0;
+            hnsw_location_table_init(&table, N);
+            if (pass == 0)
+                assert(table.rows != NULL && table.file == NULL && test_buffile_create_calls == 0);
+            else
+                assert(table.rows == NULL && table.file != NULL && test_buffile_create_calls == 1);
+            /* Keep identical filter repair budget across both passes so we test
+             * bit-for-bit parity of the location table itself. */
+            maintenance_work_mem = 65536;
+
+            assert(hnsw_file_preflight(f.hnsw_fd, f.tids_fd, N, DIM, CUVS_METRIC_L2,
+                                       4, false, 0, &parsed, &parsed_tids,
+                                       NULL, NULL, NULL, error, sizeof(error)));
+            hnsw_conc_filter_init(&filter, N, M, MAXM0, parsed.maxlevel,
+                                  (uint32_t)parsed.enterpointNode);
+            hnsw_conc_mark_dead(&filter, 0);
+            hnsw_conc_mark_dead(&filter, 4);
+            hnsw_conc_mark_dead(&filter, 31);
+            chain_test_reset();
+            hnsw_conc_build_layout_and_dead_disk(f.hnsw_fd, &parsed, M, DIM, 4,
+                                                 false, &filter, &table);
+            assert(hnsw_location_table_rewind(&table, N));
+            assert(hnsw_location_table_lookup(&table, (uint32_t)filter.last_live_node,
+                                              &last_loc));
+            data_pages = hnsw_location_neigh_blkno(&last_loc);
+            chain_test_reset();
+            chain_test_nblocks = 0;
+            hnsw_write_disk_metapage_for_entry(TEST_OLD_REL, &parsed, filter.entry_node,
+                                               M, DIM, data_pages, true, &table,
+                                               NULL, NULL, NULL, NULL);
+            hnsw_write_disk_pages_filtered(TEST_OLD_REL, f.hnsw_fd, f.tids_fd, &parsed,
+                                           M, N, DIM, 4, data_pages, true, false,
+                                           &table, &filter);
+            assert_source_data_page_chain(data_pages);
+            hnsw_conc_filter_free(&filter);
+            hnsw_location_table_close(&table);
+
+            if (pass == 0)
+            {
+                mem_nblocks = chain_test_nblocks;
+                assert(mem_nblocks == (size_t)data_pages + 1);
+                memcpy(mem_pages, chain_test_pages, mem_nblocks * BLCKSZ);
+            }
+            else
+            {
+                assert(chain_test_nblocks == mem_nblocks);
+                assert(memcmp(mem_pages, chain_test_pages, mem_nblocks * BLCKSZ) == 0);
+            }
+        }
+
+        free(mem_pages);
+        fixture_close(&f);
+    }
+
+    maintenance_work_mem = saved_mwm;
+    puts("PASS location table in-memory budget, BufFile spill fallback, OOM fallback, and bit-for-bit page parity (heap + filtered source)");
+}
+
 /* Helper: inspect raw PG HNSW pages written into chain_test_pages[0..data_pages]
  * and assert every structural invariant, live vectors, dead exclusion, full L0,
  * level1_unlinked==0, and top-down upper-layer reachability on disk pages. */
@@ -3588,6 +3947,7 @@ main(int argc, char **argv)
     test_conc_filter_cagra_ipc_path_end_to_end();
     test_conc_filter_repair_branches();
     test_conc_filter_random_properties();
+    test_location_table_memory_and_spill();
     puts("hnsw converter preflight fixtures: ok");
     return 0;
 }
