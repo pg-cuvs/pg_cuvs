@@ -3882,6 +3882,428 @@ test_conc_filter_random_properties(void)
            total_entry_replaced);
 }
 
+/* #3: verify that HnswLocationTable + HnswConcFilter (dead_entries) +
+ * hnsw_connectivity_workspace stay within maintenance_work_mem across
+ * non-CIC and CIC paths, including tight-budget dead_entries capping and
+ * node_levels binary-search fallback. */
+static void
+test_combined_work_mem_budget(void)
+{
+    int saved_mwm = maintenance_work_mem;
+    bool saved_conn = cuvs_hnsw_connectivity_check;
+    cuvs_hnsw_connectivity_check = true;
+
+    /* 0. Direct reserved_bytes boundary on hnsw_location_table_init_budget. */
+    {
+        HnswLocationTable table;
+
+        maintenance_work_mem = 1; /* 1024 B */
+        /* 64 * 8 = 512 B == 1024 - 512 -> fits in RAM. */
+        hnsw_location_table_init_budget(&table, 64, 512);
+        assert(table.rows != NULL && table.file == NULL && table.mem_bytes == 512);
+        hnsw_location_table_close(&table);
+        /* 65 * 8 = 520 B > 1024 - 512 -> must spill to BufFile. */
+        hnsw_location_table_init_budget(&table, 65, 512);
+        assert(table.rows == NULL && table.file != NULL && table.mem_bytes == 0);
+        hnsw_location_table_close(&table);
+    }
+
+    /* 1. Non-CIC: location table + connectivity workspace share maintenance_work_mem. */
+    {
+        enum { N = 256, DIM = 4, M = 2, MAXM0 = 4 };
+        Fixture fx = {make_temp_fd(), make_temp_fd()};
+        HnswlibHeader hdr = {0}, parsed;
+        CuvsTidsHeader tids_hdr = {0}, parsed_tids;
+        HnswLocationTable table;
+        CuvsConnectivity c;
+        size_t row_bytes = (size_t)(1 + MAXM0) * sizeof(int) +
+                           (size_t)DIM * sizeof(float) + sizeof(size_t);
+        char *raw = calloc(1, row_bytes);
+        uint64_t tids[N];
+        char error[256] = {0};
+
+        assert(raw != NULL);
+        hdr.maxElements = hdr.curElementCount = N;
+        hdr.sizeDataPerElement = row_bytes;
+        hdr.offsetData = (size_t)(1 + MAXM0) * sizeof(int);
+        hdr.labelOffset = hdr.offsetData + (size_t)DIM * sizeof(float);
+        hdr.maxM = hdr.M = M;
+        hdr.maxM0 = MAXM0;
+        hdr.mult = 1.0;
+        hdr.efConstruction = 32;
+        assert(write(fx.hnsw_fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr));
+        for (int i = 0; i < N; i++)
+        {
+            int cnt = 2;
+            int links[MAXM0] = {(i + 1) % N, (i + 2) % N, 0, 0};
+            size_t label = (size_t)i;
+            memset(raw, 0, row_bytes);
+            memcpy(raw, &cnt, sizeof(cnt));
+            memcpy(raw + sizeof(cnt), links, sizeof(links));
+            memcpy(raw + hdr.labelOffset, &label, sizeof(label));
+            assert(write(fx.hnsw_fd, raw, row_bytes) == (ssize_t)row_bytes);
+            tids[i] = cuvs_tid_encode((uint32_t)(500 + i), 1);
+        }
+        free(raw);
+        for (int i = 0; i < N; i++)
+        {
+            uint32_t zero = 0;
+            assert(write(fx.hnsw_fd, &zero, sizeof(zero)) == (ssize_t)sizeof(zero));
+        }
+        tids_hdr.magic = CUVS_TIDS_MAGIC;
+        tids_hdr.version = CUVS_TIDS_VERSION;
+        tids_hdr.n_vecs = N;
+        tids_hdr.dim = DIM;
+        tids_hdr.metric = CUVS_METRIC_L2;
+        tids_hdr.body_crc32 = cuvs_crc32(tids, sizeof(tids));
+        assert(write(fx.tids_fd, &tids_hdr, sizeof(tids_hdr)) == (ssize_t)sizeof(tids_hdr));
+        assert(write(fx.tids_fd, tids, sizeof(tids)) == (ssize_t)sizeof(tids));
+
+        /* locations = 256 * 8 = 2048 B; connectivity workspace = 256 * 29 = 7424 B;
+         * sum = 9472 B > 8 KiB, so with budget = 8 KiB connectivity must spill! */
+        maintenance_work_mem = 8;
+        hnsw_location_table_init_budget(&table, N, 0);
+        assert(table.rows != NULL && table.mem_bytes == N * sizeof(HnswNodeLocation));
+        assert(hnsw_file_preflight(fx.hnsw_fd, fx.tids_fd, N, DIM, CUVS_METRIC_L2,
+                                   4, true, 0, &parsed, &parsed_tids,
+                                   hnsw_location_table_append, &table, NULL,
+                                   error, sizeof(error)));
+        hnsw_connectivity_reserved_bytes = table.mem_bytes;
+        hnsw_check_connectivity(fx.hnsw_fd, &parsed, &c);
+        hnsw_connectivity_reserved_bytes = 0;
+        assert(c.available == CUVS_CONNECTIVITY_MEASURED && c.unreachable == 0);
+        assert(c.spilled == 1); /* 2048 + 7424 > 8192 -> spilled! */
+        assert(table.mem_bytes <= (uint64_t)maintenance_work_mem * 1024ULL);
+        hnsw_location_table_close(&table);
+
+        /* With budget = 16 KiB, 2048 + 7424 = 9472 <= 16384 -> both stay in RAM. */
+        maintenance_work_mem = 16;
+        hnsw_location_table_init_budget(&table, N, 0);
+        assert(table.rows != NULL && table.mem_bytes == N * sizeof(HnswNodeLocation));
+        hnsw_connectivity_reserved_bytes = table.mem_bytes;
+        hnsw_check_connectivity(fx.hnsw_fd, &parsed, &c);
+        hnsw_connectivity_reserved_bytes = 0;
+        assert(c.available == CUVS_CONNECTIVITY_MEASURED && c.unreachable == 0);
+        assert(c.spilled == 0);
+        hnsw_location_table_close(&table);
+        fixture_close(&fx);
+    }
+
+    /* 2. CIC: combined budget across locations + conc_filter (dead_entries) + connectivity. */
+    {
+        enum { N = 128, DIM = 4, M = 4, MAXM0 = 8, MAXLV = 1, NDEAD = 20 };
+        Fixture fx = {make_temp_fd(), make_temp_fd()};
+        HnswlibHeader hdr = {0}, parsed;
+        CuvsTidsHeader tids_hdr = {0}, parsed_tids;
+        size_t row_bytes = (size_t)(1 + MAXM0) * sizeof(int) +
+                           (size_t)DIM * sizeof(float) + sizeof(size_t);
+        char *raw = calloc(1, row_bytes);
+        uint64_t tids[N];
+        char error[256] = {0};
+
+        assert(raw != NULL);
+        hdr.maxElements = hdr.curElementCount = N;
+        hdr.sizeDataPerElement = row_bytes;
+        hdr.offsetData = (size_t)(1 + MAXM0) * sizeof(int);
+        hdr.labelOffset = hdr.offsetData + (size_t)DIM * sizeof(float);
+        hdr.maxlevel = MAXLV;
+        hdr.enterpointNode = 0;
+        hdr.maxM = hdr.M = M;
+        hdr.maxM0 = MAXM0;
+        hdr.mult = 1.0;
+        hdr.efConstruction = 64;
+        assert(write(fx.hnsw_fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr));
+        for (int i = 0; i < N; i++)
+        {
+            int cnt = MAXM0;
+            int links[MAXM0];
+            size_t label = (size_t)i;
+            for (int j = 0; j < MAXM0; j++)
+                links[j] = (i + j + 1) % N;
+            memset(raw, 0, row_bytes);
+            memcpy(raw, &cnt, sizeof(cnt));
+            memcpy(raw + sizeof(cnt), links, sizeof(links));
+            memcpy(raw + hdr.labelOffset, &label, sizeof(label));
+            assert(write(fx.hnsw_fd, raw, row_bytes) == (ssize_t)row_bytes);
+            tids[i] = cuvs_tid_encode((uint32_t)(600 + i), 1);
+        }
+        free(raw);
+        for (int i = 0; i < N; i++)
+        {
+            int lv = (i % 8 == 0) ? 1 : 0;
+            uint32_t bytes = (uint32_t)(lv * (M + 1) * sizeof(int));
+            assert(write(fx.hnsw_fd, &bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes));
+            if (lv == 1)
+            {
+                int rec[1 + M] = {2, (i + 8) % N, (i + 16) % N, 0, 0};
+                assert(write(fx.hnsw_fd, rec, sizeof(rec)) == (ssize_t)sizeof(rec));
+            }
+        }
+        tids_hdr.magic = CUVS_TIDS_MAGIC;
+        tids_hdr.version = CUVS_TIDS_VERSION;
+        tids_hdr.n_vecs = N;
+        tids_hdr.dim = DIM;
+        tids_hdr.metric = CUVS_METRIC_L2;
+        tids_hdr.body_crc32 = cuvs_crc32(tids, sizeof(tids));
+        assert(write(fx.tids_fd, &tids_hdr, sizeof(tids_hdr)) == (ssize_t)sizeof(tids_hdr));
+        assert(write(fx.tids_fd, tids, sizeof(tids)) == (ssize_t)sizeof(tids));
+        assert(hnsw_file_preflight(fx.hnsw_fd, fx.tids_fd, N, DIM, CUVS_METRIC_L2,
+                                   4, false, 0, &parsed, &parsed_tids,
+                                   NULL, NULL, NULL, error, sizeof(error)));
+
+        /* (a) Ample budget (64 MB): all three stay in RAM. */
+        {
+            HnswLocationTable table;
+            HnswConcFilter filter;
+            CuvsConnectivity c;
+            uint64_t loc_res = 0, conc_bud = 0;
+
+            maintenance_work_mem = 65536;
+            hnsw_conc_filter_init(&filter, N, M, MAXM0, MAXLV, 0);
+            for (int d = 0; d < NDEAD; d++)
+                hnsw_conc_mark_dead(&filter, (uint64_t)(d * 3));
+            hnsw_plan_conc_memory_budget(N, &filter, &loc_res, &conc_bud);
+            hnsw_location_table_init_budget(&table, N, loc_res);
+            hnsw_conc_filter_set_budget(&filter, hnsw_work_mem_budget_bytes() - table.mem_bytes);
+            chain_test_reset();
+            hnsw_conc_build_layout_and_dead_disk(fx.hnsw_fd, &parsed, M, DIM, 4, false, &filter, &table);
+            hnsw_check_connectivity_filtered(fx.hnsw_fd, &parsed, M, &filter, table.mem_bytes, &c);
+            assert(table.rows != NULL && table.mem_bytes == N * sizeof(HnswNodeLocation));
+            assert(filter.dead_filled == NDEAD && filter.node_levels != NULL);
+            assert(c.available == CUVS_CONNECTIVITY_MEASURED && c.spilled == 0 && c.unreachable == 0);
+            assert(table.mem_bytes + filter.mem_bytes <= hnsw_work_mem_budget_bytes());
+            hnsw_conc_filter_free(&filter);
+            hnsw_location_table_close(&table);
+        }
+
+        /* (b) Tight budget (1 KiB): locations spills to BufFile, dead_entries is
+         * capped within 1 KiB, connectivity spills, yet pages remain 100% valid. */
+        {
+            HnswLocationTable table;
+            HnswConcFilter filter;
+            CuvsConnectivity c;
+            uint64_t loc_res = 0, conc_bud = 0;
+            uint64_t total_bud;
+            HnswNodeLocation last_loc, ep_loc;
+            uint32_t data_pages;
+            uint32_t dead_blks[NDEAD];
+
+            maintenance_work_mem = 1; /* 1024 B */
+            total_bud = hnsw_work_mem_budget_bytes();
+            hnsw_conc_filter_init(&filter, N, M, MAXM0, MAXLV, 0);
+            for (int d = 0; d < NDEAD; d++)
+            {
+                hnsw_conc_mark_dead(&filter, (uint64_t)(d * 3));
+                dead_blks[d] = (uint32_t)(600 + d * 3);
+            }
+            hnsw_plan_conc_memory_budget(N, &filter, &loc_res, &conc_bud);
+            hnsw_location_table_init_budget(&table, N, loc_res);
+            assert(table.rows == NULL && table.file != NULL && table.mem_bytes == 0);
+            hnsw_conc_filter_set_budget(&filter, total_bud - table.mem_bytes);
+            chain_test_reset();
+            hnsw_conc_build_layout_and_dead_disk(fx.hnsw_fd, &parsed, M, DIM, 4, false, &filter, &table);
+            assert(filter.dead_filled < NDEAD);
+            assert(table.mem_bytes + filter.mem_bytes <= total_bud);
+            hnsw_check_connectivity_filtered(fx.hnsw_fd, &parsed, M, &filter, table.mem_bytes, &c);
+            assert(c.available == CUVS_CONNECTIVITY_MEASURED && c.spilled == 1);
+            assert(hnsw_location_table_rewind(&table, N));
+            assert(hnsw_location_table_lookup(&table, (uint32_t)filter.last_live_node, &last_loc));
+            assert(hnsw_location_table_lookup(&table, filter.entry_node, &ep_loc));
+            data_pages = hnsw_location_neigh_blkno(&last_loc);
+            chain_test_reset();
+            chain_test_nblocks = 0;
+            hnsw_write_disk_metapage_for_entry(TEST_OLD_REL, &parsed, filter.entry_node,
+                                               M, DIM, data_pages, true, &table,
+                                               NULL, NULL, NULL, &c);
+            hnsw_write_disk_pages_filtered(TEST_OLD_REL, fx.hnsw_fd, fx.tids_fd, &parsed,
+                                           M, N, DIM, 4, data_pages, true, false,
+                                           &table, &filter);
+            test_verify_written_pages(data_pages, N - NDEAD, DIM, M,
+                                      ep_loc.elem_blkno, ep_loc.elem_offno,
+                                      filter.entry_level, dead_blks, NDEAD, 600, 0.0f, false);
+            hnsw_conc_filter_free(&filter);
+            hnsw_location_table_close(&table);
+        }
+
+        /* (c) Mid budget (5 KiB): locations (1 KiB) fits in <= total/2 while
+         * dead_entries (~2 KiB) + connectivity (~3.8 KiB) exceeds total ->
+         * locations + conc_filter stay in RAM <= 5 KiB and connectivity spills. */
+        {
+            HnswLocationTable table;
+            HnswConcFilter filter;
+            CuvsConnectivity c;
+            uint64_t loc_res = 0, conc_bud = 0;
+            uint64_t total_bud;
+
+            maintenance_work_mem = 5; /* 5120 B */
+            total_bud = hnsw_work_mem_budget_bytes();
+            hnsw_conc_filter_init(&filter, N, M, MAXM0, MAXLV, 0);
+            for (int d = 0; d < NDEAD; d++)
+                hnsw_conc_mark_dead(&filter, (uint64_t)(d * 3));
+            hnsw_plan_conc_memory_budget(N, &filter, &loc_res, &conc_bud);
+            hnsw_location_table_init_budget(&table, N, loc_res);
+            assert(table.rows != NULL && table.mem_bytes == N * sizeof(HnswNodeLocation));
+            hnsw_conc_filter_set_budget(&filter, total_bud - table.mem_bytes);
+            chain_test_reset();
+            hnsw_conc_build_layout_and_dead_disk(fx.hnsw_fd, &parsed, M, DIM, 4, false, &filter, &table);
+            assert(table.mem_bytes + filter.mem_bytes <= total_bud);
+            hnsw_check_connectivity_filtered(fx.hnsw_fd, &parsed, M, &filter, table.mem_bytes, &c);
+            assert(c.available == CUVS_CONNECTIVITY_MEASURED && c.spilled == 1);
+            hnsw_conc_filter_free(&filter);
+            hnsw_location_table_close(&table);
+        }
+
+        /* (d) The connectivity workspace is charged for BOTH the filter and the
+         * location table. Pick the one budget (multiple of 1 KiB) where the
+         * workspace fits beside the filter alone but not beside the filter plus
+         * the 1 KiB location table: it must spill. */
+        {
+            HnswLocationTable table;
+            HnswConcFilter filter;
+            CuvsConnectivity c;
+            uint64_t loc_res = 0, conc_bud = 0, aux, ws, k_kb;
+
+            maintenance_work_mem = 65536;
+            hnsw_conc_filter_init(&filter, N, M, MAXM0, MAXLV, 0);
+            for (int d = 0; d < NDEAD; d++)
+                hnsw_conc_mark_dead(&filter, (uint64_t)(d * 3));
+            hnsw_plan_conc_memory_budget(N, &filter, &loc_res, &conc_bud);
+            hnsw_location_table_init_budget(&table, N, loc_res);
+            assert(table.rows != NULL && table.mem_bytes == N * sizeof(HnswNodeLocation));
+            hnsw_conc_filter_set_budget(&filter, hnsw_work_mem_budget_bytes() - table.mem_bytes);
+            chain_test_reset();
+            hnsw_conc_build_layout_and_dead_disk(fx.hnsw_fd, &parsed, M, DIM, 4, false, &filter, &table);
+            aux = ((filter.n_live * 17 + 7) & ~(uint64_t)7);
+            ws = aux + filter.n_orig * sizeof(size_t) +
+                 (filter.n_live + filter.n_orig) * sizeof(uint32_t);
+            k_kb = (ws + filter.mem_bytes + 1023) / 1024;
+            assert(k_kb * 1024 >= ws + filter.mem_bytes);
+            assert(k_kb * 1024 < ws + filter.mem_bytes + table.mem_bytes);
+            maintenance_work_mem = (int)k_kb;
+            hnsw_check_connectivity_filtered(fx.hnsw_fd, &parsed, M, &filter, table.mem_bytes, &c);
+            assert(c.available == CUVS_CONNECTIVITY_MEASURED && c.spilled == 1);
+            /* One more KiB makes room for all three: no spill. */
+            maintenance_work_mem = (int)k_kb + 1;
+            hnsw_check_connectivity_filtered(fx.hnsw_fd, &parsed, M, &filter, table.mem_bytes, &c);
+            assert(c.available == CUVS_CONNECTIVITY_MEASURED && c.spilled == 0);
+            hnsw_conc_filter_free(&filter);
+            hnsw_location_table_close(&table);
+        }
+
+        fixture_close(&fx);
+    }
+
+    /* 3. node_levels binary-search fallback when budget is too small for node_levels. */
+    {
+        enum { N = 256, M = 2, MAXM0 = 4, MAXLV = 1 };
+        ElemDesc elems[N] = {{0}};
+        HnswConcFilter f;
+
+        for (int i = 0; i < N; i++)
+        {
+            elems[i].lv0_links = malloc((size_t)MAXM0 * sizeof(int));
+            assert(elems[i].lv0_links != NULL);
+            elems[i].lv0_count = MAXM0;
+            for (int j = 0; j < MAXM0; j++)
+                elems[i].lv0_links[j] = (i + j + 1) % N;
+            if (i <= 3)
+            {
+                elems[i].level = 1;
+                elems[i].upper_links = calloc(1, sizeof(int *));
+                elems[i].upper_counts = calloc(1, sizeof(int));
+                elems[i].upper_links[0] = malloc((size_t)M * sizeof(int));
+                assert(elems[i].upper_links && elems[i].upper_counts && elems[i].upper_links[0]);
+            }
+        }
+        elems[0].upper_counts[0] = 2; elems[0].upper_links[0][0] = 1; elems[0].upper_links[0][1] = 2;
+        elems[1].upper_counts[0] = 2; elems[1].upper_links[0][0] = 0; elems[1].upper_links[0][1] = 10; /* level-0 invalid! */
+        elems[2].upper_counts[0] = 1; elems[2].upper_links[0][0] = 0;
+        elems[3].upper_counts[0] = 1; elems[3].upper_links[0][0] = 0;
+
+        hnsw_conc_filter_init(&f, N, M, MAXM0, MAXLV, 0);
+        /* Budget 160 B: fits dead_bits(32) + meta(28) + upper_live_nodes(64) = 124 B,
+         * but skips node_levels(256 B) so binary-search fallback must run. */
+        hnsw_conc_filter_set_budget(&f, 160);
+        hnsw_conc_mark_dead(&f, 3);
+        hnsw_conc_prepare_and_repair_elems(&f, elems, M);
+        assert(f.node_levels == NULL && !f.upper_live_truncated);
+        assert(f.mem_bytes <= 160);
+        assert(!hnsw_conc_vec_contains_int(elems[1].upper_links[0], elems[1].upper_counts[0], 10));
+        assert(hnsw_conc_live_node_level(&f, 0) == 1 && hnsw_conc_live_node_level(&f, 10) == 0);
+        hnsw_conc_filter_free(&f);
+        free_elem_descs(elems, N, MAXM0);
+    }
+
+    maintenance_work_mem = saved_mwm;
+    cuvs_hnsw_connectivity_check = saved_conn;
+    puts("PASS combined maintenance_work_mem budget (locations + conc_filter dead_entries + connectivity workspace)");
+}
+
+/* R2: budget wiring that only shows in results at a boundary.
+ * The in-memory filtered connectivity check charges the filter's own
+ * memory to the connectivity workspace. */
+static void
+test_conc_budget_boundaries(void)
+{
+    int saved_mwm = maintenance_work_mem;
+    bool saved_conn = cuvs_hnsw_connectivity_check;
+
+    cuvs_hnsw_connectivity_check = true;
+
+    /* in-memory filtered connectivity: workspace + filter memory. */
+    {
+        enum { N = 2048, M = 2, MAXM0 = 4, MAXLV = 1 };
+        ElemDesc *elems = calloc(N, sizeof(ElemDesc));
+        HnswConcFilter f;
+        CuvsConnectivity c;
+        uint64_t aux, ws, k_kb;
+
+        assert(elems != NULL);
+        for (int i = 0; i < N; i++)
+        {
+            elems[i].lv0_links = malloc((size_t)MAXM0 * sizeof(int));
+            assert(elems[i].lv0_links != NULL);
+            elems[i].lv0_count = MAXM0;
+            for (int j = 0; j < MAXM0; j++)
+                elems[i].lv0_links[j] = (i + j + 1) % N;
+            if (i <= 3)
+            {
+                elems[i].level = 1;
+                elems[i].upper_links = calloc(1, sizeof(int *));
+                elems[i].upper_counts = calloc(1, sizeof(int));
+                elems[i].upper_links[0] = malloc((size_t)M * sizeof(int));
+                assert(elems[i].upper_links && elems[i].upper_counts && elems[i].upper_links[0]);
+                elems[i].upper_counts[0] = 1;
+                elems[i].upper_links[0][0] = (i + 1) % 4;
+            }
+        }
+        maintenance_work_mem = 65536;
+        hnsw_conc_filter_init(&f, N, M, MAXM0, MAXLV, 0);
+        hnsw_conc_mark_dead(&f, 1000);
+        hnsw_conc_prepare_and_repair_elems(&f, elems, M);
+        aux = ((f.n_live * 17 + 7) & ~(uint64_t)7);
+        ws = aux + (f.n_live + f.n_orig) * sizeof(uint32_t);
+        assert(f.mem_bytes > 1024);
+        k_kb = (ws + 1023) / 1024;
+        /* The workspace fits alone but not next to the filter's memory. */
+        assert(k_kb * 1024 >= ws && k_kb * 1024 < ws + f.mem_bytes);
+        maintenance_work_mem = (int)k_kb;
+        c = hnsw_check_elements_filtered(elems, &f);
+        assert(c.available == CUVS_CONNECTIVITY_MEASURED && c.unreachable == 0);
+        assert(c.spilled == 1);
+        maintenance_work_mem = (int)((ws + f.mem_bytes + 1023) / 1024) + 1;
+        c = hnsw_check_elements_filtered(elems, &f);
+        assert(c.available == CUVS_CONNECTIVITY_MEASURED && c.spilled == 0);
+        hnsw_conc_filter_free(&f);
+        free_elem_descs(elems, N, MAXM0);
+        free(elems);
+    }
+
+    maintenance_work_mem = saved_mwm;
+    cuvs_hnsw_connectivity_check = saved_conn;
+    puts("PASS concurrent budget boundaries (filtered connectivity reservation)");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3948,6 +4370,8 @@ main(int argc, char **argv)
     test_conc_filter_repair_branches();
     test_conc_filter_random_properties();
     test_location_table_memory_and_spill();
+    test_combined_work_mem_budget();
+    test_conc_budget_boundaries();
     puts("hnsw converter preflight fixtures: ok");
     return 0;
 }
