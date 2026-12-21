@@ -38,8 +38,30 @@ exactly on the CPU until `REINDEX` replaces the index and restores the write loc
 
 **Refill limits.** Sharded CAGRA and IVF-PQ record a TRUNCATE in block zero of a new index
 file owned by the current subtransaction (allocating a new relfilenode even when PostgreSQL
-invokes an in-place truncate after `ALTER TABLE ... SET TABLESPACE`). Rolling back TRUNCATE
-or a savepoint restores the previous file and write lock. An empty CREATE INDEX,
+invokes an in-place truncate after `ALTER TABLE ... SET TABLESPACE`). With `pg_cuvs` in
+`shared_preload_libraries`, rolling back TRUNCATE or a savepoint restores the previous
+file and write policy.
+
+**Known limit without `shared_preload_libraries`.** When `pg_cuvs` is not preloaded, the
+first TRUNCATE of a new session loads the library after PostgreSQL has already decided to
+empty the old index file in place. This happens when the same transaction first gave the heap
+a new relfilenode (for example `ALTER TABLE ... SET TABLESPACE`, then `TRUNCATE`, then
+`ROLLBACK` or `ROLLBACK TO SAVEPOINT`). pg_cuvs cannot read the old policy page before it is
+erased, so the rollback is not guaranteed to restore it. Two outcomes are possible, and they
+differ in safety:
+
+- **Sharded CAGRA that was write-locked without a manifest (an empty CREATE INDEX or an
+  empty REINDEX): unsafe direction.** The lock can be lost, so `INSERT`, `COPY` and
+  non-HOT `UPDATE` are accepted although the rolled-back TRUNCATE never committed.
+- **IVF-PQ that was in the refill state: safe direction.** The refill permission can be
+  lost, so those writes fail with `0A000` until `REINDEX`.
+
+In both cases the index stays non-current and searches rank the heap exactly. No wrong
+answers result. Add `pg_cuvs` to `shared_preload_libraries` (or run `LOAD 'pg_cuvs'` at the start
+of the session) to get the guaranteed behavior. PostgreSQL itself empties the indexes of
+ordinary access methods in this sequence (`ALTER TABLE ... SET TABLESPACE`, `TRUNCATE`,
+`ROLLBACK` in one transaction), so avoid it for any index. This limit is documented, not fixed.
+The behavior is pinned by `test/truncate_write_ondemand.py` (cases `lim-*`). An empty CREATE INDEX,
 an empty REINDEX, an empty CLUSTER/VACUUM FULL/ALTER TABLE rewrite, a missing build record,
 or a rolled-back rebuild of an ordinary read-only index grants no permission to write. A
 TRUNCATE performed by an older version has no marker. Before downgrading, run `REINDEX` on
