@@ -4688,6 +4688,8 @@ typedef struct HnswLocationCachePage
 typedef struct HnswLocationTable
 {
     BufFile *file;
+    HnswNodeLocation *rows;
+    uint64_t mem_bytes;
     uint64_t n_nodes;
     uint64_t n_written;
     bool formula_candidate;
@@ -4912,15 +4914,79 @@ hnsw_address_formula_append(HnswLocationTable *table, uint64_t node,
 }
 
 static bool
+hnsw_location_table_fits_memory(uint64_t n_nodes, size_t *bytes_out)
+{
+    uint64_t need_bytes = 0;
+    uint64_t budget_bytes;
+
+    if (n_nodes == 0 || maintenance_work_mem <= 0)
+        return false;
+    budget_bytes = (uint64_t)maintenance_work_mem * 1024ULL;
+    if (!hnsw_mul_u64(n_nodes, sizeof(HnswNodeLocation), &need_bytes) ||
+        need_bytes > budget_bytes || need_bytes > SIZE_MAX)
+        return false;
+    if (bytes_out)
+        *bytes_out = (size_t)need_bytes;
+    return true;
+}
+
+static void
+hnsw_location_table_init(HnswLocationTable *table, uint64_t n_nodes)
+{
+    size_t need_bytes = 0;
+
+    memset(table, 0, sizeof(*table));
+    table->n_nodes = n_nodes;
+    if (hnsw_location_table_fits_memory(n_nodes, &need_bytes))
+    {
+        table->rows = (HnswNodeLocation *)malloc(need_bytes);
+        if (table->rows != NULL)
+        {
+            table->mem_bytes = (uint64_t)need_bytes;
+            return;
+        }
+    }
+    table->file = BufFileCreateTemp(false);
+    if (!table->file)
+        ereport(ERROR,
+                (errmsg("pg_cuvs: cannot create disk-backed HNSW location table")));
+}
+
+static void
+hnsw_location_table_close(HnswLocationTable *table)
+{
+    if (!table)
+        return;
+    if (table->rows)
+    {
+        free(table->rows);
+        table->rows = NULL;
+    }
+    table->mem_bytes = 0;
+    if (table->file)
+    {
+        BufFileClose(table->file);
+        table->file = NULL;
+    }
+}
+
+static bool
 hnsw_location_table_append(void *arg, uint64_t node,
                            const HnswNodeLocation *location,
                            char *error, size_t error_size)
 {
     HnswLocationTable *table = (HnswLocationTable *)arg;
 
-    if (!table->file || node != table->n_written || node >= table->n_nodes)
+    if ((!table->rows && !table->file) ||
+        node != table->n_written || node >= table->n_nodes)
         return hnsw_set_file_error(error, error_size,
                                    "internal node-location table write order error");
+    if (table->rows)
+    {
+        table->rows[node] = *location;
+        table->n_written++;
+        return true;
+    }
     BufFileWrite(table->file, (void *)location, sizeof(*location));
     hnsw_location_formula_append(table, node, location);
     hnsw_address_formula_append(table, node, location);
@@ -4941,6 +5007,9 @@ hnsw_location_table_rewind(HnswLocationTable *table, uint64_t expected_rows)
         table->formula_ready = false;
         table->address_ready = false;
     }
+    if (table && table->rows)
+        return table->n_nodes == expected_rows &&
+            table->n_written == expected_rows;
     if (!table || !table->file || table->n_nodes != expected_rows ||
         table->n_written != expected_rows ||
         !hnsw_mul_u64(expected_rows, sizeof(HnswNodeLocation), &logical_bytes) ||
@@ -5002,6 +5071,14 @@ hnsw_location_table_lookup(void *arg, uint32_t node,
     if ((uint64_t)node >= table->n_nodes)
         ereport(ERROR,
                 (errmsg("pg_cuvs: HNSW node-location lookup is out of range")));
+    if (table->rows)
+    {
+        if ((uint64_t)node >= table->n_written)
+            ereport(ERROR,
+                    (errmsg("pg_cuvs: HNSW node-location lookup is out of range")));
+        *location = table->rows[node];
+        return true;
+    }
     if (table->formula_ready && table->file &&
         table->formula_verified_rows == table->n_nodes &&
         table->n_written == table->n_nodes &&
@@ -5046,6 +5123,19 @@ hnsw_location_table_address_lookup(void *arg, uint32_t node,
     if ((uint64_t)node >= table->n_nodes)
         ereport(ERROR,
                 (errmsg("pg_cuvs: HNSW node-location lookup is out of range")));
+    if (table->rows)
+    {
+        if ((uint64_t)node >= table->n_written)
+            ereport(ERROR,
+                    (errmsg("pg_cuvs: HNSW node-location lookup is out of range")));
+        location = table->rows[node];
+        if (location.elem_blkno == 0 || location.elem_offno == 0)
+            ereport(ERROR,
+                    (errmsg("pg_cuvs: HNSW neighbor points to an excluded node %u", node)));
+        address->elem_blkno = location.elem_blkno;
+        address->elem_offno = location.elem_offno;
+        return true;
+    }
     if (table->address_ready && table->file &&
         table->address_verified_rows == table->n_nodes &&
         table->n_written == table->n_nodes &&
@@ -6081,11 +6171,7 @@ hnsw_import_build_result(Relation indexRel,
 
         if (heap_m)
             pgstat_progress_update_param(PROGRESS_CREATEIDX_SUBPHASE, CUVS_HNSW_SUBPHASE_CHECK);
-        s->locations.n_nodes = build->n_vecs;
-        s->locations.file = BufFileCreateTemp(false);
-        if (!s->locations.file)
-            ereport(ERROR,
-                    (errmsg("pg_cuvs: cannot create disk-backed HNSW location table")));
+        hnsw_location_table_init(&s->locations, build->n_vecs);
         if (!hnsw_file_preflight(build->hnsw_fd, build->tids_fd,
                                  build->n_vecs, build->dim, build->metric,
                                  bytes_per_dim, packed_nsw, heap_m,
@@ -6214,11 +6300,7 @@ done_import:
             index_close(s->target, NoLock);
             s->target = NULL;
         }
-        if (s->locations.file)
-        {
-            BufFileClose(s->locations.file);
-            s->locations.file = NULL;
-        }
+        hnsw_location_table_close(&s->locations);
     }
     PG_END_TRY();
     if (n_written_out)
