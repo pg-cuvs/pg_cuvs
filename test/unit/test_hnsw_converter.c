@@ -2405,6 +2405,289 @@ test_conc_filter_2hop_and_chains(void)
     puts("PASS concurrent filter 2-hop repair, dead chains, upper levels, and entrypoint replacement");
 }
 
+static void
+test_conc_filter_disk_pages_end_to_end(void)
+{
+    enum { N = 32, DIM = 4, M = 4, MAXM0 = 8, MAXLV = 2 };
+    const int levels[N] = {
+        2, 0, 0, 0, 1, 0, 0, 0,
+        2, 0, 0, 0, 1, 0, 0, 0,
+        1, 0, 0, 0, 1, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0
+    };
+    Fixture f = {make_temp_fd(), make_temp_fd()};
+    struct BufFile table_file = {.fd = make_temp_fd()};
+    HnswLocationTable locations = {0};
+    HnswConcFilter filter;
+    HnswlibHeader hdr = {0}, parsed;
+    CuvsTidsHeader tids_hdr = {0}, parsed_tids;
+    uint64_t tids[N];
+    size_t row_bytes = (size_t)(1 + MAXM0) * sizeof(int) + (size_t)DIM * sizeof(float) + sizeof(size_t);
+    char *raw = calloc(1, row_bytes);
+    char error[256] = {0};
+    HnswNodeLocation last_loc;
+    uint32_t data_pages;
+    PgvHnswMeta *meta;
+    uint32_t live_blks[N];
+    uint16_t live_offs[N];
+    uint8_t live_lvs[N];
+    size_t live_seen = 0;
+    bool entry_found = false;
+
+    assert(raw != NULL);
+    hdr.maxElements = hdr.curElementCount = N;
+    hdr.sizeDataPerElement = row_bytes;
+    hdr.offsetLevel0 = 0;
+    hdr.offsetData = (size_t)(1 + MAXM0) * sizeof(int);
+    hdr.labelOffset = hdr.offsetData + (size_t)DIM * sizeof(float);
+    hdr.maxlevel = MAXLV;
+    hdr.enterpointNode = 0; /* node 0 will be marked DEAD */
+    hdr.maxM = hdr.M = M;
+    hdr.maxM0 = MAXM0;
+    hdr.mult = 1.0;
+    hdr.efConstruction = 64;
+    assert(write(f.hnsw_fd, &hdr, sizeof(hdr)) == sizeof(hdr));
+
+    for (int node = 0; node < N; node++)
+    {
+        int cnt = MAXM0;
+        int links[MAXM0];
+        size_t label = (size_t)node;
+
+        for (int j = 0; j < MAXM0; j++)
+            links[j] = (node + j + 1) % N;
+        memset(raw, 0, row_bytes);
+        memcpy(raw, &cnt, sizeof(cnt));
+        memcpy(raw + sizeof(cnt), links, sizeof(links));
+        for (int d = 0; d < DIM; d++)
+        {
+            float val = (float)(node * 10 + d);
+            memcpy(raw + hdr.offsetData + (size_t)d * sizeof(float), &val, sizeof(val));
+        }
+        memcpy(raw + hdr.labelOffset, &label, sizeof(label));
+        assert(write(f.hnsw_fd, raw, row_bytes) == (ssize_t)row_bytes);
+        tids[node] = cuvs_tid_encode((uint32_t)(50 + node), (uint16_t)(1 + (node % 7)));
+    }
+    free(raw);
+
+    /* Upper levels: lv1 nodes are {0,4,8,12,16,20}, lv2 nodes are {0,8}. */
+    for (int node = 0; node < N; node++)
+    {
+        uint32_t bytes = (uint32_t)(levels[node] * (M + 1) * sizeof(int));
+        assert(write(f.hnsw_fd, &bytes, sizeof(bytes)) == sizeof(bytes));
+        if (levels[node] >= 1)
+        {
+            const int lv1_pool[6] = {0, 4, 8, 12, 16, 20};
+            int rec[1 + M];
+            int cnt = 0;
+
+            memset(rec, 0, sizeof(rec));
+            for (int j = 0; j < 6 && cnt < M; j++)
+                if (lv1_pool[j] != node)
+                    rec[1 + cnt++] = lv1_pool[j];
+            rec[0] = cnt;
+            assert(write(f.hnsw_fd, rec, sizeof(rec)) == sizeof(rec));
+        }
+        if (levels[node] >= 2)
+        {
+            int rec[1 + M];
+            memset(rec, 0, sizeof(rec));
+            rec[0] = 1;
+            rec[1] = (node == 0) ? 8 : 0;
+            assert(write(f.hnsw_fd, rec, sizeof(rec)) == sizeof(rec));
+        }
+    }
+
+    tids_hdr.magic = CUVS_TIDS_MAGIC;
+    tids_hdr.version = CUVS_TIDS_VERSION;
+    tids_hdr.n_vecs = N;
+    tids_hdr.dim = DIM;
+    tids_hdr.metric = CUVS_METRIC_L2;
+    tids_hdr.body_crc32 = cuvs_crc32(tids, sizeof(tids));
+    assert(write(f.tids_fd, &tids_hdr, sizeof(tids_hdr)) == sizeof(tids_hdr));
+    assert(write(f.tids_fd, tids, sizeof(tids)) == sizeof(tids));
+
+    assert(hnsw_file_preflight(f.hnsw_fd, f.tids_fd, N, DIM, CUVS_METRIC_L2,
+                               4, false, 0, &parsed, &parsed_tids,
+                               NULL, NULL, NULL, error, sizeof(error)));
+
+    /* Kill first+entrypoint (0), level-1 (4), level-0 (15), and last (31). */
+    hnsw_conc_filter_init(&filter, N, M, MAXM0, parsed.maxlevel, (uint32_t)parsed.enterpointNode);
+    hnsw_conc_mark_dead(&filter, 0);
+    hnsw_conc_mark_dead(&filter, 4);
+    hnsw_conc_mark_dead(&filter, 15);
+    hnsw_conc_mark_dead(&filter, 31);
+
+    chain_test_reset();
+    locations.file = &table_file;
+    locations.n_nodes = N;
+    hnsw_conc_build_layout_and_dead_disk(f.hnsw_fd, &parsed, M, DIM, 4, false, &filter, &locations);
+    assert(filter.n_dead == 4 && filter.n_live == N - 4);
+    assert(filter.entry_replaced && filter.entry_node == 8 && filter.entry_level == 2);
+    assert(filter.last_live_node == 30);
+    assert(hnsw_location_table_rewind(&locations, N));
+    assert(hnsw_location_table_lookup(&locations, (uint32_t)filter.last_live_node, &last_loc));
+    data_pages = hnsw_location_neigh_blkno(&last_loc);
+    assert(data_pages >= 1);
+
+    /* Address lookup on an excluded dead node must fail loudly. */
+    {
+        pid_t child = fork();
+        int status = 0;
+
+        assert(child >= 0);
+        if (child == 0)
+        {
+            HnswNodeAddress bad_addr;
+            assert(freopen("/dev/null", "w", stderr) != NULL);
+            (void)hnsw_location_table_address_lookup(&locations, 0, &bad_addr);
+            _exit(0);
+        }
+        assert(waitpid(child, &status, 0) == child);
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    }
+
+    chain_test_reset();
+    chain_test_nblocks = 0;
+    hnsw_write_disk_metapage_for_entry(TEST_OLD_REL, &parsed, filter.entry_node,
+                                       M, DIM, data_pages, true, &locations,
+                                       NULL, NULL, NULL, NULL);
+    hnsw_write_disk_pages_filtered(TEST_OLD_REL, f.hnsw_fd, f.tids_fd, &parsed, M, N,
+                                   DIM, 4, data_pages, true, false, &locations, &filter);
+    assert_source_data_page_chain(data_pages);
+
+    meta = (PgvHnswMeta *)PageGetContents((Page)chain_test_pages[0]);
+    assert(meta->entryLevel == 2 && meta->insertPage == data_pages);
+
+    /* Pass 1: collect all live elements written to disk pages. */
+    for (uint32_t blk = 1; blk <= data_pages; blk++)
+    {
+        Page page = (Page)chain_test_pages[blk];
+        OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+
+        for (OffsetNumber off = FirstOffsetNumber; off <= maxoff; off = OffsetNumberNext(off))
+        {
+            ItemId iid = PageGetItemId(page, off);
+            PgvHnswElemHdr *etup = (PgvHnswElemHdr *)PageGetItem(page, iid);
+
+            if (etup->type != 1)
+                continue;
+            assert(etup->deleted == 0);
+            assert(etup->heaptids[0].ip_posid != 0);
+            /* None of the 4 dead TIDs may appear on disk. */
+            {
+                uint32_t hb = ((uint32_t)etup->heaptids[0].ip_blkid.bi_hi << 16) |
+                              etup->heaptids[0].ip_blkid.bi_lo;
+                assert(hb != 50 && hb != 54 && hb != 65 && hb != 81);
+            }
+            if (blk == meta->entryBlkno && off == meta->entryOffno)
+            {
+                assert(etup->level == 2);
+                entry_found = true;
+            }
+            live_blks[live_seen] = blk;
+            live_offs[live_seen] = off;
+            live_lvs[live_seen] = etup->level;
+            live_seen++;
+        }
+    }
+    assert(live_seen == N - 4 && entry_found);
+
+    /* Pass 2: verify every neighbor tuple (zero dangling, full L0, valid levels, level1_unlinked==0). */
+    for (uint32_t blk = 1; blk <= data_pages; blk++)
+    {
+        Page page = (Page)chain_test_pages[blk];
+        OffsetNumber maxoff = PageGetMaxOffsetNumber(page);
+
+        for (OffsetNumber off = FirstOffsetNumber; off <= maxoff; off = OffsetNumberNext(off))
+        {
+            ItemId iid = PageGetItemId(page, off);
+            PgvHnswElemHdr *etup = (PgvHnswElemHdr *)PageGetItem(page, iid);
+            uint32_t nblk;
+            OffsetNumber noff;
+            Page npage;
+            PgvHnswNeighHdr *ntup;
+            PgvItemPointer *slots;
+
+            if (etup->type != 1)
+                continue;
+            nblk = test_pointer_block(&etup->neighbortid);
+            noff = etup->neighbortid.ip_posid;
+            assert(nblk >= 1 && nblk <= data_pages);
+            npage = (Page)chain_test_pages[nblk];
+            ntup = (PgvHnswNeighHdr *)PageGetItem(npage, PageGetItemId(npage, noff));
+            assert(ntup->type == 2 && ntup->count == (etup->level + 2) * M);
+            slots = (PgvItemPointer *)((char *)ntup + sizeof(*ntup));
+
+            /* pgvector NeedsUpdated() line 215 check: last L0 slot MUST be valid. */
+            assert(slots[ntup->count - 1].ip_posid != 0);
+
+            /* Check upper levels and level-1 linkage. */
+            for (int lv = etup->level; lv >= 1; lv--)
+            {
+                int base = (etup->level - lv) * M;
+                int lv_valid = 0;
+
+                for (int s = 0; s < M; s++)
+                {
+                    if (slots[base + s].ip_posid == 0)
+                        continue;
+                    {
+                        uint32_t tb = test_pointer_block(&slots[base + s]);
+                        uint16_t to = slots[base + s].ip_posid;
+                        bool matched = false;
+
+                        assert(!(tb == blk && to == off));
+                        for (size_t k = 0; k < live_seen; k++)
+                        {
+                            if (live_blks[k] == tb && live_offs[k] == to)
+                            {
+                                assert(live_lvs[k] >= lv);
+                                matched = true;
+                                break;
+                            }
+                        }
+                        assert(matched);
+                        lv_valid++;
+                    }
+                }
+                if (lv == 1)
+                    assert(lv_valid >= 1); /* level1_unlinked == 0 */
+            }
+
+            /* Check all 2*M level-0 slots point to distinct live non-self elements. */
+            {
+                int l0_base = etup->level * M;
+                for (int s = 0; s < MAXM0; s++)
+                {
+                    uint32_t tb = test_pointer_block(&slots[l0_base + s]);
+                    uint16_t to = slots[l0_base + s].ip_posid;
+                    bool matched = false;
+
+                    assert(to != 0 && !(tb == blk && to == off));
+                    for (size_t k = 0; k < live_seen; k++)
+                    {
+                        if (live_blks[k] == tb && live_offs[k] == to)
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    assert(matched);
+                    for (int p = 0; p < s; p++)
+                        assert(!(test_pointer_block(&slots[l0_base + p]) == tb &&
+                                 slots[l0_base + p].ip_posid == to));
+                }
+            }
+        }
+    }
+
+    hnsw_conc_filter_free(&filter);
+    BufFileClose(&table_file);
+    fixture_close(&f);
+    puts("PASS concurrent filter disk pages end-to-end (zero dead links, full L0, level1_unlinked=0, entrypoint replaced)");
+}
+
 /* B2: deterministic targeted cases covering every repair branch:
  * m2b, m3, m3b, m5, m5b, m6, m7, m8. */
 static void
@@ -2865,6 +3148,7 @@ main(int argc, char **argv)
     test_read_window_matches_direct_reads();
     test_row_reader_reserves_records();
     test_conc_filter_2hop_and_chains();
+    test_conc_filter_disk_pages_end_to_end();
     test_conc_filter_repair_branches();
     test_conc_filter_random_properties();
     puts("hnsw converter preflight fixtures: ok");
