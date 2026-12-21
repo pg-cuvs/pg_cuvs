@@ -2293,8 +2293,120 @@ static void test_connectivity_file_path(void)
     puts("PASS connectivity file adapter, directed-miss RED fixture, automatic file spill");
 }
 
-/* B2: deterministic targeted cases covering level-0 repair branches
- * (linear fallback m2b and 2-pass transitive closure m3/m3b). */
+static void
+test_conc_filter_2hop_and_chains(void)
+{
+    enum { N = 24, M = 4, MAXM0 = 8, MAXLV = 2 };
+    ElemDesc elems[N] = {{0}};
+    HnswConcFilter f;
+    /* Node 1 is the sole level-2 node (original entrypoint); 3, 7, 11 are level 1. */
+    const int levels[N] = {
+        0, 2, 0, 1, 0, 0, 0, 1,
+        0, 0, 0, 1, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0
+    };
+
+    for (int i = 0; i < N; i++)
+    {
+        elems[i].level = levels[i];
+        elems[i].tid_encoded = cuvs_tid_encode((uint32_t)(10 + i), 1);
+        elems[i].lv0_count = MAXM0;
+        elems[i].lv0_links = malloc((size_t)MAXM0 * sizeof(int));
+        assert(elems[i].lv0_links != NULL);
+        for (int j = 0; j < MAXM0; j++)
+            elems[i].lv0_links[j] = (i + j + 1) % N;
+        if (levels[i] > 0)
+        {
+            elems[i].upper_links = calloc((size_t)levels[i], sizeof(int *));
+            elems[i].upper_counts = calloc((size_t)levels[i], sizeof(int));
+            assert(elems[i].upper_links && elems[i].upper_counts);
+            for (int lv = 0; lv < levels[i]; lv++)
+            {
+                elems[i].upper_links[lv] = malloc((size_t)M * sizeof(int));
+                assert(elems[i].upper_links[lv] != NULL);
+            }
+        }
+    }
+    /* Wire dead chain at level 0: node 2 -> 4 -> 5 -> {9, 10, 12, ...} */
+    elems[2].lv0_links[0] = 4;
+    elems[4].lv0_links[0] = 5;
+    elems[4].lv0_links[1] = 17;
+    elems[5].lv0_links[0] = 19;
+    /* Wire upper level-1 links: 1 <-> {3, 7, 11}; 3 <-> {1, 7}; 7 <-> {1, 3}; 11 <-> {1} */
+    elems[1].upper_counts[0] = 3;
+    elems[1].upper_links[0][0] = 3;
+    elems[1].upper_links[0][1] = 7;
+    elems[1].upper_links[0][2] = 11;
+    elems[1].upper_counts[1] = 0; /* sole level-2 node */
+    elems[3].upper_counts[0] = 2;
+    elems[3].upper_links[0][0] = 1;
+    elems[3].upper_links[0][1] = 7;
+    elems[7].upper_counts[0] = 2;
+    elems[7].upper_links[0][0] = 1;
+    elems[7].upper_links[0][1] = 3;
+    /* Node 11 only pointed to node 1 at level 1 — deleting node 1 tests 2-hop / peer relink! */
+    elems[11].upper_counts[0] = 1;
+    elems[11].upper_links[0][0] = 1;
+
+    /* Mark original entrypoint (1), level-1 node (3), and dead chain (4, 5) as DEAD. */
+    hnsw_conc_filter_init(&f, N, M, MAXM0, MAXLV, 1);
+    hnsw_conc_mark_dead(&f, 1);
+    hnsw_conc_mark_dead(&f, 3);
+    hnsw_conc_mark_dead(&f, 4);
+    hnsw_conc_mark_dead(&f, 5);
+    hnsw_conc_prepare_and_repair_elems(&f, elems, M);
+
+    assert(f.n_dead == 4 && f.n_live == 20);
+    assert(f.entry_replaced);
+    assert(f.max_level == 1 && f.entry_level == 1);
+    assert(!hnsw_conc_is_dead(&f, f.entry_node));
+    assert(levels[f.entry_node] == 1); /* 7 (first live level-1 neighbor of old ep 1) */
+    assert(f.entry_node == 7);
+
+    /* Replacement entrypoint 7 must inherit node 11 from dead entrypoint 1 at level 1. */
+    assert(elems[7].upper_counts[0] >= 1);
+    assert(hnsw_conc_vec_contains_int(elems[7].upper_links[0], elems[7].upper_counts[0], 11));
+    /* Node 11 lost its sole level-1 link (1) and must now point to live level-1 peer (7). */
+    assert(elems[11].upper_counts[0] == 1 && elems[11].upper_links[0][0] == 7);
+    /* Node 2 had dead chain 4 -> 5 -> 19 and 4 -> 17; verify 17 entered its level-0 links. */
+    assert(hnsw_conc_vec_contains_int(elems[2].lv0_links, elems[2].lv0_count, 17));
+
+    for (int i = 0; i < N; i++)
+    {
+        if (hnsw_conc_is_dead(&f, (uint64_t)i))
+            continue;
+        assert(elems[i].lv0_count == MAXM0);
+        for (int j = 0; j < elems[i].lv0_count; j++)
+        {
+            int nb = elems[i].lv0_links[j];
+            assert(nb >= 0 && nb < N && nb != i);
+            assert(!hnsw_conc_is_dead(&f, (uint64_t)nb));
+            for (int k = 0; k < j; k++)
+                assert(elems[i].lv0_links[k] != nb);
+        }
+        for (int lv = 1; lv <= elems[i].level; lv++)
+        {
+            int cnt = elems[i].upper_counts[lv - 1];
+            assert(cnt >= 1 && cnt <= M);
+            for (int j = 0; j < cnt; j++)
+            {
+                int nb = elems[i].upper_links[lv - 1][j];
+                assert(nb >= 0 && nb < N && nb != i);
+                assert(!hnsw_conc_is_dead(&f, (uint64_t)nb));
+                assert(elems[nb].level >= lv);
+                for (int k = 0; k < j; k++)
+                    assert(elems[i].upper_links[lv - 1][k] != nb);
+            }
+        }
+    }
+
+    hnsw_conc_filter_free(&f);
+    free_elem_descs(elems, N, MAXM0);
+    puts("PASS concurrent filter 2-hop repair, dead chains, upper levels, and entrypoint replacement");
+}
+
+/* B2: deterministic targeted cases covering every repair branch:
+ * m2b, m3, m3b, m5, m5b, m6, m7, m8. */
 static void
 test_conc_filter_repair_branches(void)
 {
@@ -2339,11 +2451,12 @@ test_conc_filter_repair_branches(void)
     }
 
     /* Case B (m3 + m3b): 3-dead-node chain requiring 2 transitive-closure passes
-     * at level 0 (ascending IDs: 1 -> 2 -> 3 -> 18). */
+     * at both level 0 and upper level 1 (ascending IDs: 1 -> 2 -> 3 -> 18). */
     {
-        enum { N = 20, M = 2, MAXM0 = 4, MAXLV = 0 };
+        enum { N = 20, M = 2, MAXM0 = 4, MAXLV = 1 };
         ElemDesc elems[N] = {{0}};
         HnswConcFilter f;
+        const int lv1_nodes[7] = {0, 1, 2, 3, 4, 5, 18};
 
         for (int i = 0; i < N; i++)
         {
@@ -2361,6 +2474,24 @@ test_conc_filter_repair_branches(void)
         elems[2].lv0_count = 1; elems[2].lv0_links[0] = 3;
         elems[3].lv0_count = 1; elems[3].lv0_links[0] = 18;
 
+        for (int idx = 0; idx < 7; idx++)
+        {
+            int u = lv1_nodes[idx];
+            elems[u].level = 1;
+            elems[u].upper_links = calloc(1, sizeof(int *));
+            elems[u].upper_counts = calloc(1, sizeof(int));
+            elems[u].upper_links[0] = malloc((size_t)M * sizeof(int));
+            assert(elems[u].upper_links && elems[u].upper_counts && elems[u].upper_links[0]);
+        }
+        /* Upper level-1 chain: 0 -> {4, 1}, 1 -> {2}, 2 -> {3}, 3 -> {18}. */
+        elems[0].upper_counts[0] = 2; elems[0].upper_links[0][0] = 4; elems[0].upper_links[0][1] = 1;
+        elems[1].upper_counts[0] = 1; elems[1].upper_links[0][0] = 2;
+        elems[2].upper_counts[0] = 1; elems[2].upper_links[0][0] = 3;
+        elems[3].upper_counts[0] = 1; elems[3].upper_links[0][0] = 18;
+        elems[4].upper_counts[0] = 1; elems[4].upper_links[0][0] = 5;
+        elems[5].upper_counts[0] = 1; elems[5].upper_links[0][0] = 18;
+        elems[18].upper_counts[0] = 1; elems[18].upper_links[0][0] = 0;
+
         hnsw_conc_filter_init(&f, N, M, MAXM0, MAXLV, 0);
         hnsw_conc_mark_dead(&f, 1);
         hnsw_conc_mark_dead(&f, 2);
@@ -2369,11 +2500,309 @@ test_conc_filter_repair_branches(void)
 
         /* Pass 0: d2(2) learns 18 from d3(3); Pass 1: d1(1) learns 18 from d2(2). */
         assert(hnsw_conc_vec_contains_int(elems[0].lv0_links, elems[0].lv0_count, 18));
+        assert(hnsw_conc_vec_contains_int(elems[0].upper_links[0], elems[0].upper_counts[0], 18));
         hnsw_conc_filter_free(&f);
         free_elem_descs(elems, N, MAXM0);
     }
 
-    puts("PASS concurrent filter repair branches (m2b, m3, m3b)");
+    /* Case C (m5 + m5b): invalid lower-level live neighbor at level 1 must
+     * trigger repair (m5) and be filtered out inside the repair loop (m5b). */
+    {
+        enum { N = 12, M = 4, MAXM0 = 8, MAXLV = 1 };
+        ElemDesc elems[N] = {{0}};
+        HnswConcFilter f;
+
+        for (int i = 0; i < N; i++)
+        {
+            elems[i].lv0_links = malloc((size_t)MAXM0 * sizeof(int));
+            assert(elems[i].lv0_links != NULL);
+            elems[i].lv0_count = MAXM0;
+            for (int j = 0; j < MAXM0; j++)
+                elems[i].lv0_links[j] = (i + j + 1) % N;
+            if (i <= 4)
+            {
+                elems[i].level = 1;
+                elems[i].upper_links = calloc(1, sizeof(int *));
+                elems[i].upper_counts = calloc(1, sizeof(int));
+                elems[i].upper_links[0] = malloc((size_t)M * sizeof(int));
+                assert(elems[i].upper_links && elems[i].upper_counts && elems[i].upper_links[0]);
+            }
+        }
+        /* Node 5 is level 0 (live); node 4 is dead (level 1). */
+        elems[0].upper_counts[0] = 3;
+        elems[0].upper_links[0][0] = 1; elems[0].upper_links[0][1] = 2; elems[0].upper_links[0][2] = 3;
+        /* Node 1 has NO dead upper neighbors — only invalid level-0 node 5 triggers repair (m5). */
+        elems[1].upper_counts[0] = 2;
+        elems[1].upper_links[0][0] = 0; elems[1].upper_links[0][1] = 5;
+        /* Node 2 has dead neighbor 4 AND invalid level-0 node 5 — exercises repair loop filter (m5b). */
+        elems[2].upper_counts[0] = 3;
+        elems[2].upper_links[0][0] = 4; elems[2].upper_links[0][1] = 5; elems[2].upper_links[0][2] = 0;
+        elems[3].upper_counts[0] = 1; elems[3].upper_links[0][0] = 0;
+        elems[4].upper_counts[0] = 1; elems[4].upper_links[0][0] = 3;
+
+        hnsw_conc_filter_init(&f, N, M, MAXM0, MAXLV, 0);
+        hnsw_conc_mark_dead(&f, 4);
+        hnsw_conc_prepare_and_repair_elems(&f, elems, M);
+
+        assert(!hnsw_conc_vec_contains_int(elems[1].upper_links[0], elems[1].upper_counts[0], 5));
+        assert(!hnsw_conc_vec_contains_int(elems[2].upper_links[0], elems[2].upper_counts[0], 5));
+        for (int u = 0; u <= 3; u++)
+            for (int k = 0; k < elems[u].upper_counts[0]; k++)
+                assert(elems[elems[u].upper_links[0][k]].level >= 1);
+        hnsw_conc_filter_free(&f);
+        free_elem_descs(elems, N, MAXM0);
+    }
+
+    /* Case D (m6 + m8): replacement entrypoint inherits dead entrypoint's live
+     * upper links even when new_ep has no dead neighbors and target is already
+     * reachable via another live path. */
+    {
+        enum { N = 12, M = 4, MAXM0 = 8, MAXLV = 1 };
+        ElemDesc elems[N] = {{0}};
+        HnswConcFilter f;
+
+        for (int i = 0; i < N; i++)
+        {
+            elems[i].lv0_links = malloc((size_t)MAXM0 * sizeof(int));
+            assert(elems[i].lv0_links != NULL);
+            elems[i].lv0_count = MAXM0;
+            for (int j = 0; j < MAXM0; j++)
+                elems[i].lv0_links[j] = (i + j + 1) % N;
+            if (i >= 1 && i <= 4)
+            {
+                elems[i].level = 1;
+                elems[i].upper_links = calloc(1, sizeof(int *));
+                elems[i].upper_counts = calloc(1, sizeof(int));
+                elems[i].upper_links[0] = malloc((size_t)M * sizeof(int));
+                assert(elems[i].upper_links && elems[i].upper_counts && elems[i].upper_links[0]);
+            }
+        }
+        /* Old entrypoint 1 (dead) links to {2, 4}; finalize picks 2 as new_ep.
+         * Node 2 links ONLY to live node 3 (no dead neighbor!). 3 links to {4, 2}. */
+        elems[1].upper_counts[0] = 2; elems[1].upper_links[0][0] = 2; elems[1].upper_links[0][1] = 4;
+        elems[2].upper_counts[0] = 1; elems[2].upper_links[0][0] = 3;
+        elems[3].upper_counts[0] = 2; elems[3].upper_links[0][0] = 4; elems[3].upper_links[0][1] = 2;
+        elems[4].upper_counts[0] = 1; elems[4].upper_links[0][0] = 3;
+
+        hnsw_conc_filter_init(&f, N, M, MAXM0, MAXLV, 1);
+        hnsw_conc_mark_dead(&f, 1);
+        hnsw_conc_prepare_and_repair_elems(&f, elems, M);
+
+        assert(f.entry_replaced && f.entry_node == 2);
+        assert(hnsw_conc_vec_contains_int(elems[2].upper_links[0], elems[2].upper_counts[0], 3));
+        assert(hnsw_conc_vec_contains_int(elems[2].upper_links[0], elems[2].upper_counts[0], 4));
+        hnsw_conc_filter_free(&f);
+        free_elem_descs(elems, N, MAXM0);
+    }
+
+    /* Case E (m7): upper-level node whose sole dead neighbor only points back
+     * to itself ends with out_n == 0 and must relink to a live peer. */
+    {
+        enum { N = 12, M = 4, MAXM0 = 8, MAXLV = 1 };
+        ElemDesc elems[N] = {{0}};
+        HnswConcFilter f;
+
+        for (int i = 0; i < N; i++)
+        {
+            elems[i].lv0_links = malloc((size_t)MAXM0 * sizeof(int));
+            assert(elems[i].lv0_links != NULL);
+            elems[i].lv0_count = MAXM0;
+            for (int j = 0; j < MAXM0; j++)
+                elems[i].lv0_links[j] = (i + j + 1) % N;
+            if (i >= 1 && i <= 4)
+            {
+                elems[i].level = 1;
+                elems[i].upper_links = calloc(1, sizeof(int *));
+                elems[i].upper_counts = calloc(1, sizeof(int));
+                elems[i].upper_links[0] = malloc((size_t)M * sizeof(int));
+                assert(elems[i].upper_links && elems[i].upper_counts && elems[i].upper_links[0]);
+            }
+        }
+        /* Dead node 2 -> {3} only; live node 3 -> {2} only -> 2-hop yields only self! */
+        elems[1].upper_counts[0] = 2; elems[1].upper_links[0][0] = 3; elems[1].upper_links[0][1] = 4;
+        elems[2].upper_counts[0] = 1; elems[2].upper_links[0][0] = 3;
+        elems[3].upper_counts[0] = 1; elems[3].upper_links[0][0] = 2;
+        elems[4].upper_counts[0] = 1; elems[4].upper_links[0][0] = 1;
+
+        hnsw_conc_filter_init(&f, N, M, MAXM0, MAXLV, 1);
+        hnsw_conc_mark_dead(&f, 2);
+        hnsw_conc_prepare_and_repair_elems(&f, elems, M);
+
+        assert(elems[3].upper_counts[0] == 1);
+        assert(elems[3].upper_links[0][0] == 1 || elems[3].upper_links[0][0] == 4);
+        hnsw_conc_filter_free(&f);
+        free_elem_descs(elems, N, MAXM0);
+    }
+
+    puts("PASS concurrent filter repair branches (m2b, m3, m3b, m5, m5b, m6, m7, m8)");
+}
+
+/* B2: fixed-seed deterministic randomized property test over 2,000 graphs,
+ * asserting zero dead/self/dup links, full L0, valid upper levels,
+ * peer_unlinked == 0, and valid entrypoint across every single graph. */
+static void
+test_conc_filter_random_properties(void)
+{
+    uint32_t rng = 0x57425331u;
+    const int m_choices[3] = {2, 4, 8};
+    unsigned total_entry_replaced = 0;
+
+    for (int trial = 0; trial < 2000; trial++)
+    {
+        int n = 6 + (int)(test_window_rand(&rng) % 59); /* 6..64 */
+        int m = m_choices[test_window_rand(&rng) % 3];
+        int maxM0 = 2 * m;
+        int max_lv = 0;
+        int ep = 0;
+        ElemDesc *elems = calloc((size_t)n, sizeof(ElemDesc));
+        HnswConcFilter f;
+        uint32_t dead_pct = test_window_rand(&rng) % 71; /* 0..70% */
+        bool kill_ep = (test_window_rand(&rng) % 2) == 0;
+        bool inject_bad_lv = (trial % 10) == 0;
+        int lv_peers[4] = {0, 0, 0, 0};
+
+        assert(elems != NULL);
+        for (int i = 0; i < n; i++)
+        {
+            uint32_t r = test_window_rand(&rng) % 100;
+            int lv = (r < 4) ? 3 : (r < 14) ? 2 : (r < 34) ? 1 : 0;
+
+            elems[i].level = lv;
+            elems[i].tid_encoded = cuvs_tid_encode((uint32_t)(1000 + i), 1);
+            if (lv > max_lv)
+            {
+                max_lv = lv;
+                ep = i;
+            }
+            elems[i].lv0_links = malloc((size_t)maxM0 * sizeof(int));
+            assert(elems[i].lv0_links != NULL);
+            {
+                int want = (int)(test_window_rand(&rng) % (uint32_t)(maxM0 + 1));
+                int c = 0;
+
+                for (int tries = 0; tries < want * 3 && c < want; tries++)
+                {
+                    int nb = (int)(test_window_rand(&rng) % (uint32_t)n);
+                    if (nb != i && !hnsw_conc_vec_contains_int(elems[i].lv0_links, c, nb))
+                        elems[i].lv0_links[c++] = nb;
+                }
+                elems[i].lv0_count = c;
+            }
+            if (lv > 0)
+            {
+                elems[i].upper_links = calloc((size_t)lv, sizeof(int *));
+                elems[i].upper_counts = calloc((size_t)lv, sizeof(int));
+                assert(elems[i].upper_links && elems[i].upper_counts);
+                for (int l = 0; l < lv; l++)
+                {
+                    elems[i].upper_links[l] = malloc((size_t)m * sizeof(int));
+                    assert(elems[i].upper_links[l] != NULL);
+                }
+            }
+        }
+        /* Populate upper-level links. */
+        for (int i = 0; i < n; i++)
+        {
+            for (int lv = 1; lv <= elems[i].level; lv++)
+            {
+                int want = (int)(test_window_rand(&rng) % (uint32_t)(m + 1));
+                int c = 0;
+
+                for (int tries = 0; tries < want * 4 && c < want; tries++)
+                {
+                    int nb = (int)(test_window_rand(&rng) % (uint32_t)n);
+                    if (nb == i)
+                        continue;
+                    if (elems[nb].level >= lv || (inject_bad_lv && c == 0 && elems[nb].level < lv))
+                    {
+                        if (!hnsw_conc_vec_contains_int(elems[i].upper_links[lv - 1], c, nb))
+                            elems[i].upper_links[lv - 1][c++] = nb;
+                    }
+                }
+                elems[i].upper_counts[lv - 1] = c;
+            }
+        }
+
+        hnsw_conc_filter_init(&f, (uint64_t)n, m, maxM0, max_lv, (uint32_t)ep);
+        for (int i = 0; i < n; i++)
+        {
+            if (i == ep)
+            {
+                if (kill_ep && dead_pct > 0)
+                    hnsw_conc_mark_dead(&f, (uint64_t)i);
+            }
+            else if ((test_window_rand(&rng) % 100) < dead_pct)
+            {
+                hnsw_conc_mark_dead(&f, (uint64_t)i);
+            }
+        }
+        hnsw_conc_prepare_and_repair_elems(&f, elems, m);
+
+        if (f.n_live > 0)
+        {
+            int lv0_target = (f.n_live - 1 < (uint64_t)maxM0) ? (int)(f.n_live - 1) : maxM0;
+            int obs_max_lv = 0;
+
+            if (f.entry_replaced)
+                total_entry_replaced++;
+
+            assert(!hnsw_conc_is_dead(&f, f.entry_node));
+            for (int i = 0; i < n; i++)
+            {
+                if (hnsw_conc_is_dead(&f, (uint64_t)i))
+                    continue;
+                if (elems[i].level > obs_max_lv)
+                    obs_max_lv = elems[i].level;
+                for (int lv = 1; lv <= elems[i].level && lv < 4; lv++)
+                    lv_peers[lv]++;
+            }
+            assert(elems[f.entry_node].level == obs_max_lv);
+            assert((int)f.max_level == obs_max_lv);
+            assert((int)f.entry_level == obs_max_lv);
+
+            if (f.n_dead > 0)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    if (hnsw_conc_is_dead(&f, (uint64_t)i))
+                        continue;
+                    assert(elems[i].lv0_count == lv0_target);
+                    for (int j = 0; j < elems[i].lv0_count; j++)
+                    {
+                        int nb = elems[i].lv0_links[j];
+                        assert(nb >= 0 && nb < n && nb != i);
+                        assert(!hnsw_conc_is_dead(&f, (uint64_t)nb));
+                        for (int k = 0; k < j; k++)
+                            assert(elems[i].lv0_links[k] != nb);
+                    }
+                    for (int lv = 1; lv <= elems[i].level; lv++)
+                    {
+                        int cnt = elems[i].upper_counts[lv - 1];
+                        assert(cnt >= 0 && cnt <= m);
+                        if (lv < 4 && lv_peers[lv] >= 2)
+                            assert(cnt >= 1);
+                        for (int j = 0; j < cnt; j++)
+                        {
+                            int nb = elems[i].upper_links[lv - 1][j];
+                            assert(nb >= 0 && nb < n && nb != i);
+                            assert(!hnsw_conc_is_dead(&f, (uint64_t)nb));
+                            assert(elems[nb].level >= lv);
+                            for (int k = 0; k < j; k++)
+                                assert(elems[i].upper_links[lv - 1][k] != nb);
+                        }
+                    }
+                }
+            }
+        }
+
+        hnsw_conc_filter_free(&f);
+        free_elem_descs(elems, (size_t)n, (size_t)maxM0);
+        free(elems);
+    }
+
+    assert(total_entry_replaced > 500);
+    printf("PASS concurrent filter fixed-seed property test (2000 graphs, ep_replaced=%u)\n",
+           total_entry_replaced);
 }
 
 int
@@ -2435,7 +2864,9 @@ main(int argc, char **argv)
     test_rejects_malformed_upper_links_and_overflow();
     test_read_window_matches_direct_reads();
     test_row_reader_reserves_records();
+    test_conc_filter_2hop_and_chains();
     test_conc_filter_repair_branches();
+    test_conc_filter_random_properties();
     puts("hnsw converter preflight fixtures: ok");
     return 0;
 }
