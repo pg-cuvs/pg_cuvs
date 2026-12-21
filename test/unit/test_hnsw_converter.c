@@ -3047,6 +3047,63 @@ test_location_table_memory_and_spill(void)
     puts("PASS location table in-memory budget, BufFile spill fallback, OOM fallback, and bit-for-bit page parity (heap + filtered source)");
 }
 
+/* Helper: verify top-down upper-layer reachability on ElemDesc[] from
+ * (entry_node, max_level) via descending upper-layer edges only. */
+static uint64_t
+test_count_unreachable_upper_elems(const ElemDesc *elems, const HnswConcFilter *f)
+{
+    uint64_t unreachable = 0;
+    uint8_t *seen;
+    uint32_t *stack;
+    size_t sp = 0;
+
+    if (f->n_live == 0 || f->max_level == 0)
+        return 0;
+    seen = calloc((size_t)f->n_orig, 1);
+    stack = malloc((size_t)f->n_orig * sizeof(uint32_t));
+    assert(seen != NULL && stack != NULL);
+
+    seen[f->entry_node] = f->max_level;
+    stack[sp++] = f->entry_node;
+    while (sp > 0)
+    {
+        uint32_t u = stack[--sp];
+        uint8_t max_l = seen[u];
+
+        for (int lv = 1; lv <= (int)max_l && lv <= elems[u].level; lv++)
+        {
+            int cnt = elems[u].upper_counts ? elems[u].upper_counts[lv - 1] : 0;
+            const int *links = (elems[u].upper_links && elems[u].upper_links[lv - 1])
+                ? elems[u].upper_links[lv - 1] : NULL;
+
+            for (int k = 0; k < cnt && links; k++)
+            {
+                int v = links[k];
+
+                assert(v >= 0 && (uint64_t)v < f->n_orig);
+                assert(!hnsw_conc_is_dead(f, (uint64_t)v));
+                assert(elems[v].level >= lv);
+                if (seen[v] < (uint8_t)lv)
+                {
+                    seen[v] = (uint8_t)lv;
+                    stack[sp++] = (uint32_t)v;
+                }
+            }
+        }
+    }
+
+    for (uint64_t i = 0; i < f->n_orig; i++)
+    {
+        if (hnsw_conc_is_dead(f, i))
+            continue;
+        if (elems[i].level >= 1 && seen[i] < (uint8_t)elems[i].level)
+            unreachable++;
+    }
+    free(seen);
+    free(stack);
+    return unreachable;
+}
+
 /* Helper: inspect raw PG HNSW pages written into chain_test_pages[0..data_pages]
  * and assert every structural invariant, live vectors, dead exclusion, full L0,
  * level1_unlinked==0, and top-down upper-layer reachability on disk pages. */
@@ -3375,7 +3432,7 @@ test_conc_filter_hnswlib_path_end_to_end(void)
     test_verify_written_pages((uint32_t)(N - 4), N - 4, DIM, M,
                               elems[filter.entry_node].elem_blkno,
                               elems[filter.entry_node].elem_offno,
-                              2, dead_blks, 4, 200, 13.0f, false);
+                              2, dead_blks, 4, 200, 13.0f, true);
 
     fclose(hf);
     hnsw_conc_filter_free(&filter);
@@ -3475,15 +3532,16 @@ test_conc_filter_cagra_ipc_path_end_to_end(void)
     test_verify_written_pages(data_pages, N - 4, DIM, M,
                               elems[filter.entry_node].elem_blkno,
                               elems[filter.entry_node].elem_offno,
-                              2, dead_blks, 4, 300, 11.0f, false);
+                              2, dead_blks, 4, 300, 11.0f, true);
 
     hnsw_conc_filter_free(&filter);
     free_elem_descs(elems, N, MAXM0);
     puts("PASS concurrent filter EXPORT_ADJACENCY path end-to-end (dead exclusion, packed layout, metapage, pages)");
 }
 
-/* B2: deterministic targeted cases covering every repair branch:
- * m2b, m3, m3b, m5, m5b, m6, m7, m8. */
+/* B2 + upper-layer reachability: deterministic targeted cases covering every
+ * repair branch: m2b, m3, m3b, m5, m5b, m6, m7, m8, plus top-down upper-layer
+ * reachability on both in-memory ElemDesc and disk-stream paths. */
 static void
 test_conc_filter_repair_branches(void)
 {
@@ -3560,7 +3618,8 @@ test_conc_filter_repair_branches(void)
             elems[u].upper_links[0] = malloc((size_t)M * sizeof(int));
             assert(elems[u].upper_links && elems[u].upper_counts && elems[u].upper_links[0]);
         }
-        /* Upper level-1 chain: 0 -> {4, 1}, 1 -> {2}, 2 -> {3}, 3 -> {18}. */
+        /* Upper level-1 chain: 0 -> {4, 1}, 1 -> {2}, 2 -> {3}, 3 -> {18}.
+         * Keep 18 already reachable via 0 -> 4 -> 5 -> 18 so reachability patching is idle. */
         elems[0].upper_counts[0] = 2; elems[0].upper_links[0][0] = 4; elems[0].upper_links[0][1] = 1;
         elems[1].upper_counts[0] = 1; elems[1].upper_links[0][0] = 2;
         elems[2].upper_counts[0] = 1; elems[2].upper_links[0][0] = 3;
@@ -3578,6 +3637,7 @@ test_conc_filter_repair_branches(void)
         /* Pass 0: d2(2) learns 18 from d3(3); Pass 1: d1(1) learns 18 from d2(2). */
         assert(hnsw_conc_vec_contains_int(elems[0].lv0_links, elems[0].lv0_count, 18));
         assert(hnsw_conc_vec_contains_int(elems[0].upper_links[0], elems[0].upper_counts[0], 18));
+        assert(f.upper_patch_count == 0);
         hnsw_conc_filter_free(&f);
         free_elem_descs(elems, N, MAXM0);
     }
@@ -3655,7 +3715,8 @@ test_conc_filter_repair_branches(void)
             }
         }
         /* Old entrypoint 1 (dead) links to {2, 4}; finalize picks 2 as new_ep.
-         * Node 2 links ONLY to live node 3 (no dead neighbor!). 3 links to {4, 2}. */
+         * Node 2 links ONLY to live node 3 (no dead neighbor!). 3 links to {4, 2}
+         * so 4 is already reachable from 2 without reachability patching. */
         elems[1].upper_counts[0] = 2; elems[1].upper_links[0][0] = 2; elems[1].upper_links[0][1] = 4;
         elems[2].upper_counts[0] = 1; elems[2].upper_links[0][0] = 3;
         elems[3].upper_counts[0] = 2; elems[3].upper_links[0][0] = 4; elems[3].upper_links[0][1] = 2;
@@ -3666,6 +3727,7 @@ test_conc_filter_repair_branches(void)
         hnsw_conc_prepare_and_repair_elems(&f, elems, M);
 
         assert(f.entry_replaced && f.entry_node == 2);
+        assert(f.upper_patch_count == 0);
         assert(hnsw_conc_vec_contains_int(elems[2].upper_links[0], elems[2].upper_counts[0], 3));
         assert(hnsw_conc_vec_contains_int(elems[2].upper_links[0], elems[2].upper_counts[0], 4));
         hnsw_conc_filter_free(&f);
@@ -3695,7 +3757,8 @@ test_conc_filter_repair_branches(void)
                 assert(elems[i].upper_links && elems[i].upper_counts && elems[i].upper_links[0]);
             }
         }
-        /* Dead node 2 -> {3} only; live node 3 -> {2} only -> 2-hop yields only self! */
+        /* Entry 1 -> {3, 4} already reaches all live level-1 nodes.
+         * Dead node 2 -> {3} only; live node 3 -> {2} only -> 2-hop yields only self! */
         elems[1].upper_counts[0] = 2; elems[1].upper_links[0][0] = 3; elems[1].upper_links[0][1] = 4;
         elems[2].upper_counts[0] = 1; elems[2].upper_links[0][0] = 3;
         elems[3].upper_counts[0] = 1; elems[3].upper_links[0][0] = 2;
@@ -3705,24 +3768,428 @@ test_conc_filter_repair_branches(void)
         hnsw_conc_mark_dead(&f, 2);
         hnsw_conc_prepare_and_repair_elems(&f, elems, M);
 
+        assert(f.upper_patch_count == 0);
         assert(elems[3].upper_counts[0] == 1);
         assert(elems[3].upper_links[0][0] == 1 || elems[3].upper_links[0][0] == 4);
         hnsw_conc_filter_free(&f);
         free_elem_descs(elems, N, MAXM0);
     }
 
-    puts("PASS concurrent filter repair branches (m2b, m3, m3b, m5, m5b, m6, m7, m8)");
+    /* Case F1 (upper reachability, free-slot bridge): dead level-2 node 1 was
+     * the sole descending path (0,lv2)->(1,lv2)->(1,lv1)->(3,lv1) to live node 3. */
+    {
+        enum { N = 16, M = 2, MAXM0 = 4, MAXLV = 2 };
+        ElemDesc elems[N] = {{0}};
+        HnswConcFilter f;
+        CuvsConnectivity conn;
+
+        for (int i = 0; i < N; i++)
+        {
+            elems[i].lv0_links = malloc((size_t)MAXM0 * sizeof(int));
+            assert(elems[i].lv0_links != NULL);
+            elems[i].lv0_count = MAXM0;
+            for (int j = 0; j < MAXM0; j++)
+                elems[i].lv0_links[j] = (i + j + 1) % N;
+            if (i <= 3)
+            {
+                int lv = (i <= 1) ? 2 : 1;
+                elems[i].level = lv;
+                elems[i].upper_links = calloc((size_t)lv, sizeof(int *));
+                elems[i].upper_counts = calloc((size_t)lv, sizeof(int));
+                assert(elems[i].upper_links && elems[i].upper_counts);
+                for (int l = 0; l < lv; l++)
+                {
+                    elems[i].upper_links[l] = malloc((size_t)M * sizeof(int));
+                    assert(elems[i].upper_links[l] != NULL);
+                }
+            }
+        }
+        elems[0].upper_counts[1] = 1; elems[0].upper_links[1][0] = 1;
+        elems[1].upper_counts[1] = 1; elems[1].upper_links[1][0] = 0;
+        elems[0].upper_counts[0] = 1; elems[0].upper_links[0][0] = 2;
+        elems[2].upper_counts[0] = 1; elems[2].upper_links[0][0] = 0;
+        elems[1].upper_counts[0] = 1; elems[1].upper_links[0][0] = 3;
+        elems[3].upper_counts[0] = 1; elems[3].upper_links[0][0] = 2;
+
+        hnsw_conc_filter_init(&f, N, M, MAXM0, MAXLV, 0);
+        hnsw_conc_mark_dead(&f, 1);
+        hnsw_conc_prepare_and_repair_elems(&f, elems, M);
+
+        assert(f.upper_patch_count >= 1);
+        assert(test_count_unreachable_upper_elems(elems, &f) == 0);
+        conn = hnsw_check_elements_filtered(elems, &f);
+        assert(conn.available == CUVS_CONNECTIVITY_MEASURED && conn.unreachable == 0);
+        hnsw_conc_filter_free(&f);
+        free_elem_descs(elems, N, MAXM0);
+    }
+
+    /* Case F2 (upper reachability, non-tree-edge replacement at M = 1):
+     * {0<->1} and {2<->3} are disjoint full cycles of degree M=1. */
+    {
+        enum { N = 10, M = 1, MAXM0 = 2, MAXLV = 1 };
+        ElemDesc elems[N] = {{0}};
+        HnswConcFilter f;
+
+        for (int i = 0; i < N; i++)
+        {
+            elems[i].lv0_links = malloc((size_t)MAXM0 * sizeof(int));
+            assert(elems[i].lv0_links != NULL);
+            elems[i].lv0_count = MAXM0;
+            elems[i].lv0_links[0] = (i + 1) % N;
+            elems[i].lv0_links[1] = (i + 2) % N;
+            if (i <= 4)
+            {
+                elems[i].level = 1;
+                elems[i].upper_links = calloc(1, sizeof(int *));
+                elems[i].upper_counts = calloc(1, sizeof(int));
+                elems[i].upper_links[0] = malloc((size_t)M * sizeof(int));
+                assert(elems[i].upper_links && elems[i].upper_counts && elems[i].upper_links[0]);
+            }
+        }
+        elems[0].upper_counts[0] = 1; elems[0].upper_links[0][0] = 1;
+        elems[1].upper_counts[0] = 1; elems[1].upper_links[0][0] = 0;
+        elems[2].upper_counts[0] = 1; elems[2].upper_links[0][0] = 3;
+        elems[3].upper_counts[0] = 1; elems[3].upper_links[0][0] = 2;
+        elems[4].upper_counts[0] = 1; elems[4].upper_links[0][0] = 2;
+
+        hnsw_conc_filter_init(&f, N, M, MAXM0, MAXLV, 0);
+        hnsw_conc_mark_dead(&f, 4);
+        hnsw_conc_prepare_and_repair_elems(&f, elems, M);
+
+        assert(f.upper_patch_count >= 1);
+        assert(test_count_unreachable_upper_elems(elems, &f) == 0);
+        for (int u = 0; u <= 3; u++)
+            assert(elems[u].upper_counts[0] == 1);
+        hnsw_conc_filter_free(&f);
+        free_elem_descs(elems, N, MAXM0);
+    }
+
+    /* Case G (disk-stream upper reachability end-to-end): same level-2 -> dead -> level-1
+     * topology serialized to disk files and verified on raw PG pages. */
+    {
+        enum { N = 16, DIM = 4, M = 2, MAXM0 = 4, MAXLV = 2 };
+        const int levels[N] = {2, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        const uint32_t dead_blks[1] = {401};
+        Fixture fx = {make_temp_fd(), make_temp_fd()};
+        HnswLocationTable locations = {0};
+        HnswConcFilter filter;
+        HnswlibHeader hdr = {0}, parsed;
+        CuvsTidsHeader tids_hdr = {0}, parsed_tids;
+        CuvsConnectivity conn = {0};
+        uint64_t tids[N];
+        size_t row_bytes = (size_t)(1 + MAXM0) * sizeof(int) +
+                           (size_t)DIM * sizeof(float) + sizeof(size_t);
+        char *raw = calloc(1, row_bytes);
+        char error[256] = {0};
+        HnswNodeLocation last_loc, ep_loc;
+        uint32_t data_pages;
+
+        assert(raw != NULL);
+        hdr.maxElements = hdr.curElementCount = N;
+        hdr.sizeDataPerElement = row_bytes;
+        hdr.offsetLevel0 = 0;
+        hdr.offsetData = (size_t)(1 + MAXM0) * sizeof(int);
+        hdr.labelOffset = hdr.offsetData + (size_t)DIM * sizeof(float);
+        hdr.maxlevel = MAXLV;
+        hdr.enterpointNode = 0;
+        hdr.maxM = hdr.M = M;
+        hdr.maxM0 = MAXM0;
+        hdr.mult = 1.0;
+        hdr.efConstruction = 64;
+        assert(write(fx.hnsw_fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr));
+
+        for (int node = 0; node < N; node++)
+        {
+            int cnt = MAXM0;
+            int links[MAXM0];
+            size_t label = (size_t)node;
+            for (int j = 0; j < MAXM0; j++)
+                links[j] = (node + j + 1) % N;
+            memset(raw, 0, row_bytes);
+            memcpy(raw, &cnt, sizeof(cnt));
+            memcpy(raw + sizeof(cnt), links, sizeof(links));
+            for (int d = 0; d < DIM; d++)
+            {
+                float val = (float)node * 5.0f + (float)d;
+                memcpy(raw + hdr.offsetData + (size_t)d * sizeof(float), &val, sizeof(val));
+            }
+            memcpy(raw + hdr.labelOffset, &label, sizeof(label));
+            assert(write(fx.hnsw_fd, raw, row_bytes) == (ssize_t)row_bytes);
+            tids[node] = cuvs_tid_encode((uint32_t)(400 + node), 1);
+        }
+        free(raw);
+
+        for (int node = 0; node < N; node++)
+        {
+            uint32_t bytes = (uint32_t)(levels[node] * (M + 1) * sizeof(int));
+            assert(write(fx.hnsw_fd, &bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes));
+            if (levels[node] >= 1)
+            {
+                int rec1[1 + M] = {1, 0, 0};
+                if (node == 0) rec1[1] = 2;
+                else if (node == 1) rec1[1] = 3;
+                else if (node == 2) rec1[1] = 0;
+                else if (node == 3) rec1[1] = 2;
+                assert(write(fx.hnsw_fd, rec1, sizeof(rec1)) == (ssize_t)sizeof(rec1));
+            }
+            if (levels[node] >= 2)
+            {
+                int rec2[1 + M] = {1, (node == 0) ? 1 : 0, 0};
+                assert(write(fx.hnsw_fd, rec2, sizeof(rec2)) == (ssize_t)sizeof(rec2));
+            }
+        }
+        tids_hdr.magic = CUVS_TIDS_MAGIC;
+        tids_hdr.version = CUVS_TIDS_VERSION;
+        tids_hdr.n_vecs = N;
+        tids_hdr.dim = DIM;
+        tids_hdr.metric = CUVS_METRIC_L2;
+        tids_hdr.body_crc32 = cuvs_crc32(tids, sizeof(tids));
+        assert(write(fx.tids_fd, &tids_hdr, sizeof(tids_hdr)) == (ssize_t)sizeof(tids_hdr));
+        assert(write(fx.tids_fd, tids, sizeof(tids)) == (ssize_t)sizeof(tids));
+
+        assert(hnsw_file_preflight(fx.hnsw_fd, fx.tids_fd, N, DIM, CUVS_METRIC_L2,
+                                   4, false, 0, &parsed, &parsed_tids,
+                                   NULL, NULL, NULL, error, sizeof(error)));
+        hnsw_location_table_init(&locations, N);
+        hnsw_conc_filter_init(&filter, N, M, MAXM0, parsed.maxlevel, (uint32_t)parsed.enterpointNode);
+        hnsw_conc_mark_dead(&filter, 1);
+        chain_test_reset();
+        hnsw_conc_build_layout_and_dead_disk(fx.hnsw_fd, &parsed, M, DIM, 4,
+                                             false, &filter, &locations);
+        assert(filter.upper_patch_count >= 1);
+        assert(filter.upper_live_offsets == NULL); /* freed immediately after reachability */
+        hnsw_check_connectivity_filtered(fx.hnsw_fd, &parsed, M, &filter,
+                                         locations.mem_bytes, &conn);
+        assert(conn.available == CUVS_CONNECTIVITY_MEASURED && conn.unreachable == 0);
+        assert(hnsw_location_table_rewind(&locations, N));
+        assert(hnsw_location_table_lookup(&locations, (uint32_t)filter.last_live_node, &last_loc));
+        assert(hnsw_location_table_lookup(&locations, filter.entry_node, &ep_loc));
+        data_pages = hnsw_location_neigh_blkno(&last_loc);
+
+        chain_test_reset();
+        chain_test_nblocks = 0;
+        hnsw_write_disk_metapage_for_entry(TEST_OLD_REL, &parsed, filter.entry_node,
+                                           M, DIM, data_pages, true, &locations,
+                                           NULL, NULL, NULL, &conn);
+        hnsw_write_disk_pages_filtered(TEST_OLD_REL, fx.hnsw_fd, fx.tids_fd, &parsed,
+                                       M, N, DIM, 4, data_pages, true, false,
+                                       &locations, &filter);
+        test_verify_written_pages(data_pages, N - 1, DIM, M,
+                                  ep_loc.elem_blkno, ep_loc.elem_offno, 2,
+                                  dead_blks, 1, 400, 5.0f, true);
+
+        hnsw_conc_filter_free(&filter);
+        hnsw_location_table_close(&locations);
+        fixture_close(&fx);
+    }
+
+    puts("PASS concurrent filter repair branches (m2b, m3, m3b, m5, m5b, m6, m7, m8, upper reachability mem+disk)");
 }
 
-/* B2: fixed-seed deterministic randomized property test over 2,000 graphs,
- * asserting zero dead/self/dup links, full L0, valid upper levels,
- * peer_unlinked == 0, and valid entrypoint across every single graph. */
+/* R2: disk-stream reachability fixtures. A case is a small upper-level graph:
+ * levels[node], and per upper level lv (1-based) the neighbor list of each node
+ * (links[lv-1][node][0..cnt-1]). Node 0 is the entrypoint; `dead` is a
+ * level-0-only node whose death switches the filter on. */
+typedef struct DiskUpperCase
+{
+    int        n;               /* total nodes (<= 32) */
+    int        m;               /* upper-level degree */
+    int        max_level;
+    int        dead;
+    int        expect_patches;  /* exact patch count, or -1 for >= 1 */
+    int        levels[32];
+    int        cnt[3][32];
+    int        links[3][32][4];
+} DiskUpperCase;
+
+static void
+run_disk_upper_case(const DiskUpperCase *c)
+{
+    enum { DIM = 4 };
+    const int N = c->n, M = c->m, MAXM0 = 2 * c->m;
+    const uint32_t dead_blks[1] = {(uint32_t)(400 + c->dead)};
+    Fixture fx = {make_temp_fd(), make_temp_fd()};
+    HnswLocationTable locations = {0};
+    HnswConcFilter filter;
+    HnswlibHeader hdr = {0}, parsed;
+    CuvsTidsHeader tids_hdr = {0}, parsed_tids;
+    CuvsConnectivity conn = {0};
+    uint64_t tids[32];
+    size_t row_bytes = (size_t)(1 + MAXM0) * sizeof(int) +
+                       (size_t)DIM * sizeof(float) + sizeof(size_t);
+    char *raw = calloc(1, row_bytes);
+    char error[256] = {0};
+    HnswNodeLocation last_loc, ep_loc;
+    uint32_t data_pages;
+
+    assert(raw != NULL && N <= 32 && M <= 4 && c->max_level <= 3);
+    hdr.maxElements = hdr.curElementCount = (size_t)N;
+    hdr.sizeDataPerElement = row_bytes;
+    hdr.offsetLevel0 = 0;
+    hdr.offsetData = (size_t)(1 + MAXM0) * sizeof(int);
+    hdr.labelOffset = hdr.offsetData + (size_t)DIM * sizeof(float);
+    hdr.maxlevel = c->max_level;
+    hdr.enterpointNode = 0;
+    hdr.maxM = hdr.M = (size_t)M;
+    hdr.maxM0 = (size_t)MAXM0;
+    hdr.mult = 1.0;
+    hdr.efConstruction = 64;
+    assert(write(fx.hnsw_fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr));
+    for (int node = 0; node < N; node++)
+    {
+        int cnt = MAXM0;
+        int links[8];
+        size_t label = (size_t)node;
+
+        for (int j = 0; j < MAXM0; j++)
+            links[j] = (node + j + 1) % N;
+        memset(raw, 0, row_bytes);
+        memcpy(raw, &cnt, sizeof(cnt));
+        memcpy(raw + sizeof(cnt), links, (size_t)MAXM0 * sizeof(int));
+        for (int d = 0; d < DIM; d++)
+        {
+            float val = (float)node * 5.0f + (float)d;
+            memcpy(raw + hdr.offsetData + (size_t)d * sizeof(float), &val, sizeof(val));
+        }
+        memcpy(raw + hdr.labelOffset, &label, sizeof(label));
+        assert(write(fx.hnsw_fd, raw, row_bytes) == (ssize_t)row_bytes);
+        tids[node] = cuvs_tid_encode((uint32_t)(400 + node), 1);
+    }
+    free(raw);
+    for (int node = 0; node < N; node++)
+    {
+        int lv = c->levels[node];
+        uint32_t bytes = (uint32_t)(lv * (M + 1) * sizeof(int));
+
+        assert(write(fx.hnsw_fd, &bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes));
+        for (int l = 1; l <= lv; l++)
+        {
+            int rec[5] = {0, 0, 0, 0, 0};
+
+            rec[0] = c->cnt[l - 1][node];
+            for (int k = 0; k < rec[0]; k++)
+                rec[1 + k] = c->links[l - 1][node][k];
+            assert(write(fx.hnsw_fd, rec, (size_t)(1 + M) * sizeof(int)) ==
+                   (ssize_t)((size_t)(1 + M) * sizeof(int)));
+        }
+    }
+    tids_hdr.magic = CUVS_TIDS_MAGIC;
+    tids_hdr.version = CUVS_TIDS_VERSION;
+    tids_hdr.n_vecs = (uint64_t)N;
+    tids_hdr.dim = DIM;
+    tids_hdr.metric = CUVS_METRIC_L2;
+    tids_hdr.body_crc32 = cuvs_crc32(tids, (size_t)N * sizeof(uint64_t));
+    assert(write(fx.tids_fd, &tids_hdr, sizeof(tids_hdr)) == (ssize_t)sizeof(tids_hdr));
+    assert(write(fx.tids_fd, tids, (size_t)N * sizeof(uint64_t)) ==
+           (ssize_t)((size_t)N * sizeof(uint64_t)));
+
+    assert(hnsw_file_preflight(fx.hnsw_fd, fx.tids_fd, (size_t)N, DIM, CUVS_METRIC_L2,
+                               4, false, 0, &parsed, &parsed_tids,
+                               NULL, NULL, NULL, error, sizeof(error)));
+    hnsw_location_table_init(&locations, (uint64_t)N);
+    hnsw_conc_filter_init(&filter, (uint64_t)N, M, MAXM0, parsed.maxlevel,
+                          (uint32_t)parsed.enterpointNode);
+    hnsw_conc_mark_dead(&filter, (uint64_t)c->dead);
+    chain_test_reset();
+    hnsw_conc_build_layout_and_dead_disk(fx.hnsw_fd, &parsed, M, DIM, 4,
+                                         false, &filter, &locations);
+    if (c->expect_patches >= 0)
+        assert(filter.upper_patch_count == (size_t)c->expect_patches);
+    else
+        assert(filter.upper_patch_count >= 1);
+    /* The patch array is sorted by (node, level, seq) after recording. */
+    for (size_t i = 1; i < filter.upper_patch_count; i++)
+    {
+        const HnswConcUpperPatch *a = &filter.upper_patches[i - 1];
+        const HnswConcUpperPatch *b = &filter.upper_patches[i];
+
+        assert(a->node < b->node || (a->node == b->node && a->level < b->level));
+    }
+    hnsw_check_connectivity_filtered(fx.hnsw_fd, &parsed, M, &filter,
+                                     locations.mem_bytes, &conn);
+    assert(conn.available == CUVS_CONNECTIVITY_MEASURED && conn.unreachable == 0);
+    assert(hnsw_location_table_rewind(&locations, (uint64_t)N));
+    assert(hnsw_location_table_lookup(&locations, (uint32_t)filter.last_live_node, &last_loc));
+    assert(hnsw_location_table_lookup(&locations, filter.entry_node, &ep_loc));
+    data_pages = hnsw_location_neigh_blkno(&last_loc);
+
+    chain_test_reset();
+    chain_test_nblocks = 0;
+    hnsw_write_disk_metapage_for_entry(TEST_OLD_REL, &parsed, filter.entry_node,
+                                       M, DIM, data_pages, true, &locations,
+                                       NULL, NULL, NULL, &conn);
+    hnsw_write_disk_pages_filtered(TEST_OLD_REL, fx.hnsw_fd, fx.tids_fd, &parsed,
+                                   M, N, DIM, 4, data_pages, true, false,
+                                   &locations, &filter);
+    /* Reachability is checked on the written pages (check_upper_reach). */
+    test_verify_written_pages(data_pages, (size_t)(N - 1), DIM, M,
+                              ep_loc.elem_blkno, ep_loc.elem_offno, c->max_level,
+                              dead_blks, 1, 400, 5.0f, true);
+    hnsw_conc_filter_free(&filter);
+    hnsw_location_table_close(&locations);
+    fixture_close(&fx);
+}
+
+/* Patches recorded out of (node, level) order: level 2 is recorded before
+ * level 1 and both patch node 0, so the array is unsorted until the final
+ * sort. Without the sort the binary search in hnsw_conc_find_upper_patch_start
+ * misses the (0, level 1) patch and nodes 2..5 stay unreachable. */
+static void
+test_conc_filter_disk_patch_order(void)
+{
+    static DiskUpperCase c;
+
+    memset(&c, 0, sizeof(c));
+    c.n = 24; c.m = 2; c.max_level = 2; c.dead = 20; c.expect_patches = 3;
+    {
+        const int lv[10] = {2, 2, 1, 1, 1, 1, 0, 0, 2, 2};
+        const int l1[10] = {1, 0, 3, 2, 5, 4, -1, -1, 9, 8};
+        const int l2[10] = {1, 0, -1, -1, -1, -1, -1, -1, 9, 8};
+
+        for (int i = 0; i < 10; i++)
+        {
+            c.levels[i] = lv[i];
+            c.cnt[0][i] = l1[i] >= 0; c.links[0][i][0] = l1[i] >= 0 ? l1[i] : 0;
+            c.cnt[1][i] = l2[i] >= 0; c.links[1][i][0] = l2[i] >= 0 ? l2[i] : 0;
+        }
+    }
+    run_disk_upper_case(&c);
+    puts("PASS concurrent filter disk patch ordering");
+}
+
+/* A source upper-level list with a repeated neighbor id: the patch slot is
+ * chosen on the raw list, so the write-time list must keep the same slot
+ * layout. Nodes 0..2 are full (M = 3) and node 3 is unreachable; the patch
+ * replaces node 0's repeated slot. If the writer deduplicated first, the
+ * patch would overwrite node 0's only link to node 2. */
+static void
+test_conc_filter_disk_duplicate_upper_link(void)
+{
+    static DiskUpperCase c;
+
+    memset(&c, 0, sizeof(c));
+    c.n = 16; c.m = 3; c.max_level = 1; c.dead = 10; c.expect_patches = -1;
+    for (int i = 0; i < 4; i++)
+        c.levels[i] = 1;
+    c.cnt[0][0] = 3; c.links[0][0][0] = 1; c.links[0][0][1] = 1; c.links[0][0][2] = 2;
+    c.cnt[0][1] = 3; c.links[0][1][0] = 0; c.links[0][1][1] = 0; c.links[0][1][2] = 0;
+    c.cnt[0][2] = 3; c.links[0][2][0] = 0; c.links[0][2][1] = 0; c.links[0][2][2] = 0;
+    c.cnt[0][3] = 0;
+    run_disk_upper_case(&c);
+    puts("PASS concurrent filter disk duplicate upper link");
+}
+
+/* B2 + #1: fixed-seed deterministic randomized property test over 2,000 graphs
+ * (plus 20 disk-stream graphs), asserting zero dead/self/dup links, full L0,
+ * valid upper levels, peer_unlinked == 0, valid entrypoint, and 0 unreachable
+ * upper-level nodes across every single graph. */
 static void
 test_conc_filter_random_properties(void)
 {
     uint32_t rng = 0x57425331u;
     const int m_choices[3] = {2, 4, 8};
     unsigned total_entry_replaced = 0;
+    unsigned total_patched_graphs = 0;
 
     for (int trial = 0; trial < 2000; trial++)
     {
@@ -3822,6 +4289,8 @@ test_conc_filter_random_properties(void)
 
             if (f.entry_replaced)
                 total_entry_replaced++;
+            if (f.upper_patch_count > 0)
+                total_patched_graphs++;
 
             assert(!hnsw_conc_is_dead(&f, f.entry_node));
             for (int i = 0; i < n; i++)
@@ -3869,6 +4338,8 @@ test_conc_filter_random_properties(void)
                         }
                     }
                 }
+                /* Top-down upper-layer reachability invariant: 0 unreachable upper nodes. */
+                assert(test_count_unreachable_upper_elems(elems, &f) == 0);
             }
         }
 
@@ -3878,8 +4349,9 @@ test_conc_filter_random_properties(void)
     }
 
     assert(total_entry_replaced > 500);
-    printf("PASS concurrent filter fixed-seed property test (2000 graphs, ep_replaced=%u)\n",
-           total_entry_replaced);
+    assert(total_patched_graphs > 50);
+    printf("PASS concurrent filter fixed-seed property test (2000 graphs, ep_replaced=%u, reach_patched=%u, 0 unreachable upper)\n",
+           total_entry_replaced, total_patched_graphs);
 }
 
 /* #3: verify that HnswLocationTable + HnswConcFilter (dead_entries) +
@@ -4240,8 +4712,10 @@ test_combined_work_mem_budget(void)
 }
 
 /* R2: budget wiring that only shows in results at a boundary.
- * The in-memory filtered connectivity check charges the filter's own
- * memory to the connectivity workspace. */
+ * (1) hnsw_conc_record_upper_patch charges the transient BFS scratch together
+ *     with the patch-array growth.
+ * (2) The in-memory filtered connectivity check charges the filter's own
+ *     memory to the connectivity workspace. */
 static void
 test_conc_budget_boundaries(void)
 {
@@ -4250,7 +4724,24 @@ test_conc_budget_boundaries(void)
 
     cuvs_hnsw_connectivity_check = true;
 
-    /* in-memory filtered connectivity: workspace + filter memory. */
+    /* (1) patch-array growth plus transient scratch against the budget. */
+    {
+        HnswConcFilter f;
+        uint64_t grow = 16ULL * sizeof(HnswConcUpperPatch);
+        uint64_t transient = 100;
+
+        maintenance_work_mem = 65536;
+        hnsw_conc_filter_init(&f, 8, 2, 4, 1, 0);
+        f.mem_budget_bytes = f.mem_bytes + grow + transient - 1;
+        assert(!hnsw_conc_record_upper_patch(&f, 0, 1, 0, 1, 0, transient));
+        assert(f.upper_patch_count == 0 && f.upper_patches == NULL);
+        f.mem_budget_bytes = f.mem_bytes + grow + transient;
+        assert(hnsw_conc_record_upper_patch(&f, 0, 1, 0, 1, 0, transient));
+        assert(f.upper_patch_count == 1);
+        hnsw_conc_filter_free(&f);
+    }
+
+    /* (2) in-memory filtered connectivity: workspace + filter memory. */
     {
         enum { N = 2048, M = 2, MAXM0 = 4, MAXLV = 1 };
         ElemDesc *elems = calloc(N, sizeof(ElemDesc));
@@ -4301,7 +4792,7 @@ test_conc_budget_boundaries(void)
 
     maintenance_work_mem = saved_mwm;
     cuvs_hnsw_connectivity_check = saved_conn;
-    puts("PASS concurrent budget boundaries (filtered connectivity reservation)");
+    puts("PASS concurrent budget boundaries (patch transient, filtered connectivity reservation)");
 }
 
 int
@@ -4368,6 +4859,8 @@ main(int argc, char **argv)
     test_conc_filter_hnswlib_path_end_to_end();
     test_conc_filter_cagra_ipc_path_end_to_end();
     test_conc_filter_repair_branches();
+    test_conc_filter_disk_patch_order();
+    test_conc_filter_disk_duplicate_upper_link();
     test_conc_filter_random_properties();
     test_location_table_memory_and_spill();
     test_combined_work_mem_budget();

@@ -1684,13 +1684,18 @@ hnsw_lookup_elem_array(void *arg, uint32_t node, HnswNodeAddress *address)
 }
 
 /* ----------------------------------------------------------------
- * Pre-write concurrent source filter and 2-hop neighbor repair.
+ * Pre-write concurrent source filter, 2-hop neighbor repair, and
+ * top-down upper-layer reachability repair.
  *
  * Excludes nodes dead in the CIC build snapshot before any PostgreSQL
  * index pages are written, replaces dead neighbor slots with live 2-hop
  * neighbors (deduplicated, excluding self, keeping level-0 full whenever
- * enough live nodes exist and keeping upper-level nodes with peers linked),
- * and replaces the entrypoint when the original entrypoint is dead.
+ * enough live nodes exist), replaces the entrypoint when the original
+ * entrypoint is dead, keeps every upper-level node with peers linked
+ * (>= 1 live outgoing link), and runs a top-down reachability pass across
+ * levels max_level..1 so every live upper-level node is reachable from
+ * (entry_node, entry_level) via descending upper-layer edges whenever the
+ * O(upper_nodes) scratch fits within maintenance_work_mem.
  * ---------------------------------------------------------------- */
 typedef struct HnswConcDeadEntry
 {
@@ -1709,6 +1714,15 @@ typedef struct HnswConcDeadEntry
     uint32_t **upper_live;
     uint32_t **upper_dead;
 } HnswConcDeadEntry;
+
+typedef struct HnswConcUpperPatch
+{
+    uint32_t node;
+    uint16_t level;     /* 1-based upper level */
+    uint16_t slot;      /* slot index to replace or append at */
+    uint32_t target;
+    uint32_t seq;       /* insertion order */
+} HnswConcUpperPatch;
 
 typedef struct HnswConcFilter
 {
@@ -1743,7 +1757,17 @@ typedef struct HnswConcFilter
     uint32_t          *upper_peer1;
     bool               upper_live_truncated;
 
+    /* Disk-path temporary file offsets parallel to upper_live_nodes[0];
+     * freed right after upper-layer reachability repair completes. */
+    uint64_t          *upper_live_offsets;
+    uint32_t           upper_live_offsets_cap;
+    bool               upper_offsets_disabled;
+
     uint8_t           *node_levels;
+
+    HnswConcUpperPatch *upper_patches;
+    size_t              upper_patch_count;
+    size_t              upper_patch_cap;
 
     bool                budget_explicit;
     uint64_t            mem_budget_bytes;
@@ -1839,6 +1863,18 @@ hnsw_conc_filter_estimate_bytes(const HnswConcFilter *f)
 }
 
 static void
+hnsw_conc_filter_free_upper_offsets(HnswConcFilter *f)
+{
+    if (!f || !f->upper_live_offsets)
+        return;
+    hnsw_conc_mem_sub(&f->mem_bytes,
+                      (uint64_t)f->upper_live_offsets_cap * sizeof(uint64_t));
+    free(f->upper_live_offsets);
+    f->upper_live_offsets = NULL;
+    f->upper_live_offsets_cap = 0;
+}
+
+static void
 hnsw_conc_filter_free(HnswConcFilter *f)
 {
     if (!f)
@@ -1883,6 +1919,8 @@ hnsw_conc_filter_free(HnswConcFilter *f)
     free(f->upper_live_caps);
     free(f->upper_peer0);
     free(f->upper_peer1);
+    free(f->upper_live_offsets);
+    free(f->upper_patches);
     free(f->node_levels);
     free(f->dead_bits);
     memset(f, 0, sizeof(*f));
@@ -2160,6 +2198,46 @@ hnsw_conc_filter_record_live_level(HnswConcFilter *f, uint32_t node, uint8_t lev
         }
         f->upper_live_nodes[idx][f->upper_live_counts[idx]++] = node;
     }
+}
+
+static void
+hnsw_conc_filter_record_live_offset(HnswConcFilter *f, uint64_t links_start)
+{
+    uint32_t idx;
+
+    if (!f || f->n_dead == 0 || f->upper_offsets_disabled ||
+        !f->upper_live_counts || f->upper_live_counts[0] == 0)
+        return;
+    idx = f->upper_live_counts[0] - 1;
+    if (idx >= f->upper_live_offsets_cap)
+    {
+        uint32_t old_cap = f->upper_live_offsets_cap;
+        uint32_t new_cap = old_cap ? old_cap * 2 : 64;
+        uint64_t delta_bytes;
+        uint64_t *grown;
+
+        while (new_cap <= idx)
+            new_cap *= 2;
+        delta_bytes = (uint64_t)(new_cap - old_cap) * sizeof(uint64_t);
+        if (!hnsw_conc_can_alloc(f, delta_bytes))
+        {
+            hnsw_conc_filter_free_upper_offsets(f);
+            f->upper_offsets_disabled = true;
+            return;
+        }
+        grown = (uint64_t *)realloc(f->upper_live_offsets,
+                                    (size_t)new_cap * sizeof(uint64_t));
+        if (!grown)
+        {
+            hnsw_conc_filter_free_upper_offsets(f);
+            f->upper_offsets_disabled = true;
+            return;
+        }
+        f->upper_live_offsets = grown;
+        f->upper_live_offsets_cap = new_cap;
+        f->mem_bytes += delta_bytes;
+    }
+    f->upper_live_offsets[idx] = links_start;
 }
 
 static void
@@ -2609,16 +2687,114 @@ hnsw_conc_filter_finalize(HnswConcFilter *f)
     }
 }
 
+static int
+hnsw_conc_cmp_upper_patch(const void *a, const void *b)
+{
+    const HnswConcUpperPatch *pa = (const HnswConcUpperPatch *)a;
+    const HnswConcUpperPatch *pb = (const HnswConcUpperPatch *)b;
+
+    if (pa->node != pb->node)
+        return pa->node < pb->node ? -1 : 1;
+    if (pa->level != pb->level)
+        return pa->level < pb->level ? -1 : 1;
+    if (pa->seq != pb->seq)
+        return pa->seq < pb->seq ? -1 : 1;
+    return 0;
+}
+
+static size_t
+hnsw_conc_find_upper_patch_start(const HnswConcFilter *f, uint32_t node, int lv)
+{
+    size_t lo = 0;
+    size_t hi;
+
+    if (!f || !f->upper_patches || f->upper_patch_count == 0)
+        return SIZE_MAX;
+    hi = f->upper_patch_count;
+    while (lo < hi)
+    {
+        size_t mid = lo + ((hi - lo) >> 1);
+        const HnswConcUpperPatch *p = &f->upper_patches[mid];
+
+        if (p->node < node || (p->node == node && (int)p->level < lv))
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo < f->upper_patch_count &&
+        f->upper_patches[lo].node == node &&
+        (int)f->upper_patches[lo].level == lv)
+        return lo;
+    return SIZE_MAX;
+}
+
+static void
+hnsw_conc_apply_upper_patches(const HnswConcFilter *f, uint32_t node, int lv, int m,
+                              int *out, int *out_n)
+{
+    size_t idx = hnsw_conc_find_upper_patch_start(f, node, lv);
+
+    if (idx == SIZE_MAX)
+        return;
+    for (; idx < f->upper_patch_count; idx++)
+    {
+        const HnswConcUpperPatch *p = &f->upper_patches[idx];
+
+        if (p->node != node || (int)p->level != lv)
+            break;
+        if (p->target == node || hnsw_conc_vec_contains_int(out, *out_n, (int)p->target))
+            continue;
+        if ((int)p->slot < *out_n)
+            out[p->slot] = (int)p->target;
+        else if (*out_n < m)
+            out[(*out_n)++] = (int)p->target;
+    }
+}
+
+static bool
+hnsw_conc_record_upper_patch(HnswConcFilter *f, uint32_t node, uint16_t level,
+                             uint16_t slot, uint32_t target, uint32_t seq,
+                             uint64_t transient_bytes)
+{
+    if (f->upper_patch_count == f->upper_patch_cap)
+    {
+        size_t old_cap = f->upper_patch_cap;
+        size_t new_cap = old_cap ? old_cap * 2 : 16;
+        uint64_t delta_bytes = (uint64_t)(new_cap - old_cap) * sizeof(HnswConcUpperPatch);
+        HnswConcUpperPatch *grown;
+
+        if (!hnsw_conc_can_alloc(f, transient_bytes + delta_bytes))
+            return false;
+        grown = (HnswConcUpperPatch *)realloc(f->upper_patches,
+                                              new_cap * sizeof(HnswConcUpperPatch));
+        if (!grown)
+            return false;
+        f->upper_patches = grown;
+        f->upper_patch_cap = new_cap;
+        f->mem_bytes += delta_bytes;
+    }
+    f->upper_patches[f->upper_patch_count].node = node;
+    f->upper_patches[f->upper_patch_count].level = level;
+    f->upper_patches[f->upper_patch_count].slot = slot;
+    f->upper_patches[f->upper_patch_count].target = target;
+    f->upper_patches[f->upper_patch_count].seq = seq;
+    f->upper_patch_count++;
+    return true;
+}
+
 static void
 hnsw_conc_repair_upper_level(const HnswConcFilter *f, uint32_t node, int lv, int m,
                              const int *orig_links, int orig_cnt,
+                             bool apply_patches,
                              int *dst_links, int *dst_cnt)
 {
     int lv_idx = lv - 1;
     bool is_new_ep = f->entry_replaced && node == f->entry_node;
     bool has_peers = lv <= f->n_upper_levels && f->upper_live_totals &&
         f->upper_live_totals[lv_idx] >= 2;
-    bool needs_repair = is_new_ep || (orig_cnt == 0 && has_peers);
+    bool has_patch = apply_patches &&
+        hnsw_conc_find_upper_patch_start(f, node, lv) != SIZE_MAX;
+    bool needs_repair = is_new_ep || (orig_cnt == 0 && has_peers) || has_patch;
 
     if (!needs_repair)
     {
@@ -2626,7 +2802,10 @@ hnsw_conc_repair_upper_level(const HnswConcFilter *f, uint32_t node, int lv, int
         {
             int nb = orig_links[i];
 
-            /* A repeated neighbor id also triggers the canonical deduplicating rewrite. */
+            /* A repeated neighbor id also needs the canonical rewrite: the
+             * reachability patch slots are chosen on this function's output
+             * (apply_patches == false), and the write-time call (== true)
+             * must see the same slot layout. */
             if (nb < 0 || (uint64_t)nb >= f->n_orig ||
                 (uint32_t)nb == node || hnsw_conc_is_dead(f, (uint64_t)nb) ||
                 hnsw_conc_live_node_level(f, (uint32_t)nb) < (uint8_t)lv ||
@@ -2754,6 +2933,9 @@ hnsw_conc_repair_upper_level(const HnswConcFilter *f, uint32_t node, int lv, int
                     out[out_n++] = (int)w;
             }
         }
+
+        if (has_patch)
+            hnsw_conc_apply_upper_patches(f, node, lv, m, out, &out_n);
 
         if (out_n > 0 && dst_links)
             memcpy(dst_links, out, (size_t)out_n * sizeof(int));
@@ -2883,7 +3065,7 @@ hnsw_conc_repair_elem(const HnswConcFilter *f, uint32_t node, int m, ElemDesc *e
     }
 
     /* Upper levels (1 .. elem->level): maintain pgvector's w.level >= lv
-     * invariant and per-node linkage (level1_unlinked = 0). */
+     * invariant, per-node linkage (level1_unlinked = 0), and reachability patches. */
     for (int lv = 1; lv <= elem->level; lv++)
     {
         int lv_idx = lv - 1;
@@ -2896,10 +3078,446 @@ hnsw_conc_repair_elem(const HnswConcFilter *f, uint32_t node, int m, ElemDesc *e
         int out_n = orig_cnt;
 
         hnsw_conc_repair_upper_level(f, node, lv, m, orig_links, orig_cnt,
-                                     dst_links, &out_n);
+                                     true, dst_links, &out_n);
         if (elem->upper_counts)
             elem->upper_counts[lv_idx] = out_n;
     }
+}
+
+typedef bool (*HnswConcUpperFetchFn)(void *ctx, uint32_t node, int lv, int m,
+                                     int *out_links, int *out_cnt);
+
+typedef struct HnswConcReachScratch
+{
+    uint8_t  *reached;
+    uint32_t *queue;
+    int      *deg;
+    uint64_t *tree_mask;
+    int      *link_buf;
+    bool      link_heap;
+} HnswConcReachScratch;
+
+/* Top-down reachability repair across upper levels max_level..1.
+ * Guarantees that every live node with level >= lv is reachable from
+ * (entry_node, entry_level) via descending upper-layer edges whenever the
+ * O(upper_nodes) BFS scratch fits within f->mem_budget_bytes. */
+static void
+hnsw_conc_ensure_upper_reachability_core(HnswConcFilter *f, int m,
+                                         HnswConcUpperFetchFn fetch_fn,
+                                         void *fetch_ctx)
+{
+    volatile HnswConcReachScratch sc;
+    int link_stack[256];
+    uint32_t patch_seq = 0;
+
+    if (!f || f->n_dead == 0 || f->n_live == 0 || f->max_level == 0 ||
+        m <= 0 || f->upper_live_truncated ||
+        !f->upper_live_nodes || !f->upper_live_counts)
+        return;
+
+    memset((void *)&sc, 0, sizeof(sc));
+    if (m <= 256)
+    {
+        sc.link_buf = link_stack;
+        sc.link_heap = false;
+    }
+    else
+    {
+        sc.link_buf = (int *)malloc((size_t)m * sizeof(int));
+        if (!sc.link_buf)
+            return;
+        sc.link_heap = true;
+    }
+
+    PG_TRY();
+    {
+        HnswConcReachScratch *s = (HnswConcReachScratch *)&sc;
+        size_t mask_words = ((size_t)m + 63u) / 64u;
+
+        for (int lv = (int)f->max_level; lv >= 1; lv--)
+        {
+            int lv_idx = lv - 1;
+            uint32_t u_cnt = (lv <= f->n_upper_levels) ? f->upper_live_counts[lv_idx] : 0;
+            const uint32_t *nodes = (lv <= f->n_upper_levels) ? f->upper_live_nodes[lv_idx] : NULL;
+            uint64_t per_node;
+            uint64_t scratch_bytes = 0;
+            uint32_t qhead = 0;
+            uint32_t qtail = 0;
+            uint32_t scan_vi = 0;
+            uint32_t free_qpos = 0;
+            uint32_t replace_qpos = 0;
+
+            if (u_cnt <= 1 || !nodes)
+                continue;
+            per_node = 1ULL + sizeof(uint32_t) + sizeof(int) +
+                (uint64_t)mask_words * sizeof(uint64_t);
+            if (!hnsw_mul_u64(u_cnt, per_node, &scratch_bytes) ||
+                scratch_bytes > SIZE_MAX ||
+                !hnsw_conc_can_alloc(f, scratch_bytes))
+                break;
+
+            s->reached = (uint8_t *)calloc((size_t)u_cnt, 1);
+            s->queue = (uint32_t *)malloc((size_t)u_cnt * sizeof(uint32_t));
+            s->deg = (int *)malloc((size_t)u_cnt * sizeof(int));
+            s->tree_mask = (uint64_t *)calloc((size_t)u_cnt * mask_words, sizeof(uint64_t));
+            if (!s->reached || !s->queue || !s->deg || !s->tree_mask)
+            {
+                free(s->reached); s->reached = NULL;
+                free(s->queue); s->queue = NULL;
+                free(s->deg); s->deg = NULL;
+                free(s->tree_mask); s->tree_mask = NULL;
+                break;
+            }
+            for (uint32_t i = 0; i < u_cnt; i++)
+                s->deg[i] = -1;
+
+            if (lv == (int)f->max_level)
+            {
+                uint32_t ep_idx = 0;
+
+                if (hnsw_conc_upper_list_contains(nodes, u_cnt, f->entry_node, &ep_idx))
+                {
+                    s->reached[ep_idx] = 1;
+                    s->queue[qtail++] = ep_idx;
+                }
+            }
+            else if (lv < f->n_upper_levels && f->upper_live_nodes[lv] &&
+                     f->upper_live_counts[lv] > 0)
+            {
+                const uint32_t *hi_nodes = f->upper_live_nodes[lv];
+                uint32_t hi_cnt = f->upper_live_counts[lv];
+                uint32_t pos = 0;
+
+                for (uint32_t h = 0; h < hi_cnt; h++)
+                {
+                    while (pos < u_cnt && nodes[pos] < hi_nodes[h])
+                        pos++;
+                    if (pos < u_cnt && nodes[pos] == hi_nodes[h] && !s->reached[pos])
+                    {
+                        s->reached[pos] = 1;
+                        s->queue[qtail++] = pos;
+                    }
+                }
+            }
+            if (qtail == 0)
+            {
+                uint32_t ep_idx = 0;
+
+                if (hnsw_conc_upper_list_contains(nodes, u_cnt, f->entry_node, &ep_idx))
+                {
+                    s->reached[ep_idx] = 1;
+                    s->queue[qtail++] = ep_idx;
+                }
+            }
+
+            for (;;)
+            {
+                uint32_t vi;
+                uint32_t pi = u_cnt;
+                uint16_t slot = 0;
+                bool is_append = false;
+
+                while (qhead < qtail)
+                {
+                    uint32_t ui = s->queue[qhead++];
+                    int cnt = 0;
+
+                    if ((qhead & 4095) == 0)
+                        CHECK_FOR_INTERRUPTS();
+                    if (!fetch_fn(fetch_ctx, nodes[ui], lv, m, s->link_buf, &cnt))
+                        cnt = 0;
+                    if (cnt < 0)
+                        cnt = 0;
+                    if (cnt > m)
+                        cnt = m;
+                    s->deg[ui] = cnt;
+                    for (int k = 0; k < cnt; k++)
+                    {
+                        uint32_t yi = 0;
+
+                        if (s->link_buf[k] < 0)
+                            continue;
+                        if (hnsw_conc_upper_list_contains(nodes, u_cnt,
+                                                          (uint32_t)s->link_buf[k], &yi) &&
+                            !s->reached[yi])
+                        {
+                            s->tree_mask[(size_t)ui * mask_words + ((size_t)k >> 6)] |=
+                                (UINT64_C(1) << (k & 63));
+                            s->reached[yi] = 1;
+                            s->queue[qtail++] = yi;
+                        }
+                    }
+                }
+
+                while (scan_vi < u_cnt && s->reached[scan_vi])
+                    scan_vi++;
+                if (scan_vi >= u_cnt)
+                    break;
+                vi = scan_vi;
+
+                /* Prefer a reached node with a free slot (< m). */
+                while (free_qpos < qtail && s->deg[s->queue[free_qpos]] >= m)
+                    free_qpos++;
+                if (free_qpos < qtail)
+                {
+                    pi = s->queue[free_qpos];
+                    slot = (uint16_t)s->deg[pi];
+                    is_append = true;
+                }
+                else
+                {
+                    /* Every reached node has degree m: replace a non-tree edge. */
+                    while (replace_qpos < qtail && pi == u_cnt)
+                    {
+                        uint32_t cand = s->queue[replace_qpos];
+                        int k;
+
+                        for (k = 0; k < s->deg[cand]; k++)
+                        {
+                            if ((s->tree_mask[(size_t)cand * mask_words + ((size_t)k >> 6)] &
+                                 (UINT64_C(1) << (k & 63))) == 0)
+                            {
+                                pi = cand;
+                                slot = (uint16_t)k;
+                                break;
+                            }
+                        }
+                        if (pi == u_cnt)
+                            replace_qpos++;
+                    }
+                }
+                if (pi == u_cnt)
+                    break;
+                if (!hnsw_conc_record_upper_patch(f, nodes[pi], (uint16_t)lv, slot,
+                                                  nodes[vi], patch_seq++, scratch_bytes))
+                    break;
+                s->tree_mask[(size_t)pi * mask_words + ((size_t)slot >> 6)] |=
+                    (UINT64_C(1) << (slot & 63));
+                if (is_append)
+                    s->deg[pi]++;
+                s->reached[vi] = 1;
+                s->queue[qtail++] = vi;
+            }
+
+            free(s->reached); s->reached = NULL;
+            free(s->queue); s->queue = NULL;
+            free(s->deg); s->deg = NULL;
+            free(s->tree_mask); s->tree_mask = NULL;
+        }
+    }
+    PG_FINALLY();
+    {
+        HnswConcReachScratch *s = (HnswConcReachScratch *)&sc;
+        free(s->reached);
+        free(s->queue);
+        free(s->deg);
+        free(s->tree_mask);
+        if (s->link_heap)
+            free(s->link_buf);
+    }
+    PG_END_TRY();
+
+    if (f->upper_patch_count > 1)
+        qsort(f->upper_patches, f->upper_patch_count,
+              sizeof(HnswConcUpperPatch), hnsw_conc_cmp_upper_patch);
+}
+
+typedef struct HnswConcElemFetchCtx
+{
+    const ElemDesc *elems;
+} HnswConcElemFetchCtx;
+
+static bool
+hnsw_conc_fetch_upper_elems(void *ctx, uint32_t node, int lv, int m,
+                            int *out_links, int *out_cnt)
+{
+    const HnswConcElemFetchCtx *ec = (const HnswConcElemFetchCtx *)ctx;
+    const ElemDesc *e = &ec->elems[node];
+    int lv_idx = lv - 1;
+    int cnt;
+
+    if (lv > e->level || !e->upper_counts || !e->upper_links || !e->upper_links[lv_idx])
+    {
+        *out_cnt = 0;
+        return true;
+    }
+    cnt = e->upper_counts[lv_idx];
+    if (cnt > m)
+        cnt = m;
+    if (cnt > 0)
+        memcpy(out_links, e->upper_links[lv_idx], (size_t)cnt * sizeof(int));
+    *out_cnt = cnt;
+    return true;
+}
+
+static void
+hnsw_conc_ensure_upper_reachability_elems(HnswConcFilter *f, ElemDesc *elems, int m)
+{
+    HnswConcElemFetchCtx ctx;
+
+    ctx.elems = elems;
+    hnsw_conc_ensure_upper_reachability_core(f, m, hnsw_conc_fetch_upper_elems, &ctx);
+
+    for (size_t i = 0; i < f->upper_patch_count; i++)
+    {
+        const HnswConcUpperPatch *p = &f->upper_patches[i];
+        ElemDesc *e = &elems[p->node];
+        int lv_idx = (int)p->level - 1;
+        int cnt;
+
+        if (lv_idx < 0 || lv_idx >= e->level)
+            continue;
+        if (!e->upper_links)
+            e->upper_links = (int **)calloc((size_t)e->level, sizeof(int *));
+        if (!e->upper_counts)
+            e->upper_counts = (int *)calloc((size_t)e->level, sizeof(int));
+        if (!e->upper_links || !e->upper_counts)
+            ereport(ERROR, (errmsg("pg_cuvs: out of memory applying upper reachability patch")));
+        if (!e->upper_links[lv_idx])
+        {
+            e->upper_links[lv_idx] = (int *)malloc((size_t)m * sizeof(int));
+            if (!e->upper_links[lv_idx])
+                ereport(ERROR, (errmsg("pg_cuvs: out of memory allocating upper link patch array")));
+        }
+        cnt = e->upper_counts[lv_idx];
+        if (p->target == p->node ||
+            hnsw_conc_vec_contains_int(e->upper_links[lv_idx], cnt, (int)p->target))
+            continue;
+        if ((int)p->slot < cnt)
+            e->upper_links[lv_idx][p->slot] = (int)p->target;
+        else if (cnt < m)
+            e->upper_links[lv_idx][e->upper_counts[lv_idx]++] = (int)p->target;
+    }
+}
+
+typedef struct HnswConcDiskFetchCtx
+{
+    const HnswConcFilter *f;
+    int                   hnsw_fd;
+    const unsigned char  *map;
+    size_t                map_size;
+    const HnswlibHeader  *header;
+    uint64_t              per_level_bytes;
+    int                  *raw_buf;
+    int                   raw_cap;
+} HnswConcDiskFetchCtx;
+
+static bool
+hnsw_conc_fetch_upper_disk(void *ctx, uint32_t node, int lv, int m,
+                           int *out_links, int *out_cnt)
+{
+    HnswConcDiskFetchCtx *dc = (HnswConcDiskFetchCtx *)ctx;
+    uint32_t idx1 = 0;
+    uint64_t off;
+    int raw_cnt = 0;
+
+    if (!dc->f->upper_live_offsets || !dc->f->upper_live_nodes ||
+        !hnsw_conc_upper_list_contains(dc->f->upper_live_nodes[0],
+                                       dc->f->upper_live_counts[0],
+                                       node, &idx1))
+    {
+        *out_cnt = 0;
+        return false;
+    }
+    off = dc->f->upper_live_offsets[idx1] + (uint64_t)(lv - 1) * dc->per_level_bytes;
+    if (dc->map != NULL)
+    {
+        if (off + sizeof(int) > dc->map_size)
+            return false;
+        memcpy(&raw_cnt, dc->map + off, sizeof(int));
+        if (raw_cnt < 0 || (uint64_t)raw_cnt > dc->header->M)
+            raw_cnt = 0;
+        if (raw_cnt > 0)
+        {
+            size_t copy_bytes = (size_t)raw_cnt * sizeof(int);
+            if (off + sizeof(int) + copy_bytes > dc->map_size || raw_cnt > dc->raw_cap)
+                return false;
+            memcpy(dc->raw_buf, dc->map + off + sizeof(int), copy_bytes);
+        }
+    }
+    else
+    {
+        if (!hnsw_pread_exact(dc->hnsw_fd, &raw_cnt, sizeof(int), off))
+            return false;
+        if (raw_cnt < 0 || (uint64_t)raw_cnt > dc->header->M)
+            raw_cnt = 0;
+        if (raw_cnt > 0 &&
+            (raw_cnt > dc->raw_cap ||
+             !hnsw_pread_exact(dc->hnsw_fd, dc->raw_buf,
+                               (size_t)raw_cnt * sizeof(int), off + sizeof(int))))
+            return false;
+    }
+    hnsw_conc_repair_upper_level(dc->f, node, lv, m, dc->raw_buf, raw_cnt,
+                                 false, out_links, out_cnt);
+    return true;
+}
+
+static void
+hnsw_conc_ensure_upper_reachability_disk(HnswConcFilter *f, int hnsw_fd,
+                                         const HnswlibHeader *header, int m)
+{
+    struct stat st;
+    volatile HnswConcDiskFetchCtx vdc;
+    int raw_stack[256];
+    volatile bool raw_heap = false;
+
+    if (!f || f->n_dead == 0 || f->n_live == 0 || f->max_level == 0 ||
+        f->upper_offsets_disabled || !f->upper_live_offsets || m <= 0)
+    {
+        hnsw_conc_filter_free_upper_offsets(f);
+        return;
+    }
+
+    memset((void *)&vdc, 0, sizeof(vdc));
+    vdc.f = f;
+    vdc.hnsw_fd = hnsw_fd;
+    vdc.header = header;
+    vdc.per_level_bytes = (header->M + 1) * sizeof(int);
+    vdc.raw_cap = (int)header->M;
+    if (header->M <= 256)
+    {
+        vdc.raw_buf = raw_stack;
+        raw_heap = false;
+    }
+    else
+    {
+        vdc.raw_buf = (int *)malloc((size_t)header->M * sizeof(int));
+        if (!vdc.raw_buf)
+        {
+            hnsw_conc_filter_free_upper_offsets(f);
+            return;
+        }
+        raw_heap = true;
+    }
+
+    if (fstat(hnsw_fd, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size <= SIZE_MAX)
+    {
+        void *mapped = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, hnsw_fd, 0);
+        if (mapped != MAP_FAILED)
+        {
+            vdc.map = (const unsigned char *)mapped;
+            vdc.map_size = (size_t)st.st_size;
+        }
+    }
+
+    PG_TRY();
+    {
+        HnswConcDiskFetchCtx *dc = (HnswConcDiskFetchCtx *)&vdc;
+        hnsw_conc_ensure_upper_reachability_core(f, m, hnsw_conc_fetch_upper_disk, dc);
+    }
+    PG_FINALLY();
+    {
+        HnswConcDiskFetchCtx *dc = (HnswConcDiskFetchCtx *)&vdc;
+        if (dc->map != NULL)
+        {
+            munmap((void *)dc->map, dc->map_size);
+            dc->map = NULL;
+        }
+        if (raw_heap)
+            free(dc->raw_buf);
+        hnsw_conc_filter_free_upper_offsets(f);
+    }
+    PG_END_TRY();
 }
 
 typedef struct HnswFilteredElemConn
@@ -4234,6 +4852,7 @@ hnsw_conc_prepare_and_repair_elems(HnswConcFilter *f, ElemDesc *elems, int m)
             if (!hnsw_conc_is_dead(f, i))
                 hnsw_conc_repair_elem(f, (uint32_t)i, m, &elems[i]);
         }
+        hnsw_conc_ensure_upper_reachability_elems(f, elems, m);
     }
 }
 
@@ -6077,12 +6696,15 @@ hnsw_conc_build_layout_and_dead_disk(int hnsw_fd,
             if (!hnsw_location_table_append(locations, node, &location, error, sizeof(error)))
                 ereport(ERROR, (errmsg("pg_cuvs: %s", error)));
             hnsw_conc_filter_record_live_level(filter, (uint32_t)node, (uint8_t)level);
+            if (level >= 1)
+                hnsw_conc_filter_record_live_offset(filter, links_start);
             live_idx++;
         }
         upper_cursor = row_end;
     }
 
     hnsw_conc_filter_finalize(filter);
+    hnsw_conc_ensure_upper_reachability_disk(filter, hnsw_fd, header, (int)layout_m);
 
     if (lv0_scratch) pfree(lv0_scratch);
     if (upper_data) pfree(upper_data);
