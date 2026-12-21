@@ -1745,7 +1745,6 @@ hnsw_conc_hash_u32(uint32_t x)
     return x;
 }
 
-pg_attribute_unused()
 static void
 hnsw_conc_filter_free(HnswConcFilter *f)
 {
@@ -1791,7 +1790,6 @@ hnsw_conc_filter_free(HnswConcFilter *f)
     memset(f, 0, sizeof(*f));
 }
 
-pg_attribute_unused()
 static void
 hnsw_conc_filter_init(HnswConcFilter *f, uint64_t n_orig, int m, int maxM0,
                       int orig_maxlevel, uint32_t orig_entry)
@@ -2614,7 +2612,9 @@ typedef struct HnswFillRes
     char     *lv0_block;    /* hnswlib level-0 block */
     char     *llbuf;        /* hnswlib per-element upper-link block */
     ElemDesc *elems;
-    size_t    n_elems;      /* elems entries to release (calloc'd, so NULL-safe) */
+    size_t    n_elems;      /* live element count written / returned to caller */
+    size_t    n_exported;   /* source graph slots exported by daemon (for page proxy offset) */
+    bool      pre_reconciled;
     size_t    elems_maxM0;
     uint32_t *adj;          /* IPC CAGRA adjacency */
     float    *vecs;         /* IPC corpus vectors */
@@ -3448,8 +3448,188 @@ hnsw_prepare_source_target(Relation target)
     RelationSetTargetBlock(target, InvalidBlockNumber);
 }
 
-/* Populate dead_entries and finalized entrypoint directly from an in-memory
- * ElemDesc array, then repair all surviving elements. */
+static void hnsw_import_empty_build_result(Relation indexRel,
+                                           const CuvsHnswBuildResult *build,
+                                           uint16_t m, uint16_t metapage_ef);
+
+/* Compare an exported fp32 vector (as it will be stored on the target page)
+ * against the value produced by the target index expression. */
+static bool
+hnsw_source_vector_matches(const float *stored_fp32, Datum value,
+                           int dim, int bytes_per_dim, uint32_t metric)
+{
+    struct varlena *vec = PG_DETOAST_DATUM(value);
+    const char *data = (const char *)vec;
+    const float *row = (const float *)(data + PGV_VEC_HEADER_SIZE);
+    int16 vdim;
+    bool division_matches = true;
+    bool reciprocal_matches = true;
+    double squared = 0.0;
+    double norm;
+    float inv;
+
+    if (VARSIZE(vec) != (uint32)(PGV_VEC_HEADER_SIZE + dim * bytes_per_dim))
+        return false;
+    memcpy(&vdim, data + VARHDRSZ, sizeof(vdim));
+    if (vdim != dim)
+        return false;
+    if (bytes_per_dim == sizeof(uint16))
+    {
+        for (int i = 0; i < dim; i++)
+        {
+            uint16 expected;
+
+            memcpy(&expected, data + PGV_VEC_HEADER_SIZE + (size_t)i * sizeof(uint16),
+                   sizeof(expected));
+            if (float_to_half(stored_fp32[i]) != expected)
+                return false;
+        }
+        return true;
+    }
+    if (metric != CUVS_METRIC_COSINE)
+        return hnsw_source_vectors_equal(stored_fp32, row, dim);
+
+    for (int i = 0; i < dim; i++)
+        squared += (double)row[i] * row[i];
+    if (squared <= 0.0)
+        return false;
+    norm = sqrt(squared);
+    inv = (float)(1.0 / norm);
+    for (int i = 0; i < dim && (division_matches || reciprocal_matches); i++)
+    {
+        /* Older upper-layer exports used a float reciprocal. */
+        float a = (float)(row[i] / norm);
+        float b = row[i] * inv;
+        float actual = stored_fp32[i];
+
+        if (!isfinite(actual))
+            return false;
+        division_matches &= actual == a;
+        reciprocal_matches &= actual == b;
+    }
+    return division_matches || reciprocal_matches;
+}
+
+/*
+ * Build-snapshot reconciliation matcher used before writing index pages
+ * in concurrent source conversions (CREATE/REINDEX INDEX CONCURRENTLY).
+ */
+typedef struct HnswConcMatcher
+{
+    Snapshot             snapshot;
+    IndexFetchTableData *fetch;
+    EState              *estate;
+    ExprContext         *context;
+    TupleTableSlot      *slot;
+    IndexInfo           *target_info;
+    ExprState           *predicate;
+    BlockNumber          heap_blocks;
+    int                  dim;
+    int                  bytes_per_dim;
+    uint32_t             metric;
+    Oid                  collation;
+    FmgrInfo            *half_norm;
+    FmgrInfo             half_normalize;
+} HnswConcMatcher;
+
+static void
+hnsw_conc_matcher_init(HnswConcMatcher *m, Relation heap, Relation target)
+{
+    Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(target), 0);
+
+    memset(m, 0, sizeof(*m));
+    m->snapshot = GetActiveSnapshot();
+    Assert(m->snapshot != NULL && IsMVCCSnapshot(m->snapshot));
+    Assert(!target->rd_index->indisready);
+    m->fetch = table_index_fetch_begin(heap);
+    m->estate = CreateExecutorState();
+    m->context = GetPerTupleExprContext(m->estate);
+    m->slot = table_slot_create(heap, NULL);
+    m->target_info = BuildIndexInfo(target);
+    Assert(m->target_info->ii_NumIndexAttrs == 1);
+    m->predicate = ExecPrepareQual(m->target_info->ii_Predicate, m->estate);
+    m->heap_blocks = RelationGetNumberOfBlocks(heap);
+    m->dim = attr->atttypmod;
+    m->bytes_per_dim = bytes_per_dim_for_typid(attr->atttypid);
+    m->metric = cagra_index_metric(RelationGetRelid(target));
+    m->collation = target->rd_indcollation[0];
+    m->context->ecxt_scantuple = m->slot;
+
+    if (m->bytes_per_dim == sizeof(uint16) && m->metric == CUVS_METRIC_COSINE)
+    {
+        const int norm_proc = 2; /* pgvector HNSW cosine support function */
+        Oid type = attr->atttypid;
+        Oid norm_oid = index_getprocid(target, 1, norm_proc);
+        char *schema = get_namespace_name(get_func_namespace(norm_oid));
+        List *name = list_make2(makeString(schema), makeString("l2_normalize"));
+
+        m->half_norm = index_getprocinfo(target, 1, norm_proc);
+        fmgr_info(LookupFuncName(name, 1, &type, false), &m->half_normalize);
+    }
+}
+
+static bool
+hnsw_conc_matcher_check(HnswConcMatcher *m, uint64_t tid_encoded,
+                        const float *exported_vec)
+{
+    uint32_t heap_block;
+    uint16_t heap_off;
+    ItemPointerData tid;
+    bool call_again = false;
+    bool matches = false;
+
+    cuvs_tid_decode(tid_encoded, &heap_block, &heap_off);
+    ItemPointerSet(&tid, heap_block, heap_off);
+    if (ItemPointerIsValid(&tid) && heap_block < m->heap_blocks &&
+        table_index_fetch_tuple(m->fetch, &tid, m->snapshot, m->slot,
+                                &call_again, NULL) &&
+        ExecQual(m->predicate, m->context))
+    {
+        Datum value;
+        bool isnull;
+        MemoryContext old;
+
+        FormIndexDatum(m->target_info, m->slot, m->estate, &value, &isnull);
+        old = MemoryContextSwitchTo(m->context->ecxt_per_tuple_memory);
+        if (!isnull && m->half_norm)
+        {
+            if (DatumGetFloat8(FunctionCall1Coll(m->half_norm, m->collation, value)) > 0)
+                value = FunctionCall1Coll(&m->half_normalize, m->collation, value);
+            else
+                isnull = true;
+        }
+        if (!isnull)
+            matches = hnsw_source_vector_matches(exported_vec, value,
+                                                 m->dim, m->bytes_per_dim, m->metric);
+        MemoryContextSwitchTo(old);
+    }
+    ExecClearTuple(m->slot);
+    ResetExprContext(m->context);
+    return matches;
+}
+
+static void
+hnsw_conc_matcher_end(HnswConcMatcher *m)
+{
+    if (m->fetch)
+    {
+        table_index_fetch_end(m->fetch);
+        m->fetch = NULL;
+    }
+    if (m->slot)
+    {
+        ExecDropSingleTupleTableSlot(m->slot);
+        m->slot = NULL;
+    }
+    if (m->estate)
+    {
+        FreeExecutorState(m->estate);
+        m->estate = NULL;
+    }
+}
+
+/* Populate dead_entries, upper_live_nodes, and finalized entrypoint directly
+ * from an in-memory ElemDesc array, then repair all surviving elements. */
 pg_attribute_unused()
 static void
 hnsw_conc_prepare_and_repair_elems(HnswConcFilter *f, ElemDesc *elems, int m)
@@ -3869,6 +4049,7 @@ fill_hnsw_from_hnswlib_impl(Oid cagra_oid, Relation hnsw_rel, bool use_shm,
     }
     res->elems       = elems;
     res->n_elems     = N;
+    res->n_exported  = N;
     res->elems_maxM0 = (size_t)M0;
 
     /* Each label names one TID row once. A zero-filled or repeated label
@@ -4251,6 +4432,9 @@ typedef struct HnswDiskImportState
 {
     HnswLocationTable locations;
     Relation target;
+    HnswConcFilter conc_filter;
+    HnswConcMatcher matcher;
+    bool matcher_open;
 } HnswDiskImportState;
 
 typedef struct HnswDiskRow
@@ -4328,6 +4512,11 @@ hnsw_location_formula_append(HnswLocationTable *table, uint64_t node,
     table->formula_ready = false;
     if (!table->formula_candidate)
         return;
+    if (location->elem_blkno == 0)
+    {
+        table->formula_candidate = false;
+        return;
+    }
     if (table->formula_template_rows == 0 ||
         (table->formula_period == 0 &&
          location->elem_blkno == table->cache[0].rows[0].elem_blkno))
@@ -4406,6 +4595,11 @@ hnsw_address_formula_append(HnswLocationTable *table, uint64_t node,
     table->address_ready = false;
     if (!table->address_candidate)
         return;
+    if (location->elem_blkno == 0)
+    {
+        table->address_candidate = false;
+        return;
+    }
     if (table->address_template_rows == 0 ||
         (table->address_period == 0 &&
          location->elem_blkno == table->address_template[0].elem_blkno))
@@ -4579,6 +4773,9 @@ hnsw_location_table_address_lookup(void *arg, uint32_t node,
         return true;
     if (!hnsw_location_table_lookup(arg, node, &location))
         return false;
+    if (location.elem_blkno == 0 || location.elem_offno == 0)
+        ereport(ERROR,
+                (errmsg("pg_cuvs: HNSW neighbor points to an excluded node %u", node)));
     address->elem_blkno = location.elem_blkno;
     address->elem_offno = location.elem_offno;
     return true;
@@ -4778,11 +4975,12 @@ hnsw_publish_staged_data_page(Relation rel, Page staged, bool skip_wal,
 }
 
 static void
-hnsw_write_disk_pages(Relation rel, int hnsw_fd, int tids_fd,
-                      const HnswlibHeader *header, int m, uint64_t n_nodes,
-                      uint32_t dim, int bytes_per_dim, uint32_t data_page_count,
-                      bool skip_wal, bool report_progress,
-                      HnswLocationTable *locations)
+hnsw_write_disk_pages_filtered(Relation rel, int hnsw_fd, int tids_fd,
+                               const HnswlibHeader *header, int m, uint64_t n_nodes,
+                               uint32_t dim, int bytes_per_dim, uint32_t data_page_count,
+                               bool skip_wal, bool report_progress,
+                               HnswLocationTable *locations,
+                               const HnswConcFilter *filter)
 {
     HnswDiskRow row;
     Page staged = (Page)palloc(BLCKSZ);
@@ -4791,6 +4989,8 @@ hnsw_write_disk_pages(Relation rel, int hnsw_fd, int tids_fd,
     uint64_t upper_cursor;
     uint64_t level0_bytes;
     uint32_t current_block = 0;
+    uint64_t total_live = filter ? filter->n_live : n_nodes;
+    uint64_t live_written = 0;
     HnswDiskPageBatch batch = {0};
 
     if (!hnsw_mul_u64(n_nodes, header->sizeDataPerElement, &level0_bytes) ||
@@ -4799,7 +4999,7 @@ hnsw_write_disk_pages(Relation rel, int hnsw_fd, int tids_fd,
     hnsw_disk_row_init(&row, header, dim);
     if (report_progress)
     {
-        pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_TOTAL, (int64)n_nodes);
+        pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_TOTAL, (int64)total_live);
         pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, 0);
         pgstat_progress_update_param(PROGRESS_CREATEIDX_SUBPHASE, CUVS_HNSW_SUBPHASE_WRITE);
     }
@@ -4807,8 +5007,22 @@ hnsw_write_disk_pages(Relation rel, int hnsw_fd, int tids_fd,
     for (uint64_t node = 0; node < n_nodes; node++)
     {
         CHECK_FOR_INTERRUPTS();
+        if (filter && hnsw_conc_is_dead(filter, node))
+        {
+            uint32_t upper_bytes;
+
+            hnsw_window_bind(&row.upper, hnsw_fd);
+            if (!hnsw_window_read(&row.upper, &upper_bytes, sizeof(upper_bytes), upper_cursor) ||
+                !hnsw_add_u64(upper_cursor, (uint64_t)sizeof(upper_bytes) + upper_bytes, &upper_cursor))
+                ereport(ERROR,
+                        (errmsg("pg_cuvs: cannot skip dead HNSW upper-level record %llu",
+                                (unsigned long long)node)));
+            continue;
+        }
         hnsw_read_disk_row(hnsw_fd, tids_fd, header, n_nodes, dim,
                            node, &upper_cursor, locations, &row);
+        if (filter && filter->n_dead > 0)
+            hnsw_conc_repair_elem(filter, (uint32_t)node, m, &row.elem);
         if (row.elem.elem_blkno != current_block)
         {
             if (current_block != 0)
@@ -4818,7 +5032,7 @@ hnsw_write_disk_pages(Relation rel, int hnsw_fd, int tids_fd,
                 /* With a split pair, the preceding node's neighbor page is still staged. */
                 if (report_progress)
                     pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE,
-                                                 (int64)node - next_started);
+                                                 (int64)live_written - next_started);
             }
             if (next_started)
             {
@@ -4834,7 +5048,7 @@ hnsw_write_disk_pages(Relation rel, int hnsw_fd, int tids_fd,
                     hnsw_publish_staged_data_page(rel, staged, skip_wal,
                                                   current_block, data_page_count, &batch);
                     if (report_progress)
-                        pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, (int64)node);
+                        pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, (int64)live_written);
                 }
             }
             if (row.elem.elem_blkno != current_block)
@@ -4870,6 +5084,7 @@ hnsw_write_disk_pages(Relation rel, int hnsw_fd, int tids_fd,
                             bytes_per_dim, m, (size_t)n_nodes,
                             hnsw_location_table_address_lookup, locations);
         }
+        live_written++;
     }
     if (current_block + (next_started ? 1 : 0) != data_page_count)
         ereport(ERROR,
@@ -4880,17 +5095,214 @@ hnsw_write_disk_pages(Relation rel, int hnsw_fd, int tids_fd,
                                       current_block, data_page_count, &batch);
         if (report_progress)
             pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE,
-                                         (int64)n_nodes - next_started);
+                                         (int64)live_written - next_started);
     }
     if (next_started)
     {
         hnsw_publish_staged_data_page(rel, next, skip_wal,
                                       current_block + 1, data_page_count, &batch);
         if (report_progress)
-            pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, (int64)n_nodes);
+            pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, (int64)live_written);
     }
     if (batch.next != batch.count)
         ereport(ERROR, (errmsg("pg_cuvs: unused HNSW extension buffers")));
+}
+
+pg_attribute_unused()
+static void
+hnsw_write_disk_pages(Relation rel, int hnsw_fd, int tids_fd,
+                      const HnswlibHeader *header, int m, uint64_t n_nodes,
+                      uint32_t dim, int bytes_per_dim, uint32_t data_page_count,
+                      bool skip_wal, bool report_progress,
+                      HnswLocationTable *locations)
+{
+    hnsw_write_disk_pages_filtered(rel, hnsw_fd, tids_fd, header, m, n_nodes,
+                                   dim, bytes_per_dim, data_page_count,
+                                   skip_wal, report_progress, locations, NULL);
+}
+
+/* Reconcile all exported rows in (hnsw_fd, tids_fd) against the CIC build
+ * snapshot before writing any index pages. Marks dead bits in filter. */
+static void
+hnsw_conc_reconcile_disk(int hnsw_fd, int tids_fd,
+                         const HnswlibHeader *header, uint64_t n_nodes,
+                         uint32_t dim, HnswConcMatcher *matcher,
+                         HnswConcFilter *filter)
+{
+    HnswReadWindow level0_win;
+    HnswReadWindow tids_win;
+    float *vec = (float *)palloc((size_t)dim * sizeof(float));
+    void *level0_buf = palloc(HNSW_READ_WINDOW_BYTES);
+    void *tids_buf = palloc(HNSW_READ_WINDOW_BYTES);
+    char error[256] = {0};
+
+    hnsw_window_init(&level0_win, hnsw_fd, level0_buf, HNSW_READ_WINDOW_BYTES);
+    hnsw_window_init(&tids_win, tids_fd, tids_buf, HNSW_READ_WINDOW_BYTES);
+
+    for (uint64_t node = 0; node < n_nodes; node++)
+    {
+        uint64_t row_delta;
+        uint64_t row_base;
+        uint64_t field_offset;
+        size_t label;
+        uint64_t tid;
+
+        CHECK_FOR_INTERRUPTS();
+        if (!hnsw_mul_u64(node, header->sizeDataPerElement, &row_delta) ||
+            !hnsw_add_u64(HNSWLIB_HEADER_BYTES, row_delta, &row_base))
+            ereport(ERROR, (errmsg("pg_cuvs: HNSW row offset overflow during reconciliation")));
+        hnsw_window_reserve(&level0_win, row_base, header->sizeDataPerElement);
+        if (!hnsw_add_u64(row_base, header->offsetData, &field_offset) ||
+            !hnsw_window_read(&level0_win, vec, (size_t)dim * sizeof(float), field_offset) ||
+            !hnsw_add_u64(row_base, header->labelOffset, &field_offset) ||
+            !hnsw_window_read(&level0_win, &label, sizeof(label), field_offset) ||
+            !hnsw_read_tid_window(&tids_win, n_nodes, (uint64_t)label, &tid, error, sizeof(error)))
+            ereport(ERROR,
+                    (errmsg("pg_cuvs: cannot read HNSW vector or TID for row %llu during reconciliation: %s",
+                            (unsigned long long)node, error)));
+        if (!hnsw_conc_matcher_check(matcher, tid, vec))
+            hnsw_conc_mark_dead(filter, node);
+    }
+
+    pfree(vec);
+    pfree(level0_buf);
+    pfree(tids_buf);
+}
+
+/* After dead bits are known, pack compacted page locations for live nodes
+ * (writing sentinel {0,0,0,0} for dead nodes), collect dead nodes' live
+ * neighbors for 2-hop substitution, and finalize the repaired entrypoint. */
+static void
+hnsw_conc_build_layout_and_dead_disk(int hnsw_fd,
+                                     const HnswlibHeader *header,
+                                     uint16_t layout_m, uint32_t dim,
+                                     int bytes_per_dim, bool packed_nsw,
+                                     HnswConcFilter *filter,
+                                     HnswLocationTable *locations)
+{
+    uint64_t n_nodes = filter->n_orig;
+    uint64_t level0_bytes;
+    uint64_t upper_cursor;
+    uint64_t per_level_bytes = (header->M + 1) * sizeof(int);
+    uint64_t live_idx = 0;
+    uint32_t pairs_per_page = 0;
+    HnswPackingCursor packing = {0};
+    HnswReadWindow upper_win;
+    void *upper_buf = palloc(HNSW_READ_WINDOW_BYTES);
+    int *lv0_scratch = NULL;
+    int *upper_data = NULL;
+    int **upper_ptrs = NULL;
+    int *upper_cnts = NULL;
+    char error[256] = {0};
+
+    hnsw_conc_filter_prepare_dead_tables(filter);
+    if (filter->n_live == 0)
+    {
+        pfree(upper_buf);
+        return;
+    }
+    if (packed_nsw && !hnsw_compute_pack_k((int)dim, bytes_per_dim, layout_m, &pairs_per_page))
+        ereport(ERROR, (errmsg("pg_cuvs: NSW element and neighbor tuples do not fit on a page")));
+    if (!hnsw_mul_u64(n_nodes, header->sizeDataPerElement, &level0_bytes) ||
+        !hnsw_add_u64(HNSWLIB_HEADER_BYTES, level0_bytes, &upper_cursor))
+        ereport(ERROR, (errmsg("pg_cuvs: HNSW level-0 offset overflow")));
+
+    hnsw_window_init(&upper_win, hnsw_fd, upper_buf, HNSW_READ_WINDOW_BYTES);
+    if (filter->n_dead > 0)
+    {
+        lv0_scratch = (int *)palloc((size_t)header->maxM0 * sizeof(int));
+        if (header->maxlevel > 0)
+        {
+            upper_data = (int *)palloc((size_t)header->maxlevel * (size_t)header->M * sizeof(int));
+            upper_ptrs = (int **)palloc((size_t)header->maxlevel * sizeof(int *));
+            upper_cnts = (int *)palloc0((size_t)header->maxlevel * sizeof(int));
+            for (int lv = 0; lv < header->maxlevel; lv++)
+                upper_ptrs[lv] = upper_data + (size_t)lv * (size_t)header->M;
+        }
+    }
+
+    for (uint64_t node = 0; node < n_nodes; node++)
+    {
+        uint32_t list_bytes;
+        uint64_t links_start;
+        uint64_t row_end;
+        uint64_t level;
+        HnswNodeLocation location;
+
+        if ((node & 4095) == 0)
+            CHECK_FOR_INTERRUPTS();
+        if (!hnsw_window_read(&upper_win, &list_bytes, sizeof(list_bytes), upper_cursor) ||
+            !hnsw_add_u64(upper_cursor, sizeof(list_bytes), &links_start) ||
+            !hnsw_add_u64(links_start, list_bytes, &row_end))
+            ereport(ERROR, (errmsg("pg_cuvs: cannot read HNSW upper-level size during layout")));
+        level = list_bytes == 0 ? 0 : list_bytes / per_level_bytes;
+
+        if (hnsw_conc_is_dead(filter, node))
+        {
+            uint64_t row_delta;
+            uint64_t row_base;
+            uint64_t lv0_off;
+            int lv0_count = 0;
+
+            memset(&location, 0, sizeof(location));
+            if (!hnsw_location_table_append(locations, node, &location, error, sizeof(error)))
+                ereport(ERROR, (errmsg("pg_cuvs: %s", error)));
+
+            if (!hnsw_mul_u64(node, header->sizeDataPerElement, &row_delta) ||
+                !hnsw_add_u64(HNSWLIB_HEADER_BYTES, row_delta, &row_base) ||
+                !hnsw_add_u64(row_base, header->offsetLevel0, &lv0_off) ||
+                !hnsw_pread_exact(hnsw_fd, &lv0_count, sizeof(lv0_count), lv0_off) ||
+                lv0_count < 0 || (uint64_t)lv0_count > header->maxM0 ||
+                (lv0_count > 0 &&
+                 !hnsw_pread_exact(hnsw_fd, lv0_scratch, (size_t)lv0_count * sizeof(int),
+                                   lv0_off + sizeof(lv0_count))))
+                ereport(ERROR, (errmsg("pg_cuvs: cannot read dead node %llu level-0 links",
+                                       (unsigned long long)node)));
+
+            for (uint64_t lv = 0; lv < level; lv++)
+            {
+                uint64_t lv_delta;
+                uint64_t lv_off;
+                int ucount = 0;
+
+                if (!hnsw_mul_u64(lv, per_level_bytes, &lv_delta) ||
+                    !hnsw_add_u64(links_start, lv_delta, &lv_off) ||
+                    !hnsw_window_read(&upper_win, &ucount, sizeof(ucount), lv_off) ||
+                    ucount < 0 || (uint64_t)ucount > header->M ||
+                    (ucount > 0 &&
+                     !hnsw_window_read(&upper_win, upper_ptrs[lv],
+                                       (size_t)ucount * sizeof(int), lv_off + sizeof(ucount))))
+                    ereport(ERROR, (errmsg("pg_cuvs: cannot read dead node %llu upper links",
+                                           (unsigned long long)node)));
+                upper_cnts[lv] = ucount;
+            }
+            hnsw_conc_filter_record_dead(filter, (uint32_t)node, (uint8_t)level,
+                                         lv0_scratch, lv0_count, upper_ptrs, upper_cnts);
+        }
+        else
+        {
+            if (!(packed_nsw
+                  ? hnsw_layout_location(live_idx, filter->n_live, (uint8_t)level,
+                                         true, pairs_per_page, &location)
+                  : hnsw_pack_location_next(&packing, live_idx, filter->n_live,
+                                            (int)level, (int)dim,
+                                            bytes_per_dim, layout_m, &location)))
+                ereport(ERROR, (errmsg("pg_cuvs: HNSW node layout exceeds PostgreSQL page limits")));
+            if (!hnsw_location_table_append(locations, node, &location, error, sizeof(error)))
+                ereport(ERROR, (errmsg("pg_cuvs: %s", error)));
+            hnsw_conc_filter_record_live_level(filter, (uint32_t)node, (uint8_t)level);
+            live_idx++;
+        }
+        upper_cursor = row_end;
+    }
+
+    hnsw_conc_filter_finalize(filter);
+
+    if (lv0_scratch) pfree(lv0_scratch);
+    if (upper_data) pfree(upper_data);
+    if (upper_ptrs) pfree(upper_ptrs);
+    if (upper_cnts) pfree(upper_cnts);
+    pfree(upper_buf);
 }
 
 /* Inputs have passed hnsw_file_preflight. Only adjacency pages are touched;
@@ -4972,18 +5384,220 @@ hnsw_check_connectivity(int fd, const HnswlibHeader *h, CuvsConnectivity *out)
     CHECK_FOR_INTERRUPTS();
 }
 
+/* Connectivity check over the post-repair live graph (only called when
+ * cuvs.hnsw_connectivity_check = on and filter->n_dead > 0). */
+typedef struct HnswFilteredDiskConn
+{
+    const unsigned char *map;
+    const HnswlibHeader *h;
+    int                  m;
+    const HnswConcFilter *filter;
+    const size_t        *upper;
+    const uint32_t      *live_to_orig;
+    const uint32_t      *orig_to_live;
+    ElemDesc             scratch_elem;
+    int                 *lv0_buf;
+    int                **upper_ptrs;
+    int                 *upper_cnts;
+    int                 *upper_data;
+    uint32_t            *mapped_links;
+    size_t               mapped_cap;
+} HnswFilteredDiskConn;
+
+static const unsigned char *
+hnsw_filtered_disk_links(void *arg, uint32_t live_node, uint32_t level, uint32_t *count)
+{
+    HnswFilteredDiskConn *dc = (HnswFilteredDiskConn *)arg;
+    uint32_t orig = dc->live_to_orig[live_node];
+    uint8_t node_lv = dc->filter->node_levels[orig];
+    const unsigned char *p;
+    int cnt;
+    const int *src;
+    uint32_t out = 0;
+
+    if (level > (uint32_t)node_lv)
+    {
+        *count = UINT32_MAX;
+        return NULL;
+    }
+    dc->scratch_elem.level = (int)node_lv;
+    p = dc->map + sizeof(HnswlibHeader) + (size_t)orig * dc->h->sizeDataPerElement + dc->h->offsetLevel0;
+    memcpy(&cnt, p, sizeof(int));
+    if (cnt < 0 || (uint64_t)cnt > dc->h->maxM0) cnt = 0;
+    dc->scratch_elem.lv0_count = cnt;
+    if (cnt > 0)
+        memcpy(dc->lv0_buf, p + sizeof(int), (size_t)cnt * sizeof(int));
+    for (int lv = 0; lv < (int)node_lv; lv++)
+    {
+        const unsigned char *up = dc->map + dc->upper[orig] + (size_t)lv * (4 + 4 * dc->h->maxM);
+        int ucnt = 0;
+
+        memcpy(&ucnt, up, sizeof(int));
+        if (ucnt < 0 || (uint64_t)ucnt > dc->h->maxM) ucnt = 0;
+        dc->upper_cnts[lv] = ucnt;
+        if (ucnt > 0)
+            memcpy(dc->upper_ptrs[lv], up + sizeof(int), (size_t)ucnt * sizeof(int));
+    }
+    hnsw_conc_repair_elem(dc->filter, orig, dc->m, &dc->scratch_elem);
+    cnt = level ? dc->scratch_elem.upper_counts[level - 1] : dc->scratch_elem.lv0_count;
+    src = level ? dc->scratch_elem.upper_links[level - 1] : dc->scratch_elem.lv0_links;
+    for (int i = 0; i < cnt && (size_t)out < dc->mapped_cap; i++)
+    {
+        uint32_t mapped = dc->orig_to_live[src[i]];
+
+        if (mapped != UINT32_MAX)
+            dc->mapped_links[out++] = mapped;
+    }
+    *count = out;
+    return (const unsigned char *)dc->mapped_links;
+}
+
 static void
-hnsw_write_disk_metapage(Relation rel, const HnswlibHeader *header,
-                         uint16_t m, uint32_t dim, uint32_t n_data_pages, bool skip_wal,
-                         HnswLocationTable *locations, const CuvsHnswPolicy *policy,
-                         const CuvsHnswAceReadback *ace, const CuvsHnswNnReadback *nn,
-                         const CuvsConnectivity *connectivity)
+hnsw_check_connectivity_filtered(int fd, const HnswlibHeader *h, int m,
+                                 const HnswConcFilter *filter, CuvsConnectivity *out)
+{
+    struct stat st;
+    struct timespec start, end;
+    void *workspace = NULL;
+    const unsigned char *map = MAP_FAILED;
+    size_t *upper = NULL;
+    uint32_t *live_to_orig = NULL;
+    uint32_t *orig_to_live = NULL;
+    int *lv0_buf = NULL;
+    int **upper_ptrs = NULL;
+    int *upper_cnts = NULL;
+    int *upper_data = NULL;
+    uint32_t *mapped_links = NULL;
+    size_t bytes = 0;
+    bool spilled = false;
+    uint32_t n_live;
+
+    if (!cuvs_hnsw_connectivity_check)
+    {
+        cuvs_connectivity_set_disabled(out);
+        return;
+    }
+    if (!filter || filter->n_dead == 0)
+    {
+        hnsw_check_connectivity(fd, h, out);
+        return;
+    }
+    CHECK_FOR_INTERRUPTS();
+    n_live = (uint32_t)filter->n_live;
+    memset(out, 0, sizeof(*out));
+    out->magic = CUVS_CONNECTIVITY_MAGIC;
+    out->version = 1;
+    out->nodes = n_live;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    if (fstat(fd, &st) || st.st_size <= 0 || (uint64_t)st.st_size > SIZE_MAX ||
+        filter->n_live > UINT32_MAX || (uint64_t)n_live * 17 > SIZE_MAX)
+        return;
+    map = (const unsigned char *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED)
+        return;
+    bytes = (size_t)n_live * 17;
+    workspace = hnsw_connectivity_workspace(bytes, &spilled);
+    PG_TRY();
+    {
+        if (workspace)
+        {
+            size_t cursor = sizeof(*h) + (size_t)h->curElementCount * h->sizeDataPerElement;
+            uint32_t li = 0;
+            HnswFilteredDiskConn dc = {0};
+
+            upper = (size_t *)malloc((size_t)filter->n_orig * sizeof(size_t));
+            live_to_orig = (uint32_t *)malloc((size_t)n_live * sizeof(uint32_t));
+            orig_to_live = (uint32_t *)malloc((size_t)filter->n_orig * sizeof(uint32_t));
+            lv0_buf = (int *)malloc((size_t)h->maxM0 * sizeof(int));
+            mapped_links = (uint32_t *)malloc((size_t)h->maxM0 * sizeof(uint32_t));
+            if (h->maxlevel > 0)
+            {
+                upper_ptrs = (int **)calloc((size_t)h->maxlevel, sizeof(int *));
+                upper_cnts = (int *)calloc((size_t)h->maxlevel, sizeof(int));
+                upper_data = (int *)malloc((size_t)h->maxlevel * (size_t)h->M * sizeof(int));
+                if (upper_ptrs && upper_data)
+                    for (int lv = 0; lv < h->maxlevel; lv++)
+                        upper_ptrs[lv] = upper_data + (size_t)lv * (size_t)h->M;
+            }
+            if (upper && live_to_orig && orig_to_live && lv0_buf && mapped_links &&
+                (h->maxlevel == 0 || (upper_ptrs && upper_cnts && upper_data)))
+            {
+                for (uint64_t i = 0; i < filter->n_orig; i++)
+                {
+                    uint32_t length;
+
+                    if ((i & 4095) == 0)
+                        CHECK_FOR_INTERRUPTS();
+                    memcpy(&length, map + cursor, 4);
+                    cursor += 4;
+                    upper[i] = cursor;
+                    cursor += length;
+                    if (hnsw_conc_is_dead(filter, i))
+                        orig_to_live[i] = UINT32_MAX;
+                    else
+                    {
+                        orig_to_live[i] = li;
+                        live_to_orig[li++] = (uint32_t)i;
+                    }
+                }
+                dc.map = map;
+                dc.h = h;
+                dc.m = m;
+                dc.filter = filter;
+                dc.upper = upper;
+                dc.live_to_orig = live_to_orig;
+                dc.orig_to_live = orig_to_live;
+                dc.lv0_buf = lv0_buf;
+                dc.upper_ptrs = upper_ptrs;
+                dc.upper_cnts = upper_cnts;
+                dc.upper_data = upper_data;
+                dc.scratch_elem.lv0_links = lv0_buf;
+                dc.scratch_elem.upper_links = upper_ptrs;
+                dc.scratch_elem.upper_counts = upper_cnts;
+                dc.mapped_links = mapped_links;
+                dc.mapped_cap = (size_t)h->maxM0;
+                (void)cuvs_connectivity_scratch(n_live, orig_to_live[filter->entry_node],
+                                                (uint32_t)filter->entry_level,
+                                                (uint32_t)filter->max_level,
+                                                hnsw_filtered_disk_links, &dc,
+                                                hnsw_connectivity_cancel, workspace, out);
+            }
+            out->spilled = spilled;
+        }
+    }
+    PG_FINALLY();
+    {
+        free(upper);
+        free(live_to_orig);
+        free(orig_to_live);
+        free(lv0_buf);
+        free(upper_ptrs);
+        free(upper_cnts);
+        free(upper_data);
+        free(mapped_links);
+        hnsw_connectivity_workspace_free(workspace, bytes, spilled);
+        munmap((void *)map, (size_t)st.st_size);
+    }
+    PG_END_TRY();
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    out->elapsed_us = (uint64_t)(end.tv_sec - start.tv_sec) * 1000000 +
+                      (end.tv_nsec - start.tv_nsec) / 1000;
+    CHECK_FOR_INTERRUPTS();
+}
+
+static void
+hnsw_write_disk_metapage_for_entry(Relation rel, const HnswlibHeader *header,
+                                   uint32_t entry_node,
+                                   uint16_t m, uint32_t dim, uint32_t n_data_pages, bool skip_wal,
+                                   HnswLocationTable *locations, const CuvsHnswPolicy *policy,
+                                   const CuvsHnswAceReadback *ace, const CuvsHnswNnReadback *nn,
+                                   const CuvsConnectivity *connectivity)
 {
     Page staged = (Page)palloc(BLCKSZ);
     HnswNodeLocation entry;
 
-    if (!hnsw_location_table_lookup(locations, (uint32_t)header->enterpointNode,
-                                    &entry))
+    if (!hnsw_location_table_lookup(locations, entry_node, &entry) ||
+        entry.elem_blkno == 0 || entry.elem_offno == 0)
         ereport(ERROR, (errmsg("pg_cuvs: cannot resolve HNSW entrypoint")));
     if (!hnsw_init_metapage(staged, dim, m, (uint16_t)header->efConstruction,
                             entry.elem_blkno, entry.elem_offno, entry.level,
@@ -5019,6 +5633,19 @@ hnsw_write_disk_metapage(Relation rel, const HnswlibHeader *header,
     hnsw_stage_metapage_tail(rel, staged, connectivity, false);
     hnsw_publish_staged_page(rel, staged, skip_wal);
     pfree(staged);
+}
+
+pg_attribute_unused()
+static void
+hnsw_write_disk_metapage(Relation rel, const HnswlibHeader *header,
+                         uint16_t m, uint32_t dim, uint32_t n_data_pages, bool skip_wal,
+                         HnswLocationTable *locations, const CuvsHnswPolicy *policy,
+                         const CuvsHnswAceReadback *ace, const CuvsHnswNnReadback *nn,
+                         const CuvsConnectivity *connectivity)
+{
+    hnsw_write_disk_metapage_for_entry(rel, header, (uint32_t)header->enterpointNode,
+                                       m, dim, n_data_pages, skip_wal, locations,
+                                       policy, ace, nn, connectivity);
 }
 
 static void
@@ -5143,7 +5770,8 @@ static void
 hnsw_import_build_result(Relation indexRel,
                          const CuvsHnswBuildResult *build,
                          bool packed_nsw, uint16_t heap_m, int source_m,
-                         uint16_t metapage_ef)
+                         uint16_t metapage_ef, Relation conc_heap,
+                         size_t *n_written_out)
 {
     volatile HnswDiskImportState state;
     HnswlibHeader header;
@@ -5157,6 +5785,9 @@ hnsw_import_build_result(Relation indexRel,
     bool skip_wal;
     uint32_t data_page_count;
     uint16_t layout_m;
+    uint32_t entry_node;
+    uint64_t last_live_node;
+    size_t n_written = 0;
 
     memset((void *)&state, 0, sizeof(state));
     PG_TRY();
@@ -5179,20 +5810,64 @@ hnsw_import_build_result(Relation indexRel,
                                  build->n_vecs, build->dim, build->metric,
                                  bytes_per_dim, packed_nsw, heap_m,
                                  &header, &tids_header,
-                                 hnsw_location_table_append, &s->locations,
+                                 conc_heap ? NULL : hnsw_location_table_append,
+                                 conc_heap ? NULL : &s->locations,
                                  hnsw_pg_check_interrupts,
                                  error, sizeof(error)))
             ereport(ERROR,
                     (errmsg("pg_cuvs: invalid source-less HNSW files: %s", error)));
         hnsw_report_source_m(source_m, (int)header.M);
         layout_m = heap_m ? heap_m : (uint16_t)header.M;
-        hnsw_check_connectivity(build->hnsw_fd, &header, &connectivity);
+
+        if (conc_heap != NULL)
+        {
+            hnsw_conc_filter_init(&s->conc_filter, build->n_vecs, (int)layout_m,
+                                  (int)header.maxM0, header.maxlevel,
+                                  (uint32_t)header.enterpointNode);
+            hnsw_conc_matcher_init(&s->matcher, conc_heap, indexRel);
+            s->matcher_open = true;
+            hnsw_conc_reconcile_disk(build->hnsw_fd, build->tids_fd,
+                                     &header, build->n_vecs, build->dim,
+                                     &s->matcher, &s->conc_filter);
+            hnsw_conc_matcher_end(&s->matcher);
+            s->matcher_open = false;
+
+            if (s->conc_filter.n_dead == build->n_vecs)
+            {
+                CuvsHnswBuildResult empty_build = *build;
+
+                empty_build.n_vecs = 0;
+                empty_build.hnsw_fd = -1;
+                empty_build.tids_fd = -1;
+                hnsw_import_empty_build_result(indexRel, &empty_build, layout_m,
+                                               metapage_ef ? metapage_ef : (uint16_t)header.efConstruction);
+                n_written = 0;
+                goto done_import;
+            }
+
+            hnsw_conc_build_layout_and_dead_disk(build->hnsw_fd, &header,
+                                                 layout_m, build->dim,
+                                                 bytes_per_dim, packed_nsw,
+                                                 &s->conc_filter, &s->locations);
+            hnsw_check_connectivity_filtered(build->hnsw_fd, &header, (int)layout_m,
+                                             &s->conc_filter, &connectivity);
+            entry_node = s->conc_filter.entry_node;
+            last_live_node = s->conc_filter.last_live_node;
+            n_written = (size_t)s->conc_filter.n_live;
+        }
+        else
+        {
+            hnsw_check_connectivity(build->hnsw_fd, &header, &connectivity);
+            entry_node = (uint32_t)header.enterpointNode;
+            last_live_node = build->n_vecs - 1;
+            n_written = (size_t)build->n_vecs;
+        }
         hnsw_notice_connectivity(&connectivity);
         if (!hnsw_location_table_rewind(&s->locations, build->n_vecs))
             ereport(ERROR,
                     (errmsg("pg_cuvs: incomplete disk-backed HNSW location table")));
         if (!hnsw_location_table_lookup(&s->locations,
-                                         (uint32_t)(build->n_vecs - 1),
+                                         (uint32_t)last_live_node,
                                          &last_location) ||
             last_location.elem_blkno == 0 ||
             last_location.elem_blkno == InvalidBlockNumber)
@@ -5229,21 +5904,31 @@ hnsw_import_build_result(Relation indexRel,
          * Build-time SQL options belong in the PostgreSQL metapage. */
         if (metapage_ef)
             header.efConstruction = metapage_ef;
-        hnsw_write_disk_metapage(s->target, &header, layout_m, build->dim,
-                                 data_page_count, skip_wal, &s->locations,
-                                 /* Only direct heap builds carry a native receipt. */
-                                 heap_m ? &build->policy : NULL,
-                                 &build->ace, &build->nn, &connectivity);
-        hnsw_write_disk_pages(s->target, build->hnsw_fd, build->tids_fd,
-                              &header, layout_m, build->n_vecs, build->dim,
-                              bytes_per_dim, data_page_count, skip_wal, heap_m != 0,
-                              &s->locations);
+        hnsw_write_disk_metapage_for_entry(s->target, &header, entry_node,
+                                           layout_m, build->dim,
+                                           data_page_count, skip_wal, &s->locations,
+                                           /* Only direct heap builds carry a native receipt. */
+                                           heap_m ? &build->policy : NULL,
+                                           &build->ace, &build->nn, &connectivity);
+        hnsw_write_disk_pages_filtered(s->target, build->hnsw_fd, build->tids_fd,
+                                       &header, layout_m, build->n_vecs, build->dim,
+                                       bytes_per_dim, data_page_count, skip_wal, heap_m != 0,
+                                       &s->locations,
+                                       conc_heap ? &s->conc_filter : NULL);
         index_close(s->target, NoLock);
         s->target = NULL;
+done_import:
+        ;
     }
     PG_FINALLY();
     {
         HnswDiskImportState *s = (HnswDiskImportState *)&state;
+        if (s->matcher_open)
+        {
+            hnsw_conc_matcher_end(&s->matcher);
+            s->matcher_open = false;
+        }
+        hnsw_conc_filter_free(&s->conc_filter);
         if (s->target)
         {
             index_close(s->target, NoLock);
@@ -5256,6 +5941,8 @@ hnsw_import_build_result(Relation indexRel,
         }
     }
     PG_END_TRY();
+    if (n_written_out)
+        *n_written_out = n_written;
 }
 
 /* ================================================================
@@ -5357,9 +6044,9 @@ cagra_assign_level(int M, unsigned int *seed)
  * mode='nsw' and mode='hnsw' → upper layers from the daemon (CUVS_OP_EXPORT_HNSW_UPPER); levels drawn here and
  * heuristic neighbor selection among each row's CAGRA neighbors only when it builds none ('nsw' was level 0 only) */
 static void
-fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Relation hnsw_rel, const char *mode,
-                             int source_m, uint16_t metapage_ef, HnswFillRes *res,
-                             const HnswPageSource *page)
+fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Relation hnsw_rel, Relation conc_heap,
+                             const char *mode, int source_m, uint16_t metapage_ef,
+                             HnswFillRes *res, const HnswPageSource *page)
 {
     Oid hnsw_oid = RelationGetRelid(hnsw_rel);
     const CuvsPageExportSource *page_export = NULL;
@@ -5508,6 +6195,7 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Relation hnsw_rel, const char *mode
         {
             CuvsTidsHeader th;
             CuvsHnswBuildResult build;
+            size_t n_written = 0;
 
             if (pread(res->tids_fd, &th, sizeof(th), 0) != (ssize_t) sizeof(th))
                 ereport(ERROR,
@@ -5534,14 +6222,17 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Relation hnsw_rel, const char *mode
             hnsw_check_exported_tids(res, bytes_per_dim, page);
             if (res->tid_result != HNSW_SOURCE_TIDS_UNIQUE)
                 return;
-            hnsw_import_build_result(hnsw_rel, &build, false, 0, source_m, metapage_ef);
+            hnsw_import_build_result(hnsw_rel, &build, false, 0, source_m, metapage_ef,
+                                     conc_heap, &n_written);
             ereport(NOTICE,
                     (errmsg("pg_cuvs: direct import %zu elements (dim=%d, M=%d, "
                             "graph_degree=%d, upper layers built by the daemon, mode=%s) "
                             "from cagra index %u into hnsw index %u",
-                            up_n, up_dim, up_degree / 2, up_degree, mode,
+                            n_written, up_dim, up_degree / 2, up_degree, mode,
                             cagra_oid, hnsw_oid)));
-            res->n_elems = up_n;    /* the element count returned; elems stays NULL */
+            res->n_elems = n_written;    /* the element count returned; elems stays NULL */
+            res->n_exported = up_n;
+            res->pre_reconciled = (conc_heap != NULL);
             return;
         }
         if (urc == CUVS_STATUS_CANCELED)
@@ -5643,6 +6334,7 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Relation hnsw_rel, const char *mode
     }
     res->elems       = elems;
     res->n_elems     = N;
+    res->n_exported  = N;
     res->elems_maxM0 = (size_t)M0;
 
     int    max_level  = 0;
@@ -5859,9 +6551,10 @@ fill_hnsw_from_cagra_ipc_impl(Oid cagra_oid, Relation hnsw_rel, const char *mode
 /* #161: returns the actual element count — see the matching comment on
  * fill_hnsw_from_hnswlib(). */
 static size_t
-fill_hnsw_from_cagra_ipc(Oid cagra_oid, Relation hnsw_rel, const char *mode,
-                        int source_m, uint16_t metapage_ef, HnswSourceTidResult *tid_result,
-                        const HnswPageSource *page)
+fill_hnsw_from_cagra_ipc(Oid cagra_oid, Relation hnsw_rel, Relation conc_heap,
+                        const char *mode, int source_m, uint16_t metapage_ef,
+                        HnswSourceTidResult *tid_result, size_t *exported_out,
+                        bool *pre_reconciled_out, const HnswPageSource *page)
 {
     /* #166 review 3: volatile across the longjmp — see fill_hnsw_from_hnswlib. */
     volatile HnswFillRes res;
@@ -5881,7 +6574,8 @@ fill_hnsw_from_cagra_ipc(Oid cagra_oid, Relation hnsw_rel, const char *mode,
 #endif
     PG_TRY();
     {
-        fill_hnsw_from_cagra_ipc_impl(cagra_oid, hnsw_rel, mode, source_m, metapage_ef,
+        fill_hnsw_from_cagra_ipc_impl(cagra_oid, hnsw_rel, conc_heap, mode,
+                                      source_m, metapage_ef,
                                       (HnswFillRes *) &res, page);
     }
     PG_FINALLY();
@@ -5890,20 +6584,34 @@ fill_hnsw_from_cagra_ipc(Oid cagra_oid, Relation hnsw_rel, const char *mode,
     }
     PG_END_TRY();
     *tid_result = res.tid_result;
+    if (exported_out)
+        *exported_out = res.n_exported;
+    if (pre_reconciled_out)
+        *pre_reconciled_out = res.pre_reconciled;
     return res.n_elems;
 }
 
 /* page is NULL for a legacy source. */
 static size_t
-hnsw_fill_source(Oid source, Relation target, const char *mode, int source_m,
-                 uint16_t metapage_ef, HnswSourceTidResult *tid_result,
-                 const HnswPageSource *page)
+hnsw_fill_source(Oid source, Relation target, Relation conc_heap,
+                 const char *mode, int source_m, uint16_t metapage_ef,
+                 HnswSourceTidResult *tid_result, size_t *exported_out,
+                 bool *pre_reconciled_out, const HnswPageSource *page)
 {
     if (strcmp(mode, "nsw") == 0 || strcmp(mode, "hnsw") == 0)
-        return fill_hnsw_from_cagra_ipc(source, target, mode, source_m, metapage_ef, tid_result,
-                                        page);
-    return fill_hnsw_from_hnswlib(source, target, strcmp(mode, "hnswlib") == 0,
-                                  source_m, metapage_ef, tid_result, page);
+        return fill_hnsw_from_cagra_ipc(source, target, conc_heap, mode,
+                                        source_m, metapage_ef, tid_result,
+                                        exported_out, pre_reconciled_out, page);
+    if (pre_reconciled_out)
+        *pre_reconciled_out = false;
+    {
+        size_t n = fill_hnsw_from_hnswlib(source, target,
+                                          strcmp(mode, "hnswlib") == 0,
+                                          source_m, metapage_ef, tid_result, page);
+        if (exported_out)
+            *exported_out = n;
+        return n;
+    }
 }
 
 /* ================================================================
@@ -6150,6 +6858,8 @@ hnsw_page_insert_rows(Relation heap, Relation target, IndexInfo *info,
     Oid saved_user;
     int saved_sec, nest_level;
     size_t dead = 0;
+    Snapshot fetch_snap;
+    ExprState *predicate = NULL;
     SnapshotData visible_to_any = {0};
 
     if (!page->active || exported >= page->head.n_slots)
@@ -6161,11 +6871,19 @@ hnsw_page_insert_rows(Relation heap, Relation target, IndexInfo *info,
 #if PG_VERSION_NUM >= 170000
     RestrictSearchPath();
 #endif
-    InitNonVacuumableSnapshot(visible_to_any, GlobalVisTestFor(heap));
+    if (info->ii_Concurrent)
+        fetch_snap = GetActiveSnapshot();
+    else
+    {
+        InitNonVacuumableSnapshot(visible_to_any, GlobalVisTestFor(heap));
+        fetch_snap = &visible_to_any;
+    }
     estate = CreateExecutorState();
     econtext = GetPerTupleExprContext(estate);
     slot = table_slot_create(heap, NULL);
     econtext->ecxt_scantuple = slot;
+    if (info->ii_Concurrent)
+        predicate = ExecPrepareQual(info->ii_Predicate, estate);
     fetch = table_index_fetch_begin(heap);
     heap_blocks = RelationGetNumberOfBlocks(heap);
     for (uint64 i = exported; i < page->head.n_slots; ++i)
@@ -6185,12 +6903,17 @@ hnsw_page_insert_rows(Relation heap, Relation target, IndexInfo *info,
         ItemPointerSet(&root, block, offset);
         member = root;
         table_index_fetch_reset(fetch);
-        if (!table_index_fetch_tuple(fetch, &member, &visible_to_any, slot, &call_again, NULL))
+        if (!table_index_fetch_tuple(fetch, &member, fetch_snap, slot, &call_again, NULL))
         {
             ++dead;
             continue;
         }
         ResetExprContext(econtext);
+        if (predicate != NULL && !ExecQual(predicate, econtext))
+        {
+            ++dead;
+            continue;
+        }
         FormIndexDatum(info, slot, estate, values, isnull);
         if (isnull[0])
             continue;
@@ -6707,8 +7430,10 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
     HnswSourceTidResult tid_result;
 
     Relation target = index_open(hnsw_oid, AccessExclusiveLock);
-    size_t exported = hnsw_fill_source(cagra_oid, target, mode, 0, 0, &tid_result,
-                                       page.active ? &page : NULL);
+    size_t exported = 0;
+
+    (void) hnsw_fill_source(cagra_oid, target, NULL, mode, 0, 0, &tid_result,
+                            &exported, NULL, page.active ? &page : NULL);
 
     if (tid_result == HNSW_SOURCE_TIDS_UNIQUE && page.active && exported < page.head.n_slots)
     {
@@ -7154,7 +7879,7 @@ cuvs_hnsw_ambuild_impl(Relation heapRel, Relation indexRel, IndexInfo *indexInfo
             result->index_tuples = (double)b->n_vecs;
             if (b->n_vecs > 0)
                 hnsw_import_build_result(indexRel, b, false, (uint16_t)requested_m, 0,
-                                         (uint16_t)requested_ef);	/* the graph has upper layers, so not the level-0-only packing */
+                                         (uint16_t)requested_ef, NULL, NULL);	/* the graph has upper layers, so not the level-0-only packing */
             else
                 hnsw_import_empty_build_result(indexRel, b, (uint16_t)requested_m,
                                                (uint16_t)requested_ef);
@@ -7318,13 +8043,18 @@ cuvs_hnsw_ambuild_impl(Relation heapRel, Relation indexRel, IndexInfo *indexInfo
     /* Keep the target lock supplied by PostgreSQL. In a concurrent build
      * writers also open the not-ready index with RowExclusiveLock. */
     HnswSourceTidResult tid_result;
-    size_t n_elems_written = hnsw_fill_source(cagra_oid, indexRel, mode, source_m,
+    size_t exported_slots = 0;
+    bool pre_reconciled = false;
+    size_t n_elems_written = hnsw_fill_source(cagra_oid, indexRel,
+                                             indexInfo->ii_Concurrent ? heapRel : NULL,
+                                             mode, source_m,
                                              (uint16_t)requested_ef, &tid_result,
+                                             &exported_slots, &pre_reconciled,
                                              page.active ? &page : NULL);
 
     if (tid_result == HNSW_SOURCE_TIDS_UNIQUE)
         n_elems_written += hnsw_page_insert_rows(heapRel, indexRel, indexInfo, &page,
-                                                 n_elems_written, cagra_rel);
+                                                 exported_slots, cagra_rel);
     hnsw_page_source_recheck(cagra_rel, &page);
     hnsw_page_source_free(&page);
 
@@ -7347,7 +8077,7 @@ cuvs_hnsw_ambuild_impl(Relation heapRel, Relation indexRel, IndexInfo *indexInfo
         pfree(result);
         return hnsw_cpu_build(heapRel, indexRel, indexInfo, "the source contains duplicate TIDs");
     }
-    if (indexInfo->ii_Concurrent)
+    if (indexInfo->ii_Concurrent && !pre_reconciled)
         n_elems_written = hnsw_reconcile_concurrent_source(heapRel, indexRel);
     index_close(cagra_rel, AccessShareLock);
 
