@@ -2293,6 +2293,89 @@ static void test_connectivity_file_path(void)
     puts("PASS connectivity file adapter, directed-miss RED fixture, automatic file spill");
 }
 
+/* B2: deterministic targeted cases covering level-0 repair branches
+ * (linear fallback m2b and 2-pass transitive closure m3/m3b). */
+static void
+test_conc_filter_repair_branches(void)
+{
+    /* Case A (m2b): level-0 linear fallback when 2-hop candidates are exhausted. */
+    {
+        enum { N = 12, M = 4, MAXM0 = 8 };
+        ElemDesc elems[N] = {{0}};
+        HnswConcFilter f;
+
+        for (int i = 0; i < N; i++)
+        {
+            elems[i].lv0_links = malloc((size_t)MAXM0 * sizeof(int));
+            assert(elems[i].lv0_links != NULL);
+            elems[i].lv0_count = MAXM0;
+            for (int j = 0; j < MAXM0; j++)
+                elems[i].lv0_links[j] = (i + j + 1) % N;
+        }
+        /* Dead nodes {1..5} point ONLY to {0..5}, so they yield 0 new live 2-hop candidates. */
+        for (int d = 1; d <= 5; d++)
+        {
+            int c = 0;
+            for (int k = 0; k <= 5; k++)
+                if (k != d)
+                    elems[d].lv0_links[c++] = k;
+            elems[d].lv0_count = c;
+        }
+        elems[0].lv0_count = 8;
+        for (int j = 0; j < 8; j++)
+            elems[0].lv0_links[j] = j + 1; /* {1,2,3,4,5(dead), 6,7,8(live)} */
+
+        hnsw_conc_filter_init(&f, N, M, MAXM0, 0, 0);
+        for (int d = 1; d <= 5; d++)
+            hnsw_conc_mark_dead(&f, (uint64_t)d);
+        hnsw_conc_prepare_and_repair_elems(&f, elems, M);
+        /* n_live = 7 -> lv0_target = min(6, 8) = 6; must refill {9,10,11} via linear fallback. */
+        assert(elems[0].lv0_count == 6);
+        assert(hnsw_conc_vec_contains_int(elems[0].lv0_links, elems[0].lv0_count, 9));
+        assert(hnsw_conc_vec_contains_int(elems[0].lv0_links, elems[0].lv0_count, 10));
+        assert(hnsw_conc_vec_contains_int(elems[0].lv0_links, elems[0].lv0_count, 11));
+        hnsw_conc_filter_free(&f);
+        free_elem_descs(elems, N, MAXM0);
+    }
+
+    /* Case B (m3 + m3b): 3-dead-node chain requiring 2 transitive-closure passes
+     * at level 0 (ascending IDs: 1 -> 2 -> 3 -> 18). */
+    {
+        enum { N = 20, M = 2, MAXM0 = 4, MAXLV = 0 };
+        ElemDesc elems[N] = {{0}};
+        HnswConcFilter f;
+
+        for (int i = 0; i < N; i++)
+        {
+            elems[i].lv0_links = malloc((size_t)MAXM0 * sizeof(int));
+            assert(elems[i].lv0_links != NULL);
+            elems[i].lv0_count = MAXM0;
+            for (int j = 0; j < MAXM0; j++)
+                elems[i].lv0_links[j] = (i + j + 6) % N;
+        }
+        /* Level-0 dead chain: 0 -> {6,7,8,1}, 1 -> {2}, 2 -> {3}, 3 -> {18}.
+         * Live nodes 4 and 5 sit right after 0 so linear fallback would pick 4, not 18. */
+        elems[0].lv0_links[0] = 6; elems[0].lv0_links[1] = 7;
+        elems[0].lv0_links[2] = 8; elems[0].lv0_links[3] = 1;
+        elems[1].lv0_count = 1; elems[1].lv0_links[0] = 2;
+        elems[2].lv0_count = 1; elems[2].lv0_links[0] = 3;
+        elems[3].lv0_count = 1; elems[3].lv0_links[0] = 18;
+
+        hnsw_conc_filter_init(&f, N, M, MAXM0, MAXLV, 0);
+        hnsw_conc_mark_dead(&f, 1);
+        hnsw_conc_mark_dead(&f, 2);
+        hnsw_conc_mark_dead(&f, 3);
+        hnsw_conc_prepare_and_repair_elems(&f, elems, M);
+
+        /* Pass 0: d2(2) learns 18 from d3(3); Pass 1: d1(1) learns 18 from d2(2). */
+        assert(hnsw_conc_vec_contains_int(elems[0].lv0_links, elems[0].lv0_count, 18));
+        hnsw_conc_filter_free(&f);
+        free_elem_descs(elems, N, MAXM0);
+    }
+
+    puts("PASS concurrent filter repair branches (m2b, m3, m3b)");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2352,6 +2435,7 @@ main(int argc, char **argv)
     test_rejects_malformed_upper_links_and_overflow();
     test_read_window_matches_direct_reads();
     test_row_reader_reserves_records();
+    test_conc_filter_repair_branches();
     puts("hnsw converter preflight fixtures: ok");
     return 0;
 }
