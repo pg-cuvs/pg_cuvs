@@ -6,10 +6,15 @@
 #include "storage/bufmgr.h"
 #include "utils/rel.h"
 
+bool cuvs_index_is_ivfpq(Relation indexRel);
+bool cuvs_shard_policy_page(Relation index);
+
 static inline bool
 cuvs_cagra_has_pages(Relation index)
 {
-    return RelationGetNumberOfBlocks(index) != 0;
+    /* A legacy write-policy page is not a CAGRA metapage. */
+    return RelationGetNumberOfBlocks(index) != 0 && !cuvs_index_is_ivfpq(index) &&
+           !cuvs_shard_policy_page(index);
 }
 
 typedef struct CuvsCagraRelCache

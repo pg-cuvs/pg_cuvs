@@ -1,4 +1,4 @@
--- shard_write_lock.sql: a sharded CAGRA index is read-only until pg_cuvs supports MVCC for it
+-- shard_write_lock.sql: a sharded CAGRA index is read-only outside a TRUNCATE refill
 -- (decision 2026-12-02). INSERT, COPY and an UPDATE that adds an index entry stop with SQLSTATE 0A000,
 -- the message names the index, and the HINT says how to make it writable again. Before, such a row
 -- went to the index's .delta sidecar only. A HOT update, DELETE and searches still work.
@@ -33,9 +33,9 @@ BEGIN
 END $$;
 -- What a refused write of sw_idx answers on this build.
 SELECT CASE WHEN :'page_build'::boolean THEN 'ok' ELSE
-    '0A000 | pg_cuvs: sharded index "sw_idx" does not accept new rows | A sharded CAGRA index is read-only until '
-    'pg_cuvs supports MVCC for it: INSERT, COPY and an UPDATE that adds an index entry are refused; DELETE, VACUUM '
-    'and searches work. | To write to the table, rebuild the index as a single-GPU CAGRA index: SET '
+    '0A000 | pg_cuvs: sharded index "sw_idx" does not accept new rows | Outside a TRUNCATE refill, '
+    'a sharded CAGRA index is read-only: INSERT, COPY and an UPDATE that adds an index entry are refused; DELETE, VACUUM '
+    'and searches work. | For ongoing writes, rebuild the index as a single-GPU CAGRA index: SET '
     'cuvs.shard_count = 1; REINDEX INDEX sw_idx;' END AS refused \gset
 -- fillfactor 50 leaves room on every page for a HOT update.
 CREATE TABLE sw (id int, embedding vector(4), note text) WITH (fillfactor = 50);

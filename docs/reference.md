@@ -21,22 +21,69 @@ pg_cuvs registers four index AMs. All reuse pgvector's `vector` type and operato
 |----|--------|---------------------|-----------|---------------|
 | `cagra` | `CREATE INDEX i ON t USING cagra (col vector_l2_ops)` | `graph_degree`, `intermediate_graph_degree`, `build_algo`, `index_dir` | GPU daemon | `.cagra`, `.tids`, (`.vectors`, `.delta`, `.tombstone`, `.xlog`, `.pair`, `.absorbed`, `.stale`, `.shards`, `.sNNN.cagra`, `.relfilenode`) |
 | `flat` | `CREATE INDEX i ON t USING flat (col vector_l2_ops) WITH (precision='float16')` | `precision`, `index_dir` | GPU daemon | `.tids`, `.vectors` (no `.cagra` graph) |
-| `ivfpq` | `CREATE INDEX i ON t USING ivfpq (col vector_l2_ops)` | `n_lists`, `pq_bits`, `pq_dim`, `index_dir` | GPU daemon | `.ivfpq`, `.tids` |
+| `ivfpq` | `CREATE INDEX i ON t USING ivfpq (col vector_l2_ops)` | `n_lists`, `pq_bits`, `pq_dim`, `index_dir` | GPU daemon | `.ivfpq`, `.tids`, `.relfilenode` (plus a block-zero refill policy page after `TRUNCATE`) |
 | `pg_cuvs_hnsw` | `CREATE INDEX i ON t USING pg_cuvs_hnsw (col vector_l2_ops) WITH (source='my_cagra', mode='nsw')` | `source`, `mode`, `m`, `ef_construction`, `build_algo` | **pgvector** (CPU) | pgvector-format pages in this index's PostgreSQL relation; optional `.hnsw` hnswlib conversion sidecar, not the index storage |
 
-**IVF-PQ writes.** `ivfpq_aminsert` aborts before checking NULLs: every INSERT,
-COPY, or non-HOT UPDATE that PostgreSQL sends to an `ivfpq` index fails with
-SQLSTATE `0A000`, including `NULL`-vector inserts and empty or truncated
-indexes. HOT updates, DELETE, VACUUM, and searches work. Rows that fail a
+**IVF-PQ writes.** A current IVF-PQ build rejects INSERT, COPY and any UPDATE
+that adds an index entry with SQLSTATE `0A000`, including NULL vectors.
+After `TRUNCATE`, these writes refill the heap. PostgreSQL ranks visible rows
+exactly on the CPU until `REINDEX` replaces the index and restores the write lock.
+
+| State | Sharded CAGRA | IVF-PQ |
+|---|---|---|
+| Current build, including after rolling back a TRUNCATE of that build | Reject | Reject |
+| After TRUNCATE, before REINDEX | Accept, exact heap search | Accept, exact heap search |
+| Current again after REINDEX | Reject | Reject |
+| Empty CREATE or empty rewrite, missing or incompatible build record, or a daemon refusal without TRUNCATE | Reject | Reject |
+
+**Refill limits.** Sharded CAGRA and IVF-PQ record a TRUNCATE in block zero of a new index
+file owned by the current subtransaction (allocating a new relfilenode even when PostgreSQL
+invokes an in-place truncate after `ALTER TABLE ... SET TABLESPACE`). With `pg_cuvs` in
+`shared_preload_libraries`, rolling back TRUNCATE or a savepoint restores the previous
+file and write policy.
+
+**Known limit without `shared_preload_libraries`.** When `pg_cuvs` is not preloaded, the
+first TRUNCATE of a new session loads the library after PostgreSQL has already decided to
+empty the old index file in place. This happens when the same transaction first gave the heap
+a new relfilenode (for example `ALTER TABLE ... SET TABLESPACE`, then `TRUNCATE`, then
+`ROLLBACK` or `ROLLBACK TO SAVEPOINT`). pg_cuvs cannot read the old policy page before it is
+erased, so the rollback is not guaranteed to restore it. Two outcomes are possible, and they
+differ in safety:
+
+- **Sharded CAGRA that was write-locked without a manifest (an empty CREATE INDEX or an
+  empty REINDEX): unsafe direction.** The lock can be lost, so `INSERT`, `COPY` and
+  non-HOT `UPDATE` are accepted although the rolled-back TRUNCATE never committed.
+- **IVF-PQ that was in the refill state: safe direction.** The refill permission can be
+  lost, so those writes fail with `0A000` until `REINDEX`.
+
+In both cases the index stays non-current and searches rank the heap exactly. No wrong
+answers result. Add `pg_cuvs` to `shared_preload_libraries` (or run `LOAD 'pg_cuvs'` at the start
+of the session) to get the guaranteed behavior. PostgreSQL itself empties the indexes of
+ordinary access methods in this sequence (`ALTER TABLE ... SET TABLESPACE`, `TRUNCATE`,
+`ROLLBACK` in one transaction), so avoid it for any index. This limit is documented, not fixed.
+The behavior is pinned by `test/truncate_write_ondemand.py` (cases `lim-*`). An empty CREATE INDEX,
+an empty REINDEX, an empty CLUSTER/VACUUM FULL/ALTER TABLE rewrite, a missing build record,
+or a rolled-back rebuild of an ordinary read-only index grants no permission to write. A
+TRUNCATE performed by an older version has no marker. Before downgrading, run `REINDEX` on
+each IVF-PQ index still in the refill state (including while the table is empty, which also
+clears block zero). Sharded CAGRA also records its write lock in block zero. Before using a
+library that predates these pages, replace sharded indexes with single-GPU indexes or drop
+and recreate them on the target version. Older libraries can interpret a policy page as
+page-format CAGRA storage (on `CUVS_PAGE_FORMAT=0` builds, both searches and `VACUUM` can
+fail with `0A000` until `REINDEX`). The marker does not add MVCC
+support to GPU storage. For an untyped vector column, enforce consistent dimensions
+during refill or the subsequent REINDEX can fail.
+
+HOT updates, DELETE, VACUUM, and searches work. Rows that fail a
 partial index's predicate do not reach the index. Load rows before creating an
-IVF-PQ index. `REINDEX INDEX` rebuilds it from existing rows. To enable writes,
+IVF-PQ index. `REINDEX INDEX` rebuilds it from existing rows. For ongoing writes,
 either replace the `ivfpq` index with a single-GPU CAGRA index, or build a
 replacement CPU-served pgvector `ivfflat` index with
 [`pg_cuvs_build_ivfflat(...)`](#5-sql-functions) and then `DROP INDEX` the
 existing `ivfpq` index. Calling `pg_cuvs_build_ivfflat(...)` creates an
 additional `ivfflat` index (storing the input type's original datum, not PQ
-compression) and does **not** drop the `ivfpq` index; writes remain refused with
-`0A000` until the `ivfpq` index is dropped. Concurrent CREATE INDEX or REINDEX
+compression) and does **not** drop the `ivfpq` index; the current IVF-PQ build still
+rejects writes with `0A000`. Concurrent CREATE INDEX or REINDEX
 can fail with the same SQLSTATE if PostgreSQL needs to add a tuple while
 validating the new index. A committed non-empty `REINDEX INDEX` removes
 any obsolete `.tombstone` sidecar. A top-level rollback of `REINDEX INDEX` on
@@ -484,14 +531,16 @@ shards than GPUs, a GPU builds its next shard after the round ends. A shard that
 the index after the rest of its round finishes; a shard refused admission ends the build before its
 round is built. Either way no shard file is kept.
 
-**A sharded index is read-only while its build is current.** Until pg_cuvs supports MVCC for sharded
-indexes, a current sharded CAGRA build takes no new rows. INSERT, COPY and an UPDATE that adds an
-index entry stop with SQLSTATE `0A000` and the message `pg_cuvs: sharded index "..." does not accept
-new rows`. An UPDATE adds an index entry whenever it is not HOT, whichever column it changes. Because
-index build-identity validation runs before the sharded write check, a non-current sharded index
-(for example right after `TRUNCATE` empties the build) does not raise `0A000` on insert and answers
-searches from the heap until the next `REINDEX`. The HINT says how to make the table writable again:
-`SET cuvs.shard_count = 1; REINDEX INDEX ...` rebuilds the index as a single-GPU CAGRA index. The
+**A sharded index is read-only except during a TRUNCATE refill.** INSERT,
+COPY and an UPDATE that adds an index entry stop with SQLSTATE `0A000` and
+the message `pg_cuvs: sharded index "..." does not accept new rows`.
+After TRUNCATE, these writes succeed and PostgreSQL ranks the heap exactly
+on CPU until REINDEX. A missing record, a failed identity check, and an
+empty rewrite grant no permission to write. Creating an empty legacy index
+with `cuvs.shard_count > 1` records the lock even though there is no graph
+or shard manifest yet. Changing that setting in a writer session does not
+change the policy. For ongoing writes, rebuild a populated index as
+single-GPU CAGRA with `SET cuvs.shard_count = 1; REINDEX INDEX ...`. The
 following still work while current: a HOT update, a row whose vector is NULL (it adds no index
 entry), DELETE, VACUUM and searches. Rows that an earlier version kept in a sharded index's `.delta`
 sidecar are still searched until the next REINDEX.
@@ -2142,8 +2191,10 @@ build), `ALTER INDEX ... SET TABLESPACE` (a new relfilenode without a
 build), an `UNLOGGED` table's index after any restart of PostgreSQL (its contents are
 reset after a crash without a new relfilenode, so the record also keeps the postmaster
 start time), and a transaction that runs `ALTER TABLE ... SET TABLESPACE` and then
-`TRUNCATE` and rolls back (the `TRUNCATE` empties the index in place and rewrites the
-record as empty; the rollback does not bring the record back). A record of an earlier
+`TRUNCATE` and rolls back on a single-GPU legacy CAGRA or `flat` index (the `TRUNCATE`
+empties the index in place and rewrites the record as empty; the rollback does not bring
+the record back; sharded CAGRA and IVF-PQ allocate a new index file on that path so
+rollback preserves both the build and the write lock). A record of an earlier
 version (heap relfilenode and table oid) is accepted when both still match the table;
 its contents are not rewritten, so this also holds on a standby or with a read-only
 `index_dir`: requests carry the table's relfilenode and the daemon accepts a build

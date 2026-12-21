@@ -1,0 +1,4 @@
+-- Empty builds have no manifest after commit. Exercise both storage builds
+-- with a legacy expression whose result has no declared dimension.
+\set ECHO none
+shard refill checks passed

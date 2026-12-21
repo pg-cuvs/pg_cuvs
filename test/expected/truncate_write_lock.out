@@ -1,0 +1,20 @@
+Parsed test spec with 2 sessions
+
+starting permutation: empty_table refill publish nearest
+step empty_table: BEGIN; TRUNCATE tw_lock;
+step refill: INSERT INTO tw_lock VALUES (900, '[0,0,0,0]'); <waiting ...>
+step publish: COMMIT;
+step refill: <... completed>
+step nearest: SELECT id FROM tw_lock ORDER BY v <-> '[0,0,0,0]' LIMIT 1;
+ id
+---
+900
+(1 row)
+
+
+starting permutation: empty_table refill restore
+step empty_table: BEGIN; TRUNCATE tw_lock;
+step refill: INSERT INTO tw_lock VALUES (900, '[0,0,0,0]'); <waiting ...>
+step restore: ROLLBACK;
+step refill: <... completed>
+ERROR:  pg_cuvs: IVF-PQ index "tw_lock_i" does not accept new rows

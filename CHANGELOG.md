@@ -12,6 +12,12 @@ exists for 0.9.0.
 
 ### Changed
 
+- Known limit: without `pg_cuvs` in `shared_preload_libraries`, a new session's first `TRUNCATE` cannot save the old policy page of a sharded CAGRA or IVF-PQ index when the same transaction gave the heap a new relfilenode (`ALTER TABLE ... SET TABLESPACE`, `TRUNCATE`, `ROLLBACK`). A write-locked sharded index can then accept writes (unsafe direction), and an IVF-PQ refill can end in `0A000` (safe direction). Searches stay exact. Preload the library to avoid it. See [refill limits](docs/reference.md#1-index-access-methods).
+
+- Sharded CAGRA now refuses new index entries with `0A000` even when a build record is missing, inconsistent or rejected by the daemon. An empty sharded build is also read-only. Only `TRUNCATE` enables a heap refill. Single-GPU CAGRA keeps its existing write behavior. See the [downgrade precautions](docs/reference.md#1-index-access-methods) for the new index pages.
+
+- After `TRUNCATE`, IVF-PQ now accepts `INSERT`, `COPY` and non-HOT `UPDATE`, matching sharded CAGRA. Distance queries rank visible heap rows exactly on CPU until `REINDEX`. A current build still rejects new index entries with `0A000`. Creating an empty IVF-PQ index does not enable writes.
+
 - **Exact ordering when a distance query is planned to read all rows**:
   - When PostgreSQL plans to read all rows (`root->tuple_fraction <= 0`), it excludes `cagra` (page-format, legacy, or sharded), `flat`, `ivfpq`, and `CuvsFilteredScan`, even with `enable_seqscan = off`. PostgreSQL ranks the visible rows before returning the first row. `WITH TIES` also uses exact ordering to determine the tie boundary. An outer `LIMIT` above a materialized CTE can still require a full sort inside it.
   - When only the executor discovers it needs more than the initial `cuvs.k` shortlist, index scans continue over the remaining visible rows, including unindexed NULL vectors, without returning emitted rows again. This covers generic `LIMIT NULL`, a hashed `NOT IN` subplan that drains an index scan, `MOVE ALL` or `FETCH ALL` on a fast-start cursor, reuse of a cached bounded plan, and `LIMIT > cuvs.k`. The emitted prefix is retained. Rows in the continuation are ranked exactly among themselves, so a closer row can appear after a farther row at the shortlist boundary.

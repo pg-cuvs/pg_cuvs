@@ -276,6 +276,16 @@ jobs:
           make $PAGE_MAKE_FLAGS installcheck-shortlist || { echo "===== short candidate lists: regression.diffs ====="; cat test/regression.diffs; false; }
           make $PAGE_MAKE_FLAGS installcheck-search-fail || { echo "===== GPU search failures: regression.diffs ====="; cat test/regression.diffs; false; }
 
+      # pg_regress can neither start a session before the library is loaded nor run
+      # PREPARE TRANSACTION and crash PostgreSQL mid-test. This script initdb's its own
+      # clusters, so it needs root (like the split-UID step below).
+      - name: TRUNCATE write policy (on-demand load, 2PC, crash recovery)
+        env:
+          PGCUVS_CPU_SHIM: "1"
+        run: |
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          sudo env "PATH=$PATH" make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 test-truncate-write-ondemand
+
       - name: Legacy split-UID transactional REINDEX regression
         if: matrix.make_flags == 'CUVS_PAGE_FORMAT=0'
         env:

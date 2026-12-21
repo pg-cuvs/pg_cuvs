@@ -1,0 +1,4 @@
+-- Exercise a cached plan across relfilenode changes. The page build cannot
+-- create a sharded plain vector index, so run that case on legacy builds.
+\set ECHO none
+truncate write checks passed

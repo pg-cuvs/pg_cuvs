@@ -47,7 +47,7 @@ DATA           = sql/pg_cuvs--0.1.0.sql \
                  sql/pg_cuvs--0.9.5--0.9.6.sql \
                  sql/pg_cuvs--0.9.6.sql
 MODULE_big     = pg_cuvs
-REGRESS        = smoke upgrade_path partial_preflight partial_preflight_hnsw cpu_fallback edge_cases cpu_hnsw_fallback build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing cover_insert_shift hnsw_insert_shift hnsw_layer_status hnsw_build_m hnsw_build_ef hnsw_source_conversion hnsw_source_maintenance hnsw_source_conversion_file pg_cuvs_hnsw metrics brute_force brute_force_after_extend brute_force_after_compact pg_cuvs_batch reloption_dir gc_orphans release_hardening pending_delta delta_recall build_params variable_dimension_build drop_subxact partition_prune filter_comparison prefilter_short_fill_guard ivfpq_smoke ivfpq_drop_release empty_build_stale build_identity build_identity_legacy build_identity_hnsw cagra_streaming cagra_dynbatch cagra_search_params cagra_graph_degree auto_compact extend_vram_fallback stream_bf_recall fallback_stat vram_accounting build_lock flat_smoke transient_bf hw_profile routing_golden routing_golden_measured multi_vector daemon_uid_owner unordered_scan no_limit_order_by no_limit_continuation null_query_vector build_cap_partial rmm_pool large_k_cagra rls_short_list rls_big_k rls_exact_ip rls_expr_index rls_expr_index_session rls_gpu_paths rls_exact_pass rls_exact_metrics rls_stats_visibility rls_reset_circuit admission_reject admission_reject_sharded compact_graph_degree compact_width_notice delta_cache_same_second delta_tail_merge shard_write_lock shard_unsupported ivfpq_unsupported ivfflat_export flat_ivfpq_reindex_rollback
+REGRESS        = smoke upgrade_path partial_preflight partial_preflight_hnsw cpu_fallback edge_cases cpu_hnsw_fallback build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing cover_insert_shift hnsw_insert_shift hnsw_layer_status hnsw_build_m hnsw_build_ef hnsw_source_conversion hnsw_source_maintenance hnsw_source_conversion_file pg_cuvs_hnsw metrics brute_force brute_force_after_extend brute_force_after_compact pg_cuvs_batch reloption_dir gc_orphans release_hardening pending_delta delta_recall build_params variable_dimension_build drop_subxact partition_prune filter_comparison prefilter_short_fill_guard ivfpq_smoke ivfpq_drop_release empty_build_stale truncate_write build_identity build_identity_legacy build_identity_hnsw cagra_streaming cagra_dynbatch cagra_search_params cagra_graph_degree auto_compact extend_vram_fallback stream_bf_recall fallback_stat vram_accounting build_lock flat_smoke transient_bf hw_profile routing_golden routing_golden_measured multi_vector daemon_uid_owner unordered_scan no_limit_order_by no_limit_continuation null_query_vector build_cap_partial rmm_pool large_k_cagra rls_short_list rls_big_k rls_exact_ip rls_expr_index rls_expr_index_session rls_gpu_paths rls_exact_pass rls_exact_metrics rls_stats_visibility rls_reset_circuit admission_reject admission_reject_sharded compact_graph_degree compact_width_notice delta_cache_same_second delta_tail_merge shard_write_lock shard_refill shard_unsupported ivfpq_unsupported ivfflat_export flat_ivfpq_reindex_rollback
 REGRESS_OPTS   = --inputdir=test --outputdir=test
 
 # Tier-1 CI (CPU-reference shim, PGCUVS_CPU_SHIM=1) runs a SUBSET of REGRESS.
@@ -81,7 +81,7 @@ REGRESS_FAULT  = build_oom build_multi_oom build_oom_evict_to_fit extend_cuda_oo
 # pg_regress cannot express: snapshot-aware tombstone filtering and write/query
 # interleaving. Specs live in test/specs/*.spec, expected in test/expected/*.out.
 # The daemon + GPU must be up, same as REGRESS.
-ISOLATION      = drop_concurrently_notice drop_concurrently_dead_index build_hnsw_lock_order delta_tombstone_snapshot delta_interleaving reindex_concurrent_delete flat_tombstone_snapshot flat_delta_interleaving flat_reindex_concurrent_delete build_identity_cross rls_function_snapshot rls_function_snapshot_rc rls_function_lock ivfflat_export_mvcc ivfflat_export_lock flat_ivfpq_reindex_concurrent
+ISOLATION      = drop_concurrently_notice drop_concurrently_dead_index build_hnsw_lock_order delta_tombstone_snapshot delta_interleaving reindex_concurrent_delete flat_tombstone_snapshot flat_delta_interleaving flat_reindex_concurrent_delete build_identity_cross truncate_write_lock rls_function_snapshot rls_function_snapshot_rc rls_function_lock ivfflat_export_mvcc ivfflat_export_lock flat_ivfpq_reindex_concurrent
 ISOLATION_OPTS = --inputdir=test --outputdir=test
 # Specs that need a real GPU daemon (the CPU shim cannot build an HNSW graph from the heap), kept out of ISOLATION so that
 # the tier1-shim CI job's installcheck-isolation does not run them; run them with installcheck-isolation-gpu.
@@ -1185,6 +1185,17 @@ installcheck-tier1:
 test-legacy-split-uid: all $(SERVER_TEST_BIN)
 	BUILD_DIR=$(CURDIR) sh test/unit/test_legacy_split_uid.sh
 .PHONY: test-legacy-split-uid
+
+# TRUNCATE write policy that pg_regress cannot express: a session that has not loaded the
+# library yet (shared_preload_libraries=''), PREPARE TRANSACTION, and immediate crash recovery.
+# The script initdb's its own clusters as the postgres OS user, so run it as root
+# (CI: sudo make ...) after `make install` with a running daemon. CUVS_PAGE_FORMAT selects the
+# expectations of the build under test.
+TRUNCATE_WRITE_SOCK ?= /tmp/.s.pg_cuvs
+TRUNCATE_WRITE_IDX  ?= /tmp/cuvs_indexes
+test-truncate-write-ondemand:
+	python3 -I test/truncate_write_ondemand.py $(TRUNCATE_WRITE_SOCK) $(TRUNCATE_WRITE_IDX) $(CUVS_PAGE_FORMAT)
+.PHONY: test-truncate-write-ondemand
 
 test-flat-ivfpq-reindex-recovery: all $(SERVER_TEST_BIN)
 	BUILD_DIR=$(CURDIR) sh test/unit/test_flat_ivfpq_reindex_recovery.sh
