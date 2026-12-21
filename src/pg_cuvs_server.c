@@ -11815,6 +11815,8 @@ shard_build_worker(void *p)
 }
 
 static void legacy_reindex_clear(const char *dir);
+static bool legacy_reindex_retire_drop_locked(const char *dir, uint32_t db, uint32_t index,
+                                              char *retired_out, size_t retired_len);
 
 static void
 build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
@@ -12303,16 +12305,16 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
     remove_other_kind_artifacts(save_dir, cmd->db_oid, cmd->index_oid, ART_REMOVED_BY_BUILD_SHARDED, (uint32_t)sc);
 
     /* If auto-sharding (shard_count=0) prepared a 1.3.20 legacy journal before
-     * BUILD resolved to >=2 shards, retire that unused daemon backup now: an
-     * immutable generation never modifies fixed-name files. */
+     * BUILD resolved to >=2 shards, detach that unused daemon backup under
+     * g_index_mutex and reclaim its files after releasing the lock. */
+    char legacy_retired[768] = "";
     if (generation)
     {
         char legacy_dir[640];
-        struct stat lst;
         snprintf(legacy_dir, sizeof(legacy_dir), "%s/.legacy-reindex-%u-%u",
                  g_index_dir, cmd->db_oid, cmd->index_oid);
-        if (lstat(legacy_dir, &lst) == 0 && S_ISDIR(lst.st_mode))
-            legacy_reindex_clear(legacy_dir);
+        (void) legacy_reindex_retire_drop_locked(legacy_dir, cmd->db_oid, cmd->index_oid,
+                                                 legacy_retired, sizeof(legacy_retired));
     }
 
     /* --- Register the entry (no more eviction past this point). --- */
@@ -12336,6 +12338,8 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
             for (int j = 0; j < sc; j++)
                 cuvs_cagra_free(shards[j].handle, shards[j].gpu_device_id);
             pthread_mutex_unlock(&g_index_mutex);
+            if (legacy_retired[0])
+                legacy_reindex_clear(legacy_retired);
             free(new_tids); free(shards); free(recs); free(shard_tmp); free(shard_final);
             LOG_WARN("[build_sharded] registry full; %u/%u persisted, will reload on demand\n",
                      cmd->db_oid, cmd->index_oid);
@@ -12390,6 +12394,8 @@ build_sharded(int client_fd, const CuvsCmdFrame *cmd, const char *index_dir,
                  e->shards[j].vram_bytes / (1024*1024));
 
     pthread_mutex_unlock(&g_index_mutex);
+    if (legacy_retired[0])
+        legacy_reindex_clear(legacy_retired);
 
     /* new_tids ownership moved to e->tids; do not free it here. */
     free(recs); free(shard_tmp); free(shard_final);
@@ -13950,11 +13956,19 @@ discard_cagra_build_backup(const CagraBuildBackup *backup)
 /* The intent directory is outside startup's canonical artifact namespace.
  * Its old identity is copied: the backend rewrites .relfilenode in place. */
 static const char *const legacy_reindex_parts[] = {
-    "cagra", "tids", "pair", "vectors", "hnsw", "hnsw" CUVS_HNSW_SOURCE_SUFFIX,
+    "cagra", "tids", "pair", "vectors", "ivfpq", "hnsw", "hnsw" CUVS_HNSW_SOURCE_SUFFIX,
     "delta", "tombstone", "xlog", "absorbed", "stale",
     "txnproof", "deltaproof", "shards",
     "relfilenode"
 };
+
+typedef enum LegacyReindexKind {
+    LEGACY_REINDEX_NONE = 0,
+    LEGACY_REINDEX_CAGRA,
+    LEGACY_REINDEX_SHARDED,
+    LEGACY_REINDEX_FLAT,
+    LEGACY_REINDEX_IVFPQ
+} LegacyReindexKind;
 
 static int
 legacy_reindex_identity(const char *path, uint32_t *heap, uint32_t *index)
@@ -14027,12 +14041,78 @@ legacy_reindex_shard_count(const char *path)
     return ok ? (int)header.shard_count : -1;
 }
 
-static bool
-legacy_reindex_part_required(size_t part, int shards)
+static int
+legacy_reindex_detect_kind(const char *root, uint32_t db, uint32_t index,
+                           LegacyReindexKind *kind_out, int *shards_out)
 {
-    if (shards)
-        return part == 1 || strcmp(legacy_reindex_parts[part], "shards") == 0;
-    return part < 3;
+    char path[768];
+    struct stat st;
+    int shards;
+
+    *kind_out = LEGACY_REINDEX_NONE;
+    *shards_out = 0;
+    if (db)
+        shards_manifest_path(path, sizeof(path), root, db, index);
+    else
+        snprintf(path, sizeof(path), "%s/shards", root);
+    shards = legacy_reindex_shard_count(path);
+    if (shards < 0)
+        return -1;
+    if (shards > 0)
+    {
+        *kind_out = LEGACY_REINDEX_SHARDED;
+        *shards_out = shards;
+        return 1;
+    }
+    static const struct { const char *suffix; LegacyReindexKind kind; } probes[] = {
+        {"cagra", LEGACY_REINDEX_CAGRA},
+        {"ivfpq", LEGACY_REINDEX_IVFPQ},
+        {"vectors", LEGACY_REINDEX_FLAT},
+    };
+    for (size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++)
+    {
+        if (db)
+            snprintf(path, sizeof(path), "%s/%u_%u.%s", root, db, index, probes[i].suffix);
+        else
+            snprintf(path, sizeof(path), "%s/%s", root, probes[i].suffix);
+        if (lstat(path, &st) == 0)
+        {
+            if (!S_ISREG(st.st_mode))
+                return -1;
+            *kind_out = probes[i].kind;
+            return 1;
+        }
+        if (errno != ENOENT)
+            return -1;
+    }
+    return 0;
+}
+
+static bool
+legacy_reindex_pg_managed_part(const char *part, LegacyReindexKind kind)
+{
+    return (kind == LEGACY_REINDEX_FLAT || kind == LEGACY_REINDEX_IVFPQ) &&
+        (strcmp(part, "delta") == 0 || strcmp(part, "deltaproof") == 0 ||
+         strcmp(part, "tombstone") == 0);
+}
+
+static bool
+legacy_reindex_part_required(size_t part, LegacyReindexKind kind)
+{
+    const char *name = legacy_reindex_parts[part];
+    switch (kind)
+    {
+        case LEGACY_REINDEX_SHARDED:
+            return part == 1 || strcmp(name, "shards") == 0;
+        case LEGACY_REINDEX_CAGRA:
+            return part < 3;
+        case LEGACY_REINDEX_FLAT:
+            return part == 1 || strcmp(name, "vectors") == 0;
+        case LEGACY_REINDEX_IVFPQ:
+            return part == 1 || strcmp(name, "ivfpq") == 0;
+        default:
+            return false;
+    }
 }
 
 /* Return 1 if a saved file was restored, 0 if there was no saved file and
@@ -14110,6 +14190,8 @@ legacy_reindex_clear(const char *dir)
             if (i == 1 && strstr(dir, "/.legacy-reindex-retired-"))
                 legacy_reindex_test_cut("retired-tids");
         }
+        snprintf(path, sizeof(path), "%s/%s.restore", dir, legacy_reindex_parts[i]);
+        unlink(path);
     }
     snprintf(path, sizeof(path), "%s/intent", dir);
     unlink(path);
@@ -14225,6 +14307,17 @@ legacy_reindex_scavenge_retired(void)
         FILE *file;
         bool loaded;
 
+        if (sscanf(entry->d_name, ".legacy-reindex-retired-drop-%u-%u-%llu%c",
+                   &db, &index, &xid, &tail) == 3 && db && index && xid)
+        {
+            snprintf(path, sizeof(path), "%s/%s", g_index_dir, entry->d_name);
+            if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid())
+            {
+                legacy_reindex_clear(path);
+                LOG_INFO("[legacy_reindex] reclaimed dropped db=%u index=%u seq=%llu\n", db, index, xid);
+            }
+            continue;
+        }
         if (sscanf(entry->d_name, ".legacy-reindex-retired-%u-%u-%llu%c",
                    &db, &index, &xid, &tail) != 3 || !db || !index || !xid)
             continue;
@@ -14301,10 +14394,37 @@ legacy_reindex_mark_completed(const char *dir, const CuvsReplaySelection *select
     return close(fd) == 0 && ok && rename(temp, path) == 0 && fsync_path(dir) == 0;
 }
 
+static uint64_t g_legacy_drop_retire_seq = 0;
+
+/* Detach a resolved or superseded intent directory in one rename under
+ * g_index_mutex so the unlink/rmdir/fsync loop runs after releasing the lock. */
+static bool
+legacy_reindex_retire_drop_locked(const char *dir, uint32_t db, uint32_t index,
+                                  char *retired_out, size_t retired_len)
+{
+    struct stat st;
+    if (lstat(dir, &st) != 0)
+        return errno == ENOENT;
+    if (!S_ISDIR(st.st_mode))
+        return false;
+    uint64_t seq = ((uint64_t)getpid() << 32) | (++g_legacy_drop_retire_seq);
+    char retired[768];
+    int n = snprintf(retired, sizeof(retired), "%s/.legacy-reindex-retired-drop-%u-%u-%llu",
+                     g_index_dir, db, index, (unsigned long long)seq);
+    if (n < 0 || (size_t)n >= sizeof(retired) || !retired_out || (size_t)n >= retired_len)
+        return false;
+    if (rename(dir, retired) != 0 || fsync_path(g_index_dir) != 0)
+        return false;
+    memcpy(retired_out, retired, (size_t)n + 1);
+    return true;
+}
+
 /* The completion and its intent stay discoverable across partial cleanup.
- * Detach the resolved directory in one rename before erasing either marker. */
+ * Detach the resolved directory in one rename before erasing either marker.
+ * Pass the retired path back so legacy_reindex_clear runs outside g_index_mutex. */
 static int
-legacy_reindex_clear_completed(const char *dir, uint32_t db, uint32_t index, uint64_t xid)
+legacy_reindex_clear_completed(const char *dir, uint32_t db, uint32_t index, uint64_t xid,
+                               char *retired_out, size_t retired_len)
 {
     char graph[768], retired[768];
 
@@ -14324,17 +14444,23 @@ legacy_reindex_clear_completed(const char *dir, uint32_t db, uint32_t index, uin
             legacy_reindex_test_cut("retired-renamed");
     }
 #endif
-    snprintf(retired, sizeof(retired), "%s/.legacy-reindex-retired-%u-%u-%llu",
-             g_index_dir, db, index, (unsigned long long)xid);
+    int n = snprintf(retired, sizeof(retired), "%s/.legacy-reindex-retired-%u-%u-%llu",
+                     g_index_dir, db, index, (unsigned long long)xid);
+    if (n < 0 || (size_t)n >= sizeof(retired))
+        return CUVS_STATUS_ERROR;
     if (rename(dir, retired) != 0 || fsync_path(g_index_dir) != 0)
         return CUVS_STATUS_ERROR;
     legacy_reindex_test_cut("retired-renamed");
-    legacy_reindex_clear(retired);
+    if (retired_out && (size_t)n < retired_len)
+        memcpy(retired_out, retired, (size_t)n + 1);
+    else
+        legacy_reindex_clear(retired);
     return CUVS_STATUS_OK;
 }
 
 static int
-legacy_reindex_detach_shards(const char *dir, uint32_t db, uint32_t index, uint64_t xid)
+legacy_reindex_detach_shards(const char *dir, uint32_t db, uint32_t index, uint64_t xid,
+                             char *retired_out, size_t retired_len)
 {
     char path[768];
     uint64_t record[] = {db, index, xid};
@@ -14345,7 +14471,7 @@ legacy_reindex_detach_shards(const char *dir, uint32_t db, uint32_t index, uint6
     bool ok = write_all_fd(fd, record, sizeof(record)) == 0 && fsync(fd) == 0;
     if (close(fd) != 0 || !ok || fsync_path(dir) != 0)
         return CUVS_STATUS_ERROR;
-    return legacy_reindex_clear_completed(dir, db, index, xid);
+    return legacy_reindex_clear_completed(dir, db, index, xid, retired_out, retired_len);
 }
 
 /* A split backend lends only its existing identity inode. The daemon
@@ -14376,7 +14502,9 @@ legacy_reindex_write_identity_fd(int fd, const char *backup)
  * BUILD. Neither an uncertain outcome nor an unrelated generation may
  * remove the preserved data. Caller holds the index registry mutex. */
 static int
-legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int identity_fd, int delta_fd, int delta_proof_fd)
+legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len,
+                      int identity_fd, int delta_fd, int delta_proof_fd,
+                      char *retired_out, size_t retired_len)
 {
     char dir[640], path[768], saved[768], intent[768], marker[768];
     uint32_t heap = 0, active = 0, old = 0;
@@ -14389,12 +14517,16 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
     bool selection_required = false;
     CuvsReplaySelection selection;
 
+    if (retired_out && retired_len > 0)
+        retired_out[0] = '\0';
+    bool valid_phase = (cmd->k >= CUVS_LEGACY_REINDEX_PREPARE && cmd->k <= CUVS_LEGACY_REINDEX_CLEANUP) ||
+                       cmd->k == CUVS_LEGACY_REINDEX_DISCARD;
     if (!cmd->db_oid || !cmd->index_oid || !cmd->index_relfilenode ||
         !cmd->heap_relfilenode || g_shutdown ||
         !memchr(cmd->shm_key, '\0', sizeof(cmd->shm_key)) ||
         sscanf(cmd->shm_key, "%llu%c", &sysid, &extra) != 1 || !sysid ||
-        cmd->k < CUVS_LEGACY_REINDEX_PREPARE || cmd->k > CUVS_LEGACY_REINDEX_CLEANUP ||
-        (cmd->k != CUVS_LEGACY_REINDEX_QUERY && cmd->n_vecs <= 0))
+        !valid_phase ||
+        (cmd->k != CUVS_LEGACY_REINDEX_QUERY && cmd->k != CUVS_LEGACY_REINDEX_DISCARD && cmd->n_vecs <= 0))
         return CUVS_STATUS_ERROR;
     snprintf(dir, sizeof(dir), "%s/.legacy-reindex-%u-%u", g_index_dir,
              cmd->db_oid, cmd->index_oid);
@@ -14405,21 +14537,23 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
 
     if (cmd->k == CUVS_LEGACY_REINDEX_PREPARE)
     {
+        LegacyReindexKind kind = LEGACY_REINDEX_NONE;
+        int shards = 0;
         if (lstat(dir, &st) == 0 || errno != ENOENT)
             return CUVS_STATUS_ERROR;
-        shards_manifest_path(saved, sizeof(saved), g_index_dir, cmd->db_oid, cmd->index_oid);
-        int shards = legacy_reindex_shard_count(saved);
-        if (shards < 0)
+        int detected = legacy_reindex_detect_kind(g_index_dir, cmd->db_oid, cmd->index_oid, &kind, &shards);
+        if (detected < 0)
             return CUVS_STATUS_ERROR;
-        index_file_path(saved, sizeof(saved), g_index_dir, cmd->db_oid, cmd->index_oid);
-        if (!shards && lstat(saved, &st) != 0 && errno == ENOENT)
+        if (detected == 0)
             return CUVS_STATUS_NOT_FOUND;
         if (current != 1 || heap != cmd->heap_relfilenode)
             return CUVS_STATUS_ERROR;
         if (active == cmd->index_relfilenode)
             return CUVS_STATUS_NOT_FOUND;
         /* Do not replay mutable sidecars without a transaction boundary for
-         * their rows. In particular EXTEND's journal can contain aborted TIDs. */
+         * their rows. In particular EXTEND's journal can contain aborted TIDs.
+         * Flat and IVF-PQ have no EXTEND journal; PostgreSQL preserves and
+         * restores their PG-owned .delta/.deltaproof/.tombstone sidecars. */
         static const char *const mutable[] = {"delta", "tombstone", "absorbed", "stale", "xlog"};
         for (size_t i = 0; i < sizeof(mutable) / sizeof(mutable[0]); i++)
         {
@@ -14430,7 +14564,14 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
                 if (strcmp(mutable[i], "xlog") == 0 && S_ISREG(st.st_mode) &&
                     st.st_size == sizeof(CuvsXlogHeader))
                     continue;
-                if (S_ISREG(st.st_mode) &&
+                if (kind == LEGACY_REINDEX_FLAT && S_ISREG(st.st_mode) &&
+                    (strcmp(mutable[i], "delta") == 0 || strcmp(mutable[i], "tombstone") == 0))
+                    continue;
+                if (kind == LEGACY_REINDEX_IVFPQ && S_ISREG(st.st_mode) &&
+                    strcmp(mutable[i], "tombstone") == 0)
+                    continue;
+                if ((kind == LEGACY_REINDEX_CAGRA || kind == LEGACY_REINDEX_SHARDED) &&
+                    S_ISREG(st.st_mode) &&
                     (strcmp(mutable[i], "delta") == 0 || strcmp(mutable[i], "xlog") == 0))
                 {
                     selection_required = true;
@@ -14443,9 +14584,9 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
         }
         if (shards && selection_required)
             return CUVS_STATUS_NOT_FOUND;
-        /* A clean single-graph generation can acquire PG pending rows
+        /* A clean single-graph CAGRA generation can acquire PG pending rows
          * before recovery. Always let the backend seal and inspect them. */
-        selection_required = shards == 0;
+        selection_required = (kind == LEGACY_REINDEX_CAGRA);
         if (mkdir(dir, 0700) != 0)
             return CUVS_STATUS_ERROR;
 
@@ -14453,9 +14594,11 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
         {
             const char *part = legacy_reindex_parts[i];
             bool found = false;
-            /* PG preserves its own files and lends their descriptors. */
-            if (g_peer_uid != geteuid() &&
-                (strcmp(part, "delta") == 0 || strcmp(part, "deltaproof") == 0))
+            /* PG preserves its own files (flat/ivfpq sidecars always; CAGRA
+             * deltas in split-UID where PG lends their descriptors). */
+            if (legacy_reindex_pg_managed_part(part, kind) ||
+                (g_peer_uid != geteuid() &&
+                 (strcmp(part, "delta") == 0 || strcmp(part, "deltaproof") == 0)))
                 continue;
             snprintf(path, sizeof(path), "%s/%u_%u.%s", g_index_dir,
                      cmd->db_oid, cmd->index_oid, part);
@@ -14466,7 +14609,7 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
                     goto fail_prepare;
             }
             else if (!backup_cagra_file(path, saved, &found) ||
-                     (legacy_reindex_part_required(i, shards) && !found) ||
+                     (legacy_reindex_part_required(i, kind) && !found) ||
                      (found && (lstat(saved, &st) != 0 || !S_ISREG(st.st_mode))))
                 goto fail_prepare;
         }
@@ -14508,7 +14651,9 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
         return CUVS_STATUS_OK;
 
     fail_prepare:
-        legacy_reindex_clear(dir);
+        if (!legacy_reindex_retire_drop_locked(dir, cmd->db_oid, cmd->index_oid,
+                                               retired_out, retired_len))
+            legacy_reindex_clear(dir);
         return CUVS_STATUS_ERROR;
     }
 
@@ -14523,8 +14668,25 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
     rc = fscanf(f, "%u %u %u %llu %llu %c", &new_saved, &heap_saved, &old_saved,
                 &xid_saved, &sysid_saved, &extra);
     fclose(f);
-    if (rc != 5 || sysid_saved != sysid || heap_saved != cmd->heap_relfilenode ||
+    if (rc != 5 || sysid_saved != sysid ||
         !xid_saved || !old_saved || !new_saved || old_saved == new_saved)
+        return CUVS_STATUS_ERROR;
+    if (cmd->k == CUVS_LEGACY_REINDEX_DISCARD)
+    {
+        bool xid_ok = (cmd->n_vecs <= 0 || xid_saved == (unsigned long long)cmd->n_vecs);
+        bool heap_moved = (heap_saved != cmd->heap_relfilenode);
+        bool fresh_same_heap = (heap_saved == cmd->heap_relfilenode &&
+                                current == 1 && heap == heap_saved &&
+                                active == cmd->index_relfilenode &&
+                                active != old_saved && active != new_saved);
+        if (!xid_ok || (!heap_moved && !fresh_same_heap) ||
+            lstat(marker, &st) == 0 || errno != ENOENT)
+            return CUVS_STATUS_ERROR;
+        return legacy_reindex_retire_drop_locked(dir, cmd->db_oid, cmd->index_oid,
+                                                 retired_out, retired_len)
+            ? CUVS_STATUS_OK : CUVS_STATUS_ERROR;
+    }
+    if (heap_saved != cmd->heap_relfilenode)
         return CUVS_STATUS_ERROR;
     if (cmd->k == CUVS_LEGACY_REINDEX_QUERY)
     {
@@ -14554,24 +14716,27 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
             complete.old_rfn != old_saved || complete.new_rfn != new_saved ||
             complete.heap_rfn != heap_saved || !legacy_reindex_completed_matches(&complete))
             return CUVS_STATUS_ERROR;
-        return legacy_reindex_clear_completed(dir, cmd->db_oid, cmd->index_oid, xid_saved);
+        return legacy_reindex_clear_completed(dir, cmd->db_oid, cmd->index_oid, xid_saved,
+                                              retired_out, retired_len);
     }
     if (errno != ENOENT || cmd->k == CUVS_LEGACY_REINDEX_CLEANUP)
         return CUVS_STATUS_ERROR;
 
-    snprintf(saved, sizeof(saved), "%s/shards", dir);
-    int shards = legacy_reindex_shard_count(saved);
-    if (shards < 0)
+    LegacyReindexKind kind = LEGACY_REINDEX_NONE;
+    int shards = 0;
+    if (legacy_reindex_detect_kind(dir, 0, 0, &kind, &shards) <= 0)
         return CUVS_STATUS_ERROR;
     if (cmd->k == CUVS_LEGACY_REINDEX_COMMIT)
     {
         if (current != 1 || active != new_saved || heap != heap_saved ||
             lstat(marker, &st) == 0 || errno != ENOENT)
             return CUVS_STATUS_ERROR;
-        if (shards)
-            return legacy_reindex_detach_shards(dir, cmd->db_oid, cmd->index_oid, xid_saved);
-        legacy_reindex_clear(dir);
-        return CUVS_STATUS_OK;
+        if (shards || kind == LEGACY_REINDEX_FLAT || kind == LEGACY_REINDEX_IVFPQ)
+            return legacy_reindex_detach_shards(dir, cmd->db_oid, cmd->index_oid, xid_saved,
+                                                retired_out, retired_len);
+        return legacy_reindex_retire_drop_locked(dir, cmd->db_oid, cmd->index_oid,
+                                                 retired_out, retired_len)
+            ? CUVS_STATUS_OK : CUVS_STATUS_ERROR;
     }
 
     if (cmd->k == CUVS_LEGACY_REINDEX_ABORT &&
@@ -14581,8 +14746,13 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
         return CUVS_STATUS_ERROR;
     if (current < 0 && identity_fd >= 0 && fstat(identity_fd, &st) == 0 && st.st_size == 0)
         current = 0;  /* a retry after fencing or recreating the PG-owned identity */
+    /* Catalog heap_rfn == heap_saved, old_saved, new_saved, and aborted xid_saved
+     * were verified above under PG relation locks. A valid live .relfilenode
+     * naming another (heap, index) pair can exist when a later uncommitted
+     * TRUNCATE/CLUSTER/ALTER TABLE rewrote the heap and rolled back; allow
+     * ABORT to restore the preserved old_saved generation over that aborted
+     * build instead of permanently wedging recovery. */
     if (cmd->k != CUVS_LEGACY_REINDEX_ABORT ||
-        (current == 1 && (heap != heap_saved || (active != old && active != new_saved))) ||
         (current != 1 && (current < 0 || (identity_fd < 0 && lstat(marker, &st) != 0))))
         return CUVS_STATUS_ERROR;
     snprintf(saved, sizeof(saved), "%s/needs-selection", dir);
@@ -14666,6 +14836,8 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
     {
         const char *part = legacy_reindex_parts[i];
         char stage[768];
+        if (legacy_reindex_pg_managed_part(part, kind))
+            continue;
         snprintf(path, sizeof(path), "%s/%u_%u.%s", g_index_dir, cmd->db_oid, cmd->index_oid, part);
         snprintf(saved, sizeof(saved), "%s/%s", dir, part);
         if (selection_required && (strcmp(part, "delta") == 0 || strcmp(part, "txnproof") == 0 ||
@@ -14688,7 +14860,7 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
         }
         snprintf(stage, sizeof(stage), "%s/%s.restore", dir, part);
         rc = legacy_reindex_restore_file(saved, stage, path);
-        if (rc < 0 || (rc == 0 && (legacy_reindex_part_required(i, shards) ||
+        if (rc < 0 || (rc == 0 && (legacy_reindex_part_required(i, kind) ||
                                   strcmp(part, "relfilenode") == 0 ||
                                   (unlink(path) != 0 && errno != ENOENT))))
             return CUVS_STATUS_ERROR;
@@ -14706,12 +14878,15 @@ legacy_reindex_locked(const CuvsCmdFrame *cmd, char *info, size_t info_len, int 
         legacy_reindex_test_cut("identity-synced");
         if (!legacy_reindex_mark_completed(dir, &selection, identity_fd >= 0))
             return CUVS_STATUS_ERROR;
-        return legacy_reindex_clear_completed(dir, cmd->db_oid, cmd->index_oid, xid_saved);
+        return legacy_reindex_clear_completed(dir, cmd->db_oid, cmd->index_oid, xid_saved,
+                                              retired_out, retired_len);
     }
-    if (shards)
-        return legacy_reindex_detach_shards(dir, cmd->db_oid, cmd->index_oid, xid_saved);
-    legacy_reindex_clear(dir);
-    return CUVS_STATUS_OK;
+    if (shards || kind == LEGACY_REINDEX_FLAT || kind == LEGACY_REINDEX_IVFPQ)
+        return legacy_reindex_detach_shards(dir, cmd->db_oid, cmd->index_oid, xid_saved,
+                                            retired_out, retired_len);
+    return legacy_reindex_retire_drop_locked(dir, cmd->db_oid, cmd->index_oid,
+                                             retired_out, retired_len)
+        ? CUVS_STATUS_OK : CUVS_STATUS_ERROR;
 }
 
 static bool
@@ -14823,7 +14998,7 @@ handle_legacy_reindex_exchange(int client_fd, const CuvsCmdFrame *cmd)
 
     query.k = CUVS_LEGACY_REINDEX_QUERY;
     pthread_mutex_lock(&g_index_mutex);
-    int rc = legacy_reindex_locked(&query, received, sizeof(received), -1, -1, -1);
+    int rc = legacy_reindex_locked(&query, received, sizeof(received), -1, -1, -1, NULL, 0);
     pthread_mutex_unlock(&g_index_mutex);
     if (rc != CUVS_STATUS_OK || sscanf(received, "%u %u %llu", &old, &proposed, &xid) != 3 ||
         proposed != cmd->index_relfilenode || xid != (unsigned long long)cmd->n_vecs)
@@ -14896,9 +15071,13 @@ handle_legacy_reindex_exchange(int client_fd, const CuvsCmdFrame *cmd)
             goto reply;
         query.k = CUVS_LEGACY_REINDEX_ABORT;
     }
+    char retired[768] = "";
     pthread_mutex_lock(&g_index_mutex);
-    reply.status = legacy_reindex_locked(&query, reply.error, sizeof(reply.error), identity, delta, delta_proof);
+    reply.status = legacy_reindex_locked(&query, reply.error, sizeof(reply.error), identity, delta, delta_proof,
+                                         retired, sizeof(retired));
     pthread_mutex_unlock(&g_index_mutex);
+    if (retired[0])
+        legacy_reindex_clear(retired);
     LOG_INFO("[legacy_reindex] split exchange peer uid=%lu status=%u\n",
              (unsigned long)g_peer_uid, reply.status);
 reply:
@@ -14916,10 +15095,14 @@ static void
 handle_legacy_reindex(int client_fd, const CuvsCmdFrame *cmd)
 {
     CuvsReplyHeader reply = {0};
+    char retired[768] = "";
 
     pthread_mutex_lock(&g_index_mutex);
-    reply.status = legacy_reindex_locked(cmd, reply.error, sizeof(reply.error), -1, -1, -1);
+    reply.status = legacy_reindex_locked(cmd, reply.error, sizeof(reply.error), -1, -1, -1,
+                                         retired, sizeof(retired));
     pthread_mutex_unlock(&g_index_mutex);
+    if (retired[0])
+        legacy_reindex_clear(retired);
     LOG_INFO("[legacy_reindex] db=%u index=%u phase=%u rfn=%u xid=%lld status=%u\n",
              cmd->db_oid, cmd->index_oid, cmd->k, cmd->index_relfilenode,
              (long long)cmd->n_vecs, reply.status);
@@ -16602,9 +16785,22 @@ handle_drop(int client_fd, const CuvsCmdFrame *cmd)
         drop_unlink_index_files(db, idx);
     }
 
+    char drop_legacy_retired[768] = "";
+    if (cmd->op == CUVS_OP_DROP_INDEX && strcmp(directory, g_index_dir) == 0)
+    {
+        char legacy_dir[640];
+        snprintf(legacy_dir, sizeof(legacy_dir), "%s/.legacy-reindex-%u-%u",
+                 g_index_dir, db, idx);
+        (void) legacy_reindex_retire_drop_locked(legacy_dir, db, idx,
+                                                 drop_legacy_retired, sizeof(drop_legacy_retired));
+    }
+
     LOG_INFO("pg_cuvs_server: dropped index %u/%u (freed + artifacts unlinked)\n", db, idx);
 
     pthread_mutex_unlock(&g_index_mutex);
+
+    if (drop_legacy_retired[0])
+        legacy_reindex_clear(drop_legacy_retired);
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     int rootfd = (cmd->op == CUVS_OP_DROP_PAGES_INDEX)

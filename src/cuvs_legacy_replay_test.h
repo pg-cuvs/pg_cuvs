@@ -400,10 +400,13 @@ cuvs_test_replay_verify_completed(const char *dir, const CuvsReplaySelection *se
  * The lock stays held until the daemon has validated the staged manifest. */
 static bool
 cuvs_test_replay_dirty(Relation index, const char *dir, unsigned old_rfn, unsigned new_rfn,
-                       uint32 heap_rfn, uint64_t xid)
+                       uint32 heap_rfn, uint64_t xid, bool check_index_rfn)
 {
     char path[MAXPGPATH];
-    int lock, result = CUVS_STATUS_ERROR;
+    volatile int lock = -1;
+    volatile int result = CUVS_STATUS_ERROR;
+    MemoryContext volatile work = NULL;
+    MemoryContext volatile previous = NULL;
     Oid heap = index->rd_index->indrelid;
     CuvsReplaySelection selection = {.sysid = GetSystemIdentifier(), .xid = xid,
         .db = MyDatabaseId, .index = RelationGetRelid(index), .old_rfn = old_rfn,
@@ -413,48 +416,58 @@ cuvs_test_replay_dirty(Relation index, const char *dir, unsigned old_rfn, unsign
      * Never wait behind a writer while holding the caller's index lock. */
     if (!ConditionalLockRelationOid(heap, ShareLock))
         return true;
-    snprintf(path, sizeof(path), "%s/select.lock", dir);
-    lock = OpenTransientFile(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK);
-    if (lock < 0)
+    PG_TRY();
     {
-        UnlockRelationOid(heap, ShareLock);
-        return true;
-    }
-    if (flock(lock, LOCK_EX | LOCK_NB) == 0)
-    {
-#ifdef CUVS_TEST_HOOKS
-        const char *gate = getenv("CUVS_TEST_LEGACY_AUTO_SELECT_GATE");
-        if (gate)
+        snprintf(path, sizeof(path), "%s/select.lock", dir);
+        lock = OpenTransientFile(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK);
+        if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0)
         {
-            int fd = OpenTransientFile(gate, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
-            if (fd >= 0)
+#ifdef CUVS_TEST_HOOKS
+            const char *gate = getenv("CUVS_TEST_LEGACY_AUTO_SELECT_GATE");
+            if (gate)
             {
-                struct pollfd pfd = {.fd = fd, .events = POLLIN};
-                elog(LOG, "[legacy_auto_replay] selected owner index=%u", RelationGetRelid(index));
-                (void)poll(&pfd, 1, 5000);
-                CloseTransientFile(fd);
+                int fd = OpenTransientFile(gate, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+                if (fd >= 0)
+                {
+                    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+                    elog(LOG, "[legacy_auto_replay] selected owner index=%u", RelationGetRelid(index));
+                    (void)poll(&pfd, 1, 5000);
+                    CloseTransientFile(fd);
+                }
             }
-        }
 #endif
-        MemoryContext work = AllocSetContextCreate(CurrentMemoryContext, "legacy replay fixture", ALLOCSET_DEFAULT_SIZES);
-        MemoryContext previous = MemoryContextSwitchTo(work);
-        struct stat done;
-        snprintf(path, sizeof(path), "%s/completed", dir);
-        int seen = lstat(path, &done);
-        uint32 phase = seen == 0 ? CUVS_LEGACY_REINDEX_CLEANUP : CUVS_LEGACY_REINDEX_ABORT;
-        bool prepared = seen == 0 ? cuvs_test_replay_verify_completed(dir, &selection, NULL) :
-            errno == ENOENT && cuvs_test_prepare_legacy_selection(index, dir, &selection, NULL);
-        MemoryContextSwitchTo(previous);
-        MemoryContextDelete(work);
-        if (prepared && index->rd_rel->relfilenode == old_rfn && cuvs_heap_rfn_of(index) == heap_rfn)
-            result = cuvs_ipc_legacy_reindex(cuvs_socket_path, phase,
-                MyDatabaseId, RelationGetRelid(index), new_rfn, heap_rfn, xid,
-                GetSystemIdentifier(), NULL, 0);
+            work = AllocSetContextCreate(CurrentMemoryContext, "legacy replay fixture", ALLOCSET_DEFAULT_SIZES);
+            previous = MemoryContextSwitchTo(work);
+            struct stat done;
+            snprintf(path, sizeof(path), "%s/completed", dir);
+            int seen = lstat(path, &done);
+            uint32 phase = seen == 0 ? CUVS_LEGACY_REINDEX_CLEANUP : CUVS_LEGACY_REINDEX_ABORT;
+            bool prepared = seen == 0 ? cuvs_test_replay_verify_completed(dir, &selection, NULL) :
+                errno == ENOENT && cuvs_test_prepare_legacy_selection(index, dir, &selection, NULL);
+            MemoryContextSwitchTo(previous);
+            MemoryContextDelete(work);
+            work = NULL;
+            if (prepared && (!check_index_rfn || index->rd_rel->relfilenode == old_rfn) &&
+                cuvs_heap_rfn_of(index) == heap_rfn)
+                result = cuvs_ipc_legacy_reindex(cuvs_socket_path, phase,
+                    MyDatabaseId, RelationGetRelid(index), new_rfn, heap_rfn, xid,
+                    GetSystemIdentifier(), NULL, 0);
+        }
+        if (result == CUVS_STATUS_OK)
+            cuvs_legacy_pg_clear(RelationGetRelid(index), xid);
     }
-    if (result == CUVS_STATUS_OK)
-        cuvs_legacy_pg_clear(RelationGetRelid(index), xid);
-    CloseTransientFile(lock);
-    UnlockRelationOid(heap, ShareLock);
+    PG_FINALLY();
+    {
+        if (work)
+        {
+            MemoryContextSwitchTo(previous);
+            MemoryContextDelete(work);
+        }
+        if (lock >= 0)
+            CloseTransientFile(lock);
+        UnlockRelationOid(heap, ShareLock);
+    }
+    PG_END_TRY();
     return result != CUVS_STATUS_OK;
 }
 
@@ -503,12 +516,13 @@ cuvs_split_open_identity(const char *path)
 static bool
 cuvs_split_unlink_pg_deltas(Oid index_oid)
 {
+    static const char *const delta_parts[] = {"delta", "deltaproof"};
     char path[MAXPGPATH];
     struct stat st;
-    for (size_t i = 0; i < lengthof(legacy_pg_parts); i++)
+    for (size_t i = 0; i < lengthof(delta_parts); i++)
     {
         snprintf(path, sizeof(path), "%s/%u_%u.%s", cuvs_index_dir,
-                 MyDatabaseId, index_oid, legacy_pg_parts[i]);
+                 MyDatabaseId, index_oid, delta_parts[i]);
         if (lstat(path, &st) != 0)
         {
             if (errno == ENOENT)
@@ -527,11 +541,15 @@ cuvs_split_unlink_pg_deltas(Oid index_oid)
 /* The backend keeps its files private. The daemon lends read-only source
  * descriptors and holds its per-index selector for the whole exchange. */
 static bool
-cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint32 heap_rfn, uint64_t xid)
+cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint32 heap_rfn, uint64_t xid,
+                       bool check_index_rfn)
 {
     char temp[] = "/tmp/pgcuvs-replay-XXXXXX", path[MAXPGPATH];
-    int sources[CUVS_TEST_REPLAY_SOURCES], sock = -1, manifest = -1, journal = -1, identity = -1;
-    int result = CUVS_STATUS_ERROR;
+    int sources[CUVS_TEST_REPLAY_SOURCES];
+    volatile int sock = -1, manifest = -1, journal = -1, identity = -1, pg_lock = -1;
+    volatile int result = CUVS_STATUS_ERROR;
+    MemoryContext volatile work = NULL;
+    MemoryContext volatile previous = NULL;
     uint32_t mode;
     Oid heap = index->rd_index->indrelid;
     CuvsReplaySelection selection = {.sysid = GetSystemIdentifier(), .xid = xid, .db = MyDatabaseId,
@@ -555,13 +573,28 @@ cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint3
             cuvs_test_replay_verify_completed(temp, &selection, sources))
             result = cuvs_ipc_legacy_import(sock, -1, -1, -1, -1, -1);
         if (sock >= 0 && mode == CUVS_LEGACY_EXCHANGE_RESTORE &&
-            index->rd_rel->relfilenode == old_rfn && cuvs_heap_rfn_of(index) == heap_rfn)
+            (!check_index_rfn || index->rd_rel->relfilenode == old_rfn) && cuvs_heap_rfn_of(index) == heap_rfn)
         {
-            snprintf(path, sizeof(path), "%s/%u_%u.relfilenode", cuvs_index_dir,
-                     MyDatabaseId, RelationGetRelid(index));
-            identity = cuvs_split_open_identity(path);
-            if (identity >= 0)
-                result = cuvs_ipc_legacy_import(sock, -1, -1, identity, -1, -1);
+            bool pg_ok = true;
+            if (index->rd_rel->relam != get_am_oid("cagra", true))
+            {
+                int lfd = -1;
+                int rrc = cuvs_legacy_pg_restore_locked(RelationGetRelid(index), xid,
+                                                        old_rfn, new_rfn, heap_rfn, &lfd);
+                pg_lock = lfd;
+                if (rrc == 0)
+                    result = CUVS_STATUS_OK;
+                else
+                    pg_ok = (rrc > 0);
+            }
+            if (pg_ok && result != CUVS_STATUS_OK)
+            {
+                snprintf(path, sizeof(path), "%s/%u_%u.relfilenode", cuvs_index_dir,
+                         MyDatabaseId, RelationGetRelid(index));
+                identity = cuvs_split_open_identity(path);
+                if (identity >= 0)
+                    result = cuvs_ipc_legacy_import(sock, -1, -1, identity, -1, -1);
+            }
         }
         if (sock >= 0 && mode == CUVS_LEGACY_EXCHANGE_SELECT)
         {
@@ -579,13 +612,14 @@ cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint3
         if (sock >= 0 && mode == CUVS_LEGACY_EXCHANGE_SELECT &&
             cuvs_split_unlink_pg_deltas(RelationGetRelid(index)))
         {
-            MemoryContext work = AllocSetContextCreate(CurrentMemoryContext, "legacy replay selection", ALLOCSET_DEFAULT_SIZES);
-            MemoryContext previous = MemoryContextSwitchTo(work);
+            work = AllocSetContextCreate(CurrentMemoryContext, "legacy replay selection", ALLOCSET_DEFAULT_SIZES);
+            previous = MemoryContextSwitchTo(work);
             prepared = cuvs_test_prepare_legacy_selection(index, temp, &selection, sources);
             MemoryContextSwitchTo(previous);
             MemoryContextDelete(work);
+            work = NULL;
         }
-        if (prepared && index->rd_rel->relfilenode == old_rfn && cuvs_heap_rfn_of(index) == heap_rfn)
+        if (prepared && (!check_index_rfn || index->rd_rel->relfilenode == old_rfn) && cuvs_heap_rfn_of(index) == heap_rfn)
         {
             snprintf(path, sizeof(path), "%s/selection", temp);
             manifest = OpenTransientFile(path, O_RDONLY | O_NOFOLLOW);
@@ -596,9 +630,18 @@ cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint3
             if (manifest >= 0 && journal >= 0 && identity >= 0)
                 result = cuvs_ipc_legacy_import(sock, manifest, journal, identity, sources[5], sources[8]);
         }
+        if (result == CUVS_STATUS_OK)
+            cuvs_legacy_pg_clear(RelationGetRelid(index), xid);
     }
     PG_FINALLY();
     {
+        if (work)
+        {
+            MemoryContextSwitchTo(previous);
+            MemoryContextDelete(work);
+        }
+        if (pg_lock >= 0)
+            close(pg_lock);
         if (sock >= 0)
             close(sock);
         for (size_t i = 0; i < CUVS_TEST_REPLAY_SOURCES; i++)
@@ -617,7 +660,5 @@ cuvs_test_replay_split(Relation index, unsigned old_rfn, unsigned new_rfn, uint3
         UnlockRelationOid(heap, ShareLock);
     }
     PG_END_TRY();
-    if (result == CUVS_STATUS_OK)
-        cuvs_legacy_pg_clear(RelationGetRelid(index), xid);
     return result != CUVS_STATUS_OK;
 }
