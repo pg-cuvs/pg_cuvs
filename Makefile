@@ -1186,6 +1186,17 @@ test-legacy-split-uid: all $(SERVER_TEST_BIN)
 	BUILD_DIR=$(CURDIR) sh test/unit/test_legacy_split_uid.sh
 .PHONY: test-legacy-split-uid
 
+# TRUNCATE write policy that pg_regress cannot express: a session that has not loaded the
+# library yet (shared_preload_libraries=''), PREPARE TRANSACTION, and immediate crash recovery.
+# The script initdb's its own clusters as the postgres OS user, so run it as root
+# (CI: sudo make ...) after `make install` with a running daemon. CUVS_PAGE_FORMAT selects the
+# expectations of the build under test.
+TRUNCATE_WRITE_SOCK ?= /tmp/.s.pg_cuvs
+TRUNCATE_WRITE_IDX  ?= /tmp/cuvs_indexes
+test-truncate-write-ondemand:
+	python3 -I test/truncate_write_ondemand.py $(TRUNCATE_WRITE_SOCK) $(TRUNCATE_WRITE_IDX) $(CUVS_PAGE_FORMAT)
+.PHONY: test-truncate-write-ondemand
+
 test-flat-ivfpq-reindex-recovery: all $(SERVER_TEST_BIN)
 	BUILD_DIR=$(CURDIR) sh test/unit/test_flat_ivfpq_reindex_recovery.sh
 .PHONY: test-flat-ivfpq-reindex-recovery

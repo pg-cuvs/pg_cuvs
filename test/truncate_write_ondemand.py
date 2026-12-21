@@ -17,6 +17,7 @@ running at SOCK, index_dir IDX):
     python3 -I test/truncate_write_ondemand.py /tmp/.s.pg_cuvs /tmp/cuvs_indexes [pf:1|0]
 """
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -54,6 +55,12 @@ class Cluster:
         os.chmod(self.data, 0o700)
         os.chmod(self.ts, 0o700)
         run_cmd(as_pg([f"{PG}/initdb", "-D", self.data, "--auth=trust", "--no-locale"]))
+        # The daemon keys builds by (database oid, index oid) and keeps them after this
+        # throw-away cluster is gone. A fresh initdb always hands out the same OIDs, so a second run
+        # (or the CI cluster's indexes) would collide with them: BUILD failed (status 6). Start
+        # every run in its own OID range.
+        run_cmd(as_pg([f"{PG}/pg_resetwal", "-D", self.data, "-o",
+                       str(random.randint(2_000_000, 3_000_000_000))]))
         with open(os.path.join(self.data, "postgresql.conf"), "a", encoding="utf-8") as f:
             f.write(f"listen_addresses = ''\n")
             f.write(f"port = {self.port}\n")
@@ -67,6 +74,13 @@ class Cluster:
     def start(self):
         run_cmd(as_pg([f"{PG}/pg_ctl", "-D", self.data, "-l", self.log, "-w", "start"]))
 
+    def drop_all(self):
+        """Best effort: drop the tables so the daemon releases this cluster's builds."""
+        self.psql("DO $$ DECLARE r record; BEGIN FOR r IN SELECT tablename FROM pg_tables "
+                  "WHERE schemaname = 'public' LOOP "
+                  "EXECUTE format('DROP TABLE IF EXISTS %I CASCADE', r.tablename); END LOOP; END $$;",
+                  check=False)
+
     def stop(self, mode="fast"):
         subprocess.run(as_pg([f"{PG}/pg_ctl", "-D", self.data, "-m", mode, "-w", "stop"]),
                        text=True, capture_output=True)
@@ -78,6 +92,50 @@ class Cluster:
         if check and r.returncode != 0:
             raise RuntimeError(f"psql failed:\nSQL: {sql[:200]}\nSTDERR: {r.stderr}")
         return r
+
+
+# Documented limit (docs/reference.md, "Known limit without shared_preload_libraries"):
+# SET TABLESPACE + TRUNCATE + ROLLBACK on a session that has not loaded pg_cuvs yet.
+# D1  = sharded index created empty (write lock, no manifest): the lock is lost (unsafe).
+# D1b = IVF-PQ index in the refill state: the refill permission is lost (safe, 0A000).
+# The expectations below pin the CURRENT behavior of that limit, they are not the contract.
+# With the library loaded first (preload, or LOAD 'pg_cuvs') the previous policy is kept.
+LIMIT_KINDS = ("d1", "d1b", "d1_sp", "d1b_sp")
+
+
+def limit_setup(index_dir, suffix):
+    out = []
+    for kind in LIMIT_KINDS:
+        t = f"lim_{kind}{suffix}"
+        out.append(f"CREATE TABLE {t} (id int, v vector(4));")
+        if kind.startswith("d1b"):
+            opt = f",index_dir='{index_dir}'" if index_dir else ""
+            out.append(f"INSERT INTO {t} SELECT g, ARRAY[g,0,0,0]::real[]::vector FROM generate_series(1,512) g;")
+            out.append(f"CREATE INDEX {t}_i ON {t} USING ivfpq (v vector_l2_ops) WITH (n_lists=4,pq_bits=8,pq_dim=2{opt});")
+            out.append(f"TRUNCATE {t};")
+            out.append(f"INSERT INTO {t} VALUES (1, '[1,0,0,0]');")
+        else:
+            opt = f" WITH (index_dir='{index_dir}')" if index_dir else ""
+            out.append("SET cuvs.shard_count = 2;")
+            out.append(f"CREATE INDEX {t}_i ON {t} USING cagra (sr_vec(v) vector_l2_ops){opt};")
+            out.append("RESET cuvs.shard_count;")
+    return "\n".join(out)
+
+
+def limit_cases(ts, suffix, kept, prefix_sql=""):
+    """(name, action, table, expected) tuples. kept: the library saw the TRUNCATE."""
+    bad = "ALTER TABLE {t} SET TABLESPACE %s; TRUNCATE {t};" % ts
+    cases = []
+    for kind in LIMIT_KINDS:
+        t = f"lim_{kind}{suffix}"
+        lock_kind = not kind.startswith("d1b")
+        expect = ("0A000" if lock_kind else "ALLOW") if kept else ("ALLOW" if lock_kind else "0A000")
+        if kind.endswith("_sp"):
+            act = f"{prefix_sql}BEGIN; SAVEPOINT s; {bad.format(t=t)} ROLLBACK TO s; COMMIT;"
+        else:
+            act = f"{prefix_sql}BEGIN; {bad.format(t=t)} ROLLBACK;"
+        cases.append((f"{'lim' if not kept else 'lim-kept'}-{kind}{suffix}", act, t, expect))
+    return cases
 
 
 def test_b2_ondemand(root):
@@ -99,6 +157,7 @@ def test_b2_ondemand(root):
                   "pf0-ondemand-postmaster-guc", r.stderr.strip())
             return failures
 
+        LIMIT_DDL = limit_setup(IDX, "") + "\n" + limit_setup(IDX, "_x")
         c.psql(f"""
 CREATE EXTENSION vector;
 CREATE EXTENSION pg_cuvs;
@@ -231,6 +290,10 @@ CREATE TRIGGER tr_sh_reindex BEFORE TRUNCATE ON plain_trig_sh_reindex FOR EACH S
 
 CREATE TABLE emp_notrack_ts (id int, v vector(4));
 CREATE INDEX emp_notrack_ts_i ON emp_notrack_ts USING ivfpq (v vector_l2_ops) WITH (n_lists=4,pq_bits=8,pq_dim=2,index_dir='{IDX}');
+
+-- Documented limit (docs/reference.md "Known limit without shared_preload_libraries"):
+-- D1 = write-locked empty sharded index, D1b = IVF-PQ in the refill state.
+{LIMIT_DDL}
 """)
 
         cases = [
@@ -258,6 +321,12 @@ CREATE INDEX emp_notrack_ts_i ON emp_notrack_ts USING ivfpq (v vector_l2_ops) WI
             ("od-shard-b1-nopreload-rb", "BEGIN; ALTER TABLE t_sh_b1 SET TABLESPACE od_ts; TRUNCATE t_sh_b1; ROLLBACK;", "t_sh_b1", "0A000", 1001),
         ]
 
+        # documented limit: first TRUNCATE of a new session without preload, then with an
+        # explicit LOAD 'pg_cuvs' at the start of the session (policy kept)
+        for name, action, tbl, expect in (limit_cases("od_ts", "", False) +
+                                          limit_cases("od_ts", "_x", True, "LOAD 'pg_cuvs'; ")):
+            cases.append((name, action, tbl, expect, 1001))
+
         for name, action, tbl, expect, rid in cases:
             # Fresh session 1: action
             if tbl == "t_fk_c":
@@ -273,6 +342,7 @@ CREATE INDEX emp_notrack_ts_i ON emp_notrack_ts USING ivfpq (v vector_l2_ops) WI
                 check(r.returncode != 0 and "does not accept new rows" in r.stderr,
                       name, "got ALLOW" if r.returncode == 0 else r.stderr.strip())
     finally:
+        c.drop_all()
         c.stop("fast")
     return failures
 
@@ -290,6 +360,7 @@ def test_b1_2pc_and_crash(root):
             failures.append(f"{name}: {detail}")
 
     try:
+        LIMIT_DDL = limit_setup(None, "_p")
         c.psql(f"""
 CREATE EXTENSION vector;
 CREATE EXTENSION pg_cuvs;
@@ -320,6 +391,7 @@ CREATE INDEX pq_crash_u_i ON pq_crash_u USING ivfpq (v vector_l2_ops) WITH (n_li
 CREATE INDEX pq_crash_c_i ON pq_crash_c USING ivfpq (v vector_l2_ops) WITH (n_lists=4,pq_bits=8,pq_dim=2);
 CREATE INDEX pq_unlog_i   ON pq_unlog   USING ivfpq (v vector_l2_ops) WITH (n_lists=4,pq_bits=8,pq_dim=2);
 
+{LIMIT_DDL}
 SET cuvs.shard_count = 2;
 CREATE INDEX sh_2pc_i     ON sh_2pc     USING cagra (sr_vec(v) vector_l2_ops);
 CREATE INDEX sh_crash_u_i ON sh_crash_u USING cagra (sr_vec(v) vector_l2_ops);
@@ -327,6 +399,16 @@ CREATE INDEX sh_crash_c_i ON sh_crash_c USING cagra (sr_vec(v) vector_l2_ops);
 CREATE INDEX sh_unlog_i   ON sh_unlog   USING cagra (sr_vec(v) vector_l2_ops);
 RESET cuvs.shard_count;
 """)
+
+        # With the library preloaded the previous policy survives the rollback (D1/D1b do not occur).
+        for name, action, tbl, expect in limit_cases("pc_ts", "_p", True):
+            c.psql(action)
+            r = c.psql(f"INSERT INTO {tbl} (id, v) VALUES (1001, '[0.2,0,0,0]');", check=False)
+            if expect == "ALLOW":
+                check(r.returncode == 0, name, r.stderr.strip())
+            else:
+                check(r.returncode != 0 and "does not accept new rows" in r.stderr,
+                      name, "got ALLOW" if r.returncode == 0 else r.stderr.strip())
 
         # 2PC ROLLBACK PREPARED & COMMIT PREPARED for B1 (IVF-PQ & sharded CAGRA)
         c.psql("BEGIN; ALTER TABLE pq_2pc SET TABLESPACE pc_ts; TRUNCATE pq_2pc; PREPARE TRANSACTION 'pq_rb';")
@@ -400,6 +482,7 @@ RESET cuvs.shard_count;
             r = c.psql(f"INSERT INTO {tbl} VALUES (999, '[0.1,0,0,0]');", check=False)
             check(r.returncode == 0, label, r.stderr.strip())
     finally:
+        c.drop_all()
         c.stop("fast")
     return failures
 
