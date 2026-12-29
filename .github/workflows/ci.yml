@@ -474,7 +474,7 @@ jobs:
           sudo apt-get install -y postgresql-16 postgresql-server-dev-16 \
               'postgresql-16-pgvector=0.8.*' gcc make strace libcurl4-openssl-dev libssl-dev
 
-      - name: Page format, WAL mutations and mixed-build regression
+      - name: Page format, WAL mutations and mixed-build regression (includes bg_spool_overlap)
         timeout-minutes: 25
         env:
           PAGE_TEST_OUTPUT: ${{ runner.temp }}/pgcuvs-pages-logs

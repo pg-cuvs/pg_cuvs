@@ -43,15 +43,24 @@ Default cases (--mode cpu / --mode gpu-proxy):
   9. cancel_during_wait:
        statement_timeout and pg_cancel_backend() cancel waiting pg_cuvs_load()
        promptly with SQLSTATE 57014 and leave the daemon healthy.
-  10. daemon_shutdown_during_wait:
+  10. cancel_during_heap_lock_wait:
+       statement_timeout and pg_cancel_backend() cancel pg_cuvs_load() while
+       waiting on heap ShareUpdateExclusiveLock promptly with SQLSTATE 57014,
+       and a subsequent load succeeds once the lock is released.
+  11. drop_index_during_heap_lock_wait:
+       Concurrent DROP INDEX and an unrelated SELECT on the same table do not
+       stall for 60 s behind pg_cuvs_load() in either arrival order (loader
+       before DROP or DROP before loader) or while the loader waits on daemon
+       GPU occupancy.
+  12. daemon_shutdown_during_wait:
        Daemon SIGTERM while pg_cuvs_load() waits exits cleanly and wakes the
        backend with a prompt error instead of retrying until 60 s.
-  11. pin_during_busy:
+  13. pin_during_busy:
        pg_cuvs_pin() waits through recovery busy, pins the graph, and reports
        pg_cuvs_pin() in HINT on busy timeout.
 
 Optional case (when PG backend is also built with -DCUVS_TEST_HOOKS):
-  12. bg_spool_overlap:
+  14. bg_spool_overlap:
        Pauses a recovery worker/session inside heap spool via
        CUVS_TEST_PAGE_RECOVERY_SPOOL_GATE while holding ShareUpdateExclusiveLock
        and verifies foreground pg_cuvs_load() waits and succeeds.
@@ -86,6 +95,8 @@ DEFAULT_CASES = (
     "concurrent_loads,"
     "backend_retry_succeeds,"
     "cancel_during_wait,"
+    "cancel_during_heap_lock_wait,"
+    "drop_index_during_heap_lock_wait,"
     "daemon_shutdown_during_wait,"
     "pin_during_busy"
 )
@@ -845,6 +856,7 @@ def main():
                     print(f"[heap_lock_wait] {json.dumps(report['cases']['heap_lock_wait'])}", flush=True)
                     assert waited, "pg_cuvs_load did not wait while ShareUpdateExclusiveLock held"
                     assert load_out["rc"] == 0 and load_out["stdout"] in ("loaded", "already resident")
+                    assert "WARNING:" not in load_out["stderr"], f"unexpected lock warning: {load_out['stderr']}"
                     assert res_ok, "load_rec_b_idx not resident after heap_lock_wait"
                     assert search_ok, "GPU search failed after heap_lock_wait"
 
@@ -936,9 +948,9 @@ def main():
                     "search_ok": search_ok,
                 }
                 print(f"[concurrent_loads] {json.dumps(report['cases']['concurrent_loads'])}", flush=True)
-                assert all(v["rc"] == 0 for v in pair_res.values()), f"same-heap concurrent load failed: {pair_res}"
+                assert all(v["rc"] == 0 and "WARNING:" not in v["stderr"] for v in pair_res.values()), f"same-heap concurrent load failed/warned: {pair_res}"
                 assert res_b1 and res_b2, f"both indexes must be resident: b1={res_b1} b2={res_b2}"
-                assert all(v and v["rc"] == 0 and v["stdout"] in ("loaded", "already resident") for v in quad_res), f"quad load failed: {quad_res}"
+                assert all(v and v["rc"] == 0 and "WARNING:" not in v["stderr"] and v["stdout"] in ("loaded", "already resident") for v in quad_res), f"quad load failed/warned: {quad_res}"
                 assert res_quad and search_ok
             finally:
                 cluster.stop_daemon(d, df)
@@ -1108,6 +1120,407 @@ def main():
                 if t_hold is not None:
                     t_hold.join(timeout=15)
                 cluster.stop_daemon(d, df)
+
+        # =====================================================================
+        # Case 10: cancel_during_heap_lock_wait — statement_timeout + pg_cancel_backend()
+        # =====================================================================
+        if "cancel_during_heap_lock_wait" in cases:
+            ckpt_b = cluster.idx_dir / f"{db_oid}_{oid_b}"
+            if ckpt_b.exists():
+                shutil.rmtree(ckpt_b)
+            log_cl = out_dir / "daemon_cancel_heap_lock.log"
+            d, df = cluster.start_daemon(args.daemon, log_cl, args.gpu_devices, extra_env=base_env)
+            p_lock = None
+            try:
+                p_lock = hold_table_lock(cluster, "load_rec_b")
+                if ckpt_b.exists():
+                    shutil.rmtree(ckpt_b)
+                cluster.psql("SELECT pg_cuvs_unload('load_rec_b_idx');", check=False)
+
+                # Sub-case A: statement_timeout during heap ShareUpdateExclusiveLock wait
+                t0 = time.monotonic()
+                r_st = cluster.psql(
+                    "SET statement_timeout = '300ms'; SELECT pg_cuvs_load('load_rec_b_idx');",
+                    check=False, timeout=15,
+                )
+                st_elapsed = round(time.monotonic() - t0, 3)
+
+                # Sub-case B: pg_cancel_backend() during heap ShareUpdateExclusiveLock wait
+                cancel_out = {}
+                t1 = time.monotonic()
+                def run_heap_cancel_target():
+                    r = cluster.psql(
+                        "SET application_name = 'heap_lock_cancel_target'; "
+                        "SELECT pg_cuvs_load('load_rec_b_idx');",
+                        check=False, timeout=20,
+                    )
+                    cancel_out.update(
+                        rc=r.returncode, stderr=r.stderr.strip(),
+                        elapsed_s=round(time.monotonic() - t1, 3),
+                    )
+                t_cn = threading.Thread(target=run_heap_cancel_target)
+                t_cn.start()
+                act = wait_for(
+                    lambda: cluster.psql(
+                        "SELECT pid || '|' || coalesce(wait_event_type, '') "
+                        "FROM pg_stat_activity "
+                        "WHERE application_name = 'heap_lock_cancel_target' "
+                        "AND state = 'active' LIMIT 1;"
+                    ).stdout.strip(),
+                    "heap_lock_cancel_target in pg_stat_activity",
+                    timeout=10, step=0.05,
+                )
+                time.sleep(0.15)
+                act_now = cluster.psql(
+                    "SELECT pid || '|' || coalesce(wait_event_type, '') || '|' || coalesce(wait_event, '') "
+                    "FROM pg_stat_activity "
+                    "WHERE application_name = 'heap_lock_cancel_target' LIMIT 1;"
+                ).stdout.strip()
+                pid = act.split("|", 1)[0]
+                cluster.psql(f"SELECT pg_cancel_backend({pid});")
+                t_cn.join(timeout=15)
+                assert not t_cn.is_alive(), "heap_lock_cancel_target hung"
+
+                release_table_lock(p_lock)
+                p_lock = None
+
+                r_post = cluster.psql("SELECT pg_cuvs_load('load_rec_b_idx');", check=False, timeout=30)
+                res_post = is_resident(cluster, "load_rec_b_idx")
+                report["cases"]["cancel_during_heap_lock_wait"] = {
+                    "stmt_timeout_rc": r_st.returncode,
+                    "stmt_timeout_elapsed_s": st_elapsed,
+                    "stmt_timeout_57014": "57014:" in r_st.stderr,
+                    "cancel_backend_activity": act_now,
+                    "cancel_backend": cancel_out,
+                    "cancel_backend_57014": "57014:" in cancel_out.get("stderr", ""),
+                    "post_cancel_load_rc": r_post.returncode,
+                    "post_cancel_load_out": r_post.stdout.strip(),
+                    "resident_after": res_post,
+                }
+                print(f"[cancel_during_heap_lock_wait] {json.dumps(report['cases']['cancel_during_heap_lock_wait'])}", flush=True)
+                assert r_st.returncode != 0 and "57014:" in r_st.stderr and st_elapsed < 3.0, r_st.stderr
+                assert cancel_out["rc"] != 0 and "57014:" in cancel_out["stderr"] and cancel_out["elapsed_s"] < 3.0, cancel_out
+                assert r_post.returncode == 0 and r_post.stdout.strip() in ("loaded", "already resident") and res_post
+            finally:
+                release_table_lock(p_lock)
+                cluster.stop_daemon(d, df)
+
+        # =====================================================================
+        # Case 11: drop_index_during_heap_lock_wait — DROP INDEX + unrelated SELECT
+        # must not hit a hidden 60 s deadlock during heap lock or daemon wait.
+        # =====================================================================
+        if "drop_index_during_heap_lock_wait" in cases:
+            fifo = run_dir / "case_drop_daemon.fifo"
+            fifo.unlink(missing_ok=True)
+            os.mkfifo(fifo)
+            log_dr = out_dir / "daemon_drop_index_cross.log"
+            env_dr = dict(base_env)
+            d, df = cluster.start_daemon(args.daemon, log_dr, args.gpu_devices, extra_env=env_dr)
+            p_lock = None
+            wfd = -1
+            t_hold = None
+            try:
+                cluster.psql(f"""
+                    DROP TABLE IF EXISTS load_rec_drop;
+                    CREATE TABLE load_rec_drop (id int PRIMARY KEY, v vector({DIM}) NOT NULL);
+                    INSERT INTO load_rec_drop
+                    SELECT i, (SELECT array_agg(CASE WHEN k = 1 THEN (i * 5)::real ELSE ((i + k) % 13)::real END)
+                               FROM generate_series(1, {DIM}) k)::vector({DIM})
+                    FROM generate_series(1, 256) i;
+                """)
+
+                def run_drop_cross(order: str):
+                    cluster.psql(
+                        "DROP INDEX IF EXISTS load_rec_drop_idx; "
+                        "CREATE INDEX load_rec_drop_idx ON load_rec_drop USING cagra (v vector_l2_ops);"
+                    )
+                    oid_d = int(cluster.psql("SELECT 'load_rec_drop_idx'::regclass::oid;").stdout.strip())
+                    ckpt_d = cluster.idx_dir / f"{db_oid}_{oid_d}"
+                    lp = hold_table_lock(cluster, "load_rec_drop")
+                    load_res, drop_res, sel_res = {}, {}, {}
+                    t_rel_holder = [0.0]
+                    try:
+                        if ckpt_d.exists():
+                            shutil.rmtree(ckpt_d)
+                        cluster.psql("SELECT pg_cuvs_unload('load_rec_drop_idx');", check=False)
+
+                        def run_loader():
+                            t_s = time.monotonic()
+                            r = cluster.psql(
+                                "SET application_name = 'drop_cross_loader'; "
+                                "SELECT pg_cuvs_load('load_rec_drop_idx');",
+                                check=False, timeout=90,
+                            )
+                            load_res.update(
+                                rc=r.returncode, stdout=r.stdout.strip(), stderr=r.stderr.strip(),
+                                total_s=round(time.monotonic() - t_s, 3),
+                                after_release_s=round(time.monotonic() - t_rel_holder[0], 3)
+                                if t_rel_holder[0] else None,
+                            )
+
+                        def run_drop():
+                            t_s = time.monotonic()
+                            r = cluster.psql(
+                                "SET application_name = 'drop_cross_drop'; "
+                                "DROP INDEX load_rec_drop_idx;",
+                                check=False, timeout=90,
+                            )
+                            drop_res.update(
+                                rc=r.returncode, stdout=r.stdout.strip(), stderr=r.stderr.strip(),
+                                total_s=round(time.monotonic() - t_s, 3),
+                                after_release_s=round(time.monotonic() - t_rel_holder[0], 3)
+                                if t_rel_holder[0] else None,
+                            )
+
+                        def run_select():
+                            t_s = time.monotonic()
+                            r = cluster.psql(
+                                "SET application_name = 'drop_cross_select'; "
+                                "SELECT count(*) FROM load_rec_drop;",
+                                check=False, timeout=90,
+                            )
+                            sel_res.update(
+                                rc=r.returncode, stdout=r.stdout.strip(), stderr=r.stderr.strip(),
+                                total_s=round(time.monotonic() - t_s, 3),
+                                after_release_s=round(time.monotonic() - t_rel_holder[0], 3)
+                                if t_rel_holder[0] else None,
+                            )
+
+                        t_l = threading.Thread(target=run_loader)
+                        t_r = threading.Thread(target=run_drop)
+                        t_s = threading.Thread(target=run_select)
+                        if order == "loader_first":
+                            t_l.start()
+                            wait_for(
+                                lambda: cluster.psql(
+                                    "SELECT pid FROM pg_stat_activity "
+                                    "WHERE application_name = 'drop_cross_loader' AND state = 'active' LIMIT 1;"
+                                ).stdout.strip(),
+                                "drop_cross_loader active",
+                                timeout=10, step=0.05,
+                            )
+                            time.sleep(0.35)
+                            t_r.start()
+                            wait_for(
+                                lambda: cluster.psql(
+                                    "SELECT pid FROM pg_stat_activity "
+                                    "WHERE application_name = 'drop_cross_drop' AND wait_event_type = 'Lock' LIMIT 1;"
+                                ).stdout.strip(),
+                                "drop_cross_drop queued on Lock",
+                                timeout=10, step=0.05,
+                            )
+                        else:
+                            t_r.start()
+                            wait_for(
+                                lambda: cluster.psql(
+                                    "SELECT pid FROM pg_stat_activity "
+                                    "WHERE application_name = 'drop_cross_drop' AND wait_event_type = 'Lock' LIMIT 1;"
+                                ).stdout.strip(),
+                                "drop_cross_drop queued on Lock (reverse)",
+                                timeout=10, step=0.05,
+                            )
+                            t_l.start()
+                            wait_for(
+                                lambda: cluster.psql(
+                                    "SELECT pid FROM pg_stat_activity "
+                                    "WHERE application_name = 'drop_cross_loader' AND state = 'active' LIMIT 1;"
+                                ).stdout.strip(),
+                                "drop_cross_loader active (reverse)",
+                                timeout=10, step=0.05,
+                            )
+                            time.sleep(0.35)
+
+                        t_s.start()
+                        wait_for(
+                            lambda: cluster.psql(
+                                "SELECT pid FROM pg_stat_activity "
+                                "WHERE application_name = 'drop_cross_select' AND wait_event_type = 'Lock' LIMIT 1;"
+                            ).stdout.strip(),
+                            "drop_cross_select queued behind DROP INDEX",
+                            timeout=10, step=0.05,
+                        )
+                        t_rel_holder[0] = time.monotonic()
+                        release_table_lock(lp)
+                        lp = None
+                        t_r.join(timeout=85)
+                        t_s.join(timeout=85)
+                        t_l.join(timeout=85)
+                        assert not t_r.is_alive() and not t_s.is_alive() and not t_l.is_alive(), "threads hung"
+                    finally:
+                        release_table_lock(lp)
+                    return {"loader": load_res, "drop": drop_res, "select": sel_res}
+
+                res_lf = run_drop_cross("loader_first")
+                print(f"[drop_index_during_heap_lock_wait:loader_first] {json.dumps(res_lf)}", flush=True)
+                assert res_lf["drop"]["rc"] == 0, f"DROP INDEX failed (loader_first): {res_lf}"
+                assert res_lf["drop"]["after_release_s"] < 5.0, f"DROP INDEX stalled (loader_first): {res_lf}"
+                assert res_lf["select"]["rc"] == 0 and res_lf["select"]["stdout"] == "256", f"SELECT failed: {res_lf}"
+                assert res_lf["select"]["after_release_s"] < 5.0, f"SELECT stalled (loader_first): {res_lf}"
+                assert res_lf["loader"]["after_release_s"] < 5.0, f"loader stalled (loader_first): {res_lf}"
+                assert "WARNING:" not in res_lf["loader"]["stderr"], f"unexpected lock warning (loader_first): {res_lf}"
+
+                res_df = run_drop_cross("drop_first")
+                print(f"[drop_index_during_heap_lock_wait:drop_first] {json.dumps(res_df)}", flush=True)
+                assert res_df["drop"]["rc"] == 0, f"DROP INDEX failed (drop_first): {res_df}"
+                assert res_df["drop"]["after_release_s"] < 5.0, f"DROP INDEX stalled (drop_first): {res_df}"
+                assert res_df["select"]["rc"] == 0 and res_df["select"]["stdout"] == "256", f"SELECT failed: {res_df}"
+                assert res_df["select"]["after_release_s"] < 5.0, f"SELECT stalled (drop_first): {res_df}"
+                assert res_df["loader"]["after_release_s"] < 5.0, f"loader stalled (drop_first): {res_df}"
+                assert res_df["loader"]["rc"] != 0, f"loader should not succeed on dropped index: {res_df}"
+                assert "WARNING:" not in res_df["loader"]["stderr"], f"unexpected lock warning (drop_first): {res_df}"
+
+                # Sub-case C: DROP INDEX + SELECT while loader waits in daemon GPU busy
+                cluster.psql(
+                    "DROP INDEX IF EXISTS load_rec_drop_idx; "
+                    "CREATE INDEX load_rec_drop_idx ON load_rec_drop USING cagra (v vector_l2_ops);"
+                )
+                oid_d3 = int(cluster.psql("SELECT 'load_rec_drop_idx'::regclass::oid;").stdout.strip())
+                cluster.stop_daemon(d, df)
+                d, df = None, None
+                log_dr3 = out_dir / "daemon_drop_index_daemon_wait.log"
+                env_dr3 = dict(base_env, **{hook_env: str(fifo)})
+                d, df = cluster.start_daemon(args.daemon, log_dr3, args.gpu_devices, extra_env=env_dr3)
+                if args.mode != "gpu-proxy":
+                    t_hold = threading.Thread(
+                        target=lambda: cluster.psql("SELECT pg_cuvs_load('load_rec_a_idx');", check=False, timeout=45)
+                    )
+                    t_hold.start()
+                wfd = wait_for(
+                    lambda: (fd if (fd := open_gate_nonblock(fifo)) >= 0 else None),
+                    f"drop_during_daemon_wait holder hitting {hook_env}",
+                    timeout=30, step=0.02,
+                )
+                fifo.unlink(missing_ok=True)
+                cluster.psql("SELECT pg_cuvs_unload('load_rec_drop_idx');", check=False)
+
+                load3 = {}
+                def run_loader3():
+                    t_s = time.monotonic()
+                    r = cluster.psql("SELECT pg_cuvs_load('load_rec_drop_idx');", check=False, timeout=45)
+                    load3.update(
+                        rc=r.returncode, stdout=r.stdout.strip(), stderr=r.stderr.strip(),
+                        elapsed_s=round(time.monotonic() - t_s, 3),
+                    )
+                t_l3 = threading.Thread(target=run_loader3)
+                t_l3.start()
+                wait_for(
+                    lambda: f"[page_recovery_wait] db={db_oid} index={oid_d3} " in log_dr3.read_text(errors="replace"),
+                    "load_rec_drop_idx entering [page_recovery_wait]",
+                    timeout=15, step=0.02,
+                )
+                t_d3 = time.monotonic()
+                r_d3 = cluster.psql("DROP INDEX load_rec_drop_idx;", check=False, timeout=15)
+                drop3_s = round(time.monotonic() - t_d3, 3)
+                t_s3 = time.monotonic()
+                r_s3 = cluster.psql("SELECT count(*) FROM load_rec_drop;", check=False, timeout=15)
+                sel3_s = round(time.monotonic() - t_s3, 3)
+                os.write(wfd, b"1")
+                os.close(wfd)
+                wfd = -1
+                if t_hold is not None:
+                    t_hold.join(timeout=30)
+                t_l3.join(timeout=30)
+                assert not t_l3.is_alive(), "loader3 hung"
+
+                res_dw = {
+                    "drop_rc": r_d3.returncode, "drop_s": drop3_s, "drop_stderr": r_d3.stderr.strip(),
+                    "select_rc": r_s3.returncode, "select_out": r_s3.stdout.strip(), "select_s": sel3_s,
+                    "loader": load3,
+                }
+                print(f"[drop_index_during_heap_lock_wait:daemon_wait] {json.dumps(res_dw)}", flush=True)
+                report["cases"]["drop_index_during_heap_lock_wait"] = {
+                    "loader_first": res_lf,
+                    "drop_first": res_df,
+                    "daemon_wait": res_dw,
+                }
+                assert r_d3.returncode == 0 and drop3_s < 3.0, f"DROP INDEX blocked during daemon wait: {res_dw}"
+                assert r_s3.returncode == 0 and r_s3.stdout.strip() == "256" and sel3_s < 3.0, f"SELECT blocked: {res_dw}"
+                assert load3["rc"] != 0, f"loader should not succeed after index dropped during daemon wait: {res_dw}"
+                assert "WARNING:" not in load3["stderr"], f"unexpected lock warning (daemon_wait): {res_dw}"
+
+                # Sub-case D: REINDEX INDEX queued ahead of loader exercises canonical
+                # heap -> index ordering (no deadlock) AND NOT_CURRENT head-change retry.
+                cluster.psql(
+                    "DROP INDEX IF EXISTS load_rec_drop_idx; "
+                    "CREATE INDEX load_rec_drop_idx ON load_rec_drop USING cagra (v vector_l2_ops);"
+                )
+                oid_d4 = int(cluster.psql("SELECT 'load_rec_drop_idx'::regclass::oid;").stdout.strip())
+                ckpt_d4 = cluster.idx_dir / f"{db_oid}_{oid_d4}"
+                lp4 = hold_table_lock(cluster, "load_rec_drop")
+                reidx_res, load4_res = {}, {}
+                t_rel4 = [0.0]
+                try:
+                    if ckpt_d4.exists():
+                        shutil.rmtree(ckpt_d4)
+                    cluster.psql("SELECT pg_cuvs_unload('load_rec_drop_idx');", check=False)
+
+                    def run_reidx():
+                        r = cluster.psql(
+                            "SET application_name = 'reindex_cross_reindex'; REINDEX INDEX load_rec_drop_idx;",
+                            check=False, timeout=60,
+                        )
+                        reidx_res.update(
+                            rc=r.returncode, stderr=r.stderr.strip(),
+                            after_release_s=round(time.monotonic() - t_rel4[0], 3) if t_rel4[0] else None,
+                        )
+
+                    def run_load4():
+                        r = cluster.psql(
+                            "SET application_name = 'reindex_cross_loader'; SELECT pg_cuvs_load('load_rec_drop_idx');",
+                            check=False, timeout=60,
+                        )
+                        load4_res.update(
+                            rc=r.returncode, stdout=r.stdout.strip(), stderr=r.stderr.strip(),
+                            after_release_s=round(time.monotonic() - t_rel4[0], 3) if t_rel4[0] else None,
+                        )
+
+                    t_rx = threading.Thread(target=run_reidx)
+                    t_l4 = threading.Thread(target=run_load4)
+                    t_rx.start()
+                    wait_for(
+                        lambda: cluster.psql(
+                            "SELECT pid FROM pg_stat_activity "
+                            "WHERE application_name = 'reindex_cross_reindex' AND wait_event_type = 'Lock' LIMIT 1;"
+                        ).stdout.strip(),
+                        "reindex_cross_reindex queued on Lock",
+                        timeout=10, step=0.05,
+                    )
+                    t_l4.start()
+                    wait_for(
+                        lambda: cluster.psql(
+                            "SELECT pid FROM pg_stat_activity "
+                            "WHERE application_name = 'reindex_cross_loader' AND wait_event_type = 'Lock' LIMIT 1;"
+                        ).stdout.strip(),
+                        "reindex_cross_loader queued on Lock",
+                        timeout=10, step=0.05,
+                    )
+                    t_rel4[0] = time.monotonic()
+                    release_table_lock(lp4)
+                    lp4 = None
+                    t_rx.join(timeout=45)
+                    t_l4.join(timeout=45)
+                    assert not t_rx.is_alive() and not t_l4.is_alive(), "reindex cross threads hung"
+                finally:
+                    release_table_lock(lp4)
+                res_rx = {"reindex": reidx_res, "loader": load4_res}
+                print(f"[drop_index_during_heap_lock_wait:reindex_not_current] {json.dumps(res_rx)}", flush=True)
+                report["cases"]["drop_index_during_heap_lock_wait"]["reindex_not_current"] = res_rx
+                assert reidx_res["rc"] == 0 and reidx_res["after_release_s"] < 5.0, f"REINDEX failed/stalled: {res_rx}"
+                assert load4_res["rc"] == 0 and load4_res["stdout"] in ("loaded", "already resident"), f"NOT_CURRENT retry failed: {res_rx}"
+                assert "WARNING:" not in load4_res["stderr"], f"unexpected lock warning (reindex_not_current): {res_rx}"
+                assert load4_res["after_release_s"] < 5.0, f"loader after REINDEX stalled: {res_rx}"
+                cluster.psql("DROP TABLE IF EXISTS load_rec_drop;")
+            finally:
+                if wfd >= 0:
+                    try:
+                        os.write(wfd, b"1"); os.close(wfd)
+                    except OSError:
+                        pass
+                fifo.unlink(missing_ok=True)
+                if t_hold is not None:
+                    t_hold.join(timeout=15)
+                if d is not None:
+                    cluster.stop_daemon(d, df)
 
         # =====================================================================
         # Case 10: daemon_shutdown_during_wait — daemon SIGTERM wakes waiting backend promptly

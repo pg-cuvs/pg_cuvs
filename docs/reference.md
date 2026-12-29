@@ -2041,13 +2041,21 @@ is transiently active and GPU capacity is otherwise sufficient, foreground
 `pg_cuvs_load()` and `pg_cuvs_pin()` wait in bounded, interruptible steps instead
 of failing immediately: the daemon waits up to **15 seconds** per RPC (without
 holding the per-index storage gate, host overlay budget, or corpus mapping) and
-the backend retries up to **4 attempts** with 100 ms backoff under a combined
-**~60 second** ceiling (approx. 60.3 s for daemon busy retries, connection wait
-separate; heap-lock waits also honor PostgreSQL `lock_timeout` when lower, and
-`statement_timeout` / `pg_cancel_backend()` cancel promptly with SQLSTATE `57014`).
-If contention lasts past the ~60 second ceiling, `pg_cuvs_load()` / `pg_cuvs_pin()`
-fails with SQLSTATE **`55P03`** (`lock_not_available`), `errmsg` reporting busy
-recovery/build or table lock, a `HINT` to retry, `[page_recovery_defer] ... no_capacity=0 ... reason=recovery_busy|build_busy`
+the backend retries up to **4 attempts** with 100 ms backoff under a **60 second**
+foreground retry budget (approx. 60.3 s for daemon GPU busy alone; heap-lock waits
+use PostgreSQL's lock manager with the index `AccessShareLock` released during
+both heap-lock and daemon waits so concurrent `DROP INDEX`/`REINDEX`/`VACUUM FULL`/`CLUSTER`
+follow canonical heap-to-index lock order without deadlocks, sharing the 60 s
+budget and honoring PostgreSQL `lock_timeout` when lower; worst case is up to
+**~75 seconds** if a near-60 s heap-lock wait or a retry started just before the
+60 s budget boundary is followed by one 15 s daemon RPC, connection wait separate).
+Transient metapage head advances while waiting (for example a concurrent fold or
+`REINDEX`) restart up to 3 times within the same foreground budget, and
+`statement_timeout` / `pg_cancel_backend()` cancel promptly with SQLSTATE `57014`.
+If contention lasts past the wait ceiling (or `lock_timeout`), `pg_cuvs_load()` /
+`pg_cuvs_pin()` fails with SQLSTATE **`55P03`** (`lock_not_available`), `errmsg`
+reporting busy recovery/build or table lock, a `HINT` to retry,
+`[page_recovery_defer] ... no_capacity=0 ... reason=recovery_busy|build_busy`
 in the daemon log (for GPU contention), and `pg_stat_gpu_search.last_status = 'page_recovery_busy'`.
 Genuine VRAM/slot exhaustion fails fast without waiting, returning SQLSTATE **`53200`**
 (`out_of_memory`), `errmsg` reporting insufficient GPU capacity, `[page_recovery_defer] ... no_capacity=1 ... reason=no_capacity`,
