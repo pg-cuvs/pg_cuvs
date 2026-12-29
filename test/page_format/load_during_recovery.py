@@ -1358,6 +1358,7 @@ def main():
                 assert res_lf["select"]["after_release_s"] < 5.0, f"SELECT stalled (loader_first): {res_lf}"
                 assert res_lf["loader"]["after_release_s"] < 5.0, f"loader stalled (loader_first): {res_lf}"
                 assert "WARNING:" not in res_lf["loader"]["stderr"], f"unexpected lock warning (loader_first): {res_lf}"
+                assert "40P01" not in res_lf["loader"]["stderr"] and "deadlock detected" not in res_lf["loader"]["stderr"], f"loader died in a deadlock (loader_first): {res_lf}"
 
                 res_df = run_drop_cross("drop_first")
                 print(f"[drop_index_during_heap_lock_wait:drop_first] {json.dumps(res_df)}", flush=True)
@@ -1368,6 +1369,7 @@ def main():
                 assert res_df["loader"]["after_release_s"] < 5.0, f"loader stalled (drop_first): {res_df}"
                 assert res_df["loader"]["rc"] != 0, f"loader should not succeed on dropped index: {res_df}"
                 assert "WARNING:" not in res_df["loader"]["stderr"], f"unexpected lock warning (drop_first): {res_df}"
+                assert "40P01" not in res_df["loader"]["stderr"] and "deadlock detected" not in res_df["loader"]["stderr"], f"loader died in a deadlock (drop_first): {res_df}"
 
                 # Sub-case C: DROP INDEX + SELECT while loader waits in daemon GPU busy
                 cluster.psql(
@@ -1437,6 +1439,7 @@ def main():
                 assert r_s3.returncode == 0 and r_s3.stdout.strip() == "256" and sel3_s < 3.0, f"SELECT blocked: {res_dw}"
                 assert load3["rc"] != 0, f"loader should not succeed after index dropped during daemon wait: {res_dw}"
                 assert "WARNING:" not in load3["stderr"], f"unexpected lock warning (daemon_wait): {res_dw}"
+                assert "40P01" not in load3["stderr"] and "deadlock detected" not in load3["stderr"], f"loader died in a deadlock (daemon_wait): {res_dw}"
 
                 # Sub-case D: REINDEX INDEX queued ahead of loader exercises canonical
                 # heap -> index ordering (no deadlock) AND NOT_CURRENT head-change retry.
