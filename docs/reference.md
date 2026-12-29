@@ -86,8 +86,10 @@ compression) and does **not** drop the `ivfpq` index; the current IVF-PQ build s
 rejects writes with `0A000`. Concurrent CREATE INDEX or REINDEX
 can fail with the same SQLSTATE if PostgreSQL needs to add a tuple while
 validating the new index. A committed non-empty `REINDEX INDEX` removes
-any obsolete `.tombstone` sidecar. A top-level rollback of `REINDEX INDEX` on
-the same heap restores the prior IVF-PQ generation and its `.tombstone` sidecar.
+any obsolete `.tombstone` sidecar. Rolling back `REINDEX INDEX` on the same
+heap — at top level or via `ROLLBACK TO SAVEPOINT` — restores the prior IVF-PQ
+generation and its `.tombstone` sidecar (a second active `REINDEX` of the same
+index in one transaction raises `0A000`).
 
 **IVF-PQ unsupported and fallback paths.** Operations that require a single-GPU
 CAGRA graph report why an `ivfpq` index cannot take that path:
@@ -112,8 +114,8 @@ HOT update chain). In an extension built with the experimental page format,
 page-format and expression `cagra` builds report a mixed dimension with
 their own error. For `cagra` and `flat`, inserts into the index and updates that insert a new index
 entry, must match the dimension of its current build. When the index has no
-current build (after `TRUNCATE`, a build with no eligible vectors, a
-`REINDEX` rolled back inside a savepoint, or any other state `pg_cuvs_build_identity_status()`
+current build (after `TRUNCATE`, a build with no eligible vectors, a rolled-back
+heap-rewriting `REINDEX`, or any other state `pg_cuvs_build_identity_status()`
 reports as not current), inserts are not checked and searches use the heap
 until the next nonempty `REINDEX`. Use `vector(n)` to enforce a fixed
 dimension at the table boundary.
@@ -2184,17 +2186,18 @@ with no rows writes no record, so after a `TRUNCATE` that commits the index answ
 the heap until `REINDEX INDEX` with rows, and the old build is dropped from the daemon
 at commit; a `TRUNCATE` that rolls back changes nothing. `pg_cuvs_batch_search`,
 `cuvs_filtered_knn` and the filtered custom scan have no exact path: on an index that is
-not current they fail with SQLSTATE 55000 and a `REINDEX` hint. Four cases answer from
-the heap although the build would still be right (known limits): a `REINDEX` of an
-unchanged table rolled back inside a `SAVEPOINT` (a top-level rollback restores the prior
-build), `ALTER INDEX ... SET TABLESPACE` (a new relfilenode without a
+not current they fail with SQLSTATE 55000 and a `REINDEX` hint. Three cases answer from
+the heap although the build would still be right (known limits): `ALTER INDEX ... SET TABLESPACE` (a new relfilenode without a
 build), an `UNLOGGED` table's index after any restart of PostgreSQL (its contents are
 reset after a crash without a new relfilenode, so the record also keeps the postmaster
 start time), and a transaction that runs `ALTER TABLE ... SET TABLESPACE` and then
 `TRUNCATE` and rolls back on a single-GPU legacy CAGRA or `flat` index (the `TRUNCATE`
 empties the index in place and rewrites the record as empty; the rollback does not bring
 the record back; sharded CAGRA and IVF-PQ allocate a new index file on that path so
-rollback preserves both the build and the write lock). A record of an earlier
+rollback preserves both the build and the write lock). On the same heap, rolling back a
+`REINDEX` at top level or inside a `SAVEPOINT` (`ROLLBACK TO`) automatically restores the
+prior generation (a nested or second active `REINDEX` of the same index in one transaction
+is refused with `0A000`; after `ROLLBACK TO`, a sequential retry settles and proceeds). A record of an earlier
 version (heap relfilenode and table oid) is accepted when both still match the table;
 its contents are not rewritten, so this also holds on a standby or with a read-only
 `index_dir`: requests carry the table's relfilenode and the daemon accepts a build
@@ -2253,8 +2256,11 @@ already running:
 such a scan can fail with `55000`. Roll back the failed transaction (or recover
 to an application-managed savepoint), then retry with a fresh plan. There is no
 automatic replay of the SQL statement. REINDEX normally restores GPU eligibility,
-including for `flat` and `ivfpq`. On the same heap, a top-level rollback of
-`REINDEX` restores the prior generation. When PostgreSQL and the daemon run
+including for `flat` and `ivfpq`. On the same heap, rolling back `REINDEX` at top
+level or inside a `SAVEPOINT` (`ROLLBACK TO`) restores the prior generation
+automatically (including expression legacy CAGRA indexes); an immediate retry
+`REINDEX` (top-level or inside a `SAVEPOINT`) settles any deferred recovery first
+before building. When PostgreSQL and the daemon run
 as different OS users, PostgreSQL restores its sidecars at abort and the
 daemon can leave the journal in place until the next access triggers recovery.
 The planner still applies `cuvs.max_stale_fraction`. If the rebuild left an

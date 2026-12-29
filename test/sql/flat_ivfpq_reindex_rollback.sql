@@ -18,9 +18,9 @@
 --      so the rebuilt index immediately serves via GPU (no tombstone fallback).
 --   7. Legacy REINDEX transaction contract parity:
 --      - second REINDEX on same index in one transaction raises 0A000.
---      - REINDEX inside SAVEPOINT after a top-level REINDEX of same index raises 0A000.
---      - standalone SAVEPOINT REINDEX + ROLLBACK TO SAVEPOINT follows legacy CAGRA
---        fallback contract safely and recovers on next committed REINDEX.
+--      - REINDEX inside SAVEPOINT after an active top-level REINDEX of same index raises 0A000.
+--      - standalone SAVEPOINT REINDEX + ROLLBACK TO SAVEPOINT automatically restores
+--        the prior GPU generation (no heap fallback stuck).
 --   8. Same-transaction INSERT after REINDEX on flat (COMMIT and ROLLBACK).
 
 \set ON_ERROR_STOP on

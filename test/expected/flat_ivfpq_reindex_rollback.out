@@ -18,9 +18,9 @@
 --      so the rebuilt index immediately serves via GPU (no tombstone fallback).
 --   7. Legacy REINDEX transaction contract parity:
 --      - second REINDEX on same index in one transaction raises 0A000.
---      - REINDEX inside SAVEPOINT after a top-level REINDEX of same index raises 0A000.
---      - standalone SAVEPOINT REINDEX + ROLLBACK TO SAVEPOINT follows legacy CAGRA
---        fallback contract safely and recovers on next committed REINDEX.
+--      - REINDEX inside SAVEPOINT after an active top-level REINDEX of same index raises 0A000.
+--      - standalone SAVEPOINT REINDEX + ROLLBACK TO SAVEPOINT automatically restores
+--        the prior GPU generation (no heap fallback stuck).
 --   8. Same-transaction INSERT after REINDEX on flat (COMMIT and ROLLBACK).
 \set ON_ERROR_STOP on
 SET client_min_messages = WARNING;
@@ -265,7 +265,7 @@ REINDEX INDEX rr_contract_f_i;
 SAVEPOINT sp_nested_f;
 \set ON_ERROR_STOP off
 REINDEX INDEX rr_contract_f_i;
-ERROR:  transactional legacy REINDEX does not support savepoints
+ERROR:  only one legacy REINDEX per index is supported in a transaction
 \set err_sqlstate :SQLSTATE
 \set ON_ERROR_STOP on
 ROLLBACK;
@@ -289,7 +289,7 @@ COMMIT;
 SELECT index_used, like_heap, id_current FROM rr_check('rr_contract_f', 'rr_contract_f_i', '[1,0,0,0]', 5);
  index_used | like_heap | id_current 
 ------------+-----------+------------
- f          | t         | f
+ t          | t         | t
 (1 row)
 
 REINDEX INDEX rr_contract_f_i;
@@ -328,7 +328,7 @@ REINDEX INDEX rr_contract_q_i;
 SAVEPOINT sp_nested_q;
 \set ON_ERROR_STOP off
 REINDEX INDEX rr_contract_q_i;
-ERROR:  transactional legacy REINDEX does not support savepoints
+ERROR:  only one legacy REINDEX per index is supported in a transaction
 \set err_sqlstate :SQLSTATE
 \set ON_ERROR_STOP on
 ROLLBACK;
@@ -352,7 +352,7 @@ COMMIT;
 SELECT index_used, like_heap, id_current FROM rr_check('rr_contract_q', 'rr_contract_q_i', '[1,0,0,0]', 5);
  index_used | like_heap | id_current 
 ------------+-----------+------------
- f          | t         | f
+ t          | t         | t
 (1 row)
 
 REINDEX INDEX rr_contract_q_i;
