@@ -205,6 +205,8 @@ WHERE index_oid = :oid_l2;
 -- 5b. Corrupted .vectors (same size, tail zero-filled -> body_corrupt):
 --     backend falls back to exact heap rerank, emits corrupt WARNING once per backend,
 --     reports body_corrupt in status, and REINDEX restores fast daemon rerank.
+--     The daemon may run as another uid than PostgreSQL (CI), so the file is not written in place: the
+--     server copies it, damages the copy and renames it over the original (mode 0666: REINDEX hard-links it).
 DO $$
 DECLARE
     dir text := current_setting('cuvs.index_dir');
@@ -214,7 +216,7 @@ DECLARE
 BEGIN
     EXECUTE format(
         'COPY (SELECT 1) TO PROGRAM %L',
-        format('cat >/dev/null; dd if=/dev/zero bs=1 seek=$(( $(wc -c < %s) - 64 )) count=64 conv=notrunc of=%s 2>/dev/null', vp, vp)
+        format('cat >/dev/null; t=%s.mut; cp %s $t && dd if=/dev/zero bs=1 seek=$(( $(wc -c < $t) - 64 )) count=64 conv=notrunc of=$t 2>/dev/null && chmod 0666 $t && mv -f $t %s', vp, vp, vp)
     );
 END $$;
 -- 1st query on corrupted .vectors: emits WARNING + HINT once, 0 strict inversions
@@ -783,6 +785,7 @@ HINT:  Run REINDEX INDEX "ir_sec_norls_evil_idx" to create .vectors for faster e
 RESET ROLE;
 -- 7d. Cross-table same-TID .vectors/.vcrc swap rejected via .ivfpq content tag:
 --     status reports avail=f, header_mismatch, and heap rerank keeps 0 strict inversions.
+--     Files are replaced by copy and rename (see 5b), not overwritten in place.
 CREATE TABLE ir_swap_a (id int, v vector(4));
 CREATE TABLE ir_swap_b (id int, v vector(4));
 INSERT INTO ir_swap_a SELECT g, format('[%s,%s,0,0]', g * 0.1, (g % 7) * 0.2)::vector(4) FROM generate_series(1, 200) g;
@@ -797,8 +800,9 @@ DECLARE
     ob  oid  := 'ir_swap_b_idx'::regclass::oid;
 BEGIN
     EXECUTE format('COPY (SELECT 1) TO PROGRAM %L',
-        format('cat >/dev/null; cp %s/%s_%s.vectors %s/%s_%s.vectors && cp %s/%s_%s.vcrc %s/%s_%s.vcrc',
-               dir, db, ob, dir, db, oa, dir, db, ob, dir, db, oa));
+        format('cat >/dev/null; cp %s/%s_%s.vectors %s/%s_%s.vectors.mut && chmod 0666 %s/%s_%s.vectors.mut && mv -f %s/%s_%s.vectors.mut %s/%s_%s.vectors && cp %s/%s_%s.vcrc %s/%s_%s.vcrc.mut && chmod 0666 %s/%s_%s.vcrc.mut && mv -f %s/%s_%s.vcrc.mut %s/%s_%s.vcrc',
+               dir, db, ob, dir, db, oa, dir, db, oa, dir, db, oa, dir, db, oa,
+               dir, db, ob, dir, db, oa, dir, db, oa, dir, db, oa, dir, db, oa));
 END $$;
 SET cuvs.k = 100;
 WITH r AS (
