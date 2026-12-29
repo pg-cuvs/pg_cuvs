@@ -62,6 +62,7 @@ def run(args):
             ) as daemon,
         ):
             try:
+                pg.wait_socket(daemon, log.name)
                 pg.start()
                 with (
                     session(pg, "reader") as reader,
@@ -154,12 +155,7 @@ def run(args):
                     ) as restart,
                 ):
                     try:
-                        deadline = time.monotonic() + 8
-                        while not pg.socket.is_socket():
-                            assert (
-                                restart.poll() is None and time.monotonic() < deadline
-                            )
-                            time.sleep(0.01)
+                        pg.wait_socket(restart, recovered.name)
                         with session(pg, "after-restart") as check:
                             check.sql("SET enable_seqscan=off")
                             assert (

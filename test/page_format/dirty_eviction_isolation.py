@@ -359,6 +359,7 @@ def run(args):
             ) as daemon,
         ):
             try:
+                pg.wait_socket(daemon, log.name)
                 pg.start()
                 with (
                     session(pg, "reader") as reader,
