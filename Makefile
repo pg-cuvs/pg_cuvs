@@ -1205,6 +1205,20 @@ test-flat-ivfpq-reindex-race: all $(SERVER_TEST_BIN)
 	BUILD_DIR=$(CURDIR) sh test/unit/test_flat_ivfpq_reindex_race.sh
 .PHONY: test-flat-ivfpq-reindex-race
 
+.PHONY: test-page-load-during-recovery
+test-page-load-during-recovery: $(SERVER_TEST_BIN)
+	@if [ "$(CUVS_PAGE_FORMAT)" = "0" ]; then \
+	    python3 -B test/page_format/load_during_recovery.py \
+	        --pg-bin "$$($(PG_CONFIG) --bindir)" \
+	        --daemon "$(CURDIR)/$(SERVER_TEST_BIN)" \
+	        --mode page-off; \
+	else \
+	    python3 -B test/page_format/load_during_recovery.py \
+	        --pg-bin "$$($(PG_CONFIG) --bindir)" \
+	        --daemon "$(CURDIR)/$(SERVER_TEST_BIN)" \
+	        --mode cpu; \
+	fi
+
 test-legacy-savepoint-retry: all $(SERVER_TEST_BIN)
 	BUILD_DIR=$(CURDIR) sh test/unit/test_legacy_savepoint_retry.sh
 .PHONY: test-legacy-savepoint-retry
@@ -1782,7 +1796,7 @@ ifeq ($(shell uname -s),Linux)
 test-unit: test-page-recovery-busy
 endif
 test-page-recovery-busy:
-	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_PAGE_FORMAT -DCUVS_TEST_HOOKS -ffunction-sections -fdata-sections -I src \
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_PAGE_FORMAT -DCUVS_CAGRA_FOLD_ENABLED -DCUVS_TEST_HOOKS -ffunction-sections -fdata-sections -I src \
 	    test/unit/test_page_recovery_busy.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
 	    src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
 	    src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \

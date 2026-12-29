@@ -286,6 +286,13 @@ jobs:
           export PATH=/usr/lib/postgresql/16/bin:$PATH
           sudo env "PATH=$PATH" make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 test-truncate-write-ondemand
 
+      - name: Page-format load during recovery, build, and lock contention (CPU)
+        env:
+          PGCUVS_CPU_SHIM: "1"
+        run: |
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 test-page-load-during-recovery
+
       - name: Legacy split-UID transactional REINDEX regression
         if: matrix.make_flags == 'CUVS_PAGE_FORMAT=0'
         env:

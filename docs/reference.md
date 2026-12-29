@@ -1853,8 +1853,15 @@ The only place plan-time CPU routing is visible. `last_reason` ∈ `disabled / c
 stale / delete_drift / daemon_down / no_artifact / not_current / delta_unusable / tombstone_unusable /
 page_overlay_host_budget / page_not_loaded`. `page_not_loaded` is recorded at execution, when the daemon holds no
 graph of a page-format index (after `pg_cuvs_unload`, an eviction, or a restart, until the recovery sweep loads
-it again; the daemon logs `[page_recovery_defer]` while memory admission keeps it out) and the scan answers exactly
-from the heap. Watch the
+it again) and the scan answers exactly from the heap. While page recovery is waiting for another active recovery
+or GPU build to release the device, the daemon logs `[page_recovery_wait] db=<d> index=<i> reason=recovery_busy|build_busy needed=<bytes>`
+(bounded to 15 s per RPC; wakes immediately on release, shutdown, or client disconnect) and surfaces a non-resident
+row in `pg_stat_gpu_search` (`resident = f`, `warmup_state = 'loading'`, `last_status = 'page_recovery_busy'`,
+`last_error = 'page_recovery_wait: recovery_busy|build_busy'`). If recovery defers after the wait expires or because
+VRAM/slots are genuinely exhausted, the daemon logs `[page_recovery_defer] db=<d> index=<i> no_capacity=0|1 recovery_busy=0|1 build_busy=0|1 reason=no_capacity|recovery_busy|build_busy needed=<bytes>`
+and records `pg_stat_gpu_search` with `resident = f`, `warmup_state = 'failed'`, and `last_status = 'page_recovery_busy'`
+(`last_error = 'page_recovery_defer: recovery_busy|build_busy'`) vs `last_status = 'oom_fallback'`
+(`last_error = 'page_recovery_defer: no_capacity'`). Watch the
 trend against `pg_stat_gpu_search.search_count` to catch queries silently dropping to CPU. Counts
 are a relative pressure signal (the cost hook can run more than once per query), not exact query
 counts.
@@ -2028,7 +2035,24 @@ reservations, so an in-flight build never triggers reclaim by itself.
 
 Page-format CAGRA can load and pin committed, WAL-logged graphs on a primary.
 With folding disabled, LOAD reconstructs the committed base from PostgreSQL
-slots. The per-GPU pin budget covers both legacy and page-format graphs.
+slots. While another page recovery, GPU build, or table `ShareUpdateExclusiveLock`
+(such as background spooling, autovacuum/VACUUM, or a concurrent `pg_cuvs_load()`)
+is transiently active and GPU capacity is otherwise sufficient, foreground
+`pg_cuvs_load()` and `pg_cuvs_pin()` wait in bounded, interruptible steps instead
+of failing immediately: the daemon waits up to **15 seconds** per RPC (without
+holding the per-index storage gate, host overlay budget, or corpus mapping) and
+the backend retries up to **4 attempts** with 100 ms backoff under a combined
+**~60 second** ceiling (approx. 60.3 s for daemon busy retries, connection wait
+separate; heap-lock waits also honor PostgreSQL `lock_timeout` when lower, and
+`statement_timeout` / `pg_cancel_backend()` cancel promptly with SQLSTATE `57014`).
+If contention lasts past the ~60 second ceiling, `pg_cuvs_load()` / `pg_cuvs_pin()`
+fails with SQLSTATE **`55P03`** (`lock_not_available`), `errmsg` reporting busy
+recovery/build or table lock, a `HINT` to retry, `[page_recovery_defer] ... no_capacity=0 ... reason=recovery_busy|build_busy`
+in the daemon log (for GPU contention), and `pg_stat_gpu_search.last_status = 'page_recovery_busy'`.
+Genuine VRAM/slot exhaustion fails fast without waiting, returning SQLSTATE **`53200`**
+(`out_of_memory`), `errmsg` reporting insufficient GPU capacity, `[page_recovery_defer] ... no_capacity=1 ... reason=no_capacity`,
+and `pg_stat_gpu_search.last_status = 'oom_fallback'`.
+The per-GPU pin budget covers both legacy and page-format graphs.
 For page format, an ordinary same-OID REINDEX transfers the pin at commit
 and leaves the previous pin intact on rollback. The rebuild must fit the
 pin budget before it can commit.
