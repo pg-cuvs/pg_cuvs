@@ -1792,8 +1792,10 @@ int cuvs_ipc_train_ivfflat(
  * reply delta_merged carries CUVS_IVFPQ_REPLY_*). */
 #define CUVS_IVFPQ_RERANK_ON  0u
 #define CUVS_IVFPQ_RERANK_OFF 1u
-#define CUVS_IVFPQ_REPLY_RERANKED 1u
-#define CUVS_IVFPQ_REPLY_WIDE_ERR 2u
+#define CUVS_IVFPQ_REPLY_RERANKED    1u
+#define CUVS_IVFPQ_REPLY_WIDE_ERR    2u
+#define CUVS_IVFPQ_REPLY_HEAP_RERANK 4u
+#define CUVS_IVFPQ_REPLY_CORRUPT_FB  8u
 
 int cuvs_ipc_search_ivfpq(
     const char   *socket_path,

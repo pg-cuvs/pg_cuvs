@@ -14312,7 +14312,7 @@ discard_cagra_build_backup(const CagraBuildBackup *backup)
 /* The intent directory is outside startup's canonical artifact namespace.
  * Its old identity is copied: the backend rewrites .relfilenode in place. */
 static const char *const legacy_reindex_parts[] = {
-    "cagra", "tids", "pair", "vectors", "ivfpq", "hnsw", "hnsw" CUVS_HNSW_SOURCE_SUFFIX,
+    "cagra", "tids", "pair", "vectors", "vcrc", "ivfpq", "hnsw", "hnsw" CUVS_HNSW_SOURCE_SUFFIX,
     "delta", "tombstone", "xlog", "absorbed", "stale",
     "txnproof", "deltaproof", "shards",
     "relfilenode"
@@ -19906,8 +19906,8 @@ handle_search_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
                          e2->db_oid, e2->index_oid, ivfpq_fb_reason_name(fb_reason),
                          (unsigned long long)e2->ivfpq_fb_by_reason[fb_reason],
                          fb_reason == IVFPQ_FB_MISSING
-                             ? "legacy index without .vectors; REINDEX to enable exact rerank"
-                             : "approximate PQ order returned; REINDEX to repair .vectors");
+                             ? "legacy index without .vectors; backend heap rerank used; REINDEX to create .vectors for faster exact rerank"
+                             : "corrupted/unreadable .vectors; backend heap rerank used; REINDEX to repair .vectors");
             }
         }
     }
@@ -19929,8 +19929,12 @@ handle_search_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
     hdr.status       = CUVS_STATUS_OK;
     hdr.n_results    = (uint32_t)n_valid;
     hdr.latency_us   = latency_us;
-    hdr.delta_merged = (reranked ? CUVS_IVFPQ_REPLY_RERANKED : 0u) |
-                       (wide_err ? CUVS_IVFPQ_REPLY_WIDE_ERR : 0u);
+    uint32_t reply_flags = (reranked ? CUVS_IVFPQ_REPLY_RERANKED : 0u) |
+                           (wide_err ? CUVS_IVFPQ_REPLY_WIDE_ERR : 0u);
+    if (!reranked && cmd->search_mode != CUVS_IVFPQ_RERANK_OFF && fb_reason != IVFPQ_FB_NONE)
+        reply_flags |= CUVS_IVFPQ_REPLY_HEAP_RERANK |
+                       (fb_reason != IVFPQ_FB_MISSING ? CUVS_IVFPQ_REPLY_CORRUPT_FB : 0u);
+    hdr.delta_merged = reply_flags;
     send_all(client_fd, &hdr, sizeof(hdr));
     if (n_valid > 0)
         send_all(client_fd, results, (size_t)n_valid * sizeof(CuvsResult));

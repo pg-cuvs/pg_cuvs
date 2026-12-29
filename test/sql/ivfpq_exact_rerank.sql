@@ -135,6 +135,51 @@ SELECT index_name, state, kind, exact_rerank_available, exact_rerank_count,
 FROM pg_cuvs_index_status()
 WHERE index_oid = :oid_l2;
 
+-- 5b. Corrupted .vectors (same size, tail zero-filled -> body_corrupt):
+--     backend falls back to exact heap rerank, emits corrupt WARNING once per backend,
+--     reports body_corrupt in status, and REINDEX restores fast daemon rerank.
+DO $$
+DECLARE
+    dir text := current_setting('cuvs.index_dir');
+    db  oid  := (SELECT oid FROM pg_database WHERE datname = current_database());
+    idx oid  := 'ir_l2'::regclass::oid;
+    vp  text := format('%s/%s_%s.vectors', dir, db, idx);
+BEGIN
+    EXECUTE format(
+        'COPY (SELECT 1) TO PROGRAM %L',
+        format('cat >/dev/null; dd if=/dev/zero bs=1 seek=$(( $(wc -c < %s) - 64 )) count=64 conv=notrunc of=%s 2>/dev/null', vp, vp)
+    );
+END $$;
+
+-- 1st query on corrupted .vectors: emits WARNING + HINT once, 0 strict inversions
+WITH r AS (
+    SELECT row_number() OVER () AS ord, embedding <-> '[0.5,0.3,0.1,0.7]'::vector AS d
+    FROM ir_items ORDER BY embedding <-> '[0.5,0.3,0.1,0.7]'::vector LIMIT 100
+), c AS (SELECT d, lag(d) OVER (ORDER BY ord) AS prev_d FROM r)
+SELECT 'l2_corrupt_1' AS metric, count(*) AS rows_out,
+       count(*) FILTER (WHERE prev_d IS NOT NULL AND d < prev_d) AS inv_strict
+FROM c;
+
+-- 2nd query on same corrupted index in same backend: NO duplicate WARNING, 0 strict inversions
+WITH r AS (
+    SELECT row_number() OVER () AS ord, embedding <-> '[0.5,0.3,0.1,0.7]'::vector AS d
+    FROM ir_items ORDER BY embedding <-> '[0.5,0.3,0.1,0.7]'::vector LIMIT 100
+), c AS (SELECT d, lag(d) OVER (ORDER BY ord) AS prev_d FROM r)
+SELECT 'l2_corrupt_2' AS metric, count(*) AS rows_out,
+       count(*) FILTER (WHERE prev_d IS NOT NULL AND d < prev_d) AS inv_strict
+FROM c;
+
+SELECT index_name, exact_rerank_available, exact_rerank_count,
+       exact_rerank_fallback_count, last_rerank_fallback_reason
+FROM pg_cuvs_index_status()
+WHERE index_oid = :oid_l2;
+
+REINDEX INDEX ir_l2;
+SELECT index_name, exact_rerank_available, exact_rerank_count,
+       exact_rerank_fallback_count, last_rerank_fallback_reason
+FROM pg_cuvs_index_status()
+WHERE index_oid = :oid_l2;
+
 -- 6. F1 worst-case inputs: 768-dim near-tie cosine/L2, 1024-dim IP cancellation, 1536-dim TOASTed
 SET cuvs.k = 200;
 SET cuvs.ivfpq_n_probes = 8;
@@ -288,6 +333,69 @@ SELECT 'rls_expr_limit_eq_k' AS test, count(*) AS rows_out,
        count(*) FILTER (WHERE prev_d IS NOT NULL AND d < prev_d) AS inv_strict
 FROM c;
 RESET ROLE;
+
+-- 7b. Legacy index without .vectors (+ deleted rows + RLS):
+--     backend heap-reranks all cuvs.k candidates, emits legacy WARNING once per backend,
+--     preserves RLS & MVCC visibility with 0 strict inversions, and respects GUC = off.
+DELETE FROM ir_rls WHERE id BETWEEN 2 AND 10;
+DO $$
+DECLARE
+    dir text := current_setting('cuvs.index_dir');
+    db  oid  := (SELECT oid FROM pg_database WHERE datname = current_database());
+    idx oid  := 'ir_rls_cos'::regclass::oid;
+BEGIN
+    EXECUTE format(
+        'COPY (SELECT 1) TO PROGRAM %L',
+        format('cat >/dev/null; rm -f %s/%s_%s.vectors %s/%s_%s.vcrc', dir, db, idx, dir, db, idx)
+    );
+END $$;
+
+SELECT index_name, exact_rerank_available, exact_rerank_fallback_count, last_rerank_fallback_reason
+FROM pg_cuvs_index_status()
+WHERE index_oid = 'ir_rls_cos'::regclass;
+
+SET ROLE ir_rls_user;
+SET cuvs.k = 80;
+-- 1st query on legacy index: emits legacy WARNING once, 0 strict inversions, all visible owned
+WITH q AS (SELECT v AS qv FROM ir_rls WHERE id = 12),
+r AS (
+    SELECT row_number() OVER () AS ord, t.owner, (t.v <=> q.qv) AS d
+    FROM q CROSS JOIN LATERAL (SELECT owner, v FROM ir_rls ORDER BY v <=> q.qv LIMIT 25) t
+), c AS (SELECT owner, d, lag(d) OVER (ORDER BY ord) AS prev_d FROM r)
+SELECT 'legacy_rls_del_1' AS test, count(*) AS rows_out,
+       bool_and(owner = 'ir_rls_user') AS all_owned,
+       count(*) FILTER (WHERE prev_d IS NOT NULL AND d < prev_d) AS inv_strict
+FROM c;
+
+-- 2nd query on same legacy index in same backend: NO duplicate WARNING, 0 strict inversions
+WITH q AS (SELECT v AS qv FROM ir_rls WHERE id = 12),
+r AS (
+    SELECT row_number() OVER () AS ord, t.owner, (t.v <=> q.qv) AS d
+    FROM q CROSS JOIN LATERAL (SELECT owner, v FROM ir_rls ORDER BY v <=> q.qv LIMIT 25) t
+), c AS (SELECT owner, d, lag(d) OVER (ORDER BY ord) AS prev_d FROM r)
+SELECT 'legacy_rls_del_2' AS test, count(*) AS rows_out,
+       bool_and(owner = 'ir_rls_user') AS all_owned,
+       count(*) FILTER (WHERE prev_d IS NOT NULL AND d < prev_d) AS inv_strict
+FROM c;
+
+-- GUC off disables heap rerank too (no warning, fallback_count stays 2)
+SET cuvs.ivfpq_exact_rerank = off;
+WITH q AS (SELECT v AS qv FROM ir_rls WHERE id = 12)
+SELECT 'legacy_rls_off' AS test, count(*) AS rows_out, bool_and(owner = 'ir_rls_user') AS all_owned
+FROM q CROSS JOIN LATERAL (SELECT owner FROM ir_rls ORDER BY v <=> q.qv LIMIT 25) t;
+RESET cuvs.ivfpq_exact_rerank;
+RESET ROLE;
+
+SELECT index_name, exact_rerank_available, exact_rerank_count,
+       exact_rerank_fallback_count, last_rerank_fallback_reason
+FROM pg_cuvs_index_status()
+WHERE index_oid = 'ir_rls_cos'::regclass;
+
+REINDEX INDEX ir_rls_cos;
+SELECT index_name, exact_rerank_available, exact_rerank_count,
+       exact_rerank_fallback_count, last_rerank_fallback_reason
+FROM pg_cuvs_index_status()
+WHERE index_oid = 'ir_rls_cos'::regclass;
 
 DROP TABLE ir_rls;
 DROP ROLE ir_rls_user;

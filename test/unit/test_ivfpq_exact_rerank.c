@@ -397,9 +397,9 @@ main(void)
         CHECK(access(vp, F_OK) == 0 && access(cp, F_OK) == 0 &&
               access(ip, F_OK) == 0 && access(tp, F_OK) == 0);
 
-        /* RERANK OFF -> inversions, count=0, fallback_count=0 (not a fallback error). */
+        /* RERANK OFF -> inversions, count=0, fallback_count=0, no RERANKED/HEAP_RERANK flags. */
         CHECK(run_search_ivfpq(oid, met, CUVS_IVFPQ_RERANK_OFF, res, &n_out, &flags) == CUVS_STATUS_OK);
-        CHECK(n_out == TOP_K && (flags & CUVS_IVFPQ_REPLY_RERANKED) == 0);
+        CHECK(n_out == TOP_K && (flags & (CUVS_IVFPQ_REPLY_RERANKED | CUVS_IVFPQ_REPLY_HEAP_RERANK)) == 0);
         count_inversions(met, res, n_out, &inv_1e5, &inv_strict);
         CHECK(inv_1e5 > 0);
         CHECK(inspect_status_for_oid(oid, &si) == 1);
@@ -407,9 +407,10 @@ main(void)
         CHECK(!si.avail_null && si.avail == 1 && !si.cnt_null && si.cnt == 0);
         CHECK(!si.fb_null && si.fb_cnt == 0 && si.fb_reason_null == 1);
 
-        /* RERANK ON -> 0 inversions, RERANKED flag set, count=1, fallback_count=0. */
+        /* RERANK ON -> 0 inversions, RERANKED flag set (not HEAP_RERANK), count=1, fallback_count=0. */
         CHECK(run_search_ivfpq(oid, met, CUVS_IVFPQ_RERANK_ON, res, &n_out, &flags) == CUVS_STATUS_OK);
-        CHECK(n_out == TOP_K && (flags & CUVS_IVFPQ_REPLY_RERANKED) != 0);
+        CHECK(n_out == TOP_K && (flags & CUVS_IVFPQ_REPLY_RERANKED) != 0 &&
+              (flags & CUVS_IVFPQ_REPLY_HEAP_RERANK) == 0);
         count_inversions(met, res, n_out, &inv_1e5, &inv_strict);
         CHECK(inv_1e5 == 0 && inv_strict == 0);
         CHECK(inspect_status_for_oid(oid, &si) == 1);
@@ -439,7 +440,9 @@ main(void)
         CHECK(!si.avail_null && si.avail == 0);
 
         CHECK(run_search_ivfpq(501, CUVS_METRIC_L2, CUVS_IVFPQ_RERANK_ON, res, &n_out, &flags) == CUVS_STATUS_OK);
-        CHECK((flags & CUVS_IVFPQ_REPLY_RERANKED) == 0);
+        CHECK((flags & CUVS_IVFPQ_REPLY_RERANKED) == 0 &&
+              (flags & CUVS_IVFPQ_REPLY_HEAP_RERANK) != 0 &&
+              (flags & CUVS_IVFPQ_REPLY_CORRUPT_FB) != 0);
         CHECK(inspect_status_for_oid(501, &si) == 1);
         CHECK(si.fb_cnt == 1 && !si.fb_reason_null && strcmp(si.fb_reason, "body_corrupt") == 0);
     }
@@ -461,7 +464,9 @@ main(void)
         close(fd);
 
         CHECK(run_search_ivfpq(501, CUVS_METRIC_L2, CUVS_IVFPQ_RERANK_ON, res, &n_out, &flags) == CUVS_STATUS_OK);
-        CHECK((flags & CUVS_IVFPQ_REPLY_RERANKED) == 0);
+        CHECK((flags & CUVS_IVFPQ_REPLY_RERANKED) == 0 &&
+              (flags & CUVS_IVFPQ_REPLY_HEAP_RERANK) != 0 &&
+              (flags & CUVS_IVFPQ_REPLY_CORRUPT_FB) != 0);
         CHECK(inspect_status_for_oid(501, &si) == 1);
         CHECK(si.fb_cnt == 1 && strcmp(si.fb_reason, "body_corrupt") == 0);
     }
@@ -479,12 +484,15 @@ main(void)
 
         CHECK(inspect_status_for_oid(502, &si) == 1 && si.avail == 0);
         CHECK(run_search_ivfpq(502, CUVS_METRIC_COSINE, CUVS_IVFPQ_RERANK_ON, res, &n_out, &flags) == CUVS_STATUS_OK);
-        CHECK((flags & CUVS_IVFPQ_REPLY_RERANKED) == 0);
+        CHECK((flags & CUVS_IVFPQ_REPLY_RERANKED) == 0 &&
+              (flags & CUVS_IVFPQ_REPLY_HEAP_RERANK) != 0 &&
+              (flags & CUVS_IVFPQ_REPLY_CORRUPT_FB) != 0);
         CHECK(inspect_status_for_oid(502, &si) == 1);
         CHECK(si.cnt == 1 && si.fb_cnt == 1 && strcmp(si.fb_reason, "header_mismatch") == 0);
     }
 
-    /* F2: Legacy missing .vectors -> avail=0, fallback_reason=missing_vectors. */
+    /* F2 + Legacy (B)+(REINDEX): missing .vectors -> HEAP_RERANK without CORRUPT_FB;
+     * RERANK_OFF -> neither HEAP_RERANK nor fallback increment. */
     {
         char vp[512];
         vectors_file_path(vp, sizeof(vp), tmpdir, 1, 503);
@@ -492,9 +500,14 @@ main(void)
         CHECK(unlink(vp) == 0);
         CHECK(inspect_status_for_oid(503, &si) == 1 && si.avail == 0 && si.cnt_null == 1);
         CHECK(run_search_ivfpq(503, CUVS_METRIC_IP, CUVS_IVFPQ_RERANK_ON, res, &n_out, &flags) == CUVS_STATUS_OK);
-        CHECK((flags & CUVS_IVFPQ_REPLY_RERANKED) == 0);
+        CHECK((flags & CUVS_IVFPQ_REPLY_RERANKED) == 0 &&
+              (flags & CUVS_IVFPQ_REPLY_HEAP_RERANK) != 0 &&
+              (flags & CUVS_IVFPQ_REPLY_CORRUPT_FB) == 0);
         CHECK(inspect_status_for_oid(503, &si) == 1);
         CHECK(si.cnt == 0 && si.fb_cnt == 1 && strcmp(si.fb_reason, "missing_vectors") == 0);
+        CHECK(run_search_ivfpq(503, CUVS_METRIC_IP, CUVS_IVFPQ_RERANK_OFF, res, &n_out, &flags) == CUVS_STATUS_OK);
+        CHECK((flags & (CUVS_IVFPQ_REPLY_RERANKED | CUVS_IVFPQ_REPLY_HEAP_RERANK)) == 0);
+        CHECK(inspect_status_for_oid(503, &si) == 1 && si.fb_cnt == 1);
     }
 
     /* Kind switch: ivfpq -> sharded on OID 501 removes stale .vectors, .vcrc, and .ivfpq. */

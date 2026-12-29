@@ -125,14 +125,7 @@ shortlist when the daemon flags cancellation/range overflow) using the query's
 actual SQL distance operator (`<->`, `<#>`, `<=>`) under the scan snapshot —
 guaranteeing strict SQL distance order with zero extra heap reads when distances
 are well-separated and without triggering 1.3.22 runtime continuation on
-`LIMIT <= cuvs.k`. Set `cuvs.ivfpq_exact_rerank = off` to return raw PQ
-approximate distances and order. Existing `ivfpq` indexes built before this
-change lack `.vectors`/`.vcrc`, continue to serve approximate PQ order without
-error, log a rate-limited daemon `WARN`, and report
-`exact_rerank_available = false`, incremented `exact_rerank_fallback_count`, and
-`last_rerank_fallback_reason = 'missing_vectors'` (or `'header_mismatch'`,
-`'body_corrupt'`, `'io_error'` on damaged sidecars) in `pg_cuvs_index_status()`
-until `REINDEX INDEX`.
+`LIMIT <= cuvs.k`. Set `cuvs.ivfpq_exact_rerank = off` to skip both daemon-side and heap-side rerank and return raw PQ approximate distances and order. Existing `ivfpq` indexes built before this change lack `.vectors`/`.vcrc`, and damaged sidecars fail header/CRC verification; while `cuvs.ivfpq_exact_rerank = on`, the PostgreSQL backend automatically reranks all `cuvs.k` candidates from the heap under the scan snapshot using the SQL distance operator so answers stay in exact SQL distance order. On the first such query per backend, PostgreSQL emits a `WARNING` advising `REINDEX INDEX` (distinguishing missing `.vectors` from corrupted/unreadable `.vectors`), the daemon logs a rate-limited `WARN`, and `pg_cuvs_index_status()` reports `exact_rerank_available = false`, incremented `exact_rerank_fallback_count`, and `last_rerank_fallback_reason` (`'missing_vectors'`, `'header_mismatch'`, `'body_corrupt'`, or `'io_error'`). Note that heap-reranking high-dimensional TOASTed vectors (such as 768-dim embeddings) reads up to `cuvs.k` heap/TOAST tuples per query and can increase latency and `shared_buffers` pressure after an upgrade until `REINDEX INDEX` creates `.vectors`/`.vcrc`.
 
 **Vector dimensions.** For a column declared as `vector` with no dimension,
 `cagra`, `flat`, and `ivfpq` infer the dimension from the first live,
@@ -597,7 +590,7 @@ Before, a filtered search ended as `XX000` `search failed (status 1)`, a sharded
 | GUC | Type | Default | Range | Set by | Purpose |
 |-----|------|---------|-------|--------|---------|
 | `cuvs.ivfpq_n_probes` | int | `64` | 1–4096 | USERSET | IVF clusters probed per query (≤ `n_lists`); higher = better recall |
-| `cuvs.ivfpq_exact_rerank` | bool | `on` | on/off | USERSET | Recompute exact distances from `.vectors`/`.vcrc` in the daemon and lazily tie-break overlapping error intervals with the SQL operator (`off` returns raw PQ approximate distances/order) |
+| `cuvs.ivfpq_exact_rerank` | bool | `on` | on/off | USERSET | Recompute exact distances from `.vectors`/`.vcrc` in the daemon (or from the heap when `.vectors` is missing/corrupted) and lazily tie-break overlapping error intervals with the SQL operator (`off` disables both paths and returns raw PQ approximate distances/order) |
 | `cuvs.extend_chunk_size` | int | `0` (auto) | 0–65536 | USERSET | CAGRA `extend` max chunk size (Phase 3Q) |
 | `cuvs.compact_delete_ratio` | real | `0.10` | 0.0–1.0 | USERSET | Deleted-vector fraction that triggers auto-compact after VACUUM |
 
@@ -2118,7 +2111,8 @@ index yet; the `[build_result]` line carries it per build), plus
 `exact_rerank_count` (`bigint`: reranked searches served by a resident `ivfpq`
 index; `NULL` when not resident or for other kinds),
 `exact_rerank_fallback_count` (`bigint`: resident `ivfpq` searches that fell
-back to approximate PQ order while `cuvs.ivfpq_exact_rerank` was `on`; `NULL`
+back from daemon `.vectors` rerank to backend heap rerank while
+`cuvs.ivfpq_exact_rerank` was `on`; `NULL`
 when not resident or for other kinds), and `last_rerank_fallback_reason` (`text`:
 `'missing_vectors'`, `'header_mismatch'`, `'body_corrupt'`, or `'io_error'`, or
 `NULL` before any fallback or for other kinds). While a build is in

@@ -12497,14 +12497,46 @@ ivfpq_tie_cmp(const void *pa, const void *pb)
     return (a->tid > b->tid) - (a->tid < b->tid);
 }
 
-/* Lazy exact SQL-operator tie resolution for daemon-reranked IVF-PQ results.
- * Disjoint intervals need 0 heap reads; overlapping [lo..hi] is sorted in place
- * via order->sk_func under scan->xs_snapshot without altering the TID set. */
+typedef struct IvfpqWarnKey { Oid oid; bool corrupt; } IvfpqWarnKey;
+static IvfpqWarnKey ivfpq_fb_warned[64];
+static int ivfpq_fb_warned_n = 0;
+static int ivfpq_fb_warned_pos = 0;
+
+static void
+ivfpq_warn_heap_rerank_once(Relation idx_rel, bool corrupt)
+{
+    Oid oid = RelationGetRelid(idx_rel);
+    for (int i = 0; i < ivfpq_fb_warned_n; i++)
+        if (ivfpq_fb_warned[i].oid == oid && ivfpq_fb_warned[i].corrupt == corrupt)
+            return;
+    if (ivfpq_fb_warned_n < 64)
+        ivfpq_fb_warned[ivfpq_fb_warned_n++] = (IvfpqWarnKey) {oid, corrupt};
+    else
+        ivfpq_fb_warned[(ivfpq_fb_warned_pos++) % 64] = (IvfpqWarnKey) {oid, corrupt};
+    if (corrupt)
+        ereport(WARNING,
+                (errmsg("pg_cuvs: ivfpq index \"%s\" has a corrupted or unreadable .vectors sidecar; reranking candidates from heap",
+                        RelationGetRelationName(idx_rel)),
+                 errhint("Run REINDEX INDEX \"%s\" to repair .vectors and restore fast daemon-side exact rerank.",
+                         RelationGetRelationName(idx_rel))));
+    else
+        ereport(WARNING,
+                (errmsg("pg_cuvs: ivfpq index \"%s\" has no .vectors sidecar; reranking candidates from heap",
+                        RelationGetRelationName(idx_rel)),
+                 errhint("Run REINDEX INDEX \"%s\" to create .vectors for faster exact rerank.",
+                         RelationGetRelationName(idx_rel))));
+}
+
+/* Lazy exact SQL-operator tie resolution (and full-shortlist heap rerank when
+ * .vectors is missing/corrupted). Disjoint intervals need 0 heap reads;
+ * [lo..hi] is sorted in place via order->sk_func under scan->xs_snapshot
+ * without altering the TID set. */
 static void
 ivfpq_resolve_sql_window(IndexScanDesc scan, CuvsScanState *ss)
 {
-    int lo = ss->cur, hi = lo;
-    if (ss->ivfpq_flags & CUVS_IVFPQ_REPLY_WIDE_ERR)
+    int  lo = ss->cur, hi = lo;
+    bool full_heap = (ss->ivfpq_flags & CUVS_IVFPQ_REPLY_HEAP_RERANK) != 0;
+    if (ss->ivfpq_flags & (CUVS_IVFPQ_REPLY_WIDE_ERR | CUVS_IVFPQ_REPLY_HEAP_RERANK))
         hi = ss->n_results - 1;
     else
     {
@@ -12528,7 +12560,7 @@ ivfpq_resolve_sql_window(IndexScanDesc scan, CuvsScanState *ss)
             if (dn + en > max_upper) max_upper = dn + en;
         }
     }
-    if (hi == lo || !scan->heapRelation || !scan->xs_snapshot ||
+    if ((hi == lo && !full_heap) || !scan->heapRelation || !scan->xs_snapshot ||
         RelationGetForm(scan->heapRelation)->relam != HEAP_TABLE_AM_OID)
     {
         ss->sql_sorted_end = hi + 1;
@@ -12596,8 +12628,10 @@ ivfpq_resolve_sql_window(IndexScanDesc scan, CuvsScanState *ss)
         ss->sql_dists[lo + i] = items[i].sql_dist;
     }
     if (cuvs_debug)
-        ereport(NOTICE, (errmsg("pg_cuvs: ivfpq tie_resolve lo=%d hi=%d heap_fetches=%d wide_err=%d",
-                                lo, hi, count, (ss->ivfpq_flags & CUVS_IVFPQ_REPLY_WIDE_ERR) ? 1 : 0)));
+        ereport(NOTICE, (errmsg("pg_cuvs: ivfpq tie_resolve lo=%d hi=%d heap_fetches=%d wide_err=%d heap_rerank=%d",
+                                lo, hi, count,
+                                (ss->ivfpq_flags & CUVS_IVFPQ_REPLY_WIDE_ERR) ? 1 : 0,
+                                full_heap ? 1 : 0)));
 
     pfree(items); if (info) pfree(info);
     table_index_fetch_end(fetch);
@@ -12774,6 +12808,10 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
         cuvs_last_metric      = metric;
         ss->cur = 0;
 
+        if (cuvs_ivfpq_exact_rerank && (ss->ivfpq_flags & CUVS_IVFPQ_REPLY_HEAP_RERANK))
+            ivfpq_warn_heap_rerank_once(scan->indexRelation,
+                                        (ss->ivfpq_flags & CUVS_IVFPQ_REPLY_CORRUPT_FB) != 0);
+
         if (cuvs_debug)
             ereport(NOTICE,
                     (errmsg("pg_cuvs: ivfpq scan oid=%u dim=%d n_probes=%u "
@@ -12789,7 +12827,8 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
         return cuvs_scan_exact_continue_next(scan, ss, false,
                                              ss->n_results >= cuvs_k);
 
-    if ((ss->ivfpq_flags & CUVS_IVFPQ_REPLY_RERANKED) &&
+    if (cuvs_ivfpq_exact_rerank &&
+        (ss->ivfpq_flags & (CUVS_IVFPQ_REPLY_RERANKED | CUVS_IVFPQ_REPLY_HEAP_RERANK)) &&
         ss->cur >= ss->sql_sorted_end &&
         scan->numberOfOrderBys > 0 && scan->orderByData != NULL &&
         !(scan->orderByData[0].sk_flags & SK_ISNULL))
