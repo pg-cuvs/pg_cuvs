@@ -820,6 +820,17 @@ reclaim_independent_reader(void)
     g_indexes[probe_slot].n_vecs = victim->n_vecs;
     g_indexes[probe_slot].dim = dim;
 
+    /* The follow-up victim is a resident CAGRA entry too, so only the
+     * remaining-plan check (not a missing registry entry) keeps it locked. */
+    int next_slot = g_n_indexes++;
+    memset(&g_indexes[next_slot], 0, sizeof(g_indexes[next_slot]));
+    g_indexes[next_slot].valid = 1;
+    g_indexes[next_slot].db_oid = db;
+    g_indexes[next_slot].index_oid = next_victim_idx;
+    g_indexes[next_slot].handle = victim->handle;
+    g_indexes[next_slot].n_vecs = victim->n_vecs;
+    g_indexes[next_slot].dim = dim;
+
     CuvsEvictCand rem_cand = {.db_oid = db, .index_oid = next_victim_idx};
     int rem_order[1] = {0};
     EvictionPlan remaining = {
@@ -886,9 +897,65 @@ reclaim_independent_reader(void)
     assert(save_legacy_entry(&e, CUVS_RQ_RECLAIM, &remaining, false) == 0);
     assert(sample_after && !saw_open_registry);
 
+    /* 6. Make-room requester and manual UNLOAD: the requester is exclusive.
+     * A CPU-delta resident reader on another index does not block the save. */
+    CuvsCmdFrame cpu_delta_probe = {
+        .op = CUVS_OP_SEARCH, .db_oid = db, .index_oid = probe_idx,
+        .delta_search_mode = CUVS_DELTA_SEARCH_CPU
+    };
+    CuvsCmdFrame auto_delta_probe = cpu_delta_probe;
+    auto_delta_probe.delta_search_mode = CUVS_DELTA_SEARCH_AUTO;
+    CuvsCmdFrame victim_probe = cpu_delta_probe;
+    victim_probe.index_oid = idx;
+    ActiveCommand a_reader = {
+        .next = NULL, .previous = &g_active_commands, .cmd = &cpu_delta_probe, .exclusive = true
+    };
+    g_active_commands = &a_reader;
+    g_hnsw_exclusive_commands = 2;
+    g_shutdown_commands = 2;
+    t_exclusive_command = true;
+    const CuvsRequester requesters[] = {CUVS_RQ_LOAD, CUVS_RQ_BUILD_CAGRA, CUVS_RQ_MANUAL};
+    for (size_t r = 0; r < sizeof(requesters) / sizeof(requesters[0]); ++r)
+    {
+        CuvsRequester rq = requesters[r];
+
+        a_reader.cmd = &cpu_delta_probe;
+        sample_after = false;
+        saw_open_registry = false;
+        assert(save_legacy_entry(&e, rq, &remaining, false) == 0);
+        assert(sample_after && saw_open_registry);
+
+        /* Reader on the victim itself keeps the lock. */
+        a_reader.cmd = &victim_probe;
+        sample_after = false;
+        saw_open_registry = false;
+        assert(save_legacy_entry(&e, rq, &remaining, false) == 0);
+        assert(sample_after && !saw_open_registry);
+
+        /* Mutator keeps the lock. */
+        a_reader.cmd = &extend_probe;
+        sample_after = false;
+        saw_open_registry = false;
+        assert(save_legacy_entry(&e, rq, &remaining, false) == 0);
+        assert(sample_after && !saw_open_registry);
+
+        /* Only manual UNLOAD may overlap a reader that merges the delta (AUTO);
+         * a make-room requester must keep the lock. */
+        a_reader.cmd = &auto_delta_probe;
+        sample_after = false;
+        saw_open_registry = false;
+        assert(save_legacy_entry(&e, rq, &remaining, false) == 0);
+        assert(sample_after && ((rq == CUVS_RQ_MANUAL) == saw_open_registry));
+    }
+    t_exclusive_command = false;
+
     pressure_enabled = false;
     g_hnsw_exclusive_commands = 0;
     g_shutdown_commands = 0;
+    g_active_commands = NULL;
+    g_indexes[next_slot].handle = NULL;
+    g_indexes[next_slot].valid = 0;
+    --g_n_indexes;
     g_indexes[probe_slot].handle = NULL;
     g_indexes[probe_slot].valid = 0;
     --g_n_indexes;
