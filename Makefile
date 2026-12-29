@@ -1856,7 +1856,8 @@ LEGACY_BF_CASES ?= reused-tid streaming alias rollback build-crash build-fsync-r
 	compact-shutdown-before compact-shutdown-after compact-shutdown-before-enoent \
 	compact-enoent-before compact-enoent-after sharded-bf-reload \
 	pressure-phys-relief pressure-phys-stable pressure-phys-worse \
-	pressure-pool-relief pressure-pool-stable pressure-pool-worse
+	pressure-pool-relief pressure-pool-stable pressure-pool-worse \
+	reclaim-independent-reader
 EXTRA_CLEAN += test-legacy-bf-sidecar
 .PHONY: test-legacy-bf-sidecar
 test-legacy-bf-sidecar:
