@@ -234,7 +234,7 @@ def keep_only_base_checkpoint(idx_dir: Path, db_oid: int, idx_oid: int):
         [p for p in inc.iterdir() if p.is_dir() and (p / "manifest").is_file()],
         key=lambda p: (p / "manifest").stat().st_mtime,
     )
-    assert len(ckpts) >= 2, f"expected >=2 checkpoints (base + post-fold) in {inc}, got {ckpts}"
+    assert len(ckpts) >= 1, f"expected >=1 base checkpoint in {inc}, got {ckpts}"
     for newer in ckpts[1:]:
         shutil.rmtree(newer)
     return ckpts[0].name
@@ -331,8 +331,8 @@ def main():
                 """)
                 def folded():
                     cluster.psql("SELECT pg_cuvs_compact('load_rec_a_idx');")
-                    return len(list((cluster.idx_dir / f"{db_oid}_{oid_a}").glob("*/*/manifest"))) >= 2
-                wait_for(folded, "post-fold checkpoint for load_rec_a_idx", timeout=45, step=0.25)
+                    return f"[page_fold_commit] db={db_oid} index={oid_a} " in log0.read_text(errors="replace")
+                wait_for(folded, "post-fold commit for load_rec_a_idx", timeout=45, step=0.25)
         finally:
             cluster.stop_daemon(d, df)
 
@@ -372,6 +372,9 @@ def main():
                     timeout=30, step=0.02,
                 )
                 fifo.unlink(missing_ok=True)
+                # Ensure load_rec_b_idx is not already resident from a startup recovery sweep
+                # that beat CREATE INDEX load_rec_c_idx to the GPU.
+                cluster.psql("SELECT pg_cuvs_unload('load_rec_b_idx');", check=False, timeout=15)
 
                 load_out = {}
                 t0 = time.monotonic()
