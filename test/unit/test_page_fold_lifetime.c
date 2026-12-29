@@ -238,7 +238,7 @@ test_recovery_charges_pinned_previous_boot(void)
     CHECK(retire_page_recovery_locked(&cmd, &request, true) == 1 && !lookup(5),
           "authorized previous boot did not leave the serving registry");
     CHECK(page_graph_fold_pin_locked(entry, &late) == NULL, "retired instance accepted a new pin");
-    CHECK(total_vram_used(0) == 4096 && page_recovery_device_locked(needed) < 0,
+    CHECK(total_vram_used(0) == 4096 && page_recovery_device_status_locked(needed, NULL, NULL) < 0,
           "admission counted a pinned retirement as freed VRAM");
     pthread_mutex_unlock(&g_index_mutex);
 
@@ -248,7 +248,7 @@ test_recovery_charges_pinned_previous_boot(void)
     CHECK(old.frees == 1 && old.free_outside_registry && old.bytes_during_free == 4096,
           "last pin did not free the old graph while it stayed charged");
     pthread_mutex_lock(&g_index_mutex);
-    CHECK(!total_vram_used(0) && page_recovery_device_locked(needed) == 0,
+    CHECK(!total_vram_used(0) && page_recovery_device_status_locked(needed, NULL, NULL) == 0,
           "released VRAM did not fit the same claim on retry");
 
     page_recovery_reserve_locked(0, needed);
