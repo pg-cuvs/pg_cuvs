@@ -80,6 +80,9 @@ SET cuvs.ivfpq_n_probes = 4;
 -- Default cuvs.k is 100 (< N = 200). Raise cpu_operator_cost so that on a
 -- 200-row table Seq Scan + Sort costs more than CUVS_STARTUP_COST (1000) while
 -- remaining far below 1e15 — making every enable_seqscan = on check non-vacuous.
+-- Disable ADR-075 physical cost calibration so real GPU runs honor this setup
+-- (with enable_phys_cost = on, kappa scales with cpu_operator_cost).
+SET cuvs.enable_phys_cost = off;
 SET cpu_operator_cost = 5;
 
 -- ============================================================ cagra (page / legacy)
@@ -350,6 +353,7 @@ SELECT NOT nl_uses_index(
     'nl_cagra_idx') AS cagra_cursor_frac1_avoids_index;
 RESET cursor_tuple_fraction;
 RESET cpu_operator_cost;
+RESET cuvs.enable_phys_cost;
 
 DROP TABLE nl_cagra_tbl;
 DROP TABLE nl_flat_tbl;

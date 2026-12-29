@@ -117,6 +117,16 @@ checkpoint_timeout = '30min'
     def file(self, db, case, **kwargs):
         self.sql(db, case, "-f", CASES / f"{case}.sql", **kwargs)
 
+    def wait_socket(self, daemon, log_name, timeout=30.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.socket.is_socket():
+                return
+            if daemon.poll() is not None:
+                raise RuntimeError(f"daemon exited before socket ready: {log_name}")
+            time.sleep(0.05)
+        raise RuntimeError(f"daemon did not start within {timeout:.1f}s: {log_name}")
+
     @contextmanager
     def daemon(self, binary, label, *, seed_bf=False, fault=None, vram_mib=None, max_indexes=None,
                overlay_host_bytes=None, overlay_gate_dir=None, syscall_trace=None, bf_unpin_fifo=None,
@@ -161,14 +171,7 @@ checkpoint_timeout = '30min'
             args, stdout=log, stderr=subprocess.STDOUT, env=env, cwd=self.data.parent,
         ) as daemon:
             try:
-                for _ in range(200):
-                    if self.socket.is_socket():
-                        break
-                    if daemon.poll() is not None:
-                        raise RuntimeError(f"CPU daemon exited: {log.name}")
-                    time.sleep(0.05)
-                else:
-                    raise RuntimeError(f"CPU daemon did not start: {log.name}")
+                self.wait_socket(daemon, log.name)
                 yield daemon
             finally:
                 if daemon.poll() is None:

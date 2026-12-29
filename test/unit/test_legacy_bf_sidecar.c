@@ -796,6 +796,172 @@ pressure_save(const char *scenario)
     pthread_mutex_unlock(&g_index_mutex);
 }
 
+/* Verify op=RECLAIM unlocks g_index_mutex during save_legacy_entry() when every
+ * active connection_thread command is an independent resident read or status op,
+ * and stays locked when any active command targets victim/remaining, mutates,
+ * or is untracked. */
+static void
+reclaim_independent_reader(void)
+{
+    assert(build(g_index_dir, base_vecs, base_tids) == CUVS_STATUS_OK);
+    extend(105);
+    pthread_mutex_lock(&g_index_mutex);
+    IndexEntry *victim = find_index(db, idx);
+    assert(victim && !victim->file_current);
+
+    /* Add a resident single-GPU CAGRA probe entry alongside victim. */
+    const uint32_t probe_idx = 3, next_victim_idx = 4;
+    int probe_slot = g_n_indexes++;
+    memset(&g_indexes[probe_slot], 0, sizeof(g_indexes[probe_slot]));
+    g_indexes[probe_slot].valid = 1;
+    g_indexes[probe_slot].db_oid = db;
+    g_indexes[probe_slot].index_oid = probe_idx;
+    g_indexes[probe_slot].handle = victim->handle;
+    g_indexes[probe_slot].n_vecs = victim->n_vecs;
+    g_indexes[probe_slot].dim = dim;
+
+    /* The follow-up victim is a resident CAGRA entry too, so only the
+     * remaining-plan check (not a missing registry entry) keeps it locked. */
+    int next_slot = g_n_indexes++;
+    memset(&g_indexes[next_slot], 0, sizeof(g_indexes[next_slot]));
+    g_indexes[next_slot].valid = 1;
+    g_indexes[next_slot].db_oid = db;
+    g_indexes[next_slot].index_oid = next_victim_idx;
+    g_indexes[next_slot].handle = victim->handle;
+    g_indexes[next_slot].n_vecs = victim->n_vecs;
+    g_indexes[next_slot].dim = dim;
+
+    CuvsEvictCand rem_cand = {.db_oid = db, .index_oid = next_victim_idx};
+    int rem_order[1] = {0};
+    EvictionPlan remaining = {
+        .candidates = &rem_cand, .order = rem_order, .count = 1, .permit_reads = true
+    };
+
+    /* 1. Independent resident search + INDEX_STATUS must allow unlocked save. */
+    CuvsCmdFrame search_probe = {
+        .op = CUVS_OP_SEARCH, .db_oid = db, .index_oid = probe_idx,
+        .delta_search_mode = CUVS_DELTA_SEARCH_AUTO
+    };
+    CuvsCmdFrame status_cmd = {.op = CUVS_OP_INDEX_STATUS};
+    ActiveCommand a_status = {
+        .next = NULL, .previous = NULL, .cmd = &status_cmd, .exclusive = true
+    };
+    ActiveCommand a_probe = {
+        .next = &a_status, .previous = &g_active_commands, .cmd = &search_probe, .exclusive = true
+    };
+    a_status.previous = &a_probe.next;
+    g_active_commands = &a_probe;
+    g_hnsw_exclusive_commands = 2;
+    g_shutdown_commands = 2;
+    t_exclusive_command = false;
+    t_active_command = NULL;
+
+    IndexEntry *e = victim;
+    pressure_enabled = true;
+    sample_after = false;
+    saw_open_registry = false;
+    assert(save_legacy_entry(&e, CUVS_RQ_RECLAIM, &remaining, false) == 0);
+    assert(sample_after && saw_open_registry);
+
+    /* 2. Search targeting victim itself must stay locked. */
+    CuvsCmdFrame search_victim = {.op = CUVS_OP_SEARCH, .db_oid = db, .index_oid = idx};
+    a_probe.cmd = &search_victim;
+    a_probe.next = NULL;
+    g_hnsw_exclusive_commands = 1;
+    g_shutdown_commands = 1;
+    sample_after = false;
+    saw_open_registry = false;
+    assert(save_legacy_entry(&e, CUVS_RQ_RECLAIM, &remaining, false) == 0);
+    assert(sample_after && !saw_open_registry);
+
+    /* 3. Search targeting a remaining victim in the reclaim plan must stay locked. */
+    CuvsCmdFrame search_rem = {.op = CUVS_OP_SEARCH, .db_oid = db, .index_oid = next_victim_idx};
+    a_probe.cmd = &search_rem;
+    sample_after = false;
+    saw_open_registry = false;
+    assert(save_legacy_entry(&e, CUVS_RQ_RECLAIM, &remaining, false) == 0);
+    assert(sample_after && !saw_open_registry);
+
+    /* 4. Mutator on probe must stay locked. */
+    CuvsCmdFrame extend_probe = {.op = CUVS_OP_EXTEND, .db_oid = db, .index_oid = probe_idx};
+    a_probe.cmd = &extend_probe;
+    sample_after = false;
+    saw_open_registry = false;
+    assert(save_legacy_entry(&e, CUVS_RQ_RECLAIM, &remaining, false) == 0);
+    assert(sample_after && !saw_open_registry);
+
+    /* 5. Untracked synthetic exclusive command must fail closed (stay locked). */
+    g_active_commands = NULL;
+    sample_after = false;
+    saw_open_registry = false;
+    assert(save_legacy_entry(&e, CUVS_RQ_RECLAIM, &remaining, false) == 0);
+    assert(sample_after && !saw_open_registry);
+
+    /* 6. Make-room requester and manual UNLOAD: the requester is exclusive.
+     * A CPU-delta resident reader on another index does not block the save. */
+    CuvsCmdFrame cpu_delta_probe = {
+        .op = CUVS_OP_SEARCH, .db_oid = db, .index_oid = probe_idx,
+        .delta_search_mode = CUVS_DELTA_SEARCH_CPU
+    };
+    CuvsCmdFrame auto_delta_probe = cpu_delta_probe;
+    auto_delta_probe.delta_search_mode = CUVS_DELTA_SEARCH_AUTO;
+    CuvsCmdFrame victim_probe = cpu_delta_probe;
+    victim_probe.index_oid = idx;
+    ActiveCommand a_reader = {
+        .next = NULL, .previous = &g_active_commands, .cmd = &cpu_delta_probe, .exclusive = true
+    };
+    g_active_commands = &a_reader;
+    g_hnsw_exclusive_commands = 2;
+    g_shutdown_commands = 2;
+    t_exclusive_command = true;
+    const CuvsRequester requesters[] = {CUVS_RQ_LOAD, CUVS_RQ_BUILD_CAGRA, CUVS_RQ_MANUAL};
+    for (size_t r = 0; r < sizeof(requesters) / sizeof(requesters[0]); ++r)
+    {
+        CuvsRequester rq = requesters[r];
+
+        a_reader.cmd = &cpu_delta_probe;
+        sample_after = false;
+        saw_open_registry = false;
+        assert(save_legacy_entry(&e, rq, &remaining, false) == 0);
+        assert(sample_after && saw_open_registry);
+
+        /* Reader on the victim itself keeps the lock. */
+        a_reader.cmd = &victim_probe;
+        sample_after = false;
+        saw_open_registry = false;
+        assert(save_legacy_entry(&e, rq, &remaining, false) == 0);
+        assert(sample_after && !saw_open_registry);
+
+        /* Mutator keeps the lock. */
+        a_reader.cmd = &extend_probe;
+        sample_after = false;
+        saw_open_registry = false;
+        assert(save_legacy_entry(&e, rq, &remaining, false) == 0);
+        assert(sample_after && !saw_open_registry);
+
+        /* Only manual UNLOAD may overlap a reader that merges the delta (AUTO);
+         * a make-room requester must keep the lock. */
+        a_reader.cmd = &auto_delta_probe;
+        sample_after = false;
+        saw_open_registry = false;
+        assert(save_legacy_entry(&e, rq, &remaining, false) == 0);
+        assert(sample_after && ((rq == CUVS_RQ_MANUAL) == saw_open_registry));
+    }
+    t_exclusive_command = false;
+
+    pressure_enabled = false;
+    g_hnsw_exclusive_commands = 0;
+    g_shutdown_commands = 0;
+    g_active_commands = NULL;
+    g_indexes[next_slot].handle = NULL;
+    g_indexes[next_slot].valid = 0;
+    --g_n_indexes;
+    g_indexes[probe_slot].handle = NULL;
+    g_indexes[probe_slot].valid = 0;
+    --g_n_indexes;
+    pthread_mutex_unlock(&g_index_mutex);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -853,6 +1019,8 @@ main(int argc, char **argv)
         binding_after_other_dir_rollback();
     else if (strcmp(argv[1], "sharded-bf-reload") == 0)
         sharded_reload_with_bf_claim();
+    else if (strcmp(argv[1], "reclaim-independent-reader") == 0)
+        reclaim_independent_reader();
     else
         return 2;
 

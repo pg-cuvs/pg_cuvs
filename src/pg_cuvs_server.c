@@ -1674,6 +1674,15 @@ typedef struct AdmittedLegacySearch {
 } AdmittedLegacySearch;
 static AdmittedLegacySearch *g_admitted_legacy_searches;
 static _Thread_local AdmittedLegacySearch *t_entering_search;
+/* Commands admitted past wait_registry_owner_locked() that have not yet exited
+ * connection_thread(). Inspected and unlinked only under g_index_mutex. */
+typedef struct ActiveCommand {
+    struct ActiveCommand *next, **previous;
+    const CuvsCmdFrame *cmd;
+    bool exclusive;
+} ActiveCommand;
+static ActiveCommand *g_active_commands;
+static _Thread_local ActiveCommand *t_active_command;
 
 /* An opted-in CPU proof holds a live registry generation across dispatch.
  * Native warm search has no proven complete allocation bound yet. */
@@ -2080,6 +2089,7 @@ static uint32_t delta_gpu_of(const IndexEntry *e);
 static IndexEntry *find_index(uint32_t db_oid, uint32_t index_oid);
 static void legacy_graph_schedule_locked(IndexEntry *e, const CuvsCmdFrame *cmd);
 
+static bool hnsw_command_needs_exclusion_locked(const CuvsCmdFrame *cmd);
 static bool independent_save_reader_locked(const CuvsCmdFrame *cmd);
 
 static const LegacyWarmLease *
@@ -6777,6 +6787,67 @@ shutdown_readers_independent_locked(const IndexEntry *victim)
     return count && count == g_shutdown_commands && can_save_with_readers_locked(true, count);
 }
 
+static bool
+cmd_is_readonly_status(uint32_t op)
+{
+    return op == CUVS_OP_INDEX_STATUS || op == CUVS_OP_MEMORY_STATUS ||
+        op == CUVS_OP_RECLAIM_STATUS || op == CUVS_OP_CACHE_STATS ||
+        op == CUVS_OP_SERVER_SETTINGS;
+}
+
+static bool
+cmd_allowed_during_save_locked(const CuvsCmdFrame *cmd, const IndexEntry *victim,
+                               const EvictionPlan *remaining, bool allow_delta)
+{
+    if ((cmd->db_oid == victim->db_oid && cmd->index_oid == victim->index_oid) ||
+        cmd->search_mode || cmd->use_cpu_hnsw)
+        return false;
+    if (remaining)
+    {
+        for (int i = 0; i < remaining->count; ++i)
+        {
+            const CuvsEvictCand *v = &remaining->candidates[remaining->order[i]];
+            if (v->db_oid == cmd->db_oid && v->index_oid == cmd->index_oid)
+                return false;
+        }
+    }
+    if (cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT)
+        return allow_delta && !hnsw_command_needs_exclusion_locked(cmd);
+    if (cmd->op == CUVS_OP_SEARCH && !cmd->cagra_batch_wait_us && !cmd->n_filter_tids &&
+        (allow_delta || cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU))
+    {
+        IndexEntry *reader = find_index(cmd->db_oid, cmd->index_oid);
+        return reader && entry_is_cagra_single(reader);
+    }
+    return false;
+}
+
+/* Verify that every other admitted connection_thread() command can safely
+ * overlap with saving `victim` while g_index_mutex is released. */
+static bool
+active_cmds_independent_locked(const IndexEntry *victim, const EvictionPlan *remaining,
+                               bool allow_delta, unsigned *allowed_exclusive,
+                               unsigned *allowed_total)
+{
+    unsigned excl = (unsigned)t_exclusive_command;
+    unsigned total = t_active_command ? 1u : excl;
+
+    for (const ActiveCommand *a = g_active_commands; a; a = a->next)
+    {
+        if (a == t_active_command)
+            continue;
+        if (!cmd_is_readonly_status(a->cmd->op) &&
+            !cmd_allowed_during_save_locked(a->cmd, victim, remaining, allow_delta))
+            return false;
+        ++total;
+        if (a->exclusive)
+            ++excl;
+    }
+    *allowed_exclusive = excl;
+    *allowed_total = total;
+    return true;
+}
+
 /* The caller holds the registry mutex on entry and return. A successful
  * file publish must be finalized on the live entry, never on the copy. */
 static int
@@ -6784,13 +6855,19 @@ save_legacy_entry(IndexEntry **victim, CuvsRequester rq, const EvictionPlan *rem
 {
     IndexEntry *e = *victim;
     IndexEntry snapshot;
+    bool allow_delta = rq == CUVS_RQ_MANUAL || rq == CUVS_RQ_RECLAIM;
+    unsigned allowed_exclusive = (unsigned)t_exclusive_command;
+    unsigned allowed_total = (unsigned)t_exclusive_command;
     /* Never expose an allocator-sensitive admission decision to concurrent readers. */
     bool share = (t_exclusive_command || rq == CUVS_RQ_RECLAIM) &&
-        (!remaining || remaining->permit_reads) && !e->inflight && can_save_with_readers_locked(false, (unsigned)t_exclusive_command);
+        (!remaining || remaining->permit_reads) && !e->inflight &&
+        active_cmds_independent_locked(e, remaining, allow_delta,
+                                       &allowed_exclusive, &allowed_total) &&
+        can_save_with_readers_locked(false, allowed_exclusive);
     if (shutdown_save)
         share = !e->inflight && shutdown_readers_independent_locked(e);
 #ifdef CUVS_PAGE_FORMAT
-    if (remaining && remaining->count && g_shutdown_commands > (unsigned)t_exclusive_command)
+    if (!shutdown_save && remaining && remaining->count && g_shutdown_commands > allowed_total)
         share = false;
 #endif
 
@@ -6800,7 +6877,7 @@ save_legacy_entry(IndexEntry **victim, CuvsRequester rq, const EvictionPlan *rem
         ++e->inflight;
         g_saving_victim = &snapshot;
         g_remaining_victims = remaining;
-        g_save_allows_delta = rq == CUVS_RQ_MANUAL || rq == CUVS_RQ_RECLAIM;
+        g_save_allows_delta = allow_delta;
         pthread_mutex_unlock(&g_index_mutex);
     }
 #ifdef CUVS_TEST_HOOKS
@@ -27142,27 +27219,8 @@ retry:
 static bool
 independent_save_reader_locked(const CuvsCmdFrame *cmd)
 {
-    if ((cmd->db_oid == g_saving_victim->db_oid && cmd->index_oid == g_saving_victim->index_oid) ||
-        cmd->search_mode || cmd->use_cpu_hnsw)
-        return false;
-    if (g_remaining_victims)
-    {
-        for (int i = 0; i < g_remaining_victims->count; ++i)
-        {
-            const CuvsEvictCand *v = &g_remaining_victims->candidates[g_remaining_victims->order[i]];
-            if (v->db_oid == cmd->db_oid && v->index_oid == cmd->index_oid)
-                return false;
-        }
-    }
-    if (cmd->op == CUVS_OP_SEARCH_PAGE_RESIDENT)
-        return g_save_allows_delta && !hnsw_command_needs_exclusion_locked(cmd);
-    if (cmd->op == CUVS_OP_SEARCH && !cmd->cagra_batch_wait_us && !cmd->n_filter_tids &&
-        (g_save_allows_delta || cmd->delta_search_mode == CUVS_DELTA_SEARCH_CPU))
-    {
-        IndexEntry *reader = find_index(cmd->db_oid, cmd->index_oid);
-        return reader && entry_is_cagra_single(reader);
-    }
-    return false;
+    return cmd_allowed_during_save_locked(cmd, g_saving_victim, g_remaining_victims,
+                                          g_save_allows_delta);
 }
 
 static void *
@@ -27307,6 +27365,16 @@ connection_thread(void *arg)
         g_admitted_legacy_searches = &read;
         t_entering_search = &read;
     }
+    ActiveCommand active_cmd = {
+        .next = g_active_commands,
+        .previous = &g_active_commands,
+        .cmd = &cmd,
+        .exclusive = exclusive,
+    };
+    if (active_cmd.next)
+        active_cmd.next->previous = &active_cmd.next;
+    g_active_commands = &active_cmd;
+    t_active_command = &active_cmd;
     t_exclusive_command = exclusive;
     if (exclusive)
         ++g_hnsw_exclusive_commands;
@@ -27612,6 +27680,10 @@ connection_thread(void *arg)
     release_retired_fold_graphs();
     release_retired_page_overlays();
     pthread_mutex_lock(&g_index_mutex);
+    *active_cmd.previous = active_cmd.next;
+    if (active_cmd.next)
+        active_cmd.next->previous = active_cmd.previous;
+    t_active_command = NULL;
     if (exclusive)
         --g_hnsw_exclusive_commands;
     if (warm)

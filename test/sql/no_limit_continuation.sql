@@ -77,6 +77,9 @@ ANALYZE nlc_flat;
 ANALYZE nlc_ivfpq;
 
 SET cuvs.ivfpq_n_probes = 4;
+-- Disable ADR-075 physical cost calibration so real GPU runs honor the
+-- cpu_operator_cost = 5 setup used by the index-selection assertions below.
+SET cuvs.enable_phys_cost = off;
 SET cpu_operator_cost = 5;
 
 -- ============================================================
@@ -768,6 +771,7 @@ DROP TABLE nlc_null_cagra, nlc_null_flat, nlc_null_ivfpq;
 
 -- Cleanup
 RESET cpu_operator_cost;
+RESET cuvs.enable_phys_cost;
 RESET cuvs.ivfpq_n_probes;
 RESET max_parallel_workers_per_gather;
 DROP TABLE nlc_rls, nlc_cagra, nlc_flat, nlc_ivfpq;
