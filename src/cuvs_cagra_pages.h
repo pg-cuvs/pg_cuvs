@@ -178,6 +178,7 @@ struct CuvsPageRecoveryHead *cuvs_cagra_read_lineage(Relation index,
 bool cuvs_cagra_load_committed(Relation index, bool *loaded);
 bool cuvs_cagra_load_committed_status(Relation *index_p, bool *loaded, int *status_out,
                                       bool *lock_busy_out, bool *rel_missing_out);
+bool cuvs_cagra_load_busy_on_index(void);
 const char *cuvs_cagra_recovery_options(Relation index, int *degree,
                                       int *intermediate, uint32 *algo);
 #ifdef CUVS_CAGRA_FOLD_ENABLED

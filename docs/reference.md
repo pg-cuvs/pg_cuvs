@@ -2045,7 +2045,10 @@ the backend retries up to **4 attempts** with 100 ms backoff under a **60 second
 foreground retry budget (approx. 60.3 s for daemon GPU busy alone; heap-lock waits
 use PostgreSQL's lock manager with the index `AccessShareLock` released during
 both heap-lock and daemon waits so concurrent `DROP INDEX`/`REINDEX`/`VACUUM FULL`/`CLUSTER`
-follow canonical heap-to-index lock order without deadlocks, sharing the 60 s
+are not blocked behind the loader; the loader takes locks in heap-then-index order and
+every wait goes through PostgreSQL's lock manager, so a deadlock with a transaction that
+already holds the index lock is detected and reported as `40P01` within `deadlock_timeout`
+instead of hiding in a poll loop. The waits share the 60 s
 budget and honoring PostgreSQL `lock_timeout` when lower; worst case is up to
 **~75 seconds** if a near-60 s heap-lock wait or a retry started just before the
 60 s budget boundary is followed by one 15 s daemon RPC, connection wait separate).
@@ -2054,12 +2057,16 @@ Transient metapage head advances while waiting (for example a concurrent fold or
 `statement_timeout` / `pg_cancel_backend()` cancel promptly with SQLSTATE `57014`.
 If contention lasts past the wait ceiling (or `lock_timeout`), `pg_cuvs_load()` /
 `pg_cuvs_pin()` fails with SQLSTATE **`55P03`** (`lock_not_available`), `errmsg`
-reporting busy recovery/build or table lock, a `HINT` to retry,
+reporting busy recovery/build, the table lock, or the index lock (the latter when a concurrent
+`DROP INDEX`/`REINDEX` holds it at the moment the loader re-takes it after the daemon authorizes
+recovery; a retry succeeds), a `HINT` to retry,
 `[page_recovery_defer] ... no_capacity=0 ... reason=recovery_busy|build_busy`
 in the daemon log (for GPU contention), and `pg_stat_gpu_search.last_status = 'page_recovery_busy'`.
 Genuine VRAM/slot exhaustion fails fast without waiting, returning SQLSTATE **`53200`**
 (`out_of_memory`), `errmsg` reporting insufficient GPU capacity, `[page_recovery_defer] ... no_capacity=1 ... reason=no_capacity`,
 and `pg_stat_gpu_search.last_status = 'oom_fallback'`.
+An exhausted daemon page-overlay host budget (`--page-overlay-host-bytes`) also returns `53200`,
+with an `errmsg` reporting the host memory budget.
 The per-GPU pin budget covers both legacy and page-format graphs.
 For page format, an ordinary same-OID REINDEX transfers the pin at commit
 and leaves the previous pin intact on rollback. The rebuild must fit the

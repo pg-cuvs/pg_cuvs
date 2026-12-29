@@ -14915,14 +14915,26 @@ cuvs_manual_rel(FunctionCallInfo fcinfo, uint32 op)
                     ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE),
                                     errmsg("pg_cuvs: daemon unavailable")));
                 if (load_status == CUVS_STATUS_PAGE_RECOVERY_BUSY)
+                {
+                    bool index_busy = lock_busy && cuvs_cagra_load_busy_on_index();
+
                     ereport(ERROR, (errcode(ERRCODE_LOCK_NOT_AVAILABLE),
                                     errmsg("could not load the committed page-format graph: %s",
-                                           lock_busy ? "table lock is busy"
-                                                     : "recovery or GPU build is busy"),
-                                    errdetail("%s", lock_busy
+                                           index_busy ? "index lock is busy"
+                                           : lock_busy ? "table lock is busy"
+                                                       : "recovery or GPU build is busy"),
+                                    errdetail("%s", index_busy
+                                              ? "Another DROP INDEX, REINDEX, or similar operation held a conflicting lock on the index."
+                                              : lock_busy
                                               ? "Another recovery, VACUUM, or maintenance operation held ShareUpdateExclusiveLock on the table."
                                               : "Another page-format recovery or GPU build kept the GPU busy."),
                                     errhint("Retry %s() after the active operation finishes.", fn)));
+                }
+                if (load_status == CUVS_STATUS_PAGE_OVERLAY_HOST_FULL)
+                    ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY),
+                                    errmsg("could not load the committed page-format graph: insufficient host memory budget"),
+                                    errdetail("The daemon's page-overlay host budget (--page-overlay-host-bytes) is exhausted."),
+                                    errhint("Retry later or raise --page-overlay-host-bytes.")));
                 if (load_status == CUVS_STATUS_OOM_FALLBACK)
                     ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY),
                                     errmsg("could not load the committed page-format graph: insufficient GPU capacity"),

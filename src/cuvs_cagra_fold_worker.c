@@ -653,6 +653,16 @@ page_recovery_lock_relation_bounded(Oid relid, LOCKMODE lockmode, int64 max_wait
     return got;
 }
 
+/* Set when the last recovery attempt failed to obtain the index lock (as
+ * opposed to the table lock), so the caller can name the right lock. */
+static bool page_recovery_index_lock_busy = false;
+
+bool
+cuvs_cagra_load_busy_on_index(void)
+{
+    return page_recovery_index_lock_busy;
+}
+
 static bool
 page_recovery_reopen_index(Oid oid, Oid expected_heap, int64 max_wait_ms,
                            Relation *index_p, int *status_p,
@@ -664,6 +674,7 @@ page_recovery_reopen_index(Oid oid, Oid expected_heap, int64 max_wait_ms,
     {
         if (status_p) *status_p = CUVS_STATUS_PAGE_RECOVERY_BUSY;
         if (lock_busy_p) *lock_busy_p = true;
+        page_recovery_index_lock_busy = true;
         return false;
     }
     index = try_relation_open(oid, NoLock);
@@ -832,6 +843,7 @@ recover_index(Relation *index_p, bool can_release_index, bool *loaded,
     if (status_out) *status_out = CUVS_STATUS_ERROR;
     if (lock_busy_out) *lock_busy_out = false;
     if (rel_missing_out) *rel_missing_out = false;
+    page_recovery_index_lock_busy = false;
 
 restart_head:
     index = *index_p;
