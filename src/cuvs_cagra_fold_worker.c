@@ -22,10 +22,12 @@
 #include "storage/dsm.h"
 #include "storage/latch.h"
 #include "storage/lmgr.h"
+#include "storage/proc.h"
 #include "storage/procarray.h"
 #include "tcop/tcopprot.h"
 #include "utils/snapmgr.h"
 #include "cuvs_page_recovery.h"
+#include <time.h>
 #include <unistd.h>
 #ifdef CUVS_CAGRA_FOLD_ENABLED
 #include "storage/ipc.h"
@@ -632,12 +634,73 @@ authorize_index_recovery(Relation index, const CuvsCagraMeta *meta,
     return status;
 }
 
+/* Foreground pg_cuvs_load()/pg_cuvs_pin() bounded recovery wait:
+ * - Daemon single-RPC GPU busy wait: 15 s (pg_cuvs_server.c:page_recovery_wait_ms)
+ * - Backend retries up to 4 attempts (100 ms backoff) within a combined ~60 s budget
+ *   (4 * 15 s + 3 * 100 ms ~= 60.3 s for daemon GPU busy; heap ShareUpdateExclusiveLock
+ *   contention shares the 60 s ceiling and honors PostgreSQL lock_timeout when lower). */
+#define PAGE_RECOVERY_FOREGROUND_WAIT_MS 60000LL
+#define PAGE_RECOVERY_BUSY_MAX_RETRIES   3
+
+static int64
+page_recovery_mono_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64) ts.tv_sec * 1000LL + (int64) (ts.tv_nsec / 1000000L);
+}
+
+static int64
+page_recovery_lock_wait_ms(void)
+{
+    int64 wait_ms = PAGE_RECOVERY_FOREGROUND_WAIT_MS;
+#ifdef CUVS_TEST_HOOKS
+    const char *env = getenv("CUVS_TEST_PAGE_RECOVERY_LOCK_WAIT_MS");
+    if (env && env[0])
+    {
+        char *end = NULL;
+        long long parsed = strtoll(env, &end, 10);
+        if (end && *end == '\0' && parsed >= 0 && parsed <= 600000LL)
+            wait_ms = (int64) parsed;
+    }
+#endif
+    if (LockTimeout > 0 && (int64) LockTimeout < wait_ms)
+        wait_ms = (int64) LockTimeout;
+    return wait_ms;
+}
+
+#ifdef CUVS_TEST_HOOKS
+static void
+page_recovery_spool_test_gate(void)
+{
+    const char *dir = getenv("CUVS_TEST_PAGE_RECOVERY_SPOOL_GATE");
+    char armed[MAXPGPATH], entered[MAXPGPATH], release[MAXPGPATH];
+
+    if (!dir || !dir[0])
+        return;
+    if (snprintf(armed, sizeof(armed), "%s/armed", dir) >= (int) sizeof(armed) ||
+        snprintf(entered, sizeof(entered), "%s/entered", dir) >= (int) sizeof(entered) ||
+        snprintf(release, sizeof(release), "%s/release", dir) >= (int) sizeof(release))
+        return;
+    if (rename(armed, entered) != 0)
+        return;
+    for (int i = 0; i < 500; ++i)
+    {
+        CHECK_FOR_INTERRUPTS();
+        if (access(release, F_OK) == 0)
+            break;
+        pg_usleep(20000L);
+    }
+}
+#endif
+
 /* One attempt on the committed metapage. Use the same current head for
  * selecting an artifact, reading its missing rows, and registering it.
  * Returns true when the index needs nothing: the sweep cannot recover it,
  * or the daemon holds its head. */
 static bool
-recover_index(Relation index, bool *loaded, int *status_out)
+recover_index(Relation index, bool *loaded, int *status_out, bool *lock_busy_out)
 {
     CuvsCagraMeta meta;
     CuvsPageRecoveryRequest request = {
@@ -653,11 +716,15 @@ recover_index(Relation index, bool *loaded, int *status_out)
     File corpus = -1;
     Relation heap = NULL;
     bool rehydrate = false, reconcile_due = false;
+    bool installed = false, resident = false, lock_busy = false;
+    int64 total_deadline_ms = loaded ? page_recovery_mono_ms() + PAGE_RECOVERY_FOREGROUND_WAIT_MS : 0;
 
     if (loaded)
         *loaded = false;
     if (status_out)
         *status_out = CUVS_STATUS_ERROR;
+    if (lock_busy_out)
+        *lock_busy_out = false;
     if (!RelationNeedsWAL(index) || !cuvs_cagra_has_pages(index) ||
         !cuvs_cagra_read_meta(index, &meta) || !meta.graph_nonce || meta.n_slots < 2)
         return loaded == NULL;
@@ -739,7 +806,10 @@ recover_index(Relation index, bool *loaded, int *status_out)
                 if (cuvs_page_recovery_head_matches(&lineage[i], &found))
                     break;
             if (i == remaining || meta.n_slots - lineage[i].n_slots > CUVS_PAGE_OVERLAY_MAX)
+            {
+                status = CUVS_STATUS_ERROR;
                 break;
+            }
             request.source = lineage[i];
             remaining = i;
             from = request.source.n_slots;
@@ -753,18 +823,82 @@ recover_index(Relation index, bool *loaded, int *status_out)
         request.operation = CUVS_PAGE_RECOVERY_INSTALL_AUTHORIZED;
         request.count = 0;
         request.placeholder_rows = 0;
+        /* Reset status so an early break never inherits CUVS_STATUS_OK from RETIRE/FIND. */
+        status = CUVS_STATUS_ERROR;
+        lock_busy = false;
         if (from < meta.n_slots)
         {
             Oid heap_oid = index->rd_index->indrelid;
             bool read;
+            bool got_heap_lock = ConditionalLockRelationOid(heap_oid, ShareUpdateExclusiveLock);
 
-            if (!ConditionalLockRelationOid(heap_oid, ShareUpdateExclusiveLock))
+            if (!got_heap_lock && loaded)
+            {
+                int64 lock_deadline_ms = page_recovery_mono_ms() + page_recovery_lock_wait_ms();
+                if (lock_deadline_ms > total_deadline_ms)
+                    lock_deadline_ms = total_deadline_ms;
+
+                while (!got_heap_lock)
+                {
+                    CuvsPageRecoveryRequest check_req = request;
+                    int check_st;
+
+                    CHECK_FOR_INTERRUPTS();
+                    /* Another recovery (background worker or concurrent load) may
+                     * have installed the graph while we waited for the heap lock. */
+                    check_req.operation = CUVS_PAGE_RECOVERY_CHECK;
+                    check_req.source = (CuvsPageRecoveryHead) {0};
+                    check_req.count = 0;
+                    check_req.placeholder_rows = 0;
+                    check_st = cuvs_ipc_page_recover(cuvs_socket_path, db, oid, meta.dim,
+                                                     meta.metric, degree, intermediate, algo,
+                                                     root, &check_req, NULL, -1, NULL, NULL);
+                    if (check_st == CUVS_STATUS_OK)
+                    {
+                        resident = true;
+                        status = CUVS_STATUS_OK;
+                        break;
+                    }
+                    if (check_st != CUVS_STATUS_NOT_FOUND)
+                    {
+                        status = check_st;
+                        break;
+                    }
+                    if (!recovery_head_matches(index, &meta))
+                    {
+                        status = CUVS_STATUS_NOT_CURRENT;
+                        break;
+                    }
+                    if (page_recovery_mono_ms() >= lock_deadline_ms)
+                    {
+                        status = CUVS_STATUS_PAGE_RECOVERY_BUSY;
+                        lock_busy = true;
+                        break;
+                    }
+                    pg_usleep(50000L);
+                    CHECK_FOR_INTERRUPTS();
+                    got_heap_lock = ConditionalLockRelationOid(heap_oid, ShareUpdateExclusiveLock);
+                }
+            }
+            if (resident)
                 break;
+            if (!got_heap_lock)
+            {
+                if (status == CUVS_STATUS_ERROR)
+                {
+                    status = CUVS_STATUS_PAGE_RECOVERY_BUSY;
+                    lock_busy = true;
+                }
+                break;
+            }
             /* Only reading the heap needs a snapshot. Release it, and the
              * catalog snapshot table_open took, before the daemon round trips. */
             PushActiveSnapshot(GetTransactionSnapshot());
             heap = table_open(heap_oid, NoLock);
             corpus = OpenTemporaryFile(false);
+#ifdef CUVS_TEST_HOOKS
+            page_recovery_spool_test_gate();
+#endif
             read = recovery_head_matches(index, &meta) &&
                 cuvs_cagra_spool_recovery(index, heap, &meta, from, corpus, &request.placeholder_rows,
                                           &physical_dead_slots);
@@ -772,15 +906,23 @@ recover_index(Relation index, bool *loaded, int *status_out)
             PopActiveSnapshot();
             InvalidateCatalogSnapshot();
             if (!read)
+            {
+                status = recovery_head_matches(index, &meta) ? CUVS_STATUS_ERROR : CUVS_STATUS_NOT_CURRENT;
                 break;
+            }
         }
         if (!recovery_head_matches(index, &meta))
+        {
+            status = CUVS_STATUS_NOT_CURRENT;
             break;
+        }
         for (int attempt = 0;; ++attempt)
         {
             status = authorize_index_recovery(index, &meta, &request, root, degree, intermediate,
                                               algo, corpus, lsn, physical_dead_slots);
-            if (!loaded || status != CUVS_STATUS_PAGE_RECOVERY_BUSY || attempt >= 3)
+            if (!loaded || status != CUVS_STATUS_PAGE_RECOVERY_BUSY ||
+                attempt >= PAGE_RECOVERY_BUSY_MAX_RETRIES ||
+                page_recovery_mono_ms() >= total_deadline_ms)
                 break;
             CHECK_FOR_INTERRUPTS();
             pg_usleep(100000L);
@@ -796,6 +938,11 @@ recover_index(Relation index, bool *loaded, int *status_out)
             FileClose(corpus);
             corpus = -1;
         }
+        if (status == CUVS_STATUS_OK)
+        {
+            installed = true;
+            break;
+        }
         if (rehydrate || (status != CUVS_STATUS_NOT_FOUND && status != CUVS_STATUS_PAGE_OVERLAY_HOST_FULL))
             break;
     }
@@ -804,9 +951,11 @@ recover_index(Relation index, bool *loaded, int *status_out)
     pfree(lineage);
     if (status_out)
         *status_out = status;
-    if (loaded && status == CUVS_STATUS_OK)
+    if (lock_busy_out)
+        *lock_busy_out = lock_busy;
+    if (loaded && (installed || resident))
     {
-        *loaded = true;
+        *loaded = installed;
         return true;
     }
     /* The next sweep confirms what this attempt registered. */
@@ -814,15 +963,16 @@ recover_index(Relation index, bool *loaded, int *status_out)
 }
 
 bool
-cuvs_cagra_load_committed_status(Relation index, bool *loaded, int *status_out)
+cuvs_cagra_load_committed_status(Relation index, bool *loaded, int *status_out,
+                                 bool *lock_busy_out)
 {
-    return recover_index(index, loaded, status_out);
+    return recover_index(index, loaded, status_out, lock_busy_out);
 }
 
 bool
 cuvs_cagra_load_committed(Relation index, bool *loaded)
 {
-    return recover_index(index, loaded, NULL);
+    return recover_index(index, loaded, NULL, NULL);
 }
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -913,7 +1063,7 @@ cuvs_cagra_recovery_worker_main(Datum arg)
                 InvalidateCatalogSnapshot();
                 if (index && index->rd_rel->relkind == RELKIND_INDEX && index->rd_rel->relam == am &&
                     index->rd_index->indisvalid && index->rd_index->indisready &&
-                    index->rd_index->indislive && !recover_index(index, NULL, NULL))
+                    index->rd_index->indislive && !recover_index(index, NULL, NULL, NULL))
                     settled = false;
                 if (index)
                     relation_close(index, NoLock);

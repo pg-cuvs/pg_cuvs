@@ -14894,23 +14894,32 @@ cuvs_manual_rel(FunctionCallInfo fcinfo, uint32 op)
         if (op == CUVS_OP_LOAD || op == CUVS_OP_PIN)
         {
             int load_status = CUVS_STATUS_ERROR;
+            bool lock_busy = false;
+            const char *fn = (op == CUVS_OP_PIN) ? "pg_cuvs_pin" : "pg_cuvs_load";
 
             if (RecoveryInProgress() || !target->rd_index->indisvalid ||
                 !target->rd_index->indisready || !target->rd_index->indislive)
                 ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                                 errmsg("cannot load a page-format index during recovery or before it is usable")));
-            if (!cuvs_cagra_load_committed_status(target, &loaded, &load_status))
+            if (!cuvs_cagra_load_committed_status(target, &loaded, &load_status, &lock_busy))
             {
                 CHECK_FOR_INTERRUPTS();
+                if (load_status == CUVS_STATUS_UNAVAILABLE)
+                    ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE),
+                                    errmsg("pg_cuvs: daemon unavailable")));
                 if (load_status == CUVS_STATUS_PAGE_RECOVERY_BUSY)
-                    ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-                                    errmsg("could not load the committed page-format graph"),
-                                    errdetail("Another page-format recovery or GPU build kept the GPU busy."),
-                                    errhint("Retry pg_cuvs_load() after the active recovery or build finishes.")));
+                    ereport(ERROR, (errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+                                    errmsg("could not load the committed page-format graph: %s",
+                                           lock_busy ? "table lock is busy"
+                                                     : "recovery or GPU build is busy"),
+                                    errdetail("%s", lock_busy
+                                              ? "Another recovery, VACUUM, or maintenance operation held ShareUpdateExclusiveLock on the table."
+                                              : "Another page-format recovery or GPU build kept the GPU busy."),
+                                    errhint("Retry %s() after the active operation finishes.", fn)));
                 if (load_status == CUVS_STATUS_OOM_FALLBACK)
-                    ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-                                    errmsg("could not load the committed page-format graph"),
-                                    errdetail("Insufficient GPU capacity or index registry slots for the page-format graph.")));
+                    ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY),
+                                    errmsg("could not load the committed page-format graph: insufficient GPU capacity"),
+                                    errdetail("Insufficient GPU capacity, host memory, or index registry slots for the page-format graph.")));
                 ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                                 errmsg("could not load the committed page-format graph")));
             }
