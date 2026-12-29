@@ -53,7 +53,7 @@ qs "CREATE ROLE alice LOGIN; CREATE ROLE mon LOGIN IN ROLE pg_monitor; GRANT CRE
 # --- 1. column sets (CK-27 e: installed functions) ---
 nargs() { qs "SELECT array_length(proallargtypes, 1) FROM pg_proc WHERE proname = '$1'"; }
 check "memory_status has 45 OUT columns (25 I3-B + 20 I3-E)" [ "$(nargs pg_cuvs_memory_status)" = 45 ]
-check "index_status has 26 OUT columns (+ dataset_attached + exact_rerank)" [ "$(nargs pg_cuvs_index_status)" = 26 ]
+check "index_status has 28 OUT columns (+ dataset_attached + exact_rerank)" [ "$(nargs pg_cuvs_index_status)" = 28 ]
 check "build_status has 16 OUT columns" [ "$(nargs pg_cuvs_build_status)" = 16 ]
 
 # --- 2. idle values ---

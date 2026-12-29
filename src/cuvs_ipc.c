@@ -4151,9 +4151,11 @@ cuvs_ipc_search_ivfpq(
     uint64_t     *tids_out,
     float        *dist_out,
     int          *n_out,
-    uint32_t     *latency_us_out)
+    uint32_t     *latency_us_out,
+    uint32_t     *flags_out)
 {
     char shm_key[64] = "";   /* stays empty if make_shm_key fails */
+    if (flags_out) *flags_out = 0;
     int  shm_fd = -1;
     int  sock   = -1;
     int  rc     = CUVS_STATUS_ERROR;
@@ -4201,6 +4203,8 @@ cuvs_ipc_search_ivfpq(
     rc = (int)hdr.status;
     if (latency_us_out)
         *latency_us_out = hdr.latency_us;
+    if (flags_out && hdr.status == CUVS_STATUS_OK)
+        *flags_out = hdr.delta_merged;
 
     if (hdr.status == CUVS_STATUS_OK && hdr.n_results > 0)
     {

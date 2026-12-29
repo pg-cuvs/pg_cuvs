@@ -34,7 +34,7 @@
 #define CUVS_MEMORY_STATUS_KINDS_I3E "llnnllllllllllllstll"
 #define CUVS_INDEX_STATUS_KINDS_I3E  "r"
 /* WBS 1.3.26 kinds for CUVS_INDEX_STATUS_COLS_RERANK (appended after I3-E). */
-#define CUVS_INDEX_STATUS_KINDS_RERANK "rn"
+#define CUVS_INDEX_STATUS_KINDS_RERANK "rnns"
 
 /* Next line at *pos: returns 1 and sets *line (start) and *line_len (without
  * the '\n'), advancing *pos past the '\n'; 0 at the end of text; -1 when the

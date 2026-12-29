@@ -104,22 +104,34 @@ CAGRA graph report why an `ivfpq` index cannot take that path:
 | `pg_cuvs_hnsw` `WITH (source = '...')` or `pg_cuvs_build_hnsw` | ERROR `0A000` | `pg_cuvs_hnsw: source "..." is an IVF-PQ index, not a cagra index` (or `pg_cuvs_build_hnsw: ...`); the DETAIL explains that IVF-PQ has no CAGRA graph |
 | `pg_cuvs_compact`, and VACUUM's compaction | NOTICE, once per call or VACUUM; not compacted in place | `pg_cuvs: IVF-PQ index "..." is not compacted`; the HINT is `REINDEX INDEX ...` |
 | `cuvs.search_more` | Normal IVF-PQ search answers; `EXPLAIN ANALYZE` shows `Extra Reason: ivfpq`; NOTICE once per backend | `pg_cuvs: cuvs.search_more is not used for IVF-PQ index "..."` |
-| `pg_cuvs_load`, `pg_cuvs_unload`, `pg_cuvs_pin`, `pg_cuvs_unpin` | Supported via the legacy daemon sidecar path (`.ivfpq`, `.tids`, `.vectors`); unaffected by `CUVS_PAGE_FORMAT=1` builds | Returns `"loaded"`, `"unloaded"`, `"pinned"`, `"unpinned"` |
+| `pg_cuvs_load`, `pg_cuvs_unload`, `pg_cuvs_pin`, `pg_cuvs_unpin` | Supported via the legacy daemon sidecar path (`.ivfpq`, `.tids`, `.vectors`, `.vcrc`); unaffected by `CUVS_PAGE_FORMAT=1` builds | Returns `"loaded"`, `"unloaded"`, `"pinned"`, `"unpinned"` |
 | Reload failure during search (VRAM admission rejection, missing/corrupt `.ivfpq`, daemon unavailable) | ERROR `53200` with admission DETAIL/HINT on VRAM rejection, `55000` with `REINDEX` HINT when not loaded/missing, `08006` when daemon is unavailable | Matches the CAGRA runtime failure SQLSTATEs instead of reporting `XX000` `NOT_FOUND` |
 
-**IVF-PQ exact rerank (`.vectors` sidecar).** Building an `ivfpq` index writes a
-raw float32 `.vectors` sidecar alongside `.ivfpq` and `.tids` (same checksummed
-format as `flat`/`cagra`; disk overhead `N × dim × 4` bytes, zero extra GPU VRAM).
-At search time, when `cuvs.ivfpq_exact_rerank` is `on` (default) and `.vectors`
-is present with a header matching the current `.tids` generation CRC, the daemon
-reads the `cuvs.k` candidate rows with `pread()`, recomputes exact float32
-distances matching `pgvector` (L2, cosine, and inner product), and sorts the
-shortlist before returning it. This eliminates PQ distance-order inversions on
-`ORDER BY ... LIMIT` queries and improves top-`k` recall for `LIMIT < cuvs.k`
-within the GPU candidate set. Set `cuvs.ivfpq_exact_rerank = off` to return raw
-PQ approximate distances and order. Existing `ivfpq` indexes built before this
-change lack `.vectors`: they continue to serve approximate PQ order without
-error, and `pg_cuvs_index_status()` reports `exact_rerank_available = false`
+**IVF-PQ exact rerank (`.vectors` + `.vcrc` sidecars).** Building an `ivfpq`
+index writes a raw float32 `.vectors` sidecar (same checksummed header format as
+`flat`/`cagra`) and a per-row CRC32 sidecar `.vcrc` (`4` bytes/row) alongside
+`.ivfpq` and `.tids` (disk overhead `N × dim × 4 + N × 4` bytes, zero extra GPU
+VRAM). Failure to write `.vectors` or `.vcrc` fails the build with
+`PERSIST_FAILED` rather than silently leaving the index without exact rerank.
+At search time, when `cuvs.ivfpq_exact_rerank` is `on` (default) and
+`.vectors`/`.vcrc` pass generation and per-row CRC32 verification, the daemon
+reads the `cuvs.k` candidate rows with `pread()`, recomputes exact
+double-precision distances (L2, cosine, and inner product), and sorts the
+shortlist. Because daemon double accumulation and `pgvector` SIMD float32
+accumulation can differ by floating-point rounding on near-ties (or under inner
+product cancellation), the PostgreSQL AM lazily re-sorts only adjacent
+candidates whose Higham/Cauchy-Schwarz error intervals overlap (or the full
+shortlist when the daemon flags cancellation/range overflow) using the query's
+actual SQL distance operator (`<->`, `<#>`, `<=>`) under the scan snapshot —
+guaranteeing strict SQL distance order with zero extra heap reads when distances
+are well-separated and without triggering 1.3.22 runtime continuation on
+`LIMIT <= cuvs.k`. Set `cuvs.ivfpq_exact_rerank = off` to return raw PQ
+approximate distances and order. Existing `ivfpq` indexes built before this
+change lack `.vectors`/`.vcrc`, continue to serve approximate PQ order without
+error, log a rate-limited daemon `WARN`, and report
+`exact_rerank_available = false`, incremented `exact_rerank_fallback_count`, and
+`last_rerank_fallback_reason = 'missing_vectors'` (or `'header_mismatch'`,
+`'body_corrupt'`, `'io_error'` on damaged sidecars) in `pg_cuvs_index_status()`
 until `REINDEX INDEX`.
 
 **Vector dimensions.** For a column declared as `vector` with no dimension,
@@ -585,7 +597,7 @@ Before, a filtered search ended as `XX000` `search failed (status 1)`, a sharded
 | GUC | Type | Default | Range | Set by | Purpose |
 |-----|------|---------|-------|--------|---------|
 | `cuvs.ivfpq_n_probes` | int | `64` | 1–4096 | USERSET | IVF clusters probed per query (≤ `n_lists`); higher = better recall |
-| `cuvs.ivfpq_exact_rerank` | bool | `on` | on/off | USERSET | Recompute exact float32 distances from `.vectors` and re-sort IVF-PQ candidates in the daemon (`off` returns raw PQ approximate distances/order) |
+| `cuvs.ivfpq_exact_rerank` | bool | `on` | on/off | USERSET | Recompute exact distances from `.vectors`/`.vcrc` in the daemon and lazily tie-break overlapping error intervals with the SQL operator (`off` returns raw PQ approximate distances/order) |
 | `cuvs.extend_chunk_size` | int | `0` (auto) | 0–65536 | USERSET | CAGRA `extend` max chunk size (Phase 3Q) |
 | `cuvs.compact_delete_ratio` | real | `0.10` | 0.0–1.0 | USERSET | Deleted-vector fraction that triggers auto-compact after VACUUM |
 
@@ -2101,10 +2113,15 @@ line), `last_reject_reason` and `last_reject_at` (NULL before the first rejectio
 `rejects_no_gpu` of `SHOW cuvs.rmm_pool_status`. `pg_cuvs_index_status()` also has
 `dataset_attached`, NULL in this release (no wrapper call reports it for a loaded
 index yet; the `[build_result]` line carries it per build), plus
-`exact_rerank_available` (`boolean`: whether an `ivfpq` index has a generation-valid
-`.vectors` sidecar for exact rerank; `NULL` for other kinds) and
+`exact_rerank_available` (`boolean`: whether an `ivfpq` index has valid
+`.vectors`/`.vcrc` sidecars for exact rerank; `NULL` for other kinds),
 `exact_rerank_count` (`bigint`: reranked searches served by a resident `ivfpq`
-index; `NULL` when not resident or for other kinds). While a build is in
+index; `NULL` when not resident or for other kinds),
+`exact_rerank_fallback_count` (`bigint`: resident `ivfpq` searches that fell
+back to approximate PQ order while `cuvs.ivfpq_exact_rerank` was `on`; `NULL`
+when not resident or for other kinds), and `last_rerank_fallback_reason` (`text`:
+`'missing_vectors'`, `'header_mismatch'`, `'body_corrupt'`, or `'io_error'`, or
+`NULL` before any fallback or for other kinds). While a build is in
 flight, `builds_active` equals its row count in `pg_cuvs_build_status()`,
 `pending_bytes` the sum of `reserved_n` and `lw_pending` the sum of `lw_ub` on
 that GPU.

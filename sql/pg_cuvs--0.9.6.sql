@@ -1192,9 +1192,11 @@ RETURNS TABLE (
     last_evict_reason       text,
     last_build_self_replace boolean,
     last_build_unloaded     bigint,
-    dataset_attached        boolean,
-    exact_rerank_available  boolean,
-    exact_rerank_count      bigint
+    dataset_attached            boolean,
+    exact_rerank_available      boolean,
+    exact_rerank_count          bigint,
+    exact_rerank_fallback_count bigint,
+    last_rerank_fallback_reason text
 )
 AS 'MODULE_PATHNAME', 'pg_cuvs_index_status'
 LANGUAGE C VOLATILE;
@@ -1202,7 +1204,9 @@ COMMENT ON FUNCTION pg_cuvs_index_status() IS
   'One row per daemon cache entry. Superusers and pg_monitor see every database; '
   'other roles see only indexes they own in the current database. index_name is '
   'NULL for entries of other databases or of indexes that no longer exist. '
-  'dataset_attached is NULL in this release. exact_rerank_available and '
-  'exact_rerank_count report IVF-PQ .vectors exact rerank availability and '
-  'reranked search count (NULL for non-ivfpq kinds; exact_rerank_count is '
-  'NULL when not resident). Empty when the daemon is unavailable.';
+  'dataset_attached is NULL in this release. exact_rerank_available, '
+  'exact_rerank_count, exact_rerank_fallback_count, and '
+  'last_rerank_fallback_reason report IVF-PQ .vectors exact rerank availability, '
+  'rerank/fallback counters, and the latest fallback reason (NULL for non-ivfpq '
+  'kinds; counters and reason are NULL when not resident). Empty when the daemon '
+  'is unavailable.';

@@ -7763,6 +7763,10 @@ cuvs_ambuildempty(Relation indexRel)
 typedef struct CuvsScanState {
     uint64_t *tids;       /* palloc'd result TIDs */
     float    *distances;  /* palloc'd result distances */
+    double   *sql_dists;  /* WBS 1.3.26: exact SQL distances for tie-resolved slice */
+    uint32_t  ivfpq_flags;/* WBS 1.3.26: CUVS_IVFPQ_REPLY_* flags from daemon */
+    int       ivfpq_dim;  /* WBS 1.3.26: vector dimension for error interval bound */
+    int       sql_sorted_end; /* WBS 1.3.26: lazy prefix resolved in exact SQL order */
     int       n_results;
     int       cur;        /* next result to return */
     bool      searched;   /* cuvs_ipc_search already called */
@@ -8655,6 +8659,10 @@ cuvs_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
 
     if (ss->tids)      { pfree(ss->tids);      ss->tids      = NULL; }
     if (ss->distances) { pfree(ss->distances);  ss->distances = NULL; }
+    if (ss->sql_dists) { pfree(ss->sql_dists);  ss->sql_dists = NULL; }
+    ss->ivfpq_flags    = 0;
+    ss->ivfpq_dim      = 0;
+    ss->sql_sorted_end = 0;
 
     /* Clear the ORDER BY output arrays so a rescan (cursor MOVE/re-FETCH)
      * never reads distances left over from the previous scan. gettuple
@@ -11069,6 +11077,7 @@ cuvs_endscan(IndexScanDesc scan)
 #endif
     if (ss->tids)      pfree(ss->tids);
     if (ss->distances) pfree(ss->distances);
+    if (ss->sql_dists) pfree(ss->sql_dists);
     pfree(ss);
     scan->opaque = NULL;
 }
@@ -12434,6 +12443,10 @@ ivfpq_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
 
     if (ss->tids)      { pfree(ss->tids);      ss->tids      = NULL; }
     if (ss->distances) { pfree(ss->distances);  ss->distances = NULL; }
+    if (ss->sql_dists) { pfree(ss->sql_dists);  ss->sql_dists = NULL; }
+    ss->ivfpq_flags    = 0;
+    ss->ivfpq_dim      = 0;
+    ss->sql_sorted_end = 0;
 
     if (scan->numberOfOrderBys > 0 && scan->xs_orderbyvals != NULL)
     {
@@ -12446,6 +12459,151 @@ ivfpq_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
     if (orderbys && scan->numberOfOrderBys > 0)
         memmove(scan->orderByData, orderbys,
                 scan->numberOfOrderBys * sizeof(ScanKeyData));
+}
+
+typedef struct IvfpqTieItem {
+    uint64_t tid;
+    float    raw_dist;
+    double   sql_dist;
+    bool     visible;
+} IvfpqTieItem;
+
+/* Exact scalar Higham (u=2^-24) / Cauchy-Schwarz upper bound on |daemon_double - pgvec_f32|.
+ * With k=dim+4, g=k*6e-8/(1-min(k*6e-8,0.5)) strictly exceeds gamma_{dim+3}:
+ *   L2:     sqrt halves relative error -> 0.55*g*|d| + 1e-7
+ *   Cosine: Cauchy-Schwarz bounds |dot_err|/(||q||*||v||) <= g -> 2.2*g + 5e-7
+ *   IP:     non-cancelling 1.1*g*|d| + 1e-7 (daemon sets WIDE_ERR on cancellation) */
+static double
+ivfpq_err_bound(uint32_t metric, int dim, double d)
+{
+    double k = ((dim > 0) ? (double) dim : 1.0) + 4.0;
+    double g = (k * 6.0e-8) / (1.0 - Min(k * 6.0e-8, 0.5));
+    if (metric == CUVS_METRIC_COSINE)
+        return 2.2 * g + 5.0e-7;
+    if (metric == CUVS_METRIC_L2)
+        return 0.55 * g * fabs(d) + 1.0e-7;
+    return 1.1 * g * fabs(d) + 1.0e-7;
+}
+
+static int
+ivfpq_tie_cmp(const void *pa, const void *pb)
+{
+    const IvfpqTieItem *a = (const IvfpqTieItem *) pa;
+    const IvfpqTieItem *b = (const IvfpqTieItem *) pb;
+    if (a->visible != b->visible) return a->visible ? -1 : 1;
+    int an = isnan(a->sql_dist), bn = isnan(b->sql_dist);
+    if (an != bn) return an ? 1 : -1;
+    if (!an && a->sql_dist != b->sql_dist) return a->sql_dist < b->sql_dist ? -1 : 1;
+    return (a->tid > b->tid) - (a->tid < b->tid);
+}
+
+/* Lazy exact SQL-operator tie resolution for daemon-reranked IVF-PQ results.
+ * Disjoint intervals need 0 heap reads; overlapping [lo..hi] is sorted in place
+ * via order->sk_func under scan->xs_snapshot without altering the TID set. */
+static void
+ivfpq_resolve_sql_window(IndexScanDesc scan, CuvsScanState *ss)
+{
+    int lo = ss->cur, hi = lo;
+    if (ss->ivfpq_flags & CUVS_IVFPQ_REPLY_WIDE_ERR)
+        hi = ss->n_results - 1;
+    else
+    {
+        double d0 = cuvs_sql_distance(ss->metric, (double) ss->distances[lo]);
+        if (isnan(d0))
+        {
+            while (hi + 1 < ss->n_results &&
+                   isnan(cuvs_sql_distance(ss->metric, (double) ss->distances[hi + 1])))
+                hi++;
+            ss->sql_sorted_end = hi + 1;
+            return;
+        }
+        double max_upper = d0 + ivfpq_err_bound(ss->metric, ss->ivfpq_dim, d0);
+        while (hi + 1 < ss->n_results)
+        {
+            double dn = cuvs_sql_distance(ss->metric, (double) ss->distances[hi + 1]);
+            if (isnan(dn)) break;
+            double en = ivfpq_err_bound(ss->metric, ss->ivfpq_dim, dn);
+            if (dn - en > max_upper) break;
+            hi++;
+            if (dn + en > max_upper) max_upper = dn + en;
+        }
+    }
+    if (hi == lo || !scan->heapRelation || !scan->xs_snapshot ||
+        RelationGetForm(scan->heapRelation)->relam != HEAP_TABLE_AM_OID)
+    {
+        ss->sql_sorted_end = hi + 1;
+        return;
+    }
+
+    int count = hi - lo + 1;
+    if (!ss->sql_dists)
+    {
+        ss->sql_dists = palloc((size_t) ss->n_results * sizeof(double));
+        for (int i = 0; i < ss->n_results; i++) ss->sql_dists[i] = NAN;
+    }
+
+    Relation             heap = scan->heapRelation;
+    BlockNumber          nblocks = RelationGetNumberOfBlocks(heap);
+    IndexFetchTableData *fetch = table_index_fetch_begin(heap);
+    TupleTableSlot      *slot = table_slot_create(heap, NULL);
+    EState              *estate = CreateExecutorState();
+    ExprContext         *ecxt = GetPerTupleExprContext(estate);
+    ScanKey              order = &scan->orderByData[0];
+    bool                 has_expr = (RelationGetIndexExpressions(scan->indexRelation) != NIL);
+    IndexInfo           *info = has_expr ? BuildIndexInfo(scan->indexRelation) : NULL;
+    AttrNumber           attno = has_expr ? 0 : scan->indexRelation->rd_index->indkey.values[0];
+    IvfpqTieItem        *items = palloc((size_t) count * sizeof(IvfpqTieItem));
+
+    for (int i = 0; i < count; i++)
+    {
+        uint64_t tid = ss->tids[lo + i];
+        uint32_t blk; uint16_t off;
+        ItemPointerData htid;
+        bool again = false, isnull = true;
+        Datum val;
+
+        CHECK_FOR_INTERRUPTS();
+        items[i] = (IvfpqTieItem) {tid, ss->distances[lo + i], NAN, false};
+        if (tid >> 48) continue;
+        cuvs_tid_decode(tid, &blk, &off);
+        if (blk >= nblocks || !OffsetNumberIsValid(off) || off > MaxHeapTuplesPerPage) continue;
+        ItemPointerSet(&htid, blk, off);
+        table_index_fetch_reset(fetch);
+        if (!table_index_fetch_tuple(fetch, &htid, scan->xs_snapshot, slot, &again, NULL)) continue;
+
+        ResetExprContext(ecxt);
+        ecxt->ecxt_scantuple = slot;
+        MemoryContext old = MemoryContextSwitchTo(ecxt->ecxt_per_tuple_memory);
+        if (has_expr)
+        {
+            Datum vals[INDEX_MAX_KEYS]; bool nls[INDEX_MAX_KEYS];
+            FormIndexDatum(info, slot, estate, vals, nls);
+            val = vals[0]; isnull = nls[0];
+        }
+        else
+            val = slot_getattr(slot, attno, &isnull);
+        items[i].sql_dist = isnull ? NAN : DatumGetFloat8(
+            FunctionCall2Coll(&order->sk_func, order->sk_collation, val, order->sk_argument));
+        items[i].visible = true;
+        MemoryContextSwitchTo(old);
+    }
+
+    qsort(items, (size_t) count, sizeof(IvfpqTieItem), ivfpq_tie_cmp);
+    for (int i = 0; i < count; i++)
+    {
+        ss->tids[lo + i] = items[i].tid;
+        ss->distances[lo + i] = items[i].raw_dist;
+        ss->sql_dists[lo + i] = items[i].sql_dist;
+    }
+    if (cuvs_debug)
+        ereport(NOTICE, (errmsg("pg_cuvs: ivfpq tie_resolve lo=%d hi=%d heap_fetches=%d wide_err=%d",
+                                lo, hi, count, (ss->ivfpq_flags & CUVS_IVFPQ_REPLY_WIDE_ERR) ? 1 : 0)));
+
+    pfree(items); if (info) pfree(info);
+    table_index_fetch_end(fetch);
+    ExecDropSingleTupleTableSlot(slot);
+    FreeExecutorState(estate);
+    ss->sql_sorted_end = hi + 1;
 }
 
 static bool
@@ -12488,6 +12646,9 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
         int       k          = cuvs_k;
         uint32_t  metric     = cuvs_index_metric(scan->indexRelation);
         ss->metric           = metric;
+        ss->ivfpq_dim        = dim;
+        ss->ivfpq_flags      = 0;
+        ss->sql_sorted_end   = 0;
         uint32_t  n_probes   = (uint32_t) cuvs_ivfpq_n_probes;
         uint32_t  latency_us = 0;
 
@@ -12505,7 +12666,8 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
             cuvs_ivfpq_exact_rerank ? CUVS_IVFPQ_RERANK_ON : CUVS_IVFPQ_RERANK_OFF,
             ss->tids, ss->distances,
             &ss->n_results,
-            &latency_us);
+            &latency_us,
+            &ss->ivfpq_flags);
 
         if (rc != CUVS_STATUS_OK)
         {
@@ -12627,6 +12789,12 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
         return cuvs_scan_exact_continue_next(scan, ss, false,
                                              ss->n_results >= cuvs_k);
 
+    if ((ss->ivfpq_flags & CUVS_IVFPQ_REPLY_RERANKED) &&
+        ss->cur >= ss->sql_sorted_end &&
+        scan->numberOfOrderBys > 0 && scan->orderByData != NULL &&
+        !(scan->orderByData[0].sk_flags & SK_ISNULL))
+        ivfpq_resolve_sql_window(scan, ss);
+
     uint64_t tid = ss->tids[ss->cur];
     uint32_t blk;
     uint16_t offset;
@@ -12637,7 +12805,9 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
 
     if (scan->numberOfOrderBys > 0 && scan->xs_orderbyvals != NULL)
     {
-        double distance = cuvs_sql_distance(ss->metric, (double) ss->distances[ss->cur]);
+        double distance = (ss->sql_dists && !isnan(ss->sql_dists[ss->cur]))
+            ? ss->sql_dists[ss->cur]
+            : cuvs_sql_distance(ss->metric, (double) ss->distances[ss->cur]);
         if (!isnan(distance))
         {
             ss->cont_last_dist = distance;
