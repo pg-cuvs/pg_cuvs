@@ -26238,7 +26238,9 @@ handle_page_recovery_retire(int client_fd, const CuvsCmdFrame *cmd,
 }
 
 /* Per-RPC daemon wait upper bound (15 s). The PG backend retries up to 4
- * times with 100 ms backoff (~60.3 s combined foreground ceiling). */
+ * times with 100 ms backoff under a 60 s foreground retry budget (~60.3 s for
+ * GPU busy alone; up to ~75 s combined if a near-60 s heap-lock wait is
+ * followed by one 15 s daemon RPC). */
 static uint64_t
 page_recovery_wait_ms(void)
 {
