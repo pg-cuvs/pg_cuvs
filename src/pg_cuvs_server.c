@@ -478,6 +478,14 @@ typedef struct IndexEntry {
     CuvsIvfPqIndex  ivfpq_handle;       /* NULL if not loaded */
     int64_t         ivfpq_n_vecs;       /* corpus size (mirrors n_vecs) */
     size_t          ivfpq_vram_bytes;   /* estimated VRAM for IVF-PQ PQ codes */
+    /* WBS 1.3.26: daemon exact rerank over .vectors sidecar */
+    int             ivfpq_vec_fd_plus1; /* 0 = closed; >0 => open O_RDONLY fd = val - 1 */
+    struct stat     ivfpq_vec_st;
+    struct stat     ivfpq_tids_st;
+    uint32_t        ivfpq_vec_tids_crc;
+    int             ivfpq_vec_valid;    /* 1 iff cached fd validated against .tids */
+    uint64_t        ivfpq_rerank_count; /* searches reranked via .vectors */
+    char            ivfpq_dir[256];     /* artifact directory for .vectors/.tids */
     /* 3Q: streaming update counters */
     int64_t         n_extended;         /* vectors added via EXTEND since last build/compact */
     /* 4C: compaction observability */
@@ -585,6 +593,7 @@ reset_entry_stats(IndexEntry *e)
     e->xlog_rows          = 0;
     e->xlog_replayed_synced = 0;
     e->xlog_broken        = false;
+    e->ivfpq_rerank_count = 0;
 }
 
 /* Count one completed search. Caller MUST hold g_index_mutex. */
@@ -3316,8 +3325,9 @@ relfilenode_file_path(char *out, size_t outlen,
 #define ART_SHARDS  0x04u   /* the manifest when shards_from == 0, and the .sNNN.cagra graphs from shards_from up */
 #define ART_IVFPQ   0x08u
 #define ART_HNSW    0x10u
+#define ART_VECTORS 0x20u
 #define ART_REMOVED_BY_BUILD_CAGRA   (ART_STALE | ART_SHARDS | ART_IVFPQ | ART_HNSW)
-#define ART_REMOVED_BY_BUILD_SHARDED (ART_STALE | ART_CAGRA | ART_SHARDS | ART_IVFPQ | ART_HNSW)
+#define ART_REMOVED_BY_BUILD_SHARDED (ART_STALE | ART_CAGRA | ART_SHARDS | ART_IVFPQ | ART_HNSW | ART_VECTORS)
 #define ART_REMOVED_BY_BUILD_FLAT    (ART_STALE | ART_CAGRA | ART_SHARDS | ART_IVFPQ | ART_HNSW)
 #define ART_REMOVED_BY_BUILD_IVFPQ   (ART_STALE | ART_CAGRA | ART_SHARDS | ART_HNSW)
 static void
@@ -3348,6 +3358,7 @@ remove_other_kind_artifacts(const char *dir, uint32_t db, uint32_t idx, unsigned
         unlink(p);
     }
     if (what & ART_IVFPQ)  { ivfpq_file_path(p, sizeof(p), dir, db, idx); unlink(p); }
+    if (what & ART_VECTORS){ vectors_file_path(p, sizeof(p), dir, db, idx); unlink(p); }
     if (what & ART_HNSW)
     {
         hnsw_file_path(p, sizeof(p), dir, db, idx);
@@ -4765,6 +4776,139 @@ stat_mtime_ns(const struct stat *st)
     return (int64_t) st->st_mtim.tv_sec * 1000000000LL + (int64_t) st->st_mtim.tv_nsec;
 }
 
+/* WBS 1.3.26: helpers for IVF-PQ exact rerank over the build-time .vectors sidecar. */
+static const char *
+ivfpq_entry_dir(const IndexEntry *e)
+{
+    return (e && e->ivfpq_dir[0]) ? e->ivfpq_dir : g_index_dir;
+}
+
+static void
+ivfpq_close_vectors_fd(IndexEntry *e)
+{
+    if (e->ivfpq_vec_fd_plus1 > 0)
+        close(e->ivfpq_vec_fd_plus1 - 1);
+    e->ivfpq_vec_fd_plus1 = 0;
+    e->ivfpq_vec_valid    = 0;
+}
+
+static int
+ivfpq_stat_same(const struct stat *a, const struct stat *b)
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+           a->st_size == b->st_size &&
+           stat_mtime_ns(a) == stat_mtime_ns(b) &&
+           a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
+           a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+
+static int
+ivfpq_vectors_header_ok(const CuvsVectorsHeader *vh, off_t file_size,
+                        int64_t expect_n, uint32_t expect_dim,
+                        uint32_t expect_metric, uint32_t expect_tids_crc)
+{
+    if (vh->magic != CUVS_VECTORS_MAGIC || vh->version != CUVS_VECTORS_VERSION ||
+        vh->reserved != 0 ||
+        vh->n_vecs <= 0 || vh->n_vecs > CUVS_TIDS_MAX_VECS ||
+        vh->dim == 0 || vh->dim > CUVS_VECTORS_MAX_DIM ||
+        vh->base_tids_crc32 != expect_tids_crc)
+        return 0;
+    if (expect_n > 0 &&
+        (vh->n_vecs != expect_n || vh->dim != expect_dim || vh->metric != expect_metric))
+        return 0;
+    uint64_t elems = (uint64_t)vh->n_vecs * (uint64_t)vh->dim;
+    if (elems / (uint64_t)vh->dim != (uint64_t)vh->n_vecs ||
+        elems > (UINT64_MAX - sizeof(CuvsVectorsHeader)) / sizeof(float))
+        return 0;
+    return file_size >= 0 &&
+           (uint64_t)file_size == sizeof(CuvsVectorsHeader) + elems * sizeof(float);
+}
+
+/* Open and validate .vectors against the sibling .tids header in `dir`.
+ * Returns open O_RDONLY fd on success, -1 on any mismatch/absence. */
+static int
+ivfpq_open_valid_vectors(const char *dir, uint32_t db, uint32_t idx,
+                         int64_t expect_n, uint32_t expect_dim, uint32_t expect_metric,
+                         struct stat *vst_out, struct stat *tst_out, uint32_t *crc_out)
+{
+    char tpath[512], vpath[512];
+    tids_file_path(tpath, sizeof(tpath), dir, db, idx);
+    vectors_file_path(vpath, sizeof(vpath), dir, db, idx);
+
+    int tfd = open(tpath, O_RDONLY | O_CLOEXEC);
+    if (tfd < 0) return -1;
+    struct stat tst;
+    CuvsTidsHeader th;
+    int tok = (fstat(tfd, &tst) == 0 && S_ISREG(tst.st_mode) &&
+               pread(tfd, &th, sizeof(th), 0) == (ssize_t)sizeof(th) &&
+               th.magic == CUVS_TIDS_MAGIC && th.version == CUVS_TIDS_VERSION);
+    close(tfd);
+    if (!tok) return -1;
+
+    int vfd = open(vpath, O_RDONLY | O_CLOEXEC);
+    if (vfd < 0) return -1;
+    struct stat vst;
+    CuvsVectorsHeader vh;
+    int64_t en = expect_n > 0 ? expect_n : th.n_vecs;
+    uint32_t ed = expect_n > 0 ? expect_dim : th.dim;
+    uint32_t em = expect_n > 0 ? expect_metric : th.metric;
+    if (fstat(vfd, &vst) != 0 || !S_ISREG(vst.st_mode) ||
+        pread(vfd, &vh, sizeof(vh), 0) != (ssize_t)sizeof(vh) ||
+        !ivfpq_vectors_header_ok(&vh, vst.st_size, en, ed, em, th.body_crc32))
+    {
+        close(vfd);
+        return -1;
+    }
+    if (vst_out) *vst_out = vst;
+    if (tst_out) *tst_out = tst;
+    if (crc_out) *crc_out = th.body_crc32;
+    return vfd;
+}
+
+static int
+ivfpq_validate_vectors_locked(IndexEntry *e)
+{
+    const char *dir = ivfpq_entry_dir(e);
+    char vpath[512], tpath[512];
+    struct stat vst, tst;
+    vectors_file_path(vpath, sizeof(vpath), dir, e->db_oid, e->index_oid);
+    tids_file_path(tpath, sizeof(tpath), dir, e->db_oid, e->index_oid);
+    if (stat(vpath, &vst) != 0 || !S_ISREG(vst.st_mode) ||
+        stat(tpath, &tst) != 0 || !S_ISREG(tst.st_mode))
+    {
+        ivfpq_close_vectors_fd(e);
+        return 0;
+    }
+    if (e->ivfpq_vec_valid && e->ivfpq_vec_fd_plus1 > 0 &&
+        ivfpq_stat_same(&vst, &e->ivfpq_vec_st) &&
+        ivfpq_stat_same(&tst, &e->ivfpq_tids_st))
+    {
+        CuvsVectorsHeader vh;
+        if (pread(e->ivfpq_vec_fd_plus1 - 1, &vh, sizeof(vh), 0) == (ssize_t)sizeof(vh) &&
+            ivfpq_vectors_header_ok(&vh, vst.st_size, e->n_vecs, e->dim, e->metric,
+                                    e->ivfpq_vec_tids_crc))
+            return 1;
+    }
+    ivfpq_close_vectors_fd(e);
+    int fd = ivfpq_open_valid_vectors(dir, e->db_oid, e->index_oid,
+                                      e->n_vecs, e->dim, e->metric,
+                                      &e->ivfpq_vec_st, &e->ivfpq_tids_st,
+                                      &e->ivfpq_vec_tids_crc);
+    if (fd < 0) return 0;
+    e->ivfpq_vec_fd_plus1 = fd + 1;
+    e->ivfpq_vec_valid    = 1;
+    return 1;
+}
+
+static int
+ivfpq_not_resident_vectors_valid(uint32_t db, uint32_t idx)
+{
+    int fd = ivfpq_open_valid_vectors(g_index_dir, db, idx, 0, 0, 0, NULL, NULL, NULL);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
+}
+
 /* Phase 3L: make e's resident main brute-force index match the current base
  * and the requested precision. Lazily built from the `.vectors` sidecar.
  * Leaves main_bf_idx == NULL (so the caller fails closed with NO_VECTORS) when
@@ -6172,6 +6316,9 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
     e->ivfpq_handle = ivfpq_handle;
     e->ivfpq_n_vecs = ivfpq_handle ? n_vecs : 0;
     e->ivfpq_vram_bytes = ivfpq_handle ? needed : 0;
+    e->ivfpq_vec_fd_plus1 = 0;
+    e->ivfpq_vec_valid = 0;
+    e->ivfpq_dir[0] = '\0';
     e->tids         = tids;
     build_rev_tid_map(e);   /* 3O: TID → item_id reverse map */
     e->vram_bytes  = needed;
@@ -6201,6 +6348,11 @@ load_index(uint32_t db_oid, uint32_t index_oid, CuvsRequester rq)
     /* I-FC (ii): just loaded from the files. Only CAGRA single is ever saved
      * by eviction; other kinds keep 0 (unused). */
     e->file_current = handle != NULL;
+    if (ivfpq_handle)
+    {
+        snprintf(e->ivfpq_dir, sizeof(e->ivfpq_dir), "%s", io_dir);
+        (void) ivfpq_validate_vectors_locked(e);
+    }
     if (handle && metric == CUVS_METRIC_L2)
         extra_search_attest_directory(e, root);
     if (handle)
@@ -11729,6 +11881,8 @@ entry_release(IndexEntry *e)
         cuvs_cagra_free(e->handle, e->gpu_device_id);
     e->handle = NULL;
     if (e->ivfpq_handle) { cuvs_ivfpq_free(e->ivfpq_handle, e->gpu_device_id); e->ivfpq_handle = NULL; }
+    ivfpq_close_vectors_fd(e);
+    e->ivfpq_dir[0] = '\0';
     if (e->hnsw_idx)     { cuvs_hnsw_free(e->hnsw_idx); e->hnsw_idx = NULL; }
     free(e->tids);         e->tids         = NULL;
     free(e->rev_tids);     e->rev_tids     = NULL;
@@ -11761,6 +11915,8 @@ entry_detach(IndexEntry *e, IndexEntry *old)
     e->main_bf_mtime = 0;      e->main_bf_generation = 0;
     e->rev_tids = NULL;        e->rev_item_ids = NULL;
     e->hnsw_idx = NULL;        e->ivfpq_handle = NULL;
+    e->ivfpq_vec_fd_plus1 = 0; e->ivfpq_vec_valid = 0;
+    e->ivfpq_rerank_count = 0; e->ivfpq_dir[0] = '\0';
     e->file_current = 0;       /* CK-37: the caller sets it again for the new build */
 }
 
@@ -19226,17 +19382,39 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
         return;
     }
     memcpy(new_tids, tids_in, tid_bytes);
-    munmap(mem, total);
+    uint32_t tids_gen = cuvs_crc32(new_tids, tid_bytes);
 
     const char *save_dir = (index_dir[0] != '\0') ? index_dir : g_index_dir;
     mkdir(save_dir, 0700);
 
     char tids_final[512], tids_tmp[576];
     char ivfpq_final[512], ivfpq_tmp[576];
+    char vecs_final[512], vecs_tmp[576];
     tids_file_path(tids_final, sizeof(tids_final), save_dir, cmd->db_oid, cmd->index_oid);
     ivfpq_file_path(ivfpq_final, sizeof(ivfpq_final), save_dir, cmd->db_oid, cmd->index_oid);
+    vectors_file_path(vecs_final, sizeof(vecs_final), save_dir, cmd->db_oid, cmd->index_oid);
     snprintf(tids_tmp,  sizeof(tids_tmp),  "%s.tmp", tids_final);
     snprintf(ivfpq_tmp, sizeof(ivfpq_tmp), "%s.tmp", ivfpq_final);
+    snprintf(vecs_tmp,  sizeof(vecs_tmp),  "%s.tmp", vecs_final);
+
+    /* WBS 1.3.26: persist .vectors (same format as flat/cagra) while corpus is mapped. */
+    {
+        FILE *vf = fopen(vecs_tmp, "wb");
+        int vok = (vf != NULL);
+        if (vok) fchmod_sidecar(vf, vecs_tmp);
+        if (vok && cuvs_vectors_write(vf, cmd->n_vecs, cmd->dim, cmd->metric, tids_gen, vecs) != 0)
+            vok = 0;
+        if (vok && fflush(vf) != 0) vok = 0;
+        if (vok && fsync(fileno(vf)) != 0) vok = 0;
+        if (vf && fclose(vf) != 0) vok = 0;
+        if (!vok)
+        {
+            LOG_ERROR("[handle_build_ivfpq] .vectors persist FAILED\n");
+            goto persist_fail;
+        }
+    }
+    munmap(mem, total);
+    mem = MAP_FAILED;
 
     if (write_tids_atomic(tids_tmp, cmd->n_vecs, cmd->dim, cmd->metric, new_tids) != 0)
         goto persist_fail;
@@ -19261,9 +19439,15 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
         if (prior)
             prior->shard_base_published = false;
     }
+    if (rename(vecs_tmp, vecs_final) != 0)
+    {
+        unlink(tids_final);
+        goto persist_fail;
+    }
     if (rename(ivfpq_tmp, ivfpq_final) != 0)
     {
         unlink(tids_final);
+        unlink(vecs_final);
         goto persist_fail;
     }
 
@@ -19301,6 +19485,8 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
             existing->last_search_mode = 5; /* ivfpq */
             reset_entry_stats(existing);
             existing->n_extended = 0;
+            snprintf(existing->ivfpq_dir, sizeof(existing->ivfpq_dir), "%s", save_dir);
+            (void) ivfpq_validate_vectors_locked(existing);
             build_rev_tid_map(existing);
             entry_release(&old_build);
         }
@@ -19335,6 +19521,8 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
             e->ivfpq_handle    = new_handle;
             e->ivfpq_n_vecs    = cmd->n_vecs;
             e->ivfpq_vram_bytes = needed;
+            e->ivfpq_vec_fd_plus1 = 0;
+            e->ivfpq_vec_valid = 0;
             e->tids            = new_tids;
             e->vram_bytes      = needed;
             e->last_search     = time(NULL);
@@ -19360,6 +19548,8 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
             e->n_extended      = 0;   /* I3-B defect 3: reused slot */
             e->compact_count   = 0;
             e->last_compact_at = 0;
+            snprintf(e->ivfpq_dir, sizeof(e->ivfpq_dir), "%s", save_dir);
+            (void) ivfpq_validate_vectors_locked(e);
             build_rev_tid_map(e);
         }
     }
@@ -19375,12 +19565,162 @@ handle_build_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
     return;
 
 persist_fail:
+    if (mem != MAP_FAILED) munmap(mem, total);
     cuvs_ivfpq_free(new_handle, target_gpu);
     free(new_tids);
     unlink(tids_tmp);
+    unlink(vecs_tmp);
     unlink(ivfpq_tmp);
     pthread_mutex_unlock(&g_index_mutex);
     send_error_code(client_fd, CUVS_STATUS_PERSIST_FAILED, "IVF-PQ disk persist failed");
+}
+
+/* WBS 1.3.26: exact distance accumulation matching pgvector 0.8.7 float32 loops.
+ * sort_key is ascending SQL ORDER BY distance (NaN sorted last); raw_dist is
+ * on the cuVS scale (squared L2, cosine distance, or raw +dot for IP). */
+typedef struct IvfpqRerankCand {
+    double   sort_key;
+    float    raw_dist;
+    uint64_t tid;
+} IvfpqRerankCand;
+
+static void
+ivfpq_exact_distance_pgvec(uint32_t metric, const float *q, const float *v,
+                           uint32_t dim, double *sort_key_out, float *raw_dist_out)
+{
+    if (metric == CUVS_METRIC_IP)
+    {
+        float dot = 0.0f;
+        for (uint32_t j = 0; j < dim; j++)
+            dot += q[j] * v[j];
+        *raw_dist_out = dot;
+        *sort_key_out = -(double)dot;
+        return;
+    }
+    if (metric == CUVS_METRIC_COSINE)
+    {
+        float dot = 0.0f, nq = 0.0f, nv = 0.0f;
+        for (uint32_t j = 0; j < dim; j++)
+        {
+            dot += q[j] * v[j];
+            nq  += q[j] * q[j];
+            nv  += v[j] * v[j];
+        }
+        double denom = sqrt((double)nq * (double)nv);
+        double dist;
+        if (denom == 0.0 || isnan(denom))
+        {
+            dist = NAN;
+        }
+        else
+        {
+            double sim = (double)dot / denom;
+            if (sim > 1.0) sim = 1.0;
+            else if (sim < -1.0) sim = -1.0;
+            dist = 1.0 - sim;
+        }
+        *sort_key_out = dist;
+        *raw_dist_out = (float)dist;
+        return;
+    }
+    /* CUVS_METRIC_L2: squared L2 matching pgvector VectorL2SquaredDistance */
+    float sum = 0.0f;
+    for (uint32_t j = 0; j < dim; j++)
+    {
+        float d = q[j] - v[j];
+        sum += d * d;
+    }
+    *raw_dist_out = sum;
+    *sort_key_out = (double)sum;
+}
+
+static int
+ivfpq_rerank_cmp(const void *pa, const void *pb)
+{
+    const IvfpqRerankCand *a = (const IvfpqRerankCand *)pa;
+    const IvfpqRerankCand *b = (const IvfpqRerankCand *)pb;
+    int an = isnan(a->sort_key);
+    int bn = isnan(b->sort_key);
+    if (an != bn) return an ? 1 : -1;
+    if (!an)
+    {
+        if (a->sort_key < b->sort_key) return -1;
+        if (a->sort_key > b->sort_key) return 1;
+    }
+    return (a->tid > b->tid) - (a->tid < b->tid);
+}
+
+static int
+ivfpq_pread_all(int fd, void *buf, size_t len, off_t off)
+{
+    char *p = (char *)buf;
+    size_t rem = len;
+    while (rem > 0)
+    {
+        ssize_t n = pread(fd, p, rem, off);
+        if (n < 0)
+        {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0)
+            return -1;
+        p   += (size_t)n;
+        rem -= (size_t)n;
+        off += (off_t)n;
+    }
+    return 0;
+}
+
+/* Recompute exact distances for results[0..n_valid-1] from vec_fd and re-sort
+ * in place. Leaves results untouched and returns -1 on any allocation/IO error. */
+static int
+ivfpq_rerank_candidates(int vec_fd, uint32_t dim, uint32_t metric, int64_t n_vecs,
+                        const float *query, const int64_t *item_ids,
+                        CuvsResult *results, int n_valid)
+{
+    if (n_valid <= 0)
+        return 0;
+    size_t row_bytes = (size_t)dim * sizeof(float);
+    float *vec_buf = malloc(row_bytes);
+    IvfpqRerankCand *cands = malloc((size_t)n_valid * sizeof(*cands));
+    if (!vec_buf || !cands)
+    {
+        free(vec_buf);
+        free(cands);
+        return -1;
+    }
+
+    for (int i = 0; i < n_valid; i++)
+    {
+        int64_t id = item_ids[i];
+        if (id < 0 || id >= n_vecs)
+        {
+            free(vec_buf);
+            free(cands);
+            return -1;
+        }
+        off_t off = (off_t)(sizeof(CuvsVectorsHeader) + (uint64_t)id * (uint64_t)row_bytes);
+        if (ivfpq_pread_all(vec_fd, vec_buf, row_bytes, off) != 0)
+        {
+            free(vec_buf);
+            free(cands);
+            return -1;
+        }
+        cands[i].tid = results[i].tid;
+        ivfpq_exact_distance_pgvec(metric, query, vec_buf, dim,
+                                   &cands[i].sort_key, &cands[i].raw_dist);
+    }
+
+    qsort(cands, (size_t)n_valid, sizeof(*cands), ivfpq_rerank_cmp);
+    for (int i = 0; i < n_valid; i++)
+    {
+        results[i].tid      = cands[i].tid;
+        results[i].distance = cands[i].raw_dist;
+    }
+    free(vec_buf);
+    free(cands);
+    return 0;
 }
 
 /* ----------------------------------------------------------------
@@ -19486,6 +19826,7 @@ handle_search_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
 
     CuvsSearchResult *raw = malloc((size_t)(k > 0 ? k : 1) * sizeof(CuvsSearchResult));
     CuvsResult       *results = malloc((size_t)(k > 0 ? k : 1) * sizeof(CuvsResult));
+    int64_t          *item_ids = malloc((size_t)(k > 0 ? k : 1) * sizeof(int64_t));
     if (raw)
     {
         /* cuvs_ivfpq_search now pads slots the corpus cannot fill (TAIL
@@ -19495,9 +19836,9 @@ handle_search_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
         for (int i = 0; i < k; i++)
             raw[i].item_id = -1;
     }
-    if (!raw || !results)
+    if (!raw || !results || !item_ids)
     {
-        free(raw); free(results);
+        free(raw); free(results); free(item_ids);
         munmap(query, vec_bytes);
         pthread_mutex_unlock(&g_index_mutex);
         send_error(client_fd, "malloc failed");
@@ -19507,7 +19848,6 @@ handle_search_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
     uint32_t n_probes = cmd->n_probes ? cmd->n_probes : 64;
     int sret = cuvs_ivfpq_search(e->ivfpq_handle, query, (int)cmd->dim, k,
                                   n_probes, raw, (int)e->gpu_device_id);
-    munmap(query, vec_bytes);
 
     int n_valid = 0;
     if (sret == 0)
@@ -19517,23 +19857,58 @@ handle_search_ivfpq(int client_fd, const CuvsCmdFrame *cmd)
             int64_t item_id = raw[i].item_id;
             if (item_id < 0 || item_id >= e->n_vecs)
                 continue;
+            item_ids[n_valid]         = item_id;
             results[n_valid].tid      = e->tids[item_id];
             results[n_valid].distance = raw[i].distance;
             n_valid++;
         }
     }
 
+    uint32_t dim = e->dim;
+    uint32_t metric = e->metric;
+    int64_t  n_vecs = e->n_vecs;
+    int      rerank_fd = -1;
+    if (sret == 0 && cmd->search_mode != CUVS_IVFPQ_RERANK_OFF &&
+        n_valid > 0 && ivfpq_validate_vectors_locked(e))
+    {
+        rerank_fd = dup(e->ivfpq_vec_fd_plus1 - 1);
+    }
+
+    pthread_mutex_unlock(&g_index_mutex);
+
+    int reranked = 0;
+    int rerank_io_err = 0;
+    if (rerank_fd >= 0)
+    {
+        if (ivfpq_rerank_candidates(rerank_fd, dim, metric, n_vecs,
+                                    query, item_ids, results, n_valid) == 0)
+            reranked = 1;
+        else
+            rerank_io_err = 1;
+        close(rerank_fd);
+    }
+    munmap(query, vec_bytes);
+    free(item_ids);
+
     clock_gettime(CLOCK_MONOTONIC, &t1);
     uint32_t latency_us = (uint32_t)(
         (t1.tv_sec - t0.tv_sec) * 1000000 +
         (t1.tv_nsec - t0.tv_nsec) / 1000);
 
-    e->last_search      = time(NULL);
-    e->last_search_mode = 5; /* ivfpq */
-    record_search_stat(e, sret == 0 ? CUVS_STATUS_OK : CUVS_STATUS_ERROR, latency_us, NULL);
-    e->last_requested_k = cmd->k;
-    e->last_returned_k  = (uint32_t)n_valid;
-
+    pthread_mutex_lock(&g_index_mutex);
+    IndexEntry *e2 = find_index(cmd->db_oid, cmd->index_oid);
+    if (e2 && e2->ivfpq_handle)
+    {
+        e2->last_search      = time(NULL);
+        e2->last_search_mode = 5; /* ivfpq */
+        record_search_stat(e2, sret == 0 ? CUVS_STATUS_OK : CUVS_STATUS_ERROR, latency_us, NULL);
+        e2->last_requested_k = cmd->k;
+        e2->last_returned_k  = (uint32_t)n_valid;
+        if (reranked)
+            e2->ivfpq_rerank_count++;
+        if (rerank_io_err)
+            ivfpq_close_vectors_fd(e2);
+    }
     pthread_mutex_unlock(&g_index_mutex);
 
     free(raw);
@@ -21925,13 +22300,15 @@ warmup_state_name(WarmupState w)
 
 static void
 index_status_row(TextBuf *b, uint32_t db, uint32_t idx, const char *state,
-                 const char *kind, const IndexEntry *e, const char *warm)
+                 const char *kind, IndexEntry *e, const char *warm)
 {
     const EvictHistory *h = evict_history(db, idx, 0);
     CuvsEvictParams pp = evict_params_now();
     time_t now = time(NULL);
     long long protect_until = 0;
     int eligible = 0;
+    int rerank_avail = -1;
+    long long rerank_count = -1;
     if (e)
     {
         CuvsEvictCand c = entry_cand(e, entry_home_gpu(e));
@@ -21940,11 +22317,24 @@ index_status_row(TextBuf *b, uint32_t db, uint32_t idx, const char *state,
             protect_until = (long long)e->last_search +
                 cuvs_evict_protect_s(e->hits, pp.t_min_s, pp.bonus_s, pp.hits_cap);
     }
+    if (kind && strcmp(kind, "ivfpq") == 0)
+    {
+        if (e)
+        {
+            rerank_avail = ivfpq_validate_vectors_locked(e) ? 1 : 0;
+            rerank_count = (long long)e->ivfpq_rerank_count;
+        }
+        else
+        {
+            rerank_avail = ivfpq_not_resident_vectors_valid(db, idx) ? 1 : 0;
+        }
+    }
     tb_printf(b, "%u\t%u\t%s\t%s\t%d\t%zu\t%lld\t%lld\t%u\t%d\t%d\t%lld\t%d\t%s\t%d\t%lld\t%s\t"
                  "%llu\t%lld\t%s\t%d\t%llu"
                  /* I3-E: dataset_attached = -1 (NULL). No wrapper API reads a
                   * loaded CAGRA handle's attach state yet (later stage). */
-                 "\t-1\n",
+                 "\t-1"
+                 "\t%d\t%lld\n",
               db, idx, state, kind,
               e ? entry_home_gpu(e) : -1,
               e ? entry_total_bytes(e) : (size_t)0,
@@ -21963,7 +22353,8 @@ index_status_row(TextBuf *b, uint32_t db, uint32_t idx, const char *state,
               h && h->last_evict_reason >= 0
                   ? cuvs_evict_reason_name((CuvsEvictReason)h->last_evict_reason) : "",
               h ? h->last_build_self_replace : -1,
-              h ? (unsigned long long)h->last_build_unloaded : 0ULL);
+              h ? (unsigned long long)h->last_build_unloaded : 0ULL,
+              rerank_avail, rerank_count);
 }
 
 static const char *
@@ -21988,7 +22379,7 @@ page_status_row(TextBuf *b, const PageCagraGraph *page)
     /* Keep the v6 columns. A page graph has no legacy warmup state; report
      * the incarnation there so the resident generations can be distinguished. */
     tb_printf(b, "%u\t%u\tresident\tpage_cagra\t%d\t%zu\t%lld\t%lld\t%u\t%d\t0\t%lld\t%d"
-                 "\tnone\t1\t0\tincarnation:%016llx\t0\t0\t\t-1\t0\t1\n",
+                 "\tnone\t1\t0\tincarnation:%016llx\t0\t0\t\t-1\t0\t1\t-1\t-1\n",
               page->db_oid, page->index_oid, page->gpu,
               page_pin_bytes(page),
               (long long) page->last_search, (long long) page->loaded_at, page->hits,
@@ -22012,11 +22403,12 @@ static void
 handle_index_status(int client_fd)
 {
     TextBuf b = {0};
-    tb_printf(&b, "%s%s\n", CUVS_INDEX_STATUS_COLS, CUVS_INDEX_STATUS_COLS_I3E);
+    tb_printf(&b, "%s%s%s\n", CUVS_INDEX_STATUS_COLS, CUVS_INDEX_STATUS_COLS_I3E,
+              CUVS_INDEX_STATUS_COLS_RERANK);
     pthread_mutex_lock(&g_index_mutex);
     for (int i = 0; i < g_n_indexes; i++)
     {
-        const IndexEntry *e = &g_indexes[i];
+        IndexEntry *e = &g_indexes[i];
         if (e->valid)
             index_status_row(&b, e->db_oid, e->index_oid, "resident", entry_kind(e), e,
                              warmup_state_name(e->warmup_state));
@@ -22049,7 +22441,7 @@ handle_index_status(int client_fd)
                              : strcmp(tail, "vectors") == 0 ? "flat" : NULL;
             if (!kind || key_known(db, idx))
                 continue;
-            /* a cagra index also writes .vectors: report it once, as cagra */
+            /* a cagra/sharded/ivfpq index may also write .vectors: report it once */
             if (strcmp(kind, "flat") == 0)
             {
                 char p[512];
@@ -22058,6 +22450,9 @@ handle_index_status(int client_fd)
                 if (stat(p, &st) == 0)
                     continue;
                 shards_manifest_path(p, sizeof(p), g_index_dir, db, idx);
+                if (stat(p, &st) == 0)
+                    continue;
+                ivfpq_file_path(p, sizeof(p), g_index_dir, db, idx);
                 if (stat(p, &st) == 0)
                     continue;
             }

@@ -47,7 +47,7 @@ DATA           = sql/pg_cuvs--0.1.0.sql \
                  sql/pg_cuvs--0.9.5--0.9.6.sql \
                  sql/pg_cuvs--0.9.6.sql
 MODULE_big     = pg_cuvs
-REGRESS        = smoke upgrade_path partial_preflight partial_preflight_hnsw cpu_fallback edge_cases cpu_hnsw_fallback build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing cover_insert_shift hnsw_insert_shift hnsw_layer_status hnsw_build_m hnsw_build_ef hnsw_source_conversion hnsw_source_maintenance hnsw_source_conversion_file pg_cuvs_hnsw metrics brute_force brute_force_after_extend brute_force_after_compact pg_cuvs_batch reloption_dir gc_orphans release_hardening pending_delta delta_recall build_params variable_dimension_build drop_subxact partition_prune filter_comparison prefilter_short_fill_guard ivfpq_smoke ivfpq_drop_release empty_build_stale truncate_write build_identity build_identity_legacy build_identity_hnsw cagra_streaming cagra_dynbatch cagra_search_params cagra_graph_degree auto_compact extend_vram_fallback stream_bf_recall fallback_stat vram_accounting build_lock flat_smoke transient_bf hw_profile routing_golden routing_golden_measured multi_vector daemon_uid_owner unordered_scan no_limit_order_by no_limit_continuation null_query_vector build_cap_partial rmm_pool large_k_cagra rls_short_list rls_big_k rls_exact_ip rls_expr_index rls_expr_index_session rls_gpu_paths rls_exact_pass rls_exact_metrics rls_stats_visibility rls_reset_circuit admission_reject admission_reject_sharded compact_graph_degree compact_width_notice delta_cache_same_second delta_tail_merge shard_write_lock shard_refill shard_unsupported ivfpq_unsupported ivfflat_export flat_ivfpq_reindex_rollback legacy_reindex_savepoint_retry
+REGRESS        = smoke upgrade_path partial_preflight partial_preflight_hnsw cpu_fallback edge_cases cpu_hnsw_fallback build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing cover_insert_shift hnsw_insert_shift hnsw_layer_status hnsw_build_m hnsw_build_ef hnsw_source_conversion hnsw_source_maintenance hnsw_source_conversion_file pg_cuvs_hnsw metrics brute_force brute_force_after_extend brute_force_after_compact pg_cuvs_batch reloption_dir gc_orphans release_hardening pending_delta delta_recall build_params variable_dimension_build drop_subxact partition_prune filter_comparison prefilter_short_fill_guard ivfpq_smoke ivfpq_drop_release ivfpq_exact_rerank empty_build_stale truncate_write build_identity build_identity_legacy build_identity_hnsw cagra_streaming cagra_dynbatch cagra_search_params cagra_graph_degree auto_compact extend_vram_fallback stream_bf_recall fallback_stat vram_accounting build_lock flat_smoke transient_bf hw_profile routing_golden routing_golden_measured multi_vector daemon_uid_owner unordered_scan no_limit_order_by no_limit_continuation null_query_vector build_cap_partial rmm_pool large_k_cagra rls_short_list rls_big_k rls_exact_ip rls_expr_index rls_expr_index_session rls_gpu_paths rls_exact_pass rls_exact_metrics rls_stats_visibility rls_reset_circuit admission_reject admission_reject_sharded compact_graph_degree compact_width_notice delta_cache_same_second delta_tail_merge shard_write_lock shard_refill shard_unsupported ivfpq_unsupported ivfflat_export flat_ivfpq_reindex_rollback legacy_reindex_savepoint_retry
 REGRESS_OPTS   = --inputdir=test --outputdir=test
 
 # Tier-1 CI (CPU-reference shim, PGCUVS_CPU_SHIM=1) runs a SUBSET of REGRESS.
@@ -158,6 +158,7 @@ SERVER_PAGE_GPU_OBJ =
 # (ADR-067). cuvs_wrapper.h is the single GPU boundary, so nothing else changes.
 ifdef PGCUVS_CPU_SHIM
 WRAPPER_OBJ      = src/cuvs_wrapper_shim_cpu.o $(CUVS_FOLD_OBJ)
+WRAPPER_TEST_OBJ = src/cuvs_wrapper_shim_cpu_test.o $(CUVS_FOLD_OBJ)
 CUVS_SDK_PLAN_LINK =
 CUVS_SO_LINK     = -lm
 CUVS_SERVER_LINK = -lm
@@ -172,6 +173,7 @@ CUVS_FOLD_LINK = $(if $(CUVS_SDK_PLAN_LINK),,-fopenmp)
 CUVS_FOLD_SO_LINK = -lrmm
 endif
 WRAPPER_OBJ      = src/cuvs_wrapper.o $(CUVS_FOLD_OBJ)
+WRAPPER_TEST_OBJ = $(WRAPPER_OBJ)
 CUVS_SO_LINK     = -L$(CUVS_LIB) -lcuvs $(CUVS_FOLD_SO_LINK) -lcudart -Wl,-rpath,$(CUVS_LIB)
 CUVS_SERVER_LINK = -L$(CUVS_LIB) -lcuvs -lrmm -lcudart -Wl,-rpath,$(CUVS_LIB)
 # The wrapper expands RMM_LOG_* (rmm/mr/pool_memory_resource.hpp), which call
@@ -373,6 +375,10 @@ src/cuvs_hnsw_upper_server.o: src/cuvs_hnsw_upper.c src/cuvs_hnsw_upper.h
 src/cuvs_wrapper_shim_cpu.o: src/cuvs_wrapper_shim_cpu.c src/cuvs_wrapper.h src/cuvs_ipc.h
 	$(CC) -O2 -g -fPIC -I./src -std=gnu11 -c $< -o $@
 
+src/cuvs_wrapper_shim_cpu_test.o: src/cuvs_wrapper_shim_cpu.c src/cuvs_wrapper.h src/cuvs_ipc.h
+	$(CC) -O2 -g -fPIC -I./src -std=gnu11 -DCUVS_TEST_HOOKS -c $< -o $@
+EXTRA_CLEAN += src/cuvs_wrapper_shim_cpu_test.o
+
 src/cuvs_page_overlay_server.o: src/cuvs_page_overlay.c src/cuvs_page_overlay.h src/cuvs_ipc.h
 	$(CC) $(SERVER_CFLAGS) -c $< -o $@
 
@@ -425,7 +431,7 @@ src/cuvs_hnsw_upper_server_test.o: src/cuvs_hnsw_upper.c src/cuvs_hnsw_upper.h
 src/cuvs_page_overlay_server_test.o: src/cuvs_page_overlay.c src/cuvs_page_overlay.h src/cuvs_ipc.h
 	$(CC) $(SERVER_TEST_CFLAGS) -c $< -o $@
 
-$(SERVER_TEST_BIN): src/pg_cuvs_server_test.o src/cuvs_ipc_server_test.o src/cuvs_util_server_test.o src/cuvs_replay_digest_server_test.o src/cuvs_objstore_server_test.o src/cuvs_build_corpus_server_test.o src/cuvs_cache_policy_server_test.o src/cuvs_peak_meter_server_test.o src/cuvs_hnsw_upper_server_test.o src/cuvs_page_overlay_server_test.o $(WRAPPER_OBJ) $(SERVER_PAGE_GPU_OBJ)
+$(SERVER_TEST_BIN): src/pg_cuvs_server_test.o src/cuvs_ipc_server_test.o src/cuvs_util_server_test.o src/cuvs_replay_digest_server_test.o src/cuvs_objstore_server_test.o src/cuvs_build_corpus_server_test.o src/cuvs_cache_policy_server_test.o src/cuvs_peak_meter_server_test.o src/cuvs_hnsw_upper_server_test.o src/cuvs_page_overlay_server_test.o $(WRAPPER_TEST_OBJ) $(SERVER_PAGE_GPU_OBJ)
 	$(CXX) -o $@ $^ $(SERVER_LDFLAGS)
 
 server-test: $(SERVER_TEST_BIN)
@@ -712,6 +718,19 @@ test-ivfpq-resident-format: test/unit/test_ivfpq_resident_format.c src/cuvs_ivfp
 	./$@
 EXTRA_CLEAN += test-ivfpq-resident-format
 .PHONY: test-ivfpq-resident-format
+
+ifeq ($(shell uname -s),Linux)
+test-unit: test-ivfpq-exact-rerank
+endif
+test-ivfpq-exact-rerank: test/unit/test_ivfpq_exact_rerank.c src/pg_cuvs_server.c src/cuvs_wrapper_shim_cpu.c src/cuvs_status_text.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c $(wildcard src/*.h)
+	$(CC) -std=gnu11 -O1 -DPGCUVS_CPU_SHIM -DCUVS_TEST_HOOKS -ffunction-sections -fdata-sections -I src \
+		test/unit/test_ivfpq_exact_rerank.c src/cuvs_ipc.c src/cuvs_util.c src/cuvs_replay_digest.c \
+		src/cuvs_status_text.c src/cuvs_objstore.c src/cuvs_build_corpus.c src/cuvs_wrapper_shim_cpu.c \
+		src/cuvs_cache_policy.c src/cuvs_peak_meter.c src/cuvs_page_overlay.c src/cuvs_hnsw_upper.c \
+		-Wl,--gc-sections -lm -lpthread -lcurl -lssl -lcrypto $(TEST_RT_LIB) -o $@
+	./$@
+EXTRA_CLEAN += test-ivfpq-exact-rerank
+.PHONY: test-ivfpq-exact-rerank
 
 test-admission-contract: test/unit/test_admission_contract.c test/unit/admission_measured_peaks.inc \
                          src/cuvs_admission_contract.h \

@@ -1788,7 +1788,10 @@ int cuvs_ipc_train_ivfflat(
     uint32_t    *labels_out
 );
 
-/* 3P: IVF-PQ search. */
+/* 3P: IVF-PQ search (search_mode carries CUVS_IVFPQ_RERANK_*). */
+#define CUVS_IVFPQ_RERANK_ON  0u
+#define CUVS_IVFPQ_RERANK_OFF 1u
+
 int cuvs_ipc_search_ivfpq(
     const char   *socket_path,
     uint32_t      db_oid,
@@ -1798,6 +1801,7 @@ int cuvs_ipc_search_ivfpq(
     int           k,
     uint32_t      metric,
     uint32_t      n_probes,
+    uint32_t      rerank_mode,
     uint64_t     *tids_out,
     float        *dist_out,
     int          *n_out,
@@ -1943,6 +1947,9 @@ int cuvs_ipc_inject_build_oom(
 #define CUVS_MEMORY_STATUS_NCOLS_I3E 20
 #define CUVS_INDEX_STATUS_COLS_I3E "\tdataset_attached"
 #define CUVS_INDEX_STATUS_NCOLS_I3E 1
+/* WBS 1.3.26 (append-only, after I3-E): IVF-PQ exact rerank observability. */
+#define CUVS_INDEX_STATUS_COLS_RERANK "\texact_rerank_available\texact_rerank_count"
+#define CUVS_INDEX_STATUS_NCOLS_RERANK 2
 
 /* Manual op: returns CUVS_STATUS_*; msg receives the daemon's text. */
 int cuvs_ipc_manual(const char *socket_path, uint32_t op, uint32_t db_oid,

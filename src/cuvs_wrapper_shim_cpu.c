@@ -802,10 +802,55 @@ int cuvs_ivfpq_build(const float *vecs, int64_t n_vecs, int dim, uint32_t metric
   *out = (CuvsIvfPqIndex) shim_new(vecs, n_vecs, dim, metric);
   return *out ? 0 : 1; }
 
+#ifdef CUVS_TEST_HOOKS
+static int shim_ivfpq_noise_cmp_asc(const void *pa, const void *pb)
+{
+    const CuvsSearchResult *a = (const CuvsSearchResult *)pa;
+    const CuvsSearchResult *b = (const CuvsSearchResult *)pb;
+    if (a->distance < b->distance) return -1;
+    if (a->distance > b->distance) return 1;
+    return (a->item_id > b->item_id) - (a->item_id < b->item_id);
+}
+
+static int shim_ivfpq_noise_cmp_desc(const void *pa, const void *pb)
+{
+    const CuvsSearchResult *a = (const CuvsSearchResult *)pa;
+    const CuvsSearchResult *b = (const CuvsSearchResult *)pb;
+    if (a->distance > b->distance) return -1;
+    if (a->distance < b->distance) return 1;
+    return (a->item_id > b->item_id) - (a->item_id < b->item_id);
+}
+#endif
+
 int cuvs_ivfpq_search(CuvsIvfPqIndex index, const float *query_vec, int dim,
                       int top_k, uint32_t n_probes, CuvsSearchResult *results,
                       int device_id)
-{ (void)n_probes; return cuvs_bf_search((CuvsBfIndex)index, query_vec, dim, top_k, results, device_id); }
+{
+    (void)n_probes;
+    int rc = cuvs_bf_search((CuvsBfIndex)index, query_vec, dim, top_k, results, device_id);
+#ifdef CUVS_TEST_HOOKS
+    if (rc == 0 && index) {
+        const char *noise = getenv("CUVS_TEST_IVFPQ_APPROX_NOISE");
+        if (noise && noise[0] == '1') {
+            ShimIndex *si = (ShimIndex *)index;
+            int valid = 0;
+            while (valid < top_k && results[valid].item_id >= 0) valid++;
+            for (int i = 0; i < valid; i++) {
+                uint64_t h = (uint64_t)results[i].item_id * 6364136223846793005ULL + 1442695040888963407ULL;
+                float delta = ((float)((h >> 33) % 2001) - 1000.0f) * 0.0005f;
+                float d = results[i].distance + delta;
+                if (si->metric != CUVS_METRIC_IP && d < 0.0f) d = 0.0f;
+                results[i].distance = d;
+            }
+            if (valid > 1)
+                qsort(results, (size_t)valid, sizeof(*results),
+                      si->metric == CUVS_METRIC_IP ? shim_ivfpq_noise_cmp_desc
+                                                   : shim_ivfpq_noise_cmp_asc);
+        }
+    }
+#endif
+    return rc;
+}
 
 int cuvs_ivfpq_serialize(CuvsIvfPqIndex index, const char *path, int device_id)
 { (void)device_id; return shim_write((ShimIndex *)index, path); }

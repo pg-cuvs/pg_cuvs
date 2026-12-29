@@ -10,6 +10,13 @@ exists for 0.9.0.
 
 ## [Unreleased]
 
+### Added
+
+- **Daemon-side exact distance rerank for `ivfpq` indexes (`cuvs.ivfpq_exact_rerank`, default `on`)**:
+  - `CREATE INDEX ... USING ivfpq` and `REINDEX` now persist a raw float32 `.vectors` sidecar alongside `.ivfpq` and `.tids` (same checksummed format as `flat`/`cagra`; disk overhead `N × dim × 4` B, 0 extra GPU VRAM).
+  - On search, when `cuvs.ivfpq_exact_rerank` is `on` and `.vectors` validates against the current `.tids` generation CRC and exact byte size, the daemon reads the `cuvs.k` candidate vectors via `pread()`, recomputes exact float32 distances matching `pgvector` (L2, cosine, and inner product), and deterministically sorts the shortlist — eliminating PQ distance-order inversions on `ORDER BY ... LIMIT` queries and improving top-`k` recall for `LIMIT < cuvs.k`.
+  - Added `exact_rerank_available` (`boolean`) and `exact_rerank_count` (`bigint`) columns to `pg_cuvs_index_status()` (`sql/pg_cuvs--0.9.5--0.9.6.sql` and `sql/pg_cuvs--0.9.6.sql`), prevented `not_resident` `ivfpq` indexes with `.vectors` from being duplicated as `flat`, and ensured `DROP` and kind-switch builds remove stale `.vectors`. Existing `ivfpq` indexes without `.vectors` retain approximate PQ order without error (`exact_rerank_available = false`) until `REINDEX`.
+
 ### Changed
 
 - **Bounded wait and distinct error reporting for page-format `pg_cuvs_load()` / `pg_cuvs_pin()` during recovery, GPU builds, and table lock contention**:

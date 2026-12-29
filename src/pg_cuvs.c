@@ -215,6 +215,7 @@ double cuvs_filter_auto_threshold = 0.0;     /* 3O: selectivity below which the 
 double cuvs_stream_bf_selectivity_threshold = 0.004;  /* ADR-064: selectivity below which out-of-core stream BF is used; crossover vs D-wedge measured at ~0.004 (ADR-082); 0=off */
 int    cuvs_stream_bf_chunk_vectors = 262144;       /* ADR-064: max vectors per GPU chunk (footprint knob) */
 int   cuvs_ivfpq_n_probes          = 64;     /* 3P: IVF clusters probed per search (ivfpq AM) */
+bool  cuvs_ivfpq_exact_rerank      = true;   /* WBS 1.3.26: exact .vectors rerank in daemon */
 int   cuvs_extend_chunk_size       = 0;      /* 3Q: CAGRA extend max_chunk_size; 0 = auto */
 double cuvs_compact_delete_ratio   = 0.10;   /* 3Q: auto-compact when dead/total >= this */
 bool  cuvs_extend_sync             = false;  /* 3Q: reserved — passed to daemon in future */
@@ -3135,6 +3136,17 @@ _PG_init(void)
         "Must be <= n_lists used at build time.",
         &cuvs_ivfpq_n_probes,
         64, 1, 4096,
+        PGC_USERSET,
+        0, NULL, NULL, NULL);
+
+    DefineCustomBoolVariable(
+        "cuvs.ivfpq_exact_rerank",
+        "Recompute exact distances from the .vectors sidecar and re-sort IVF-PQ candidates in the daemon.",
+        "When on (default), IVF-PQ candidates returned by the GPU are reranked using exact float32 "
+        "distances read from the index's .vectors sidecar when available. Set off to return raw PQ "
+        "approximate distances and order.",
+        &cuvs_ivfpq_exact_rerank,
+        true,
         PGC_USERSET,
         0, NULL, NULL, NULL);
 
@@ -12490,6 +12502,7 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
             (uint32_t) index_oid,
             qvec->x,
             dim, k, metric, n_probes,
+            cuvs_ivfpq_exact_rerank ? CUVS_IVFPQ_RERANK_ON : CUVS_IVFPQ_RERANK_OFF,
             ss->tids, ss->distances,
             &ss->n_results,
             &latency_us);
@@ -15304,9 +15317,9 @@ Datum
 pg_cuvs_index_status(PG_FUNCTION_ARGS)
 {
     cuvs_status_emit(fcinfo, CUVS_OP_INDEX_STATUS,
-                     CUVS_INDEX_STATUS_COLS CUVS_INDEX_STATUS_COLS_I3E,
-                     CUVS_INDEX_STATUS_NCOLS + CUVS_INDEX_STATUS_NCOLS_I3E,
-                     CUVS_INDEX_STATUS_KINDS CUVS_INDEX_STATUS_KINDS_I3E, true);
+                     CUVS_INDEX_STATUS_COLS CUVS_INDEX_STATUS_COLS_I3E CUVS_INDEX_STATUS_COLS_RERANK,
+                     CUVS_INDEX_STATUS_NCOLS + CUVS_INDEX_STATUS_NCOLS_I3E + CUVS_INDEX_STATUS_NCOLS_RERANK,
+                     CUVS_INDEX_STATUS_KINDS CUVS_INDEX_STATUS_KINDS_I3E CUVS_INDEX_STATUS_KINDS_RERANK, true);
     return (Datum) 0;
 }
 

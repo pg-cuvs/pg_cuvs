@@ -1163,3 +1163,46 @@ COMMENT ON FUNCTION pg_cuvs_build_ivfflat(regclass, text, text, integer, text) I
   'Build a standard pgvector ivfflat index using GPU IVF-Flat training. '
   'Supports vector (l2/ip/cosine), halfvec (l2/ip/cosine), and bit (hamming, '
   'column or expression) on verified pgvector 0.7/0.8 formats. Requires table ownership.';
+
+-- WBS 1.3.26: IVF-PQ exact rerank observability columns on pg_cuvs_index_status()
+-- (append-only after the I3-E column list; EXECUTE stays with PUBLIC and C filters rows).
+DROP FUNCTION pg_cuvs_index_status();
+CREATE FUNCTION pg_cuvs_index_status()
+RETURNS TABLE (
+    index_name              text,
+    db_oid                  oid,
+    index_oid               oid,
+    state                   text,
+    kind                    text,
+    gpu                     integer,
+    vram_bytes              bigint,
+    last_use                timestamptz,
+    loaded_at               timestamptz,
+    hits                    bigint,
+    pinned                  boolean,
+    in_use                  bigint,
+    protect_until           timestamptz,
+    eligible                boolean,
+    reclaim_exempt          text,
+    file_current            boolean,
+    extend_count            bigint,
+    warmup_state            text,
+    evict_count             bigint,
+    last_evict_at           timestamptz,
+    last_evict_reason       text,
+    last_build_self_replace boolean,
+    last_build_unloaded     bigint,
+    dataset_attached        boolean,
+    exact_rerank_available  boolean,
+    exact_rerank_count      bigint
+)
+AS 'MODULE_PATHNAME', 'pg_cuvs_index_status'
+LANGUAGE C VOLATILE;
+COMMENT ON FUNCTION pg_cuvs_index_status() IS
+  'One row per daemon cache entry. Superusers and pg_monitor see every database; '
+  'other roles see only indexes they own in the current database. index_name is '
+  'NULL for entries of other databases or of indexes that no longer exist. '
+  'dataset_attached is NULL in this release. exact_rerank_available and '
+  'exact_rerank_count report IVF-PQ .vectors exact rerank availability and '
+  'reranked search count (NULL for non-ivfpq kinds; exact_rerank_count is '
+  'NULL when not resident). Empty when the daemon is unavailable.';

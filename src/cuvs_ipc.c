@@ -4147,6 +4147,7 @@ cuvs_ipc_search_ivfpq(
     int           k,
     uint32_t      metric,
     uint32_t      n_probes,
+    uint32_t      rerank_mode,
     uint64_t     *tids_out,
     float        *dist_out,
     int          *n_out,
@@ -4176,13 +4177,14 @@ cuvs_ipc_search_ivfpq(
     }
 
     CuvsCmdFrame cmd = {
-        .op        = CUVS_OP_SEARCH_IVFPQ,
-        .db_oid    = db_oid,
-        .index_oid = index_oid,
-        .k         = (uint32_t)k,
-        .metric    = metric,
-        .dim       = (uint32_t)dim,
-        .n_probes  = n_probes,
+        .op          = CUVS_OP_SEARCH_IVFPQ,
+        .db_oid      = db_oid,
+        .index_oid   = index_oid,
+        .k           = (uint32_t)k,
+        .metric      = metric,
+        .dim         = (uint32_t)dim,
+        .search_mode = rerank_mode,
+        .n_probes    = n_probes,
     };
     strncpy(cmd.shm_key, shm_key, sizeof(cmd.shm_key) - 1);
 
