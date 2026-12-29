@@ -77,54 +77,122 @@ cuvs_test_replay_heap(Relation index, const CuvsReplaySelection *selection, Cuvs
     Relation heap;
     TupleTableSlot *slot;
     AttrNumber attr;
-    bool ok = true;
+    volatile bool ok = true;
 
     if (!index->rd_index || index->rd_index->indnatts != 1 ||
-        (attr = index->rd_index->indkey.values[0]) <= 0)
+        (attr = index->rd_index->indkey.values[0]) < 0)
         return false;
     heap = table_open(index->rd_index->indrelid, AccessShareLock);
     slot = table_slot_create(heap, NULL);
     if (heap->rd_rel->relfilenode != selection->heap_rfn)
         ok = false;
     *selected = 0;
-    qsort(physical, total, sizeof(*physical), cuvs_test_replay_cmp);
-    for (size_t i = 0; ok && i < total;)
+    if (ok && total > 0)
     {
-        size_t end = i + 1;
-        uint32_t block;
-        uint16_t offset;
-        ItemPointerData tid;
-        while (end < total && physical[end].tid == physical[i].tid)
-            end++;
-        cuvs_tid_decode(physical[i].tid, &block, &offset);
-        ItemPointerSet(&tid, block, offset);
-        ExecClearTuple(slot);
-        /* Keep physical versions still visible to older snapshots. A pruned
-         * version cannot be returned by any snapshot, and known aborted
-         * versions are never visible. The heap still filters MVCC at search. */
-        if (table_tuple_fetch_row_version(heap, &tid, SnapshotAny, slot))
+        MemoryContext volatile caller_ctx = CurrentMemoryContext;
+        IndexInfo *volatile info = NULL;
+        EState *volatile estate = NULL;
+        Oid volatile saved_user = InvalidOid;
+        int volatile saved_sec = 0;
+        int volatile nest_level = 0;
+        bool volatile restricted = false;
+
+        PG_TRY();
         {
-            bool isnull;
-            Datum xmin = slot_getsysattr(slot, MinTransactionIdAttributeNumber, &isnull);
-            if (isnull)
-                ok = false;
-            else if (!TransactionIdDidAbort(DatumGetTransactionId(xmin)))
+            if (attr == 0)
             {
-                Datum value = slot_getattr(slot, attr, &isnull);
-                PgVector *v = isnull ? NULL : DatumGetPgVector(value);
-                size_t match = i;
-                if (v && v->dim == dim)
-                    while (match < end && memcmp(v->x, physical[match].vector, dim * sizeof(float)) != 0)
-                        match++;
-                else
-                    match = end;
-                if (match < end)
-                    physical[(*selected)++] = physical[match];
-                else
-                    ok = false;  /* reused or mismatched live TID */
+                Oid uid;
+                int sec;
+                GetUserIdAndSecContext(&uid, &sec);
+                saved_user = uid;
+                saved_sec = sec;
+                SetUserIdAndSecContext(heap->rd_rel->relowner,
+                                       sec | SECURITY_RESTRICTED_OPERATION);
+                nest_level = NewGUCNestLevel();
+                restricted = true;
+                estate = CreateExecutorState();
+                if (ActiveSnapshotSet())
+                    estate->es_snapshot = GetActiveSnapshot();
+                info = BuildIndexInfo(index);
+            }
+            qsort(physical, total, sizeof(*physical), cuvs_test_replay_cmp);
+            for (size_t i = 0; ok && i < total;)
+            {
+                size_t end = i + 1;
+                uint32_t block;
+                uint16_t offset;
+                ItemPointerData tid;
+                while (end < total && physical[end].tid == physical[i].tid)
+                    end++;
+                cuvs_tid_decode(physical[i].tid, &block, &offset);
+                ItemPointerSet(&tid, block, offset);
+                ExecClearTuple(slot);
+                /* Keep physical versions still visible to older snapshots. A pruned
+                 * version cannot be returned by any snapshot, and known aborted
+                 * versions are never visible. The heap still filters MVCC at search. */
+                if (table_tuple_fetch_row_version(heap, &tid, SnapshotAny, slot))
+                {
+                    bool isnull;
+                    Datum xmin = slot_getsysattr(slot, MinTransactionIdAttributeNumber, &isnull);
+                    if (isnull)
+                        ok = false;
+                    else if (!TransactionIdDidAbort(DatumGetTransactionId(xmin)))
+                    {
+                        size_t match = i;
+                        if (attr > 0)
+                        {
+                            Datum value = slot_getattr(slot, attr, &isnull);
+                            PgVector *v = isnull ? NULL : DatumGetPgVector(value);
+                            if (v && v->dim == dim)
+                                while (match < end && memcmp(v->x, physical[match].vector, dim * sizeof(float)) != 0)
+                                    match++;
+                            else
+                                match = end;
+                        }
+                        else
+                        {
+                            Datum values[INDEX_MAX_KEYS];
+                            bool nulls[INDEX_MAX_KEYS];
+                            ExprContext *econtext = GetPerTupleExprContext(estate);
+                            MemoryContext oldctx;
+                            PgVector *v;
+
+                            ResetExprContext(econtext);
+                            econtext->ecxt_scantuple = slot;
+                            oldctx = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
+                            FormIndexDatum(info, slot, estate, values, nulls);
+                            v = nulls[0] ? NULL : DatumGetPgVector(values[0]);
+                            if (v && v->dim == dim)
+                                while (match < end && memcmp(v->x, physical[match].vector, dim * sizeof(float)) != 0)
+                                    match++;
+                            else
+                                match = end;
+                            MemoryContextSwitchTo(oldctx);
+                        }
+                        if (match < end)
+                            physical[(*selected)++] = physical[match];
+                        else
+                            ok = false;  /* reused or mismatched live TID */
+                    }
+                }
+                i = end;
             }
         }
-        i = end;
+        PG_FINALLY();
+        {
+            MemoryContextSwitchTo(caller_ctx);
+            if (estate)
+                FreeExecutorState(estate);
+            if (restricted)
+            {
+                AtEOXact_GUC(false, nest_level);
+                SetUserIdAndSecContext(saved_user, saved_sec);
+            }
+            ExecDropSingleTupleTableSlot(slot);
+            table_close(heap, AccessShareLock);
+        }
+        PG_END_TRY();
+        return ok;
     }
     ExecDropSingleTupleTableSlot(slot);
     table_close(heap, AccessShareLock);

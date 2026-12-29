@@ -665,6 +665,7 @@ typedef struct CuvsPendingLegacyReindex
     Oid index;
     uint32_t old_rfn, new_rfn, heap_rfn;
     uint64_t xid;
+    SubTransactionId subid;
     bool restore_pg_sidecars;
     bool discard_on_commit;
     struct CuvsPendingLegacyReindex *next;
@@ -738,7 +739,9 @@ cuvs_legacy_xid_status(uint64_t xid)
     status = TextDatumGetCString(value);
     if (strcmp(status, "committed") == 0)
         phase = CUVS_LEGACY_REINDEX_COMMIT;
-    else if (strcmp(status, "aborted") == 0)
+    else if (strcmp(status, "aborted") == 0 ||
+             (strcmp(status, "in progress") == 0 &&
+              TransactionIdDidAbort(XidFromFullTransactionId(full_xid))))
         phase = CUVS_LEGACY_REINDEX_ABORT;
     pfree(status);
     return phase;
@@ -1096,6 +1099,58 @@ cuvs_legacy_pg_restore_locked(Oid index, uint64_t xid, uint32_t expected_old_rfn
 static bool cuvs_index_sharded(Relation indexRel);
 
 static void
+cuvs_finish_legacy_reindex_entry(CuvsPendingLegacyReindex *pending, uint32_t phase)
+{
+    if (pending->discard_on_commit)
+    {
+        if (phase == CUVS_LEGACY_REINDEX_COMMIT)
+        {
+            int result = cuvs_ipc_legacy_reindex(cuvs_socket_path, CUVS_LEGACY_REINDEX_DISCARD,
+                                                 MyDatabaseId, pending->index,
+                                                 pending->new_rfn, pending->heap_rfn, pending->xid,
+                                                 GetSystemIdentifier(), NULL, 0);
+            if (result == CUVS_STATUS_OK && pending->xid != 0)
+                cuvs_legacy_pg_clear(pending->index, pending->xid);
+            else if (result != CUVS_STATUS_OK)
+                elog(WARNING, "pg_cuvs: could not discard superseded legacy REINDEX intent for index %u",
+                     pending->index);
+        }
+        pfree(pending);
+        return;
+    }
+    int lock_fd = -1;
+    if (phase == CUVS_LEGACY_REINDEX_ABORT && pending->restore_pg_sidecars)
+    {
+        int rrc = cuvs_legacy_pg_restore_locked(pending->index, pending->xid,
+                                                pending->old_rfn, pending->new_rfn,
+                                                pending->heap_rfn, &lock_fd);
+        if (rrc == 0)
+        {
+            pfree(pending);
+            return;
+        }
+        if (rrc < 0)
+        {
+            elog(WARNING, "pg_cuvs: could not restore PG-owned sidecars for legacy REINDEX abort on index %u",
+                 pending->index);
+            pfree(pending);
+            return;
+        }
+    }
+    int result = cuvs_ipc_legacy_reindex(cuvs_socket_path, phase, MyDatabaseId, pending->index,
+                                         pending->new_rfn, pending->heap_rfn, pending->xid,
+                                         GetSystemIdentifier(), NULL, 0);
+    if (result == CUVS_STATUS_OK)
+        cuvs_legacy_pg_clear(pending->index, pending->xid);
+    else if (result != CUVS_STATUS_LEGACY_REINDEX_DEFERRED || phase != CUVS_LEGACY_REINDEX_ABORT)
+        elog(WARNING, "pg_cuvs: legacy REINDEX outcome for index %u was not applied by the daemon",
+             pending->index);
+    if (lock_fd >= 0)
+        close(lock_fd);
+    pfree(pending);
+}
+
+static void
 cuvs_finish_legacy_reindexes(XactEvent event)
 {
     uint32_t phase;
@@ -1110,53 +1165,7 @@ cuvs_finish_legacy_reindexes(XactEvent event)
     {
         CuvsPendingLegacyReindex *pending = cuvs_pending_legacy_reindexes;
         cuvs_pending_legacy_reindexes = pending->next;
-        if (pending->discard_on_commit)
-        {
-            if (phase == CUVS_LEGACY_REINDEX_COMMIT)
-            {
-                int result = cuvs_ipc_legacy_reindex(cuvs_socket_path, CUVS_LEGACY_REINDEX_DISCARD,
-                                                    MyDatabaseId, pending->index,
-                                                    pending->new_rfn, pending->heap_rfn, pending->xid,
-                                                    GetSystemIdentifier(), NULL, 0);
-                if (result == CUVS_STATUS_OK && pending->xid != 0)
-                    cuvs_legacy_pg_clear(pending->index, pending->xid);
-                else if (result != CUVS_STATUS_OK)
-                    elog(WARNING, "pg_cuvs: could not discard superseded legacy REINDEX intent for index %u",
-                         pending->index);
-            }
-            pfree(pending);
-            continue;
-        }
-        int lock_fd = -1;
-        if (phase == CUVS_LEGACY_REINDEX_ABORT && pending->restore_pg_sidecars)
-        {
-            int rrc = cuvs_legacy_pg_restore_locked(pending->index, pending->xid,
-                                                    pending->old_rfn, pending->new_rfn,
-                                                    pending->heap_rfn, &lock_fd);
-            if (rrc == 0)
-            {
-                pfree(pending);
-                continue;
-            }
-            if (rrc < 0)
-            {
-                elog(WARNING, "pg_cuvs: could not restore PG-owned sidecars for legacy REINDEX abort on index %u",
-                     pending->index);
-                pfree(pending);
-                continue;
-            }
-        }
-        int result = cuvs_ipc_legacy_reindex(cuvs_socket_path, phase, MyDatabaseId, pending->index,
-                                            pending->new_rfn, pending->heap_rfn, pending->xid,
-                                            GetSystemIdentifier(), NULL, 0);
-        if (result == CUVS_STATUS_OK)
-            cuvs_legacy_pg_clear(pending->index, pending->xid);
-        else if (result != CUVS_STATUS_LEGACY_REINDEX_DEFERRED || phase != CUVS_LEGACY_REINDEX_ABORT)
-            elog(WARNING, "pg_cuvs: legacy REINDEX outcome for index %u was not applied by the daemon",
-                 pending->index);
-        if (lock_fd >= 0)
-            close(lock_fd);
-        pfree(pending);
+        cuvs_finish_legacy_reindex_entry(pending, phase);
     }
 }
 
@@ -1167,15 +1176,15 @@ cuvs_prepare_legacy_reindex(Oid index, uint32_t old_rfn, uint32_t new_rfn, uint3
     uint64_t xid;
     int rc;
 
-    /* This first slice tracks one replacement per index in a top-level transaction. */
-    if (IsSubTransaction())
-        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                        errmsg("transactional legacy REINDEX does not support savepoints")));
+    /* One active replacement per index in a transaction (top-level or savepoint).
+     * Sequential replacements after ROLLBACK TO SAVEPOINT settle the aborted
+     * subtransaction first; nested/duplicate REINDEX while one is still active
+     * cannot stack a second backup generation. */
     for (pending = cuvs_pending_legacy_reindexes; pending; pending = pending->next)
         if (pending->index == index && !pending->discard_on_commit)
             ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                             errmsg("only one legacy REINDEX per index is supported in a transaction")));
-    xid = U64FromFullTransactionId(GetTopFullTransactionId());
+    xid = U64FromFullTransactionId(GetCurrentFullTransactionId());
     /* Flush the transaction's WAL record (in REINDEX, pg_class already has a
      * record carrying this XID at XactLastRecEnd) before writing the intent so
      * an immediate crash after ROLLBACK cannot roll nextXid back and reuse the
@@ -1214,7 +1223,8 @@ cuvs_prepare_legacy_reindex(Oid index, uint32_t old_rfn, uint32_t new_rfn, uint3
                         errmsg("could not preserve the prior legacy REINDEX generation")));
     }
     *pending = (CuvsPendingLegacyReindex) {.index = index, .old_rfn = old_rfn, .new_rfn = new_rfn,
-        .heap_rfn = heap_rfn, .xid = xid, .restore_pg_sidecars = restore_pg_sidecars,
+        .heap_rfn = heap_rfn, .xid = xid, .subid = GetCurrentSubTransactionId(),
+        .restore_pg_sidecars = restore_pg_sidecars,
         .discard_on_commit = false, .next = cuvs_pending_legacy_reindexes};
     cuvs_pending_legacy_reindexes = pending;
 }
@@ -1222,9 +1232,11 @@ cuvs_prepare_legacy_reindex(Oid index, uint32_t old_rfn, uint32_t new_rfn, uint3
 static void
 cuvs_queue_legacy_discard(Oid index, uint32_t new_rfn, uint32_t heap_rfn, uint64_t prior_xid)
 {
+    SubTransactionId cur_subid = GetCurrentSubTransactionId();
+
     for (CuvsPendingLegacyReindex *p = cuvs_pending_legacy_reindexes; p; p = p->next)
     {
-        if (p->index == index && p->discard_on_commit)
+        if (p->index == index && p->discard_on_commit && p->subid == cur_subid)
         {
             p->new_rfn = new_rfn;
             p->heap_rfn = heap_rfn;
@@ -1235,7 +1247,8 @@ cuvs_queue_legacy_discard(Oid index, uint32_t new_rfn, uint32_t heap_rfn, uint64
     }
     CuvsPendingLegacyReindex *pending = MemoryContextAlloc(TopMemoryContext, sizeof(*pending));
     *pending = (CuvsPendingLegacyReindex) {.index = index, .old_rfn = 0, .new_rfn = new_rfn,
-        .heap_rfn = heap_rfn, .xid = prior_xid, .restore_pg_sidecars = false,
+        .heap_rfn = heap_rfn, .xid = prior_xid, .subid = cur_subid,
+        .restore_pg_sidecars = false,
         .discard_on_commit = true, .next = cuvs_pending_legacy_reindexes};
     cuvs_pending_legacy_reindexes = pending;
 }
@@ -1250,15 +1263,13 @@ cuvs_prepare_legacy_build(Relation heap, Relation index, Oid build_oid, bool con
     bool own_pending = false;
 
     /* A replacement of the same legacy generation (cagra, flat, or ivfpq) can
-     * retain the old build. A heap rewrite, a standalone savepoint, or a
-     * concurrent build uses the established catalog-identity and heap fallback
-     * path. If this index already has an active top-level legacy REINDEX in
-     * this transaction, let cuvs_prepare_legacy_reindex enforce the savepoint
-     * and single-REINDEX-per-transaction rules instead of silently overwriting
-     * the pending generation. */
+     * retain the old build across both top-level and savepoint rollbacks. A
+     * heap rewrite or a concurrent build uses the established catalog-identity
+     * and heap fallback path. An index created in the same subtransaction has
+     * no earlier subtransaction state to revert to. */
     if (concurrent || build_oid != RelationGetRelid(index) ||
         !cuvs_am_has_daemon_entry(index->rd_rel->relam) ||
-        index->rd_createSubid != InvalidSubTransactionId ||
+        index->rd_createSubid == GetCurrentSubTransactionId() ||
         strcmp(cuvs_resolve_index_dir_rel(index), cuvs_index_dir) != 0)
         return;
     is_cagra = (index->rd_rel->relam == get_am_oid("cagra", true));
@@ -1268,12 +1279,10 @@ cuvs_prepare_legacy_build(Relation heap, Relation index, Oid build_oid, bool con
             own_pending = true;
             break;
         }
-    if (IsSubTransaction())
+    if (own_pending)
     {
-        snprintf(intent, sizeof(intent), "%s/.legacy-reindex-%u-%u", cuvs_index_dir, MyDatabaseId, build_oid);
-        if (own_pending || lstat(intent, &ist) == 0 || errno != ENOENT)
-            cuvs_prepare_legacy_reindex(build_oid, 0, index->rd_rel->relfilenode,
-                                        heap->rd_rel->relfilenode, !is_cagra);
+        cuvs_prepare_legacy_reindex(build_oid, 0, index->rd_rel->relfilenode,
+                                    heap->rd_rel->relfilenode, !is_cagra);
         return;
     }
     /* If a prior transaction crashed leaving an unsettled .legacy-reindex-*
@@ -1826,6 +1835,17 @@ cuvs_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
                 cuvs_pending_drops = foreach_delete_current(cuvs_pending_drops, lc);
             }
         }
+        for (CuvsPendingLegacyReindex **pp = &cuvs_pending_legacy_reindexes; *pp; )
+        {
+            CuvsPendingLegacyReindex *pending = *pp;
+            if (pending->subid == mySubid)
+            {
+                *pp = pending->next;
+                cuvs_finish_legacy_reindex_entry(pending, CUVS_LEGACY_REINDEX_ABORT);
+            }
+            else
+                pp = &pending->next;
+        }
     }
     else if (event == SUBXACT_EVENT_COMMIT_SUB)
     {
@@ -1850,6 +1870,12 @@ cuvs_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
             CuvsPendingDrop *pd = (CuvsPendingDrop *) lfirst(lc);
             if (pd->subid == mySubid)
                 pd->subid = parentSubid;   /* drop now owned by the parent subxact */
+        }
+        for (CuvsPendingLegacyReindex *pending = cuvs_pending_legacy_reindexes;
+             pending; pending = pending->next)
+        {
+            if (pending->subid == mySubid)
+                pending->subid = parentSubid;
         }
     }
 }
@@ -7296,7 +7322,7 @@ cuvs_finish_legacy_cagra_build(Relation heapRel, Relation indexRel)
         Oid idx_oid = RelationGetRelid(indexRel);
         for (CuvsPendingLegacyReindex **pp = &cuvs_pending_legacy_reindexes; *pp; pp = &(*pp)->next)
         {
-            if ((*pp)->index == idx_oid)
+            if ((*pp)->index == idx_oid && !(*pp)->discard_on_commit)
             {
                 CuvsPendingLegacyReindex *p = *pp;
                 *pp = p->next;
@@ -11354,30 +11380,40 @@ cuvs_aminsert(Relation indexRel, Datum *values, bool *isnull,
         if (lstat(path, &st) == 0 || errno != ENOENT)
         {
             CuvsLegacyPendingWrite pending;
-            if (!cuvs_legacy_pg_pending_read(oid, &pending) ||
-                pending.heap_rfn != heapRel->rd_rel->relfilenode)
+            if (!cuvs_legacy_pg_pending_read(oid, &pending))
                 ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                                 errmsg("pg_cuvs: awaiting a legacy REINDEX outcome")));
-            if (pending.new_rfn != indexRel->rd_rel->relfilenode)
+            if (pending.heap_rfn != heapRel->rd_rel->relfilenode)
+            {
+                /* Heap was rewritten (e.g. TRUNCATE + INSERT before REINDEX): the
+                 * prior-heap build is already mismatched and ignored below. */
+            }
+            else if (pending.new_rfn != indexRel->rd_rel->relfilenode)
             {
                 if (pending.old_sharded)
-                    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                                    errmsg("pg_cuvs: cannot add rows to a sharded legacy generation during REINDEX recovery")));
-                cuvs_legacy_pg_archive(archive, sizeof(archive), oid, pending.xid);
-                snprintf(path, sizeof(path), "%s/sealed", archive);
-                if (lstat(path, &st) == 0 || errno != ENOENT)
-                    ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-                                    errmsg("pg_cuvs: legacy REINDEX recovery is publishing")));
-                cuvs_check_untyped_index_dimension(indexRel, heapRel, values[0]);
-                vec = DatumGetPgVector(values[0]);
-                tid = cuvs_tid_encode(ItemPointerGetBlockNumber(heap_tid), ItemPointerGetOffsetNumber(heap_tid));
-                XLogFlush(XactLastRecEnd);
-                if (!cuvs_delta_append(indexRel, tid, vec->x, vec->dim, cuvs_index_metric(indexRel), archive))
-                    ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-                                    errmsg("pg_cuvs: could not record a row during legacy REINDEX recovery")));
-                return false;
+                {
+                    if (cuvs_replay_legacy_reindex(indexRel, cuvs_index_amcache(indexRel)))
+                        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                                        errmsg("pg_cuvs: cannot add rows to a sharded legacy generation during REINDEX recovery")));
+                }
+                else
+                {
+                    cuvs_legacy_pg_archive(archive, sizeof(archive), oid, pending.xid);
+                    snprintf(path, sizeof(path), "%s/sealed", archive);
+                    if (lstat(path, &st) == 0 || errno != ENOENT)
+                        ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                                        errmsg("pg_cuvs: legacy REINDEX recovery is publishing")));
+                    cuvs_check_untyped_index_dimension(indexRel, heapRel, values[0]);
+                    vec = DatumGetPgVector(values[0]);
+                    tid = cuvs_tid_encode(ItemPointerGetBlockNumber(heap_tid), ItemPointerGetOffsetNumber(heap_tid));
+                    XLogFlush(XactLastRecEnd);
+                    if (!cuvs_delta_append(indexRel, tid, vec->x, vec->dim, cuvs_index_metric(indexRel), archive))
+                        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                                        errmsg("pg_cuvs: could not record a row during legacy REINDEX recovery")));
+                    return false;
+                }
             }
-            if (!cuvs_build_current_ex(indexRel, false))
+            else if (!cuvs_build_current_ex(indexRel, false))
                 ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
                                 errmsg("pg_cuvs: the new REINDEX generation is unavailable")));
         }
