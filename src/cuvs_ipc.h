@@ -1792,10 +1792,11 @@ int cuvs_ipc_train_ivfflat(
  * reply delta_merged carries CUVS_IVFPQ_REPLY_*). */
 #define CUVS_IVFPQ_RERANK_ON  0u
 #define CUVS_IVFPQ_RERANK_OFF 1u
-#define CUVS_IVFPQ_REPLY_RERANKED    1u
-#define CUVS_IVFPQ_REPLY_WIDE_ERR    2u
-#define CUVS_IVFPQ_REPLY_HEAP_RERANK 4u
-#define CUVS_IVFPQ_REPLY_CORRUPT_FB  8u
+#define CUVS_IVFPQ_REPLY_RERANKED       1u
+#define CUVS_IVFPQ_REPLY_WIDE_ERR       2u
+#define CUVS_IVFPQ_REPLY_HEAP_RERANK    4u
+#define CUVS_IVFPQ_REPLY_CORRUPT_FB     8u
+#define CUVS_IVFPQ_REPLY_CONCURRENT_GEN 16u
 
 int cuvs_ipc_search_ivfpq(
     const char   *socket_path,
@@ -1953,7 +1954,7 @@ int cuvs_ipc_inject_build_oom(
 #define CUVS_MEMORY_STATUS_NCOLS_I3E 20
 #define CUVS_INDEX_STATUS_COLS_I3E "\tdataset_attached"
 #define CUVS_INDEX_STATUS_NCOLS_I3E 1
-/* WBS 1.3.26 (append-only, after I3-E): IVF-PQ exact rerank observability. */
+/* Append-only after I3-E: IVF-PQ exact rerank observability. */
 #define CUVS_INDEX_STATUS_COLS_RERANK \
     "\texact_rerank_available\texact_rerank_count\texact_rerank_fallback_count\tlast_rerank_fallback_reason"
 #define CUVS_INDEX_STATUS_NCOLS_RERANK 4

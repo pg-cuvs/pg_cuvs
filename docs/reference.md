@@ -114,7 +114,8 @@ index writes a raw float32 `.vectors` sidecar (same checksummed header format as
 VRAM). Failure to write `.vectors` or `.vcrc` fails the build with
 `PERSIST_FAILED` rather than silently leaving the index without exact rerank.
 At search time, when `cuvs.ivfpq_exact_rerank` is `on` (default) and
-`.vectors`/`.vcrc` pass generation and per-row CRC32 verification, the daemon
+`.vectors`/`.vcrc` pass generation, `.ivfpq` content-tag, and per-row CRC32
+verification, the daemon
 reads the `cuvs.k` candidate rows with `pread()`, recomputes exact
 double-precision distances (L2, cosine, and inner product), and sorts the
 shortlist. Because daemon double accumulation and `pgvector` SIMD float32
@@ -124,8 +125,15 @@ candidates whose Higham/Cauchy-Schwarz error intervals overlap (or the full
 shortlist when the daemon flags cancellation/range overflow) using the query's
 actual SQL distance operator (`<->`, `<#>`, `<=>`) under the scan snapshot —
 guaranteeing strict SQL distance order with zero extra heap reads when distances
-are well-separated and without triggering 1.3.22 runtime continuation on
-`LIMIT <= cuvs.k`. Set `cuvs.ivfpq_exact_rerank = off` to skip both daemon-side and heap-side rerank and return raw PQ approximate distances and order. Existing `ivfpq` indexes built before this change lack `.vectors`/`.vcrc`, and damaged sidecars fail header/CRC verification; while `cuvs.ivfpq_exact_rerank = on`, the PostgreSQL backend automatically reranks all `cuvs.k` candidates from the heap under the scan snapshot using the SQL distance operator so answers stay in exact SQL distance order. On the first such query per backend, PostgreSQL emits a `WARNING` advising `REINDEX INDEX` (distinguishing missing `.vectors` from corrupted/unreadable `.vectors`), the daemon logs a rate-limited `WARN`, and `pg_cuvs_index_status()` reports `exact_rerank_available = false`, incremented `exact_rerank_fallback_count`, and `last_rerank_fallback_reason` (`'missing_vectors'`, `'header_mismatch'`, `'body_corrupt'`, or `'io_error'`). Note that heap-reranking high-dimensional TOASTed vectors (such as 768-dim embeddings) reads up to `cuvs.k` heap/TOAST tuples per query and can increase latency and `shared_buffers` pressure after an upgrade until `REINDEX INDEX` creates `.vectors`/`.vcrc`.
+are well-separated and without triggering runtime continuation past `cuvs.k` on
+`LIMIT <= cuvs.k`. Plain column indexes, `pgvector` distance operators, and
+expression indexes using only `LEAKPROOF` functions always run this SQL
+tie-resolution and heap rerank; if an expression index invokes any
+non-`LEAKPROOF` function while RLS is enabled on the table or the caller is not
+the table owner, the backend skips expression evaluation (returning daemon
+`.vectors` exact order when valid, or approximate PQ order with a `WARNING`
+when `.vectors` is missing/corrupted; the same approximate-order `WARNING`
+applies to non-heap table access methods without usable `.vectors`). Set `cuvs.ivfpq_exact_rerank = off` to skip both daemon-side and heap-side rerank and return raw PQ approximate distances and order. Existing `ivfpq` indexes built before this change lack `.vectors`/`.vcrc`, and damaged sidecars fail header/CRC verification; while `cuvs.ivfpq_exact_rerank = on`, the PostgreSQL backend automatically reranks all `cuvs.k` candidates from the heap under the scan snapshot using the SQL distance operator so answers stay in exact SQL distance order. On the first such query per backend, PostgreSQL emits a `WARNING` advising `REINDEX INDEX` (distinguishing missing `.vectors` from corrupted/unreadable `.vectors`), the daemon logs a rate-limited `WARN`, and `pg_cuvs_index_status()` reports `exact_rerank_available = false`, incremented `exact_rerank_fallback_count`, and `last_rerank_fallback_reason` (`'missing_vectors'`, `'header_mismatch'`, `'body_corrupt'`, or `'io_error'`; `not_resident` enumeration scans only the daemon's `--index-dir` for all index kinds, while resident `ivfpq` entries check their own `index_dir`). Note that heap-reranking high-dimensional TOASTed vectors (such as 768-dim embeddings) reads up to `cuvs.k` heap/TOAST tuples per query and can increase latency and `shared_buffers` pressure after an upgrade until `REINDEX INDEX` creates `.vectors`/`.vcrc`.
 
 **Vector dimensions.** For a column declared as `vector` with no dimension,
 `cagra`, `flat`, and `ivfpq` infer the dimension from the first live,

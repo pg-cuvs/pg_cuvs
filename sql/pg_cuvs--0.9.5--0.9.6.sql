@@ -4,7 +4,7 @@
 -- A SQL change that 0.9.6 needs is appended here and, identically, to
 -- pg_cuvs--0.9.6.sql. The scripts of 0.9.5 and earlier are never edited again.
 
--- WBS 1.3.26: IVF-PQ exact rerank observability columns on pg_cuvs_index_status()
+-- IVF-PQ exact rerank observability columns on pg_cuvs_index_status()
 -- (append-only after the I3-E column list; EXECUTE stays with PUBLIC and C filters rows).
 DROP FUNCTION pg_cuvs_index_status();
 CREATE FUNCTION pg_cuvs_index_status()

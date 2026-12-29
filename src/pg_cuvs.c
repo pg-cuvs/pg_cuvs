@@ -215,7 +215,7 @@ double cuvs_filter_auto_threshold = 0.0;     /* 3O: selectivity below which the 
 double cuvs_stream_bf_selectivity_threshold = 0.004;  /* ADR-064: selectivity below which out-of-core stream BF is used; crossover vs D-wedge measured at ~0.004 (ADR-082); 0=off */
 int    cuvs_stream_bf_chunk_vectors = 262144;       /* ADR-064: max vectors per GPU chunk (footprint knob) */
 int   cuvs_ivfpq_n_probes          = 64;     /* 3P: IVF clusters probed per search (ivfpq AM) */
-bool  cuvs_ivfpq_exact_rerank      = true;   /* WBS 1.3.26: exact .vectors rerank in daemon */
+bool  cuvs_ivfpq_exact_rerank      = true;   /* exact .vectors rerank in daemon */
 int   cuvs_extend_chunk_size       = 0;      /* 3Q: CAGRA extend max_chunk_size; 0 = auto */
 double cuvs_compact_delete_ratio   = 0.10;   /* 3Q: auto-compact when dead/total >= this */
 bool  cuvs_extend_sync             = false;  /* 3Q: reserved — passed to daemon in future */
@@ -7763,10 +7763,12 @@ cuvs_ambuildempty(Relation indexRel)
 typedef struct CuvsScanState {
     uint64_t *tids;       /* palloc'd result TIDs */
     float    *distances;  /* palloc'd result distances */
-    double   *sql_dists;  /* WBS 1.3.26: exact SQL distances for tie-resolved slice */
-    uint32_t  ivfpq_flags;/* WBS 1.3.26: CUVS_IVFPQ_REPLY_* flags from daemon */
-    int       ivfpq_dim;  /* WBS 1.3.26: vector dimension for error interval bound */
-    int       sql_sorted_end; /* WBS 1.3.26: lazy prefix resolved in exact SQL order */
+    double   *sql_dists;  /* exact SQL distances for tie-resolved slice */
+    uint32_t  ivfpq_flags;/* CUVS_IVFPQ_REPLY_* flags from daemon */
+    int       ivfpq_dim;  /* vector dimension for error interval bound */
+    int       sql_sorted_end; /* lazy prefix resolved in exact SQL order */
+    bool      ivfpq_has_expr; /* index key 0 is an expression (indkey == 0) */
+    uint8_t   ivfpq_skip_reason; /* 0=allowed, 1=non-leakproof expr, 2=non-heap AM */
     int       n_results;
     int       cur;        /* next result to return */
     bool      searched;   /* cuvs_ipc_search already called */
@@ -8663,6 +8665,8 @@ cuvs_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
     ss->ivfpq_flags    = 0;
     ss->ivfpq_dim      = 0;
     ss->sql_sorted_end = 0;
+    ss->ivfpq_has_expr = false;
+    ss->ivfpq_skip_reason = 0;
 
     /* Clear the ORDER BY output arrays so a rescan (cursor MOVE/re-FETCH)
      * never reads distances left over from the previous scan. gettuple
@@ -12447,6 +12451,8 @@ ivfpq_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
     ss->ivfpq_flags    = 0;
     ss->ivfpq_dim      = 0;
     ss->sql_sorted_end = 0;
+    ss->ivfpq_has_expr = false;
+    ss->ivfpq_skip_reason = 0;
 
     if (scan->numberOfOrderBys > 0 && scan->xs_orderbyvals != NULL)
     {
@@ -12497,34 +12503,81 @@ ivfpq_tie_cmp(const void *pa, const void *pb)
     return (a->tid > b->tid) - (a->tid < b->tid);
 }
 
-typedef struct IvfpqWarnKey { Oid oid; bool corrupt; } IvfpqWarnKey;
+enum IvfpqSkipReason { IVFPQ_SKIP_NONE = 0, IVFPQ_SKIP_EXPR = 1, IVFPQ_SKIP_NONHEAP = 2 };
+
+static bool
+ivfpq_func_not_leakproof(Oid func_id, void *context)
+{
+    (void) context;
+    return !get_func_leakproof(func_id);
+}
+
+static bool
+ivfpq_expr_has_non_leakproof(Node *node, void *context)
+{
+    if (node == NULL) return false;
+    if (check_functions_in_node(node, ivfpq_func_not_leakproof, NULL)) return true;
+    return expression_tree_walker(node, ivfpq_expr_has_non_leakproof, context);
+}
+
+/* Decide once per scan whether backend SQL evaluation of the index key is
+ * allowed. Plain columns and all-leakproof expressions are allowed; a
+ * non-leakproof expression is skipped if RLS is enabled or caller != owner. */
+static void
+ivfpq_check_sql_policy(IndexScanDesc scan, CuvsScanState *ss)
+{
+    Relation heap = scan->heapRelation;
+    MemoryContext tmp, old;
+    List *exprs;
+    bool leaky;
+
+    ss->ivfpq_has_expr = false;
+    ss->ivfpq_skip_reason = IVFPQ_SKIP_NONE;
+    if (!heap || !scan->xs_snapshot || RelationGetForm(heap)->relam != HEAP_TABLE_AM_OID)
+    { ss->ivfpq_skip_reason = IVFPQ_SKIP_NONHEAP; return; }
+    if (scan->indexRelation->rd_index->indkey.values[0] != 0) return;
+    ss->ivfpq_has_expr = true;
+    if (!RelationGetForm(heap)->relrowsecurity && GetUserId() == heap->rd_rel->relowner) return;
+    tmp = AllocSetContextCreate(CurrentMemoryContext, "ivfpq_expr_chk", ALLOCSET_SMALL_SIZES);
+    old = MemoryContextSwitchTo(tmp);
+    exprs = RelationGetIndexExpressions(scan->indexRelation);
+    leaky = (exprs != NIL) &&
+        (contain_leaked_vars((Node *) exprs) || ivfpq_expr_has_non_leakproof((Node *) exprs, NULL));
+    MemoryContextSwitchTo(old);
+    MemoryContextDelete(tmp);
+    if (leaky) ss->ivfpq_skip_reason = IVFPQ_SKIP_EXPR;
+}
+
+typedef struct IvfpqWarnKey { Oid oid; uint8_t kind; } IvfpqWarnKey;
 static IvfpqWarnKey ivfpq_fb_warned[64];
-static int ivfpq_fb_warned_n = 0;
-static int ivfpq_fb_warned_pos = 0;
+static int ivfpq_fb_warned_n = 0, ivfpq_fb_warned_pos = 0;
 
 static void
-ivfpq_warn_heap_rerank_once(Relation idx_rel, bool corrupt)
+ivfpq_warn_heap_rerank_once(Relation idx_rel, uint8_t skip_reason, bool corrupt)
 {
     Oid oid = RelationGetRelid(idx_rel);
+    uint8_t kind = (uint8_t)(skip_reason * 2u + (corrupt ? 1u : 0u));
+    const char *name, *st, *act, *detail, *hint_tail;
+
     for (int i = 0; i < ivfpq_fb_warned_n; i++)
-        if (ivfpq_fb_warned[i].oid == oid && ivfpq_fb_warned[i].corrupt == corrupt)
-            return;
-    if (ivfpq_fb_warned_n < 64)
-        ivfpq_fb_warned[ivfpq_fb_warned_n++] = (IvfpqWarnKey) {oid, corrupt};
-    else
-        ivfpq_fb_warned[(ivfpq_fb_warned_pos++) % 64] = (IvfpqWarnKey) {oid, corrupt};
-    if (corrupt)
-        ereport(WARNING,
-                (errmsg("pg_cuvs: ivfpq index \"%s\" has a corrupted or unreadable .vectors sidecar; reranking candidates from heap",
-                        RelationGetRelationName(idx_rel)),
-                 errhint("Run REINDEX INDEX \"%s\" to repair .vectors and restore fast daemon-side exact rerank.",
-                         RelationGetRelationName(idx_rel))));
-    else
-        ereport(WARNING,
-                (errmsg("pg_cuvs: ivfpq index \"%s\" has no .vectors sidecar; reranking candidates from heap",
-                        RelationGetRelationName(idx_rel)),
-                 errhint("Run REINDEX INDEX \"%s\" to create .vectors for faster exact rerank.",
-                         RelationGetRelationName(idx_rel))));
+        if (ivfpq_fb_warned[i].oid == oid && ivfpq_fb_warned[i].kind == kind) return;
+    if (ivfpq_fb_warned_n < 64) ivfpq_fb_warned[ivfpq_fb_warned_n++] = (IvfpqWarnKey) {oid, kind};
+    else ivfpq_fb_warned[(ivfpq_fb_warned_pos++) % 64] = (IvfpqWarnKey) {oid, kind};
+    name = RelationGetRelationName(idx_rel);
+    st = corrupt ? "a corrupted or unreadable" : "no";
+    act = corrupt ? "repair" : "create";
+    detail = (skip_reason == IVFPQ_SKIP_EXPR)
+        ? " and cannot evaluate a non-leakproof index expression under RLS or non-owner privileges; returning approximate PQ order"
+        : (skip_reason == IVFPQ_SKIP_NONHEAP)
+            ? " and table does not use the heap access method; returning approximate PQ order"
+            : "; reranking candidates from heap";
+    hint_tail = (skip_reason == IVFPQ_SKIP_EXPR)
+        ? " .vectors for daemon-side exact rerank, or mark index expression functions LEAKPROOF."
+        : (corrupt ? " .vectors and restore fast daemon-side exact rerank."
+                   : " .vectors for faster exact rerank.");
+    ereport(WARNING,
+            (errmsg("pg_cuvs: ivfpq index \"%s\" has %s .vectors sidecar%s", name, st, detail),
+             errhint("Run REINDEX INDEX \"%s\" to %s%s", name, act, hint_tail)));
 }
 
 /* Lazy exact SQL-operator tie resolution (and full-shortlist heap rerank when
@@ -12536,6 +12589,11 @@ ivfpq_resolve_sql_window(IndexScanDesc scan, CuvsScanState *ss)
 {
     int  lo = ss->cur, hi = lo;
     bool full_heap = (ss->ivfpq_flags & CUVS_IVFPQ_REPLY_HEAP_RERANK) != 0;
+    if (ss->ivfpq_skip_reason != IVFPQ_SKIP_NONE)
+    {
+        ss->sql_sorted_end = ss->n_results;
+        return;
+    }
     if (ss->ivfpq_flags & (CUVS_IVFPQ_REPLY_WIDE_ERR | CUVS_IVFPQ_REPLY_HEAP_RERANK))
         hi = ss->n_results - 1;
     else
@@ -12560,8 +12618,7 @@ ivfpq_resolve_sql_window(IndexScanDesc scan, CuvsScanState *ss)
             if (dn + en > max_upper) max_upper = dn + en;
         }
     }
-    if ((hi == lo && !full_heap) || !scan->heapRelation || !scan->xs_snapshot ||
-        RelationGetForm(scan->heapRelation)->relam != HEAP_TABLE_AM_OID)
+    if (hi == lo && !full_heap)
     {
         ss->sql_sorted_end = hi + 1;
         return;
@@ -12581,10 +12638,12 @@ ivfpq_resolve_sql_window(IndexScanDesc scan, CuvsScanState *ss)
     EState              *estate = CreateExecutorState();
     ExprContext         *ecxt = GetPerTupleExprContext(estate);
     ScanKey              order = &scan->orderByData[0];
-    bool                 has_expr = (RelationGetIndexExpressions(scan->indexRelation) != NIL);
-    IndexInfo           *info = has_expr ? BuildIndexInfo(scan->indexRelation) : NULL;
+    bool                 has_expr = ss->ivfpq_has_expr;
     AttrNumber           attno = has_expr ? 0 : scan->indexRelation->rd_index->indkey.values[0];
+    MemoryContext        qold = MemoryContextSwitchTo(estate->es_query_cxt);
+    IndexInfo           *info = has_expr ? BuildIndexInfo(scan->indexRelation) : NULL;
     IvfpqTieItem        *items = palloc((size_t) count * sizeof(IvfpqTieItem));
+    MemoryContextSwitchTo(qold);
 
     for (int i = 0; i < count; i++)
     {
@@ -12633,7 +12692,6 @@ ivfpq_resolve_sql_window(IndexScanDesc scan, CuvsScanState *ss)
                                 (ss->ivfpq_flags & CUVS_IVFPQ_REPLY_WIDE_ERR) ? 1 : 0,
                                 full_heap ? 1 : 0)));
 
-    pfree(items); if (info) pfree(info);
     table_index_fetch_end(fetch);
     ExecDropSingleTupleTableSlot(slot);
     FreeExecutorState(estate);
@@ -12808,9 +12866,16 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
         cuvs_last_metric      = metric;
         ss->cur = 0;
 
-        if (cuvs_ivfpq_exact_rerank && (ss->ivfpq_flags & CUVS_IVFPQ_REPLY_HEAP_RERANK))
-            ivfpq_warn_heap_rerank_once(scan->indexRelation,
-                                        (ss->ivfpq_flags & CUVS_IVFPQ_REPLY_CORRUPT_FB) != 0);
+        if (cuvs_ivfpq_exact_rerank &&
+            (ss->ivfpq_flags & (CUVS_IVFPQ_REPLY_RERANKED | CUVS_IVFPQ_REPLY_HEAP_RERANK)))
+        {
+            ivfpq_check_sql_policy(scan, ss);
+            if ((ss->ivfpq_flags & CUVS_IVFPQ_REPLY_HEAP_RERANK) &&
+                (!(ss->ivfpq_flags & CUVS_IVFPQ_REPLY_CONCURRENT_GEN) ||
+                 ss->ivfpq_skip_reason != IVFPQ_SKIP_NONE))
+                ivfpq_warn_heap_rerank_once(scan->indexRelation, ss->ivfpq_skip_reason,
+                                            (ss->ivfpq_flags & CUVS_IVFPQ_REPLY_CORRUPT_FB) != 0);
+        }
 
         if (cuvs_debug)
             ereport(NOTICE,
@@ -12828,6 +12893,7 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
                                              ss->n_results >= cuvs_k);
 
     if (cuvs_ivfpq_exact_rerank &&
+        ss->ivfpq_skip_reason == IVFPQ_SKIP_NONE &&
         (ss->ivfpq_flags & (CUVS_IVFPQ_REPLY_RERANKED | CUVS_IVFPQ_REPLY_HEAP_RERANK)) &&
         ss->cur >= ss->sql_sorted_end &&
         scan->numberOfOrderBys > 0 && scan->orderByData != NULL &&

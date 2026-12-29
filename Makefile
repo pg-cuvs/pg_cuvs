@@ -1307,7 +1307,35 @@ installcheck-fault: server-test
 # itself would lose them, and it does not pass PGOPTIONS on). The same results are expected as from the normal daemon.
 SHORTLIST_AT_MOST  = 20
 REGRESS_SHORTLIST  = rls_short_list rls_gpu_paths rls_exact_pass rls_exact_metrics rls_stats_visibility large_k_cagra
-.PHONY: installcheck-isolation installcheck-isolation-gpu installcheck-tier1 installcheck-fault
+.PHONY: installcheck-isolation installcheck-isolation-gpu installcheck-tier1 installcheck-fault installcheck-ivfpq-noise
+
+installcheck-ivfpq-noise: server-test
+	set -e; \
+	NOISE_WORK=$$(mktemp -d /tmp/cuvs_ivfpq_noise.XXXXXX); \
+	NOISE_SOCK=$$NOISE_WORK/sock; NOISE_IDX=$$NOISE_WORK/indexes; NOISE_LOG=$$NOISE_WORK/daemon.log; \
+	mkdir $$NOISE_IDX; chmod 0777 $$NOISE_WORK $$NOISE_IDX; \
+	echo "[ivfpq-noise] starting CUVS_TEST_HOOKS daemon with CUVS_TEST_IVFPQ_APPROX_NOISE=1 on $$NOISE_SOCK"; \
+	CUVS_TEST_IVFPQ_APPROX_NOISE=1 ./$(SERVER_TEST_BIN) --socket $$NOISE_SOCK \
+		--index-dir $$NOISE_IDX --max-vram-mb 20480 >$$NOISE_LOG 2>&1 & \
+	DAEMON_PID=$$!; \
+	trap 'echo "[ivfpq-noise] cleanup"; \
+	      kill $$DAEMON_PID 2>/dev/null || true; wait $$DAEMON_PID 2>/dev/null || true; \
+	      psql -X -q -d postgres -c "DROP DATABASE IF EXISTS regression_ivfpq_noise" >/dev/null 2>&1 || true; \
+	      [ -n "$$NOISE_WORK" ] && rm -rf "$$NOISE_WORK"' EXIT; \
+	for i in $$(seq 1 60); do \
+		[ -S $$NOISE_SOCK ] && break; \
+		if ! kill -0 $$DAEMON_PID 2>/dev/null; then \
+			echo "[ivfpq-noise] daemon died during startup"; cat $$NOISE_LOG; exit 1; \
+		fi; \
+		sleep 0.5; \
+	done; \
+	test -S $$NOISE_SOCK || { echo "[ivfpq-noise] daemon socket never appeared"; cat $$NOISE_LOG; exit 1; }; \
+	chmod 666 $$NOISE_SOCK; \
+	psql -X -q -d postgres -c "DROP DATABASE IF EXISTS regression_ivfpq_noise"; \
+	psql -X -q -d postgres -c "CREATE DATABASE regression_ivfpq_noise"; \
+	psql -X -q -d postgres -c "ALTER DATABASE regression_ivfpq_noise SET cuvs.socket_path = '$$NOISE_SOCK'"; \
+	psql -X -q -d postgres -c "ALTER DATABASE regression_ivfpq_noise SET cuvs.index_dir = '$$NOISE_IDX'"; \
+	$(pg_regress_installcheck) $(REGRESS_OPTS) --use-existing --dbname=regression_ivfpq_noise ivfpq_exact_rerank_noise
 
 installcheck-shortlist: $(SERVER_BIN)
 	set -e; \

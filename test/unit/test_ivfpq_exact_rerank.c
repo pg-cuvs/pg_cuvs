@@ -1,23 +1,27 @@
 /*
- * WBS 1.3.26: daemon-side IVF-PQ exact rerank over .vectors/.vcrc (Linux, CPU shim + CUVS_TEST_HOOKS).
+ * Daemon-side IVF-PQ exact rerank over .vectors/.vcrc (Linux, CPU shim + CUVS_TEST_HOOKS).
  *
- * Non-circular verification (F5): uses independent pgvector 0.8.7 SQL golden distances
+ * Non-circular verification: uses independent pgvector 0.8.7 SQL golden distances
  * (precomputed from PostgreSQL 16 + pgvector 0.8.7 <->, <#>, <=>) and an independent
  * reference formula (never calling the daemon's own distance function as oracle), so
  * metric mutations (cosine denominator, IP sign flip, rerank disable) all fail.
  *
  * Covers:
- *   1) Independent pgvector 0.8.7 golden distance + ranking checks (kills Mutation A & B).
+ *   1) Independent pgvector 0.8.7 golden distance + ranking checks (kills cosine/IP mutations).
  *   2) Higham wide_err detection on 1024-dim large-norm near-orthogonal IP vectors.
- *   3) Build persists .vectors + .vcrc; 0 persistent open FDs held across resident entries (F7).
+ *   3) Build persists .vectors + .vcrc; 0 persistent open FDs held across resident entries.
  *   4) With CUVS_TEST_IVFPQ_APPROX_NOISE=1 across L2, Cosine, IP:
  *      - RERANK_OFF -> >0 inversions, count=0, fallback_count=0 (intentional off).
  *      - RERANK_ON  -> 0 inversions, reply flags has RERANKED, count=1, fallback_count=0.
- *   5) F3 body integrity: tail truncate+zero-fill (same byte size!) -> avail=0, fallback=body_corrupt;
+ *   5) Body integrity: tail truncate+zero-fill (same byte size) -> avail=0, fallback=body_corrupt;
  *      middle non-spot-checked row corruption -> candidate CRC rejects with fallback=body_corrupt.
- *   6) F2 visibility: missing .vectors -> missing_vectors, header mismatch -> header_mismatch,
- *      with incremented exact_rerank_fallback_count, last_rerank_fallback_reason, and WARN log.
- *   7) F7: rebuild assigns new ivfpq_entry_gen; kind-switch & DROP clean up .vectors and .vcrc.
+ *   6) Fallback visibility: missing .vectors -> missing_vectors, header/generation mismatch ->
+ *      header_mismatch (both single-file mismatch and matching .vectors+.vcrc stale pair with
+ *      different base_tids_crc32), and cross-table same-TID .vectors+.vcrc swap rejected via
+ *      .ivfpq content tag.
+ *   7) Concurrent REINDEX generation bump -> HEAP_RERANK | CONCURRENT_GEN without CORRUPT_FB
+ *      and without incrementing the new entry's fallback_count.
+ *   8) Rebuild assigns new ivfpq_entry_gen; kind-switch & DROP clean up .vectors and .vcrc.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -82,8 +86,7 @@ independent_sql_dist(uint32_t metric, const float *q, const float *v, int d)
     return 1.0 - s;
 }
 
-/* F5: Precomputed PG16 + pgvector 0.8.7 golden outputs on fixed 8-D vectors.
- * Kills Mutation A (cosine denom -> nq) and Mutation B (IP sign flip). */
+/* Precomputed PG16 + pgvector 0.8.7 golden outputs on fixed 8-D vectors. */
 static void
 test_pgvector_golden_oracle(void)
 {
@@ -135,7 +138,7 @@ test_pgvector_golden_oracle(void)
             CHECK(c[i].tid == exp_order[m][i]);
     }
 
-    /* F1 Condition 1: 1024-dim large-norm near-orthogonal IP must set wide_err=1. */
+    /* 1024-dim large-norm near-orthogonal IP must set wide_err=1. */
     float iq[1024], iv[1024];
     for (int j = 0; j < 1024; j++)
     {
@@ -149,10 +152,10 @@ test_pgvector_golden_oracle(void)
 }
 
 static int
-run_build_ivfpq(uint32_t idx_oid, uint32_t metric)
+run_build_ivfpq_ex(uint32_t idx_oid, uint32_t metric, const float *vecs, uint64_t tid_base)
 {
     char shm_key[64];
-    snprintf(shm_key, sizeof(shm_key), "/pgcuvs_t1326_b_%d_%u", (int)getpid(), idx_oid);
+    snprintf(shm_key, sizeof(shm_key), "/pgcuvs_tivfpq_b_%d_%u", (int)getpid(), idx_oid);
     shm_unlink(shm_key);
 
     size_t vec_bytes = sizeof(corpus);
@@ -163,9 +166,9 @@ run_build_ivfpq(uint32_t idx_oid, uint32_t metric)
     assert(fd >= 0 && ftruncate(fd, (off_t)total) == 0);
     char *m = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     assert(m != MAP_FAILED);
-    memcpy(m, corpus, vec_bytes);
+    memcpy(m, vecs, vec_bytes);
     uint64_t *tids = (uint64_t *)(m + vec_bytes);
-    for (int i = 0; i < N_ROWS; i++) tids[i] = (uint64_t)(i + 1);
+    for (int i = 0; i < N_ROWS; i++) tids[i] = tid_base + (uint64_t)i;
     munmap(m, total);
     close(fd);
 
@@ -202,11 +205,17 @@ run_build_ivfpq(uint32_t idx_oid, uint32_t metric)
 }
 
 static int
+run_build_ivfpq(uint32_t idx_oid, uint32_t metric)
+{
+    return run_build_ivfpq_ex(idx_oid, metric, corpus, 1);
+}
+
+static int
 run_search_ivfpq(uint32_t idx_oid, uint32_t metric, uint32_t rerank_mode,
                  CuvsResult *out, int *n_out, uint32_t *flags_out)
 {
     char shm_key[64];
-    snprintf(shm_key, sizeof(shm_key), "/pgcuvs_t1326_q_%d_%u", (int)getpid(), idx_oid);
+    snprintf(shm_key, sizeof(shm_key), "/pgcuvs_tivfpq_q_%d_%u", (int)getpid(), idx_oid);
     shm_unlink(shm_key);
 
     size_t qbytes = sizeof(query_vec);
@@ -428,7 +437,7 @@ main(void)
     count_inversions(CUVS_METRIC_L2, res, n_out, &inv_1e5, &inv_strict);
     CHECK(inv_1e5 == 0 && inv_strict == 0);
 
-    /* F3: Tail truncate + zero-fill back to exact original size on OID 501 -> body_corrupt! */
+    /* Tail truncate + zero-fill back to exact original size on OID 501 -> body_corrupt! */
     {
         char vp[512]; struct stat st;
         vectors_file_path(vp, sizeof(vp), tmpdir, 1, 501);
@@ -447,7 +456,7 @@ main(void)
         CHECK(si.fb_cnt == 1 && !si.fb_reason_null && strcmp(si.fb_reason, "body_corrupt") == 0);
     }
 
-    /* F3: Rebuild OID 501 cleanly (F7: fresh entry_gen), then corrupt non-spot-checked row #7 ->
+    /* Rebuild OID 501 cleanly (fresh entry_gen), then corrupt non-spot-checked row #5 ->
      * status spot-check sees head/mid/tail OK, but candidate read catches body_corrupt! */
     {
         uint64_t gen_before = find_index(1, 501)->ivfpq_entry_gen;
@@ -471,16 +480,22 @@ main(void)
         CHECK(si.fb_cnt == 1 && strcmp(si.fb_reason, "body_corrupt") == 0);
     }
 
-    /* F2: Corrupt .vectors header -> avail=0, fallback_reason=header_mismatch. */
+    /* Stale .vectors+.vcrc pair where BOTH headers agree on base_tids_crc32 (and .vcrc
+     * carries the target's ivfpq_tag) but base_tids_crc32 differs from current .tids ->
+     * kills any mutation that drops base_tids_crc32 comparison in ivfpq_vectors_header_ok. */
     {
-        char vp[512];
+        char vp[512], cp[512];
         vectors_file_path(vp, sizeof(vp), tmpdir, 1, 502);
-        FILE *f = fopen(vp, "r+b"); assert(f);
-        CuvsVectorsHeader vh;
-        assert(fread(&vh, sizeof(vh), 1, f) == 1);
+        vcrc_file_path(cp, sizeof(cp), tmpdir, 1, 502);
+        FILE *vf = fopen(vp, "r+b"), *cf = fopen(cp, "r+b");
+        assert(vf && cf);
+        CuvsVectorsHeader vh; CuvsVcrcHeader ch;
+        assert(fread(&vh, sizeof(vh), 1, vf) == 1 && fread(&ch, sizeof(ch), 1, cf) == 1);
         vh.base_tids_crc32 ^= 0x12345678u;
-        assert(fseek(f, 0, SEEK_SET) == 0 && fwrite(&vh, sizeof(vh), 1, f) == 1);
-        fclose(f);
+        ch.base_tids_crc32 = vh.base_tids_crc32;
+        assert(fseek(vf, 0, SEEK_SET) == 0 && fwrite(&vh, sizeof(vh), 1, vf) == 1);
+        assert(fseek(cf, 0, SEEK_SET) == 0 && fwrite(&ch, sizeof(ch), 1, cf) == 1);
+        fclose(vf); fclose(cf);
 
         CHECK(inspect_status_for_oid(502, &si) == 1 && si.avail == 0);
         CHECK(run_search_ivfpq(502, CUVS_METRIC_COSINE, CUVS_IVFPQ_RERANK_ON, res, &n_out, &flags) == CUVS_STATUS_OK);
@@ -491,7 +506,50 @@ main(void)
         CHECK(si.cnt == 1 && si.fb_cnt == 1 && strcmp(si.fb_reason, "header_mismatch") == 0);
     }
 
-    /* F2 + Legacy (B)+(REINDEX): missing .vectors -> HEAP_RERANK without CORRUPT_FB;
+    /* Cross-table same-TID .vectors+.vcrc swap: OID 504 has IDENTICAL TIDs (1..N_ROWS)
+     * and shape as OID 501, but different vectors; copying OID 504's .vectors+.vcrc onto
+     * OID 501 must be rejected via .ivfpq content tag (header_mismatch). */
+    {
+        float alt[N_ROWS * DIM];
+        for (int i = 0; i < N_ROWS * DIM; i++) alt[i] = corpus[N_ROWS * DIM - 1 - i] + 10.0f;
+        CHECK(run_build_ivfpq(501, CUVS_METRIC_L2) == CUVS_STATUS_OK);
+        CHECK(run_build_ivfpq_ex(504, CUVS_METRIC_L2, alt, 1) == CUVS_STATUS_OK);
+        CHECK(find_index(1, 501)->ivfpq_tids_crc == find_index(1, 504)->ivfpq_tids_crc);
+        CHECK(find_index(1, 501)->ivfpq_file_tag != find_index(1, 504)->ivfpq_file_tag);
+
+        char vp1[512], cp1[512], vp4[512], cp4[512], cmd_cp[2200];
+        vectors_file_path(vp1, sizeof(vp1), tmpdir, 1, 501);
+        vcrc_file_path(cp1, sizeof(cp1), tmpdir, 1, 501);
+        vectors_file_path(vp4, sizeof(vp4), tmpdir, 1, 504);
+        vcrc_file_path(cp4, sizeof(cp4), tmpdir, 1, 504);
+        snprintf(cmd_cp, sizeof(cmd_cp), "cp '%s' '%s' && cp '%s' '%s'", vp4, vp1, cp4, cp1);
+        assert(system(cmd_cp) == 0);
+
+        CHECK(inspect_status_for_oid(501, &si) == 1 && si.avail == 0);
+        CHECK(run_search_ivfpq(501, CUVS_METRIC_L2, CUVS_IVFPQ_RERANK_ON, res, &n_out, &flags) == CUVS_STATUS_OK);
+        CHECK((flags & CUVS_IVFPQ_REPLY_RERANKED) == 0 &&
+              (flags & CUVS_IVFPQ_REPLY_HEAP_RERANK) != 0 &&
+              (flags & CUVS_IVFPQ_REPLY_CORRUPT_FB) != 0);
+        CHECK(inspect_status_for_oid(501, &si) == 1 &&
+              si.fb_cnt == 1 && strcmp(si.fb_reason, "header_mismatch") == 0);
+
+        /* Concurrent REINDEX generation change during search: same mismatched sidecar,
+         * but ivfpq_entry_gen advances while search is unlocked -> HEAP_RERANK | CONCURRENT_GEN,
+         * NO CORRUPT_FB, and fallback_count on the new generation stays 1 (not incremented). */
+        setenv("CUVS_TEST_IVFPQ_CONCURRENT_REINDEX", "1", 1);
+        CHECK(run_search_ivfpq(501, CUVS_METRIC_L2, CUVS_IVFPQ_RERANK_ON, res, &n_out, &flags) == CUVS_STATUS_OK);
+        unsetenv("CUVS_TEST_IVFPQ_CONCURRENT_REINDEX");
+        CHECK((flags & CUVS_IVFPQ_REPLY_RERANKED) == 0 &&
+              (flags & CUVS_IVFPQ_REPLY_HEAP_RERANK) != 0 &&
+              (flags & CUVS_IVFPQ_REPLY_CONCURRENT_GEN) != 0 &&
+              (flags & CUVS_IVFPQ_REPLY_CORRUPT_FB) == 0);
+        CHECK(inspect_status_for_oid(501, &si) == 1 && si.fb_cnt == 1);
+
+        drop_oid(504);
+        CHECK(run_build_ivfpq(501, CUVS_METRIC_L2) == CUVS_STATUS_OK);
+    }
+
+    /* Missing .vectors (legacy index): HEAP_RERANK without CORRUPT_FB;
      * RERANK_OFF -> neither HEAP_RERANK nor fallback increment. */
     {
         char vp[512];
@@ -553,7 +611,7 @@ main(void)
     (void)!system(cmd_rm);
 
     if (failures) { fprintf(stderr, "test_ivfpq_exact_rerank: %d failure(s)\n", failures); return 1; }
-    printf("PASS test_ivfpq_exact_rerank: golden pgvector oracle, wide_err, F2 fallback visibility, "
-           "F3 tail/mid body_corrupt, F4 lock-free, F7 entry_gen & cleanup\n");
+    printf("PASS test_ivfpq_exact_rerank: golden pgvector oracle, wide_err, fallback visibility, "
+           "tail/mid body_corrupt, base_tids_crc32 & ivfpq_tag mismatch, concurrent gen, cleanup\n");
     return 0;
 }

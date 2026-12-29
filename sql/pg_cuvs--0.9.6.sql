@@ -1164,7 +1164,7 @@ COMMENT ON FUNCTION pg_cuvs_build_ivfflat(regclass, text, text, integer, text) I
   'Supports vector (l2/ip/cosine), halfvec (l2/ip/cosine), and bit (hamming, '
   'column or expression) on verified pgvector 0.7/0.8 formats. Requires table ownership.';
 
--- WBS 1.3.26: IVF-PQ exact rerank observability columns on pg_cuvs_index_status()
+-- IVF-PQ exact rerank observability columns on pg_cuvs_index_status()
 -- (append-only after the I3-E column list; EXECUTE stays with PUBLIC and C filters rows).
 DROP FUNCTION pg_cuvs_index_status();
 CREATE FUNCTION pg_cuvs_index_status()
