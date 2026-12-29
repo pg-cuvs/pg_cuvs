@@ -88,8 +88,11 @@ can fail with the same SQLSTATE if PostgreSQL needs to add a tuple while
 validating the new index. A committed non-empty `REINDEX INDEX` removes
 any obsolete `.tombstone` sidecar. Rolling back `REINDEX INDEX` on the same
 heap — at top level or via `ROLLBACK TO SAVEPOINT` — restores the prior IVF-PQ
-generation and its `.tombstone` sidecar (a second active `REINDEX` of the same
-index in one transaction raises `0A000`).
+generation and its `.tombstone` sidecar immediately in the transaction or
+subtransaction abort callback (when PostgreSQL and the daemon run as different
+OS users, PostgreSQL restores `.tombstone` at abort and the daemon completes
+recovery on next access; a second active `REINDEX` of the same index in one
+transaction raises `0A000`).
 
 **IVF-PQ unsupported and fallback paths.** Operations that require a single-GPU
 CAGRA graph report why an `ivfpq` index cannot take that path:
@@ -2195,9 +2198,15 @@ start time), and a transaction that runs `ALTER TABLE ... SET TABLESPACE` and th
 empties the index in place and rewrites the record as empty; the rollback does not bring
 the record back; sharded CAGRA and IVF-PQ allocate a new index file on that path so
 rollback preserves both the build and the write lock). On the same heap, rolling back a
-`REINDEX` at top level or inside a `SAVEPOINT` (`ROLLBACK TO`) automatically restores the
-prior generation (a nested or second active `REINDEX` of the same index in one transaction
-is refused with `0A000`; after `ROLLBACK TO`, a sequential retry settles and proceeds). A record of an earlier
+`REINDEX` at top level or inside a `SAVEPOINT` (`ROLLBACK TO`) recovers the prior
+generation: `flat` and `ivfpq` restore immediately in the transaction or subtransaction
+abort callback (when PostgreSQL and the daemon run as different OS users, PostgreSQL
+restores its sidecars at abort and the daemon completes recovery on next access),
+whereas legacy `cagra` restores on first subsequent use (before that first use completes
+recovery, `pg_cuvs_build_identity_status()` reports `current = f` and queries answer via
+the exact heap path). A nested or second active `REINDEX` of the same index in one
+transaction is refused with `0A000`; after `ROLLBACK TO`, a sequential retry settles and
+proceeds. A record of an earlier
 version (heap relfilenode and table oid) is accepted when both still match the table;
 its contents are not rewritten, so this also holds on a standby or with a read-only
 `index_dir`: requests carry the table's relfilenode and the daemon accepts a build
@@ -2257,10 +2266,13 @@ such a scan can fail with `55000`. Roll back the failed transaction (or recover
 to an application-managed savepoint), then retry with a fresh plan. There is no
 automatic replay of the SQL statement. REINDEX normally restores GPU eligibility,
 including for `flat` and `ivfpq`. On the same heap, rolling back `REINDEX` at top
-level or inside a `SAVEPOINT` (`ROLLBACK TO`) restores the prior generation
-automatically (including expression legacy CAGRA indexes); an immediate retry
-`REINDEX` (top-level or inside a `SAVEPOINT`) settles any deferred recovery first
-before building. When PostgreSQL and the daemon run
+level or inside a `SAVEPOINT` (`ROLLBACK TO`) recovers the prior generation:
+`flat` and `ivfpq` restore immediately in the transaction or subtransaction abort
+callback, whereas legacy `cagra` (including expression legacy CAGRA indexes) restores
+on first subsequent use — before that first use completes recovery,
+`pg_cuvs_build_identity_status()` reports `current = f` and queries answer via the
+exact heap path. An immediate retry `REINDEX` (top-level or inside a `SAVEPOINT`)
+settles any deferred recovery first before building. When PostgreSQL and the daemon run
 as different OS users, PostgreSQL restores its sidecars at abort and the
 daemon can leave the journal in place until the next access triggers recovery.
 The planner still applies `cuvs.max_stale_fraction`. If the rebuild left an

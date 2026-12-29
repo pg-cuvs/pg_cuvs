@@ -18,6 +18,7 @@
 #   6) expr-cagra-dirty-replay:  Same-UID & split-UID expression legacy CAGRA with EXTEND + pending.delta + aborted row
 #   7) deferred-cagra-trunc-ins: Same-UID & split-UID deferred legacy CAGRA -> TRUNCATE + INSERT (ROLLBACK & COMMIT)
 #   8) split-sharded-sp-insert:  Split-UID sharded->single SAVEPOINT ROLLBACK TO -> immediate INSERT settles to write lock
+#   9) sp-release-outer-rb:      Inner SAVEPOINT RELEASE + outer SAVEPOINT ROLLBACK TO (same & split UID, COMMIT & sequential retry)
 set -u
 
 BUILD_DIR="${BUILD_DIR:-$(pwd)}"
@@ -528,6 +529,117 @@ SQL
   stop_env
 }
 
+# 9. Inner SAVEPOINT RELEASE + outer SAVEPOINT ROLLBACK TO (verifies COMMIT_SUB subid reparenting)
+run_sp_release_outer_rollback() {
+  for MODE in same split; do
+    if [ "$MODE" = "same" ]; then
+      setup_env "sror_${MODE}" postgres "postgres:postgres" 0700 -1 4 && start_d "sror_${MODE}" postgres && start_pg "sror_${MODE}" && install_helpers
+    else
+      setup_env "sror_${MODE}" cuvsd "cuvsd:cuvsgrp" 1777 10001 4 && start_d "sror_${MODE}" cuvsd && start_pg "sror_${MODE}" && install_helpers
+    fi || { check_case "sp-release-outer-rb-${MODE}" 0 "setup failed"; stop_env; continue; }
+
+    OUT=$($PSQL "psql -qAt -v ON_ERROR_STOP=1" 2>&1 <<'SQL'
+CREATE TABLE tc (id int primary key, v vector(4));
+INSERT INTO tc SELECT g, ARRAY[g,0,0,0]::real[]::vector FROM generate_series(1,100) g;
+CREATE INDEX ic ON tc USING cagra (v vector_l2_ops);
+INSERT INTO tc VALUES (201, '[0.5,0,0,0]');
+
+CREATE TABLE te (id int primary key, v vector(4));
+INSERT INTO te SELECT g, ARRAY[g,0,0,0]::real[]::vector FROM generate_series(1,100) g;
+CREATE INDEX ie ON te USING cagra (expr_vec(v) vector_l2_ops);
+INSERT INTO te VALUES (201, '[0.5,0,0,0]');
+
+CREATE TABLE tf (id int primary key, v vector(4));
+INSERT INTO tf SELECT g, ARRAY[g,0,0,0]::real[]::vector FROM generate_series(1,100) g;
+CREATE INDEX if_i ON tf USING flat (v vector_l2_ops);
+INSERT INTO tf VALUES (201, '[0.5,0,0,0]');
+DELETE FROM tf WHERE id = 1; VACUUM tf;
+
+CREATE TABLE tq (id int primary key, v vector(4));
+INSERT INTO tq SELECT g, ARRAY[g,0,0,0]::real[]::vector FROM generate_series(1,200) g;
+CREATE INDEX iq ON tq USING ivfpq (v vector_l2_ops) WITH (n_lists=4, pq_bits=8, pq_dim=2);
+DELETE FROM tq WHERE id <= 2; VACUUM tq;
+
+-- 9a. Inner RELEASE + outer ROLLBACK TO + COMMIT (no heap-fallback wedge; also observe immediate vs deferred status)
+BEGIN;
+SAVEPOINT s1; SAVEPOINT s2; REINDEX INDEX ic; RELEASE SAVEPOINT s2; ROLLBACK TO SAVEPOINT s1;
+COMMIT;
+SELECT 'c_cm=' || gpu_chk('tc','ic','v','[0.5,0,0,0]');
+
+BEGIN;
+SAVEPOINT s1; SAVEPOINT s2; REINDEX INDEX ie; RELEASE SAVEPOINT s2; ROLLBACK TO SAVEPOINT s1;
+SELECT 'e_pre=' || s.current || ':' || s.reason FROM pg_cuvs_build_identity_status() s WHERE s.index = 'ie'::regclass;
+COMMIT;
+SELECT 'e_cm=' || gpu_chk('te','ie','expr_vec(v)','[0.5,0,0,0]');
+
+BEGIN;
+SAVEPOINT s1; SAVEPOINT s2; REINDEX INDEX if_i; RELEASE SAVEPOINT s2; ROLLBACK TO SAVEPOINT s1;
+SELECT 'f_pre=' || s.current || ':' || s.reason FROM pg_cuvs_build_identity_status() s WHERE s.index = 'if_i'::regclass;
+COMMIT;
+SELECT 'f_cm=' || gpu_chk('tf','if_i','v','[0.5,0,0,0]');
+
+BEGIN;
+SAVEPOINT s1; SAVEPOINT s2; REINDEX INDEX iq; RELEASE SAVEPOINT s2; ROLLBACK TO SAVEPOINT s1;
+SELECT 'q_pre=' || s.current || ':' || s.reason FROM pg_cuvs_build_identity_status() s WHERE s.index = 'iq'::regclass;
+COMMIT;
+SELECT 'q_cm=' || gpu_chk('tq','iq','v','[1,0,0,0]');
+
+-- 9b. Inner RELEASE + outer ROLLBACK TO + sequential REINDEX in same outer txn (must not raise false 0A000)
+BEGIN;
+SAVEPOINT s1; SAVEPOINT s2; REINDEX INDEX ic; RELEASE SAVEPOINT s2; ROLLBACK TO SAVEPOINT s1;
+SAVEPOINT s3; REINDEX INDEX ic; ROLLBACK TO SAVEPOINT s3;
+COMMIT;
+SELECT 'c_rt=' || gpu_chk('tc','ic','v','[0.5,0,0,0]');
+
+BEGIN;
+SAVEPOINT s1; SAVEPOINT s2; REINDEX INDEX ie; RELEASE SAVEPOINT s2; ROLLBACK TO SAVEPOINT s1;
+SAVEPOINT s3; REINDEX INDEX ie; ROLLBACK TO SAVEPOINT s3;
+COMMIT;
+SELECT 'e_rt=' || gpu_chk('te','ie','expr_vec(v)','[0.5,0,0,0]');
+
+BEGIN;
+SAVEPOINT s1; SAVEPOINT s2; REINDEX INDEX if_i; RELEASE SAVEPOINT s2; ROLLBACK TO SAVEPOINT s1;
+SAVEPOINT s3; REINDEX INDEX if_i; ROLLBACK TO SAVEPOINT s3;
+COMMIT;
+SELECT 'f_rt=' || gpu_chk('tf','if_i','v','[0.5,0,0,0]');
+
+BEGIN;
+SAVEPOINT s1; SAVEPOINT s2; REINDEX INDEX iq; RELEASE SAVEPOINT s2; ROLLBACK TO SAVEPOINT s1;
+SAVEPOINT s3; REINDEX INDEX iq; ROLLBACK TO SAVEPOINT s3;
+COMMIT;
+SELECT 'q_rt=' || gpu_chk('tq','iq','v','[1,0,0,0]');
+SQL
+)
+    RC=$?
+    WARN_CNT=$(echo "$OUT" | grep -c "WARNING:" || true)
+    LEFT=$(ls -d "$IDXDIR"/.legacy-reindex-* "$IDXDIR"/.legacy-pg-reindex-* 2>/dev/null | wc -l | tr -d ' ')
+    PRE_OK=0
+    if [ "$MODE" = "same" ]; then
+      echo "$OUT" | grep -q "e_pre=false:built for another relfilenode" && \
+        echo "$OUT" | grep -q "f_pre=true:current" && \
+        echo "$OUT" | grep -q "q_pre=true:current" && PRE_OK=1
+    else
+      echo "$OUT" | grep -q "e_pre=false:built for another relfilenode" && \
+        echo "$OUT" | grep -q "f_pre=false:built for another relfilenode" && \
+        echo "$OUT" | grep -q "q_pre=false:built for another relfilenode" && PRE_OK=1
+    fi
+    OK=0
+    if [ "$RC" = "0" ] && [ "$WARN_CNT" = "0" ] && [ "$LEFT" = "0" ] && [ "$PRE_OK" = "1" ] &&
+       echo "$OUT" | grep -q "c_cm=t|t:current|0:none|201,1,2" &&
+       echo "$OUT" | grep -q "e_cm=t|t:current|0:none|201,1,2" &&
+       echo "$OUT" | grep -q "f_cm=t|t:current|0:none|201,2,3" &&
+       echo "$OUT" | grep -q "q_cm=t|t:current|0:none|3,4,5" &&
+       echo "$OUT" | grep -q "c_rt=t|t:current|0:none|201,1,2" &&
+       echo "$OUT" | grep -q "e_rt=t|t:current|0:none|201,1,2" &&
+       echo "$OUT" | grep -q "f_rt=t|t:current|0:none|201,2,3" &&
+       echo "$OUT" | grep -q "q_rt=t|t:current|0:none|3,4,5"; then
+      OK=1
+    fi
+    check_case "sp-release-outer-rb-${MODE}" "$OK" "rc=$RC warn=$WARN_CNT pre=$PRE_OK left=$LEFT out=$(echo "$OUT" | tr '\n' ' ')"
+    stop_env
+  done
+}
+
 run_sp_all_ams "same-sp-all-ams" postgres "postgres:postgres" 0700 -1
 run_sp_all_ams "split-sp-all-ams" cuvsd "cuvsd:cuvsgrp" 1777 10001
 run_same_2pc_sp
@@ -536,6 +648,7 @@ run_same_sp_crash
 run_expr_dirty_replay
 run_deferred_cagra_trunc_ins
 run_split_sharded_sp_insert
+run_sp_release_outer_rollback
 
 TOTAL=$((PASSED + FAILS))
 echo "============================================================"
