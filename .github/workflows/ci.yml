@@ -31,16 +31,19 @@ jobs:
   # ── Job 0: CI scope ──────────────────────────────────────────────────────
   # On a pull request whose changed files are all documentation (Markdown at the
   # top level, under docs/ and under design/, minus files a test reads; see
-  # .github/scripts/ci-scope.sh), tier1-shim-matrix, tier1-shim, page-format, and
-  # manual-checks are skipped. A push
-  # always runs every job, so main gets a full run after each merge. The heavy
-  # jobs skip only when this job succeeded and printed docs_only=true: when it
-  # fails, or cannot classify the change, they run.
+  # .github/scripts/ci-scope.sh), tier1-shim-matrix, tier1-shim, page-format,
+  # page-format-pg, pg-upgrade, and manual-checks are skipped. A push always
+  # runs every job (and expands the PostgreSQL 16-19 x pgvector 0.8/1.0 matrix
+  # to all pairs), so main gets full coverage after each merge. The heavy jobs
+  # skip only when this job succeeded and printed docs_only=true: when it fails,
+  # or cannot classify the change, they run.
   scope:
     name: CI scope
     runs-on: ubuntu-22.04
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
+      tier1_matrix: ${{ steps.matrices.outputs.tier1_matrix }}
+      page_format_pg_matrix: ${{ steps.matrices.outputs.page_format_pg_matrix }}
     steps:
       # Depth 2: on a pull request the checkout is the merge commit, and its first
       # parent is the base branch tip.
@@ -63,6 +66,54 @@ jobs:
           fi
           [ "$docs_only" = true ] || docs_only=false
           echo "docs_only=$docs_only" | tee -a "$GITHUB_OUTPUT"
+
+      # Select the PG 16-19 x pgvector 0.8/1.0 matrix rows.
+      # Pull requests run an orthogonal 6-row Tier-1 covering set (every PG major
+      # 16-19, both pgvector 0.8 and 1.0, and CUVS_PAGE_FORMAT=0 on PG 16) plus
+      # 3 PG 17-19 page-format rows (17 total parallel jobs <= 20 runner limit).
+      # Pushes to main/release/** and workflow_dispatch run all 9 Tier-1 rows and
+      # all 8 page-format cells (2 in page-format + 6 in page-format-pg).
+      # Runs with if: always() so a classifier failure still fails open with valid JSON.
+      - name: Select PostgreSQL matrix rows
+        id: matrices
+        if: always()
+        run: |
+          python3 - "$GITHUB_EVENT_NAME" "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import sys
+
+          event_name, out_path = sys.argv[1], sys.argv[2]
+          full = (event_name != "pull_request")
+
+          tier1 = [
+              {"pg_major": "16", "name_suffix": " — PG 16, pgvector 0.8", "cache_suffix": "-pg16-pgv08", "make_flags": "", "pgvector_pkg": "postgresql-16-pgvector=0.8.*"},
+              {"pg_major": "16", "name_suffix": " — PG 16, pgvector 1.0", "cache_suffix": "-pg16-pgv10", "make_flags": "", "pgvector_pkg": "postgresql-16-pgvector=1.0.*"},
+              {"pg_major": "16", "name_suffix": " — PG 16, page format off (pgvector 0.8)", "cache_suffix": "-pg16-page-off-pgv08", "make_flags": "CUVS_PAGE_FORMAT=0", "pgvector_pkg": "postgresql-16-pgvector=0.8.*"},
+              {"pg_major": "17", "name_suffix": " — PG 17, pgvector 1.0", "cache_suffix": "-pg17-pgv10", "make_flags": "", "pgvector_pkg": "postgresql-17-pgvector=1.0.*"},
+              {"pg_major": "18", "name_suffix": " — PG 18, pgvector 0.8", "cache_suffix": "-pg18-pgv08", "make_flags": "", "pgvector_pkg": "postgresql-18-pgvector=0.8.*"},
+              {"pg_major": "19", "name_suffix": " — PG 19, pgvector 1.0", "cache_suffix": "-pg19-pgv10", "make_flags": "", "pgvector_pkg": "postgresql-19-pgvector=1.0.*"},
+          ]
+          page_format_pg = [
+              {"pg_major": "17", "pgvector": "1.0", "pgvector_pkg": "postgresql-17-pgvector=1.0.*"},
+              {"pg_major": "18", "pgvector": "0.8", "pgvector_pkg": "postgresql-18-pgvector=0.8.*"},
+              {"pg_major": "19", "pgvector": "1.0", "pgvector_pkg": "postgresql-19-pgvector=1.0.*"},
+          ]
+          if full:
+              tier1.extend([
+                  {"pg_major": "17", "name_suffix": " — PG 17, pgvector 0.8", "cache_suffix": "-pg17-pgv08", "make_flags": "", "pgvector_pkg": "postgresql-17-pgvector=0.8.*"},
+                  {"pg_major": "18", "name_suffix": " — PG 18, pgvector 1.0", "cache_suffix": "-pg18-pgv10", "make_flags": "", "pgvector_pkg": "postgresql-18-pgvector=1.0.*"},
+                  {"pg_major": "19", "name_suffix": " — PG 19, pgvector 0.8", "cache_suffix": "-pg19-pgv08", "make_flags": "", "pgvector_pkg": "postgresql-19-pgvector=0.8.*"},
+              ])
+              page_format_pg.extend([
+                  {"pg_major": "17", "pgvector": "0.8", "pgvector_pkg": "postgresql-17-pgvector=0.8.*"},
+                  {"pg_major": "18", "pgvector": "1.0", "pgvector_pkg": "postgresql-18-pgvector=1.0.*"},
+                  {"pg_major": "19", "pgvector": "0.8", "pgvector_pkg": "postgresql-19-pgvector=0.8.*"},
+              ])
+
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write("tier1_matrix=" + json.dumps(tier1, separators=(",", ":")) + "\n")
+              fh.write("page_format_pg_matrix=" + json.dumps(page_format_pg, separators=(",", ":")) + "\n")
+          PY
 
   build-check:
     name: Unit tests (CPU)
@@ -138,29 +189,22 @@ jobs:
 # control flow) — all GPU-kernel-independent. Approximate-recall regression and
 # real VRAM behavior are Tier 2 only. See design/ci-strategy.md (ADR-067).
   tier1-shim-matrix:
-    # Matrix rows cover default page-format builds on pgvector 0.8 and 1.0 plus
-    # the legacy (page format off) build on pgvector 0.8. The fixed-name
-    # `tier1-shim` gate job below aggregates all three rows under the required
-    # check name (`Tier 1 — CPU shim (installcheck)`) enforced by main ruleset
-    # 27305110.
+    # Matrix rows come from scope.outputs.tier1_matrix:
+    # - Pull requests: 6 orthogonal required rows covering PG 16 (pgvector 0.8,
+    #   pgvector 1.0, page format off), PG 17 (pgvector 1.0), PG 18 (pgvector 0.8),
+    #   and PG 19 (pgvector 1.0).
+    # - Pushes to main/release/** and workflow_dispatch: all 9 rows (full PG 16-19
+    #   x pgvector 0.8/1.0 matrix plus PG 16 page format off).
+    # The fixed-name `tier1-shim` gate job below aggregates every row under the
+    # required check name (`Tier 1 — CPU shim (installcheck)`) enforced by main
+    # ruleset 27305110.
     name: Tier 1 — CPU shim (installcheck)${{ matrix.name_suffix }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name_suffix: ' — pgvector 0.8'
-            cache_suffix: '-pgv08'
-            make_flags: ''
-            pgvector_pkg: 'postgresql-16-pgvector=0.8.*'
-          - name_suffix: ' — pgvector 1.0'
-            cache_suffix: '-pgv10'
-            make_flags: ''
-            pgvector_pkg: 'postgresql-16-pgvector=1.0.*'
-          - name_suffix: ' — page format off (pgvector 0.8)'
-            cache_suffix: '-page-off-pgv08'
-            make_flags: 'CUVS_PAGE_FORMAT=0'
-            pgvector_pkg: 'postgresql-16-pgvector=0.8.*'
+        include: ${{ fromJSON(needs.scope.outputs.tier1_matrix || '[{"pg_major":"16","name_suffix":" — PG 16, pgvector 0.8","cache_suffix":"-pg16-pgv08","make_flags":"","pgvector_pkg":"postgresql-16-pgvector=0.8.*"}]') }}
     env:
+      PG_MAJOR: ${{ matrix.pg_major }}
       PAGE_MAKE_FLAGS: ${{ matrix.make_flags }}
       PGVECTOR_PKG: ${{ matrix.pgvector_pkg }}
     needs: scope
@@ -184,18 +228,18 @@ jobs:
           restore-keys: |
             ccache-tier1${{ matrix.cache_suffix }}-
 
-      - name: Install PostgreSQL 16 + pgvector
+      - name: Install PostgreSQL ${{ matrix.pg_major }} + pgvector
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y postgresql-common
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y postgresql-16 postgresql-server-dev-16 \
+          sudo apt-get install -y "postgresql-${PG_MAJOR}" "postgresql-server-dev-${PG_MAJOR}" \
               "$PGVECTOR_PKG" gcc make ccache \
               libcurl4-openssl-dev libssl-dev   # daemon objstore client (curl/ssl)
 
       - name: Build + install (CPU shim, no CUDA)
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
           # ccache is engaged via an explicit CC override rather than the
           # /usr/lib/ccache PATH symlinks: the `sudo` install targets below must
           # NOT run through ccache (root would create root-owned files in
@@ -251,11 +295,11 @@ jobs:
         id: shim-setup
         run: |
           # Free port 5432 + the default socket dir from any preinstalled cluster,
-          # then create a clean PG16 cluster (runners don't auto-create 16/main).
+          # then create a clean cluster for the selected PostgreSQL major version.
           sudo systemctl stop postgresql 2>/dev/null || true
-          sudo pg_dropcluster 16 main --stop 2>/dev/null || true
-          sudo pg_createcluster 16 main -p 5432 -- --auth-local=trust --auth-host=trust
-          PGCONF=/etc/postgresql/16/main/postgresql.conf
+          sudo pg_dropcluster "$PG_MAJOR" main --stop 2>/dev/null || true
+          sudo pg_createcluster "$PG_MAJOR" main -p 5432 -- --auth-local=trust --auth-host=trust
+          PGCONF="/etc/postgresql/${PG_MAJOR}/main/postgresql.conf"
           echo "shared_preload_libraries = 'pg_cuvs'" | sudo tee -a "$PGCONF"
           echo "cuvs.index_dir = '/tmp/cuvs_indexes'" | sudo tee -a "$PGCONF"
           # Page-format BUILD accepts only a root owned by the daemon user, which
@@ -263,12 +307,12 @@ jobs:
           # build_identity also exercises a per-index root.
           mkdir -p /tmp/cuvs_indexes /tmp/cuvs_bi4
           chmod 0777 /tmp/cuvs_indexes /tmp/cuvs_bi4
-          sudo pg_ctlcluster 16 main start
+          sudo pg_ctlcluster "$PG_MAJOR" main start
           sudo -u postgres createuser -s "$USER" || true
           # ASAN: report to the daemon log; detect_leaks off (daemon holds memory
           # by design); abort_on_error so a UAF produces a backtrace, not a hang.
           ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:print_stacktrace=1" \
-          /usr/lib/postgresql/16/bin/pg_cuvs_server \
+          "/usr/lib/postgresql/${PG_MAJOR}/bin/pg_cuvs_server" \
             --socket /tmp/.s.pg_cuvs --index-dir /tmp/cuvs_indexes \
             --max-vram-mb 38000 >/tmp/shim_daemon.log 2>&1 &
           for _ in $(seq 1 30); do [ -S /tmp/.s.pg_cuvs ] && break; sleep 1; done
@@ -279,7 +323,7 @@ jobs:
         env:
           PGCUVS_CPU_SHIM: "1"
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
           # Tier-1 subset: REGRESS minus GPU-graph tests (see Makefile
           # REGRESS_TIER2_ONLY: CAGRA->pgvector HNSW graph export, a real-GPU concern).
           make $PAGE_MAKE_FLAGS installcheck-tier1 || { echo "===== regression.diffs ====="; cat test/regression.diffs; false; }
@@ -294,14 +338,14 @@ jobs:
         env:
           PGCUVS_CPU_SHIM: "1"
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
           sudo env "PATH=$PATH" make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 test-truncate-write-ondemand
 
       - name: Page-format load during recovery, build, and lock contention (CPU)
         env:
           PGCUVS_CPU_SHIM: "1"
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
           make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 test-page-load-during-recovery
 
       - name: Legacy split-UID transactional REINDEX regression
@@ -309,7 +353,7 @@ jobs:
         env:
           PGCUVS_CPU_SHIM: "1"
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
           make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 pg_cuvs_server_test
           sudo env "PATH=$PATH" make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 test-legacy-split-uid
       # The ACE receipt / readback mutations (Makefile: test-hnsw-ace-quality-mutations)
@@ -319,7 +363,7 @@ jobs:
       - name: ACE receipt mutations (converter, needs PG headers)
         timeout-minutes: 15
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
           make $PAGE_MAKE_FLAGS test-hnsw-ace-quality-mutations
 
       # #124: build_oom/build_multi_oom/build_oom_evict_to_fit/extend_cuda_oom
@@ -333,7 +377,7 @@ jobs:
       # for the one above — both must be green.
       - name: Fault-injection installcheck (CUVS_TEST_HOOKS daemon)
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
           export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache/fault"
           ccache --max-size=400M >/dev/null
           ccache -z >/dev/null
@@ -346,7 +390,8 @@ jobs:
       - name: Legacy MAX_INDEXES soft-LRU evict/reload (tiny-cap shim daemon)
         if: matrix.make_flags == 'CUVS_PAGE_FORMAT=0'
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
+          export PG_CUVS_SERVER_BIN="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_cuvs_server"
           # Dedicated --max-indexes 4 shim daemon: build 10 tenant indexes (> cap),
           # query each, assert no registry-full ERROR + correct rows + evictions>0
           # and reloads>0. Slot-cap eviction is GPU-agnostic, so the shim reproduces
@@ -357,7 +402,8 @@ jobs:
       - name: Legacy CAGRA width errors (shim daemon acting as a wide graph)
         if: matrix.make_flags == 'CUVS_PAGE_FORMAT=0'
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
+          export PG_CUVS_SERVER_BIN="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_cuvs_server"
           # Dedicated shim daemon with CUVS_SHIM_GRAPH_DEGREE=256 and CUVS_SHIM_SM_COUNT=1: exact CPU fallback,
           # batches and coalesced searches through the daemon and the backend.
           bash infra/scripts/tests/graph-degree-shim.sh
@@ -368,10 +414,10 @@ jobs:
       # test-hnsw-converter holds the unit fixtures of the HNSW page writers, the
       # node-location table and the source-less import (hnsw_export.c). It is not
       # a prerequisite of test-unit, so until this step no workflow ran it. It
-      # compiles against the PostgreSQL 16 server headers and needs no backend.
+      # compiles against the PostgreSQL server headers and needs no backend.
       - name: HNSW converter fixtures (CPU)
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
           make $PAGE_MAKE_FLAGS test-hnsw-converter
 
       # Explicit exact scans (cuvs.hnsw_exact_scan=on) on the shim cluster: result
@@ -380,9 +426,9 @@ jobs:
       # used; the indexes are created on empty tables and filled by INSERT.
       - name: HNSW exact-mode PostgreSQL regression (CPU)
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
           psql -d postgres -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_cuvs;"
-          make $PAGE_MAKE_FLAGS test-hnsw-exact-pg HNSW_EXACT_USER="$USER" HNSW_EXACT_DATADIR=/var/lib/postgresql/16/main
+          make $PAGE_MAKE_FLAGS test-hnsw-exact-pg HNSW_EXACT_USER="$USER" HNSW_EXACT_DATADIR="/var/lib/postgresql/${PG_MAJOR}/main"
 
       # The benchmark harness decides which index a published number describes
       # (ownership keys, reloptions checks, the 3I build-NOTICE parser, --resume
@@ -414,12 +460,12 @@ jobs:
         shell: bash
         if: ${{ !cancelled() && steps.shim-setup.outcome == 'success' }}
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
           stale_test_dir=$(mktemp -d /tmp/pgcuvs-stale-XXXXXX)
           mkdir "$stale_test_dir/indexes"
           chmod 0777 "$stale_test_dir" "$stale_test_dir/indexes"
           ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:print_stacktrace=1" \
-          /usr/lib/postgresql/16/bin/pg_cuvs_server \
+          "/usr/lib/postgresql/${PG_MAJOR}/bin/pg_cuvs_server" \
             --socket "$stale_test_dir/socket" --index-dir "$stale_test_dir/indexes" \
             --max-vram-mb 38000 >"$stale_test_dir/daemon.log" 2>&1 &
           stale_test_pid=$!
@@ -438,11 +484,11 @@ jobs:
         timeout-minutes: 10
         env:
           PGDATABASE: postgres
-          PGCUVS_SERVER_LOG: /var/log/postgresql/postgresql-16-main.log
+          PGCUVS_SERVER_LOG: /var/log/postgresql/postgresql-${{ matrix.pg_major }}-main.log
         shell: bash
         if: ${{ !cancelled() && steps.shim-setup.outcome == 'success' }}
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
           make $PAGE_MAKE_FLAGS test-k3-digest
 
       - name: pg_cuvs_hnsw build progress view (live backend, fake daemon)
@@ -452,7 +498,7 @@ jobs:
         shell: bash
         if: ${{ !cancelled() && steps.shim-setup.outcome == 'success' }}
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
           make $PAGE_MAKE_FLAGS test-hnsw-progress
 
       - name: pg_cuvs_hnsw local disk plan (live backend, 1 MiB tmpfs tablespace)
@@ -463,14 +509,15 @@ jobs:
         shell: bash
         if: ${{ !cancelled() && steps.shim-setup.outcome == 'success' }}
         run: |
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          export PATH="/usr/lib/postgresql/${PG_MAJOR}/bin:$PATH"
           make $PAGE_MAKE_FLAGS test-hnsw-disk-plan-live
 
   # ── Job 1c: Tier 1 required-check gate (main ruleset 27305110) ────────────
-  # Aggregates all three tier1-shim-matrix rows (pgvector 0.8, pgvector 1.0,
-  # page format off) under the fixed required status check name. Fails if any
-  # matrix row fails, is cancelled, or is unexpectedly skipped; skipped only on
-  # docs-only pull requests (matching tier1-shim-matrix's skip condition).
+  # Aggregates every tier1-shim-matrix row (6 orthogonal PG 16-19 rows on PRs;
+  # all 9 rows on pushes to main/release/** and workflow_dispatch) under the
+  # fixed required status check name. Fails if any matrix row fails, is
+  # cancelled, or is unexpectedly skipped; skipped only on docs-only pull
+  # requests (matching tier1-shim-matrix's skip condition).
   tier1-shim:
     name: Tier 1 — CPU shim (installcheck)
     needs: [scope, tier1-shim-matrix]
@@ -483,7 +530,7 @@ jobs:
         run: |
           echo "tier1-shim-matrix result: ${MATRIX_RESULT}"
           if [ "${MATRIX_RESULT}" != "success" ]; then
-            echo "::error::Tier 1 matrix did not succeed (result=${MATRIX_RESULT}); all rows (pgvector 0.8, pgvector 1.0, page format off) must pass."
+            echo "::error::Tier 1 matrix did not succeed (result=${MATRIX_RESULT}); all scheduled PostgreSQL/pgvector rows must pass."
             exit 1
           fi
 
@@ -539,6 +586,93 @@ jobs:
           name: cagra-page-format-logs-pgvector-${{ matrix.pgvector }}
           path: ${{ runner.temp }}/pgcuvs-pages-logs
           retention-days: 7
+
+  # PG 17-19 page-format regression (current WAL/recovery/checkpoint/corruption
+  # suite; historical PG 16-era cross-version builds stay in `page-format` above).
+  # Pull requests run the 3 orthogonal PG 17/18/19 rows; pushes/workflow_dispatch
+  # expand to all 6 PG 17-19 x pgvector 0.8/1.0 pairs.
+  page-format-pg:
+    name: CAGRA page format (CPU shim — PG ${{ matrix.pg_major }}, pgvector ${{ matrix.pgvector }})
+    needs: scope
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.scope.outputs.page_format_pg_matrix || '[{"pg_major":"17","pgvector":"1.0","pgvector_pkg":"postgresql-17-pgvector=1.0.*"},{"pg_major":"18","pgvector":"0.8","pgvector_pkg":"postgresql-18-pgvector=0.8.*"},{"pg_major":"19","pgvector":"1.0","pgvector_pkg":"postgresql-19-pgvector=1.0.*"}]') }}
+    env:
+      PG_MAJOR: ${{ matrix.pg_major }}
+      PGVECTOR_PKG: ${{ matrix.pgvector_pkg }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL ${{ matrix.pg_major }} and test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y "postgresql-${PG_MAJOR}" "postgresql-server-dev-${PG_MAJOR}" \
+              "$PGVECTOR_PKG" gcc make strace libcurl4-openssl-dev libssl-dev
+
+      - name: Page format and WAL mutation regression (PG ${{ matrix.pg_major }})
+        timeout-minutes: 25
+        env:
+          PAGE_TEST_OUTPUT: ${{ runner.temp }}/pgcuvs-pages-logs
+        run: |
+          make PG_CONFIG="/usr/lib/postgresql/${PG_MAJOR}/bin/pg_config" test-page-format
+
+      - name: Upload page-format test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cagra-page-format-logs-pg${{ matrix.pg_major }}-pgvector-${{ matrix.pgvector }}
+          path: ${{ runner.temp }}/pgcuvs-pages-logs
+          retention-days: 7
+
+  # Cross-major-version pg_upgrade regression across PostgreSQL 16 -> 17, 18, 19
+  # on both pgvector 0.8.* and 1.0.* (built once, exercised sequentially to avoid
+  # adding another parallel runner slot).
+  pg-upgrade:
+    name: PostgreSQL major pg_upgrade (16 -> 17, 18, 19; pgvector 0.8 & 1.0)
+    needs: scope
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.result != 'success' || needs.scope.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL 16-19 + pgvector 0.8
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y \
+              postgresql-16 postgresql-server-dev-16 postgresql-16-pgvector=0.8.* \
+              postgresql-17 postgresql-server-dev-17 postgresql-17-pgvector=0.8.* \
+              postgresql-18 postgresql-server-dev-18 postgresql-18-pgvector=0.8.* \
+              postgresql-19 postgresql-server-dev-19 postgresql-19-pgvector=0.8.* \
+              gcc make libcurl4-openssl-dev libssl-dev
+
+      - name: Build + install pg_cuvs (CPU shim) for PostgreSQL 16-19
+        run: |
+          for v in 16 17 18 19; do
+            make clean >/dev/null 2>&1 || true
+            make PG_CONFIG="/usr/lib/postgresql/${v}/bin/pg_config" PGCUVS_CPU_SHIM=1 -j"$(nproc)" all server
+            sudo make PG_CONFIG="/usr/lib/postgresql/${v}/bin/pg_config" PGCUVS_CPU_SHIM=1 install install-server
+          done
+
+      - name: Run pg_upgrade regression (16 -> 17, 18, 19; pgvector 0.8)
+        timeout-minutes: 15
+        run: make test-pg-upgrade PG_UPGRADE_OUT="${RUNNER_TEMP}/pg-upgrade-pgv08"
+
+      - name: Upgrade pgvector packages to 1.0 and re-run pg_upgrade regression
+        timeout-minutes: 15
+        run: |
+          sudo apt-get install -y \
+              postgresql-16-pgvector=1.0.* \
+              postgresql-17-pgvector=1.0.* \
+              postgresql-18-pgvector=1.0.* \
+              postgresql-19-pgvector=1.0.*
+          make test-pg-upgrade PG_UPGRADE_OUT="${RUNNER_TEMP}/pg-upgrade-pgv10"
 
   # ── Job 2: Linux source and mutation checks (sharded, page-format-independent) ──
   # None of the 49 checks in test/unit/run_manual_checks.py depend on CUVS_PAGE_FORMAT
@@ -613,11 +747,11 @@ jobs:
 # installcheck, then the VM is stopped. See design/ci-strategy.md + docs/ci-gpu-setup.md.
 
 # ── Compatibility matrix (informational) ──────────────────────────────────
-# Component        Tested       Minimum
-# PostgreSQL       16.3         16
-# pgvector         0.8.x, 1.0.x 0.5.0
-# NVIDIA CUDA      12.4         12.0
-# cuVS / RAPIDS    26.04        24.12
-# NVIDIA driver    550.x        525
-# GCC              11.4         11
-# Ubuntu           22.04        20.04
+# Component        CI target                 Minimum
+# PostgreSQL       16, 17, 18, 19 (PGDG)     16
+# pgvector         0.8.x, 1.0.x (PGDG)       0.5.0
+# NVIDIA CUDA      12.4                      12.0
+# cuVS / RAPIDS    26.04                     24.12
+# NVIDIA driver    550.x                     525
+# GCC              11.4                      11
+# Ubuntu           22.04                     20.04
