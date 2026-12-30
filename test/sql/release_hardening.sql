@@ -8,7 +8,7 @@
 -- NOT exercised here (conditional, verified manually — see docs/best-practices.md):
 --   - index_dir WARNING: fires only when resolved index_dir is under $PGDATA;
 --     the suite uses /tmp/cuvs_indexes (outside PGDATA), so no warning.
---   - pgvector version guard: WARNs only when pgvector is outside 0.5.x–0.8.x.
+--   - pgvector version guard: WARNs only when pgvector is outside 0.5.x–0.8.x, 1.0.x.
 
 \set ON_ERROR_STOP on
 

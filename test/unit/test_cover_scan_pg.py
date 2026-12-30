@@ -565,6 +565,41 @@ def main():
             rc, res = c.q("SET cuvs.hnsw_exact_scan = on; SET enable_seqscan = off; SELECT id FROM sf ORDER BY v <-> '[1,2,3,4,5,6,7,8]' LIMIT 1000", role=role)
             check('S9 control: with cuvs.hnsw_exact_scan = on PostgreSQL ranks every visible row and fills the LIMIT with the 200 of them', rc == 0 and len(id_list(res)) == 200, str(len(id_list(res))))
 
+            # S9b: connected graph (m = 16, ef_construction = 64) under pgvector 1.0+ default iterative_scan = strict_order.
+            # cover_build_merge must pin hnsw.iterative_scan = off during its internal graph drain so it stays bounded by
+            # hnsw.ef_search rather than draining up to hnsw.max_scan_tuples (20,000), while leaving the caller's session
+            # setting unchanged and leaving empty-ledger delegated scans free to honor the caller's setting.
+            c.scalar('CREATE TABLE sf_conn(id int, v vector(8))')
+            c.scalar("SELECT setseed(0.42); INSERT INTO sf_conn SELECT x, (SELECT array_agg((random() * 2.0 - 1.0)::real) FROM generate_series(1, 8) d WHERE x > 0)::vector FROM generate_series(1, 4000) x")
+            c.scalar('CREATE INDEX sf_conni ON sf_conn USING hnsw (v vector_l2_ops) WITH (m = 16, ef_construction = 64)')
+            c.scalar("UPDATE pg_class SET relam = (SELECT oid FROM pg_am WHERE amname = 'pg_cuvs_hnsw') WHERE relname = 'sf_conni'")
+            c.scalar("UPDATE pg_depend SET refobjid = (SELECT oid FROM pg_opclass WHERE opcname = 'vector_l2_ops' AND opcmethod = (SELECT oid FROM pg_am WHERE amname = 'pg_cuvs_hnsw')) WHERE classid = 'pg_class'::regclass AND objid = 'sf_conni'::regclass AND refclassid = 'pg_opclass'::regclass")
+            c.scalar("UPDATE pg_index SET indclass = (SELECT oid::text::oidvector FROM pg_opclass WHERE opcname = 'vector_l2_ops' AND opcmethod = (SELECT oid FROM pg_am WHERE amname = 'pg_cuvs_hnsw')) WHERE indexrelid = 'sf_conni'::regclass")
+            cpath = c.data / c.scalar("SELECT pg_relation_filepath('sf_conni')")
+            c.stop()
+            rp = subprocess.run([str(plant), str(cpath), 'uncertified'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            assert rp.returncode == 0, rp.stdout
+            c.start()
+            rc, res = c.q("SELECT pg_cuvs_cover_recertify('sf_conni')::text")
+            st_c = json.loads(c.scalar("SELECT pg_cuvs_hnsw_cover_status('sf_conni')::text"))
+            check('S9b setup: connected 4,000-row index is certified with an empty ledger',
+                  rc == 0 and st_c.get('class') == 'certified' and st_c.get('ledger_keys') == 0, f'{res} {st_c}')
+            c.scalar(f'ALTER TABLE sf_conn ENABLE ROW LEVEL SECURITY; CREATE POLICY pol_c ON sf_conn USING (id % 20 = 0); GRANT SELECT ON sf_conn TO {role}')
+            rc, res = c.q("SET hnsw.ef_search = 40; SET hnsw.iterative_scan = strict_order; SET enable_seqscan = off; SELECT id FROM sf_conn ORDER BY v <-> '[0,0,0,0,0,0,0,0]' LIMIT 1000", role=role)
+            check('S9b empty-ledger delegated scan still honors caller hnsw.iterative_scan = strict_order (fills all 200 visible rows)',
+                  rc == 0 and len(id_list(res)) == 200, str(len(id_list(res))))
+            c.scalar("INSERT INTO sf_conn VALUES (4001, '[0,0,0,0,0,0,0,0]')")
+            rc, drained = c.q("SET hnsw.ef_search = 40; SET hnsw.iterative_scan = strict_order; SET enable_seqscan = off; SELECT count(*) FROM (SELECT id FROM sf_conn ORDER BY v <-> '[0,0,0,0,0,0,0,0]') s; SHOW hnsw.iterative_scan")
+            dlines = [x.strip() for x in drained.splitlines() if x.strip()]
+            check('S9b merge drain stays bounded by hnsw.ef_search under iterative_scan = strict_order and preserves the caller GUC',
+                  rc == 0 and len(dlines) >= 2 and int(dlines[0]) < 200 and dlines[-1] == 'strict_order', str(dlines))
+            rc, res = c.q("SET hnsw.ef_search = 40; SET hnsw.iterative_scan = relaxed_order; SET enable_seqscan = off; SELECT id FROM sf_conn ORDER BY v <-> '[0,0,0,0,0,0,0,0]' LIMIT 1000; SHOW hnsw.iterative_scan", role=role)
+            rlines = [x.strip() for x in res.splitlines() if x.strip()]
+            got_c = [x for x in rlines[:-1] if x.isdigit()]
+            check('S9b connected merge with RLS returns fewer than 200 visible rows (all visible) and preserves relaxed_order',
+                  rc == 0 and len(got_c) < 200 and all(int(x) % 20 == 0 for x in got_c) and rlines[-1] == 'relaxed_order',
+                  f'{len(got_c)} rows, guc={rlines[-1] if rlines else ""}')
+
             # S10: a predicate that calls a function the reading role may not execute. The module prepares the whole predicate (the executor
             # checks EXECUTE then), although the statement's own condition implies it through the other arm of the OR.
             c.scalar("CREATE FUNCTION secret_fn(i int) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN i > 1000000; END $$")
@@ -815,6 +850,17 @@ def main():
             check('S17 the search finds most rows of the index with their own vector', rc == 0 and found_all >= int(total * 0.9), res)
             rc, res = c.q("SELECT pg_cuvs_cover_search_probe('vf_srch_i'::regclass, v, '(999999,1)'::tid) FROM vf_srch LIMIT 1")
             check('S17 a heap TID that the index does not hold is not found', rc == 0 and res == 'f', res)
+            # S17 iterative_scan isolation: a row at rank 60 from row 1's vector is outside ef_search = 4 (within VERIFY_SEARCH_MAX_RESULTS = 200).
+            # The verification search must pin hnsw.iterative_scan = off so pgvector 1.0+ does not expand past ef_search, while preserving the session GUC.
+            rank60_tid = c.scalar("SET enable_indexscan = off; SET enable_bitmapscan = off; SELECT ctid FROM vf_srch ORDER BY v <-> (SELECT v FROM vf_srch WHERE id = 1) OFFSET 59 LIMIT 1")
+            rc, res = c.q(f"SET hnsw.ef_search = 4; SET hnsw.iterative_scan = strict_order; SELECT pg_cuvs_cover_search_probe('vf_srch_i'::regclass, (SELECT v FROM vf_srch WHERE id = 1), '{rank60_tid}'::tid); SHOW hnsw.iterative_scan")
+            plines = [x.strip() for x in res.splitlines() if x.strip()]
+            check('S17 verification search pins hnsw.iterative_scan = off (does not expand past ef_search = 4 to rank 60) and preserves caller GUC',
+                  rc == 0 and len(plines) >= 2 and plines[0] == 'f' and plines[-1] == 'strict_order', f'{rank60_tid} -> {plines}')
+            rc, res = c.q("SET cuvs.cover_verify_inserts = on; SET hnsw.iterative_scan = relaxed_order; INSERT INTO vf_srch VALUES (9999, '[1,2,3,4,5,6,7,8]'); SHOW hnsw.iterative_scan")
+            ilines = [x.strip() for x in res.splitlines() if x.strip()]
+            check('S17 verified INSERT preserves caller hnsw.iterative_scan = relaxed_order',
+                  rc == 0 and len(ilines) >= 1 and ilines[-1] == 'relaxed_order', str(ilines))
 
             # S17 the two guards of the search that no SQL statement can reach, through test functions: without an active snapshot the search answers
             # "not found" (and does not crash the backend), and the search leaves the memory of its caller where it was

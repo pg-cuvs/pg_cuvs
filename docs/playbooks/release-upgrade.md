@@ -350,3 +350,26 @@ meets an insert of the later one.
 - A cluster whose databases are at different steps of this procedure.
 - Platforms other than Linux with glibc, for "a replaced file is not used until the
   restart".
+
+---
+
+## 8. Upgrading pgvector 0.8.x to 1.0.x
+
+pgvector 1.0.0 keeps the `HNSW_VERSION = 1` and `IVFFLAT_VERSION = 1` on-disk page and tuple layouts unchanged, so existing `pg_cuvs_hnsw` and `pg_cuvs_build_ivfflat` indexes do not require `REINDEX` solely for pgvector 1.0 compatibility. However, pgvector 1.0 changes two search defaults that `pg_cuvs` inherits directly (see `docs/reference.md` § *pgvector 1.0 default search behavior*):
+
+1. **Inherited defaults for user queries (`pg_cuvs_hnsw` and `pg_cuvs_build_ivfflat`)**:
+   - `pg_cuvs_hnsw` delegated scans (`LEGACY`, `OFF`, or `CERTIFIED` with `ledger_keys = 0`) inherit `hnsw.iterative_scan = strict_order`.
+   - `pg_cuvs_build_ivfflat` produces a native pgvector `ivfflat` index with no `pg_cuvs` scan hook and inherits `ivfflat.probes = -1` (`round(sqrt(lists))`).
+   - To keep pgvector 0.8.x defaults without changing application queries:
+     ```sql
+     ALTER DATABASE <db> SET hnsw.iterative_scan = off;
+     ALTER DATABASE <db> SET ivfflat.probes = 1;
+     ```
+     Session-level `SET hnsw.iterative_scan = ...` and `SET ivfflat.probes = ...` override database defaults as usual.
+2. **Internal scan isolation**:
+   - Only `pg_cuvs`'s internal cover merge (`cover_build_merge` / `cover_rescan`) and insert verification (`cuvs_cover_insert_searchable`) temporarily pin `hnsw.iterative_scan = off` in a nested GUC frame and restore the caller's session setting unconditionally.
+3. **Known limitation — non-empty cover ledger with selective filters**:
+   - While a `CERTIFIED` `pg_cuvs_hnsw` index holds `ledger_keys >= 1` (`pg_cuvs_hnsw_cover_status(index)`), `merge_mode` drains the graph with internal `hnsw.iterative_scan = off`. Low-selectivity filtered `LIMIT` queries can therefore return fewer rows than native pgvector 1.0 `strict_order` while `ledger_keys >= 1`.
+   - `SELECT pg_cuvs_cover_recertify('schema.index_name'::regclass);` (or scheduled background recertification) can still retain keys in the new ledger for live rows unreachable from the entry point or inserted during the walk (`src/cuvs_cover_recert.c:4-16`). After running `pg_cuvs_cover_recertify(...)` or `REINDEX INDEX schema.index_name;`, check `SELECT pg_cuvs_hnsw_cover_status('schema.index_name'::regclass)->>'ledger_keys';`: delegated `strict_order` scanning resumes only when `ledger_keys = 0`.
+4. **IVFFlat recall and latency shift**:
+   - For `pg_cuvs_build_ivfflat` indexes where callers did not set `ivfflat.probes`, moving from `1` to `round(sqrt(lists))` (e.g., `lists = 1000` → `32` lists probed) scans more inverted lists, which generally increases recall and scan latency depending on the workload while raising pgvector's planner startup cost (small tables may switch to `Seq Scan`). Validate latency budgets or pin `ivfflat.probes` explicitly before upgrading production clusters.

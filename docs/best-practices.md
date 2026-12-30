@@ -45,9 +45,9 @@ SELECT pg_reload_conf();
 - `index_dir`이 `$PGDATA` 하위로 해석되면 빌드 시 WARNING이 출력된다.
 - 복원/운영 절차: `design/ops-gpu-playbook.md` §6. orphan 정리는 `pg_cuvs_gc_orphans(true)`(ADR-046).
 
-## 3. pgvector 버전: 0.5.x–0.8.x (HNSW export)
+## 3. pgvector 버전: 0.5.x–0.8.x, 1.0.x (HNSW export)
 
-`pg_cuvs_build_hnsw` / `USING pg_cuvs_hnsw`는 pgvector on-disk HNSW 페이지(`HNSW_VERSION=1`, pgvector 0.5.0~0.8.x에서 안정)를 직접 쓴다. 이 범위 밖 pgvector에서는 on-disk 포맷이 달라져 export된 인덱스를 읽지 못할 수 있다.
+`pg_cuvs_build_hnsw` / `USING pg_cuvs_hnsw`는 pgvector on-disk HNSW 페이지(`HNSW_VERSION=1`, pgvector 0.5.0~0.8.x 및 1.0.x에서 동일)를 직접 쓴다. 이 범위 밖 pgvector에서는 on-disk 포맷이 달라져 export된 인덱스를 읽지 못할 수 있다.
 
 - 설치된 pgvector가 범위 밖이면 HNSW 빌드 시 WARNING이 출력된다.
 - pgvector 메이저 포맷 bump 시 `src/hnsw_export.c`의 `PGV_HNSW_VERSION`/`PGV_HNSW_MAGIC` 상수와 호환성을 재검증할 것.

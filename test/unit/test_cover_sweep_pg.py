@@ -476,9 +476,10 @@ def main():
                 r13 = wait_for(lambda: (gate / 'vacuum_reached').exists(), 30)
                 c.q('ALTER SYSTEM RESET cuvs.cover_auto_recertify')
                 c.q('SELECT pg_reload_conf()')
-                # hnsw.ef_search = 1: the graph alone gives about one row; the merge ranks every ledger key too, so 50 rows come back in the exact order
+                # hnsw.ef_search = 1 with iterative_scan = off: the graph alone gives about one row (even on pgvector 1.0+);
+                # the merge ranks every ledger key too, so 50 rows come back in the exact order
                 q13 = "SELECT id FROM t ORDER BY v <-> '[1,1,1,1]' LIMIT 50"
-                rc13, res13 = qdb(c, 's13', f'SET enable_seqscan = off; SET hnsw.ef_search = 1; {q13}')
+                rc13, res13 = qdb(c, 's13', f'SET enable_seqscan = off; SET hnsw.ef_search = 1; SET hnsw.iterative_scan = off; {q13}')
                 rc13h, res13h = qdb(c, 's13', f'SET enable_indexscan = off; SET enable_bitmapscan = off; {q13}')
                 ids13 = [x for x in res13.split('\n') if x.isdigit()]
                 check('T13 while the VACUUM runs (held after it took the guarantee off) the search merges the graph and the ledger: no heap notice, and with '

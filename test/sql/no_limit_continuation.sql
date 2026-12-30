@@ -662,12 +662,18 @@ RESET cuvs.k;
 RESET ROLE;
 
 -- The shortlist's rounded distances can choose the wrong WITH TIES boundary.
+-- Ids 3 and 4 are one float32 ulp of the squared distance nearer than ids 1 and 2:
+-- the shortlist rounds the two groups to the same value, while pgvector's float
+-- sum separates them. The values are picked so every accumulation order pgvector
+-- uses (scalar, SSE/AVX2 pairwise, fused multiply-add, AVX-512) keeps ids 3 and 4
+-- strictly nearer. Values whose float sum depends on the order or on fused
+-- multiply-add tie under pgvector 1.0 on AVX-512 CPUs, which hides the boundary.
 CREATE TABLE nlc_rounded_ties (id int, v vector(4));
 INSERT INTO nlc_rounded_ties VALUES
-    (1, '[0.9999991655349731,0.9999991655349731,0.9999991655349731,0.9999992847442627]'),
-    (2, '[0.9999991655349731,0.9999991655349731,0.9999991655349731,0.9999992847442627]'),
-    (3, '[0.9999991655349731,0.9999991655349731,0.9999991655349731,0.9999992251396179]'),
-    (4, '[0.9999991655349731,0.9999991655349731,0.9999991655349731,0.9999992251396179]');
+    (1, '[0.5544927716255188,0.9729653596878052,0.8372853994369507,0.5312479734420776]'),
+    (2, '[0.5544927716255188,0.9729653596878052,0.8372853994369507,0.5312479734420776]'),
+    (3, '[0.5544927716255188,0.9729653596878052,0.8372853994369507,0.5312478542327881]'),
+    (4, '[0.5544927716255188,0.9729653596878052,0.8372853994369507,0.5312478542327881]');
 CREATE TABLE nlc_rounded_cagra AS TABLE nlc_rounded_ties;
 CREATE TABLE nlc_rounded_ivfpq AS TABLE nlc_rounded_ties;
 CREATE INDEX nlc_rounded_ties_i ON nlc_rounded_ties USING flat (v vector_l2_ops);

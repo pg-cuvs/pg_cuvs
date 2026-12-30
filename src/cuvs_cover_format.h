@@ -237,7 +237,7 @@ cuvs_cover_stage_tail(uint8_t *page, const uint8_t *conn, const CuvsCoverDescrip
 }
 
 /* Block 1 (the first element page) gets a second, independent witness in the `unused` field of its
- * special area. pgvector 0.8.7 never reads or writes that field. */
+ * special area. pgvector 0.8.7 and 1.0.0 never read or write that field. */
 static inline void
 cuvs_cover_stage_head_witness(uint8_t *head_page)
 {

@@ -170,9 +170,11 @@ def main():
             grant(t)
         ask(a, f"CREATE POLICY pp1_all ON fx.pp1 FOR SELECT TO {role} USING (true); CREATE POLICY gp1a_all ON fx.gp1a FOR SELECT TO {role} USING (true); CREATE POLICY ih1_all ON fx.ih1 FOR SELECT TO {role} USING (true);")
 
-        u = session(role, f"SET search_path={s},public; SET hnsw.ef_search=1; SET enable_seqscan=off; SET max_parallel_workers_per_gather=0;")
+        # Pin hnsw.iterative_scan=off so the legacy (non-cover) handler's ef_search=1
+        # approximate scan stays approximate on pgvector 1.0+ (whose default is strict_order).
+        u = session(role, f"SET search_path={s},public; SET hnsw.ef_search=1; SET hnsw.iterative_scan=off; SET enable_seqscan=off; SET max_parallel_workers_per_gather=0;")
         for x in (a,):
-            ask(x, "SET hnsw.ef_search=1; SET enable_seqscan=off; SET max_parallel_workers_per_gather=0;")
+            ask(x, "SET hnsw.ef_search=1; SET hnsw.iterative_scan=off; SET enable_seqscan=off; SET max_parallel_workers_per_gather=0;")
 
         def shape(name, table_name, who, hnsw_indexes):
             compare(name, q20.format(t='fx.' + table_name), who, hnsw_indexes)
