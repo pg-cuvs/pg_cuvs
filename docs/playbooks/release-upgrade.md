@@ -373,3 +373,20 @@ pgvector 1.0.0 keeps the `HNSW_VERSION = 1` and `IVFFLAT_VERSION = 1` on-disk pa
    - `SELECT pg_cuvs_cover_recertify('schema.index_name'::regclass);` (or scheduled background recertification) can still retain keys in the new ledger for live rows unreachable from the entry point or inserted during the walk (`src/cuvs_cover_recert.c:4-16`). After running `pg_cuvs_cover_recertify(...)` or `REINDEX INDEX schema.index_name;`, check `SELECT pg_cuvs_hnsw_cover_status('schema.index_name'::regclass)->>'ledger_keys';`: delegated `strict_order` scanning resumes only when `ledger_keys = 0`.
 4. **IVFFlat recall and latency shift**:
    - For `pg_cuvs_build_ivfflat` indexes where callers did not set `ivfflat.probes`, moving from `1` to `round(sqrt(lists))` (e.g., `lists = 1000` → `32` lists probed) scans more inverted lists, which generally increases recall and scan latency depending on the workload while raising pgvector's planner startup cost (small tables may switch to `Seq Scan`). Validate latency budgets or pin `ivfflat.probes` explicitly before upgrading production clusters.
+
+---
+
+## 9. Upgrading PostgreSQL major versions with `pg_upgrade` (16 → 17 / 18 / 19)
+
+`pg_cuvs` supports PostgreSQL 16, 17, 18, and 19. When upgrading a cluster across major versions with `pg_upgrade`:
+
+1. **Install matching binaries in the target PostgreSQL version**:
+   - Build and install `pg_cuvs.so`, extension SQL scripts, and `pg_cuvs_server` against the target PostgreSQL major version (`PG_CONFIG=/usr/lib/postgresql/<target>/bin/pg_config make all server && sudo make install install-server`), alongside a compatible `pgvector` package (`0.8.x` or `1.0.x`).
+2. **Match `shared_preload_libraries` and data checksum settings**:
+   - Ensure `shared_preload_libraries = 'pg_cuvs'` (and matching `cuvs.socket_path` / `cuvs.index_dir`) is configured in the target cluster's `postgresql.conf`.
+   - PostgreSQL 18 and 19 enable `--data-checksums` by default in `initdb`, whereas PostgreSQL 16 and 17 default to checksums disabled. Initialize the target cluster with the same checksum setting as the source cluster (or enable checksums on the source cluster first with `pg_checksums --enable`) so `pg_upgrade` does not reject the mismatch.
+3. **Index continuity after `pg_upgrade`**:
+   - **Page-format CAGRA** (including WAL-logged pending rows), **`pg_cuvs_hnsw`** (including certified cover metadata/ledger pages and UNLOGGED init forks), and **exported `ivfflat`** indexes live in PostgreSQL relation pages and survive `pg_upgrade` directly. Start `pg_cuvs_server` for the new cluster and verify queries on the upgraded cluster.
+   - **Legacy sidecar-backed indexes** (`CUVS_PAGE_FORMAT=0` `cagra`, `flat`, `ivfpq`): when pointing the upgraded cluster at a fresh `cuvs.index_dir`, queries fall back safely to exact heap search (`pg_cuvs_build_identity_status()` reports non-current) until `REINDEX INDEX` rebuilds the GPU artifacts (or migrates eligible `cagra` indexes to page format).
+4. **Automated regression check**:
+   - `make test-pg-upgrade` (`test/unit/test_pg_upgrade.py`) exercises `16 → 17`, `16 → 18`, and `16 → 19` with the CPU shim across all five index classes above (CI runs it on both `pgvector 0.8.*` and `1.0.*`). Direct `17 → 18`, `17 → 19`, and `18 → 19` upgrade pairs are not currently covered by CI.

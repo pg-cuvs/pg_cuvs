@@ -77,9 +77,10 @@ For a disposable Ubuntu GPU development VM, follow
 the daemon, and a systemd unit. It changes host packages and PostgreSQL settings;
 use the manual path below for an existing installation.
 
-The following manual example assumes PG16 and its development headers,
-pgvector, the selected CUDA/cuVS SDK, and compiler dependencies are already
-installed, with the SDK environment active and PG16's `pg_config` on `PATH`.
+The following manual example assumes a supported PostgreSQL version (16–19;
+PG16 shown below) and its development headers, pgvector, the selected
+CUDA/cuVS SDK, and compiler dependencies are already installed, with the SDK
+environment active and the target PostgreSQL's `pg_config` on `PATH`.
 New single-GPU CAGRA indexes use PostgreSQL page storage and WAL by default.
 The default native build needs the fold headers that match the installed cuVS SDK.
 
@@ -156,14 +157,22 @@ to co-deploy both binaries and run `ALTER EXTENSION pg_cuvs UPDATE`.
 
 ### Compatibility and requirements
 
-The repository targets **Linux and PostgreSQL 16**. Its automated development
+The repository targets **Linux and PostgreSQL 16–19**. Its automated development
 bootstrap uses Ubuntu 22.04, PG16 development headers, pgvector, Conda
 `libcuvs=26.04`, and `cuda-version=12.4`; see
 [the bootstrap and its assumptions](infra/brev/README.md). These are recipe
 inputs, not a tested minimum-version matrix for every GPU and driver.
 
-- Install pgvector **0.7.0 or newer**: current extension SQL creates `halfvec`
-  opclasses, so the type is required even when queries only use `vector`.
+| Component | Supported | CI coverage (PGDG latest per major/minor line) |
+|---|---|---|
+| **PostgreSQL** | **16, 17, 18, 19** | CPU-shim CI (`ci.yml`) runs an orthogonal PR covering set (`PG 16 × 0.8/1.0/page-off`, `PG 17 × 1.0`, `PG 18 × 0.8`, `PG 19 × 1.0`, plus `pg-upgrade` `16 → 17, 18, 19` on `0.8.x` & `1.0.x`) and expands to all 9 Tier-1 rows and all 8 page-format cells on pushes to `main`/`release/**` and `workflow_dispatch` (adding `PG 17 × 0.8`, `PG 18 × 1.0`, `PG 19 × 0.8`). On-demand A100 Tier-2 GPU regression runs on PostgreSQL 16. |
+| **pgvector** | **0.8.x, 1.0.x** | `0.8.x` and `1.0.x` across PostgreSQL 16–19 under the PR/push split above. Earlier pgvector lines (`0.5.x–0.7.x`) are not tested in CI. |
+| **CUDA / cuVS** | CUDA 12.0+, cuVS 24.12+ | Bootstrap: CUDA 12.4 + cuVS 26.04; patched HNSW/ACE SDK recipe: nvcc 12.9 or 13.1 |
+
+- Install a supported pgvector release (**0.8.x** or **1.0.x**): extension SQL
+  creates `halfvec` opclasses (introduced in pgvector 0.7.0), so the type is
+  required even when queries only use `vector`, and CI verifies only `0.8.x`
+  and `1.0.x`.
 - The HNSW exporter depends on pgvector's HNSW page format and opclass support
   functions. Validate upgrades against the [HNSW build contract](docs/hnsw-build-options.md).
 - HNSW/ACE paths that require SDK patches use the separately pinned

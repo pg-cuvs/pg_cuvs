@@ -489,7 +489,7 @@ REINDEX CONCURRENTLY; verify the resulting plan and sidecar state.
 
 ### 9.1 `pg_cuvs_hnsw`: cover descriptor, ledger, recertification (#203)
 
-**Status: current for CPU PostgreSQL 16 with pgvector 0.8.7; GPU-built indexes over existing rows are not verified.** User-facing
+**Status: current for CPU PostgreSQL 16 with pgvector 0.8.7 (manual `test/unit/test_cover_*_pg.py` suites, not run in CI); on CPU PostgreSQL 16–19 with pgvector 0.8.x and 1.0.x, CI covers the pure-C cover unit tests, `make test-hnsw-exact-pg`, and `make test-pg-upgrade`. GPU-built indexes over existing rows are not verified.** User-facing
 contract, settings and measurements: [docs/reference.md](docs/reference.md#cover-guarantee-for-pg_cuvs_hnsw-203-extension-093).
 
 A `pg_cuvs_hnsw` index is pgvector's HNSW page layout. Index creation under 0.9.3 additionally writes, without changing pgvector's
