@@ -105,8 +105,11 @@ class Cluster:
         self.sock = Path(tempfile.mkdtemp(prefix='dgs'))
         self.up = False
         self.preload = preload
-        subprocess.run([str(overlay.bin / 'initdb'), '-D', str(self.data), '-A', 'trust', '-U', 'postgres'],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        initdb = str(overlay.bin / 'initdb')
+        cmd = [initdb, '-D', str(self.data), '-A', 'trust', '-U', 'postgres']
+        if '--no-data-checksums' in subprocess.check_output([initdb, '--help'], text=True):
+            cmd.append('--no-data-checksums')
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def psql_cmd(self):
         return [str(self.o.bin / 'psql'), '-XAtq', '-h', str(self.sock), '-p', str(self.port), '-U', 'postgres',

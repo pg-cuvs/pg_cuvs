@@ -83,8 +83,12 @@ class Cluster:
                     "PGUSER": "pages", "PGDATABASE": "postgres"}
         for key in ("PGOPTIONS", "PGSERVICE", "PGSERVICEFILE", "PGHOSTADDR"):
             self.env.pop(key, None)
-        self.run("initdb", ["-D", self.data, "-U", "pages", "--auth=trust",
-                            "--no-locale", "--no-sync"], "initdb")
+        initdb_args = ["-D", self.data, "-U", "pages", "--auth=trust",
+                       "--no-locale", "--no-sync"]
+        initdb_help = subprocess.check_output([str(Path(bindir) / "initdb"), "--help"], text=True)
+        if "--no-data-checksums" in initdb_help:
+            initdb_args.append("--no-data-checksums")
+        self.run("initdb", initdb_args, "initdb")
         with (self.data / "postgresql.conf").open("a") as config:
             config.write(f"""
 listen_addresses = ''

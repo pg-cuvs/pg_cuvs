@@ -57,6 +57,7 @@ REGRESS_OPTS   = --inputdir=test --outputdir=test
 #     structure; a Tier-2 / real-GPU concern).
 #   compact_graph_degree — the width of the compacted CAGRA graph (#261); the shim
 #     keeps no graph and writes its own index file format.
+REGRESS           += pg_inf_cost_rejection
 REGRESS_TIER2_ONLY = partial_preflight_hnsw build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing cover_insert_shift hnsw_insert_shift hnsw_build_m hnsw_build_ef hnsw_source_conversion_file pg_cuvs_hnsw routing_golden_measured compact_graph_degree build_identity_hnsw
 REGRESS_TIER1      = $(filter-out $(REGRESS_TIER2_ONLY),$(REGRESS))
 
@@ -513,10 +514,17 @@ test-source-checks: test-hnsw-auto-overflow test-hnsw-explicit-route
 	python3 -I -B test/unit/check_bootstrap_gpu_devices.py
 	python3 -I -B test/unit/check_ci_shards.py --self-test
 
-# PostgreSQL 16, pgvector and the CPU shim. Uses private builds and clusters.
+# PostgreSQL 16-19, pgvector and the CPU shim. Uses private builds and clusters.
 .PHONY: test-page-format
 test-page-format:
 	python3 -B test/page_format/run.py "$(PG_CONFIG)"
+
+# Cross-major-version pg_upgrade regression (default 16->17, 16->18, 16->19; CPU shim).
+PG_UPGRADE_PAIRS ?= 16:17 16:18 16:19
+.PHONY: test-pg-upgrade
+test-pg-upgrade:
+	python3 -B test/unit/test_pg_upgrade.py --pairs $(PG_UPGRADE_PAIRS) \
+		$(if $(PG_UPGRADE_OUT),--output $(PG_UPGRADE_OUT))
 
 # K3: chunked spool digest used by the HNSW build during the daemon RPC.
 test-hnsw-digest: test/unit/test_hnsw_digest.c src/cuvs_hnsw_digest.h
