@@ -473,9 +473,16 @@ ORDER BY index_name;
 -- With seqscan disabled, the KNN order-by can only be served by the cagra
 -- index scan -> CuvsShortFill wraps the primary GPU Index Scan and standby
 -- exact fallback, and execution must serve the answer via ec_cagra.
+CREATE FUNCTION pg_temp._ec_plan(q text) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE line text;
+BEGIN
+    FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+        IF line !~ '^\s*Disabled: true$' THEN RETURN NEXT line; END IF;
+    END LOOP;
+END $$;
 SET enable_seqscan = off;
-EXPLAIN (COSTS OFF)
-SELECT id FROM ec ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 5;
+SELECT pg_temp._ec_plan('SELECT id FROM ec ORDER BY embedding <-> ''[1,0,0,0]''::vector LIMIT 5') AS "QUERY PLAN";
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Custom Scan (CuvsShortFill)
@@ -502,8 +509,7 @@ SELECT pg_cuvs_last_search_index() = 'ec_cagra'::regclass AS used_cagra_default_
 
 -- A large cuvs.k must NOT flip the choice away from the GPU path.
 SET cuvs.k = 1000;
-EXPLAIN (COSTS OFF)
-SELECT id FROM ec ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 5;
+SELECT pg_temp._ec_plan('SELECT id FROM ec ORDER BY embedding <-> ''[1,0,0,0]''::vector LIMIT 5') AS "QUERY PLAN";
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Custom Scan (CuvsShortFill)

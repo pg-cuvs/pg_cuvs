@@ -54,6 +54,12 @@
 #include "utils/relcache.h"
 #include "utils/builtins.h"
 #include "catalog/index.h"       /* index_create, INDEX_CREATE_SKIP_BUILD, BuildIndexInfo */
+#if PG_VERSION_NUM >= 170000
+#include "catalog/namespace.h"   /* get_relname_relid */
+#endif
+#if PG_VERSION_NUM >= 170000 && PG_VERSION_NUM < 180000
+#include "utils/float.h"         /* get_float8_infinity */
+#endif
 #include "storage/lmgr.h"         /* LockRelationOid */
 #include "catalog/pg_am.h"        /* AMOID, Form_pg_am */
 #include "commands/defrem.h"     /* get_am_oid */
@@ -9306,9 +9312,29 @@ cuvs_hnsw_ambuild_impl(Relation heapRel, Relation indexRel, IndexInfo *indexInfo
         return hnsw_cpu_build(NULL, indexRel, indexInfo, "the heap is empty");
     }
 
+#if PG_VERSION_NUM >= 170000
+    /* PG 17+ runs index_build() under RestrictSearchPath() (pg_catalog, pg_temp),
+     * so regclassin() cannot resolve unqualified names in user schemas. Resolve
+     * unqualified non-numeric names in the indexed heap's namespace first
+     * (same-table indexes always share their heap's namespace), falling back to
+     * regclassin() for schema-qualified names and numeric OID strings. */
+    Oid cagra_oid = InvalidOid;
+    if (source_name[0] != '\0' && strspn(source_name, "0123456789") != strlen(source_name))
+    {
+        List *names = stringToQualifiedNameList(source_name, NULL);
+        RangeVar *rv = makeRangeVarFromNameList(names);
+
+        if (rv->schemaname == NULL && rv->catalogname == NULL)
+            cagra_oid = get_relname_relid(rv->relname, RelationGetNamespace(heapRel));
+    }
+    if (!OidIsValid(cagra_oid))
+        cagra_oid = DatumGetObjectId(
+            DirectFunctionCall1(regclassin, CStringGetDatum((char *) source_name)));
+#else
     /* Resolve source name (schema-qualified, search_path aware) to an OID. */
     Oid cagra_oid = DatumGetObjectId(
         DirectFunctionCall1(regclassin, CStringGetDatum((char *) source_name)));
+#endif
     Relation cagra_rel;
 
     /* Source must be a cagra index on the same table we are indexing. */
@@ -9728,6 +9754,38 @@ cuvs_cover_buildempty(Relation indexRel)
  * When one is, only the NEW symbol may install it; test-cover-symbols checks that both
  * symbols are exported and that the SQL points at the right one.
  */
+#if PG_VERSION_NUM >= 170000 && PG_VERSION_NUM < 180000
+static amcostestimate_function pgv_hnsw_amcostestimate = NULL;
+
+/*
+ * pgvector 1.0's hnswcostestimate() sets both indexStartupCost and
+ * indexTotalCost to DBL_MAX / Infinity when rejecting a scan (no ORDER BY, or
+ * no LIMIT with enable_seqscan = on). On PG 17, cost_index() then computes
+ * indexTotalCost - indexStartupCost = Infinity - Infinity = NaN, which
+ * propagates into Incremental Sort (cost=NaN..NaN) and beats Sort + Seq Scan
+ * even when enable_indexscan = off. Keeping total cost at +Infinity preserves
+ * rejection against any finite-cost plan (including extreme seq_page_cost),
+ * while using a large finite startup cost prevents Infinity - Infinity = NaN.
+ * PG 16 is unaffected, and PG 18+ rejects via Path.disabled_nodes before cost.
+ */
+static void
+cuvs_hnsw_amcostestimate(struct PlannerInfo *root, struct IndexPath *path, double loop_count,
+                         Cost *indexStartupCost, Cost *indexTotalCost,
+                         Selectivity *indexSelectivity,
+                         double *indexCorrelation, double *indexPages)
+{
+    pgv_hnsw_amcostestimate(root, path, loop_count,
+                            indexStartupCost, indexTotalCost,
+                            indexSelectivity, indexCorrelation, indexPages);
+    if (!isfinite(*indexStartupCost) || !isfinite(*indexTotalCost) ||
+        *indexStartupCost >= 1e300 || *indexTotalCost >= 1e300)
+    {
+        *indexStartupCost = 1e100;
+        *indexTotalCost = get_float8_infinity();
+    }
+}
+#endif
+
 static
 #if PG_VERSION_NUM >= 190000
 const IndexAmRoutine *
@@ -9766,6 +9824,10 @@ cuvs_hnsw_handler_routine(bool cover)
     amroutine->ambuild = cuvs_hnsw_ambuild;   /* GPU CAGRA -> HNSW pages */
     amroutine->ambuildempty = cuvs_hnsw_ambuildempty;
     amroutine->amoptions = cuvs_hnsw_amoptions;  /* WITH (source, mode, ...) */
+#if PG_VERSION_NUM >= 170000 && PG_VERSION_NUM < 180000
+    pgv_hnsw_amcostestimate = amroutine->amcostestimate;
+    amroutine->amcostestimate = cuvs_hnsw_amcostestimate;
+#endif
     cuvs_hnsw_pgvector_phasename = amroutine->ambuildphasename;
     amroutine->ambuildphasename = cuvs_hnsw_buildphasename;
     /* Inserts and vacuum retain pgvector's behavior. The scan wrapper keeps

@@ -26,7 +26,11 @@ import tempfile
 SOCK = sys.argv[1] if len(sys.argv) > 1 else "/tmp/.s.pg_cuvs"
 IDX = sys.argv[2] if len(sys.argv) > 2 else "/tmp/cuvs_indexes"
 PF = sys.argv[3] if len(sys.argv) > 3 else "1"
-PG = "/usr/lib/postgresql/16/bin"
+PG = (
+    subprocess.check_output([shutil.which("pg_config") or "pg_config", "--bindir"], text=True).strip()
+    if shutil.which("pg_config")
+    else "/usr/lib/postgresql/16/bin"
+)
 
 
 def as_pg(cmd):

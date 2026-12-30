@@ -477,9 +477,9 @@ cuvs_cover_note_vacuum(Oid index_oid)
 
 /*
  * The record is copied under the spinlock; the process is then looked up through the proc array (BackendPidGetProc takes ProcArrayLock), and
- * its backendId and lxid are read without a lock: 4-byte aligned fields that only that process changes, so each read gives the value before or
+ * its backendId/procNumber and lxid are read without a lock: 4-byte aligned fields that only that process changes, so each read gives the value before or
  * after a change, never a mix, and either one is a right answer for that instant. A pid that the VACUUM's process gave up and another process
- * took again is told apart by the virtual transaction id (backendId, lxid), which PostgreSQL never hands out twice while the server runs: the
+ * took again is told apart by the virtual transaction id (backendId/procNumber, lxid), which PostgreSQL never hands out twice while the server runs: the
  * local counter of a backend slot is kept for the next process of that slot. The VACUUM ends, is cancelled or crashes: its transaction is not
  * the one running any more (a crash also starts shared memory afresh, which leaves no record).
  */

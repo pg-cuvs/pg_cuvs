@@ -91,4 +91,12 @@ typedef BackendId cuvs_pg_proc_number_t;
 #define cuvs_pg_tupledesc_finalize(desc) ((void) (desc))
 #endif
 
+/* PG 18 compares Path.disabled_nodes before cost, so setting cost=1e15 alone
+ * no longer loses to a disabled SeqScan (enable_seqscan=off -> disabled_nodes=1). */
+#if PG_VERSION_NUM >= 180000
+#define cuvs_pg_disable_index_path(path) ((path)->path.disabled_nodes += 2)
+#else
+#define cuvs_pg_disable_index_path(path) ((void) (path))
+#endif
+
 #endif /* CUVS_PG_COMPAT_H */

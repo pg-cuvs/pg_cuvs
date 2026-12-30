@@ -74,13 +74,23 @@ ALTER TABLE rls_s_force ENABLE ROW LEVEL SECURITY;
 ALTER TABLE rls_s_force FORCE ROW LEVEL SECURITY;
 CREATE POLICY own ON rls_s_force USING (owner_name = current_user);
 
+CREATE FUNCTION pg_temp._rls_s_plan(q text) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE line text;
+BEGIN
+    FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+        IF line !~ '^\s*Disabled: true$' THEN RETURN NEXT line; END IF;
+    END LOOP;
+END $$;
+GRANT EXECUTE ON FUNCTION pg_temp._rls_s_plan(text) TO PUBLIC;
+
 -- Something to count: one search and one planner fallback of each index.
 SET ROLE rls_s_owner;
 SELECT count(*) FROM pg_cuvs_batch_search('rls_s_pol'::regclass, ARRAY['[0,0,0,0]'::vector], 3);
 SELECT count(*) FROM pg_cuvs_batch_search('rls_s_plain'::regclass, ARRAY['[0,0,0,0]'::vector], 3);
 SET enable_cuvs = off; SET enable_seqscan = off;
-EXPLAIN (COSTS OFF) SELECT id FROM rls_s_pol ORDER BY v <-> '[1,0,0,0]' LIMIT 3;
-EXPLAIN (COSTS OFF) SELECT id FROM rls_s_plain ORDER BY v <-> '[1,0,0,0]' LIMIT 3;
+SELECT pg_temp._rls_s_plan('SELECT id FROM rls_s_pol ORDER BY v <-> ''[1,0,0,0]'' LIMIT 3') AS "QUERY PLAN";
+SELECT pg_temp._rls_s_plan('SELECT id FROM rls_s_plain ORDER BY v <-> ''[1,0,0,0]'' LIMIT 3') AS "QUERY PLAN";
 RESET enable_cuvs; RESET enable_seqscan;
 SET ROLE rls_s_fowner;
 SELECT count(*) FROM pg_cuvs_batch_search('rls_s_force'::regclass, ARRAY['[0,0,0,0]'::vector], 3);

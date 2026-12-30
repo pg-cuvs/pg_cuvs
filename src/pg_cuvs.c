@@ -4950,6 +4950,7 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 
     if (cuvs_planning_short_fill_exact)
     {
+        cuvs_pg_disable_index_path(path);
         *indexStartupCost = 1e15;
         *indexTotalCost = 1e15;
         *indexSelectivity = 1.0;
@@ -4962,8 +4963,18 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
      * rejection, so it does not count as a GPU fallback. */
     if (list_length(path->indexorderbys) != 1)
     {
+        cuvs_pg_disable_index_path(path);
+#if PG_VERSION_NUM >= 170000
+        /* Avoid cost_index() computing Infinity - Infinity = NaN on PG 17+,
+         * which propagates into Incremental Sort (cost=NaN..NaN) and beats
+         * Sort + Seq Scan even when enable_indexscan = off. Keeping total
+         * cost at +Infinity preserves rejection against any finite plan cost. */
+        *indexStartupCost = 1e100;
+        *indexTotalCost   = get_float8_infinity();
+#else
         *indexStartupCost = get_float8_infinity();
         *indexTotalCost   = get_float8_infinity();
+#endif
         *indexSelectivity = 1.0;
         *indexCorrelation = 0.0;
         *indexPages       = 0.0;
@@ -5084,6 +5095,7 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
      * asks the daemon for the same cuvs.k and cuvs.search_mode search. */
     if (gpu_off || page_protected)
     {
+        cuvs_pg_disable_index_path(path);
         *indexStartupCost = 1e15;
         *indexTotalCost   = 1e15;
     }
@@ -5163,8 +5175,15 @@ flat_amcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
      * rejection, so it does not count as a GPU fallback. */
     if (list_length(path->indexorderbys) != 1)
     {
+        cuvs_pg_disable_index_path(path);
+#if PG_VERSION_NUM >= 170000
+        /* Same PG 17+ Inf - Inf = NaN guard as cuvsamcostestimate(). */
+        *indexStartupCost = 1e100;
+        *indexTotalCost   = get_float8_infinity();
+#else
         *indexStartupCost = get_float8_infinity();
         *indexTotalCost   = get_float8_infinity();
+#endif
         *indexSelectivity = 1.0;
         *indexCorrelation = 0.0;
         *indexPages       = 0.0;
@@ -5207,6 +5226,7 @@ flat_amcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 
     if (gpu_off)
     {
+        cuvs_pg_disable_index_path(path);
         *indexStartupCost = 1e15;
         *indexTotalCost   = 1e15;
     }
@@ -18331,6 +18351,10 @@ cuvs_short_fill_attach(Query *original, const char *sql, int cursor_options,
     PG_TRY();
     {
 #if PG_VERSION_NUM >= 190000
+        /* Pass ExplainState = NULL for this auxiliary fallback plan: the primary
+         * plan in cuvs_more_planner() already received es, and exact may be
+         * discarded below, so forwarding es would let planner hooks emit
+         * duplicate or stale EXPLAIN properties. */
         exact = prev_planner_hook ? prev_planner_hook(original, sql, cursor_options, params, NULL) :
             standard_planner(original, sql, cursor_options, params, NULL);
 #else

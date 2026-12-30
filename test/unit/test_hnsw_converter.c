@@ -211,9 +211,13 @@ errfinish(const char *filename, int lineno, const char *funcname)
 }
 
 Size
+#if PG_VERSION_NUM >= 180000
+PageGetFreeSpace(const PageData *page)
+#else
 PageGetFreeSpace(Page page)
+#endif
 {
-    PageHeader header = (PageHeader)page;
+    const PageHeaderData *header = (const PageHeaderData *)page;
     int space = (int)header->pd_upper - (int)header->pd_lower - (int)sizeof(ItemIdData);
     return space > 0 ? (Size)space : 0;
 }
@@ -481,12 +485,27 @@ test_buffer_get_page(Buffer buffer)
     return (Page)chain_test_pages[buffer - 1];
 }
 
+#if PG_VERSION_NUM >= 190000
+void
+LockBufferInternal(Buffer buffer, BufferLockMode mode)
+{
+    (void)buffer;
+    (void)mode;
+}
+
+void
+UnlockBuffer(Buffer buffer)
+{
+    (void)buffer;
+}
+#else
 void
 LockBuffer(Buffer buffer, int mode)
 {
     (void)buffer;
     (void)mode;
 }
+#endif
 
 void
 UnlockReleaseBuffer(Buffer buffer)
