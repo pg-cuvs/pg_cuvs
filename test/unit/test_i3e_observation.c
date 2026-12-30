@@ -123,9 +123,9 @@ read_text(void (*handler)(int))
 #define MEM_HDR   CUVS_MEMORY_STATUS_COLS CUVS_MEMORY_STATUS_COLS_I3E
 #define MEM_KINDS CUVS_MEMORY_STATUS_KINDS CUVS_MEMORY_STATUS_KINDS_I3E
 #define MEM_N     (CUVS_MEMORY_STATUS_NCOLS + CUVS_MEMORY_STATUS_NCOLS_I3E)
-#define IDX_HDR   CUVS_INDEX_STATUS_COLS CUVS_INDEX_STATUS_COLS_I3E
-#define IDX_KINDS CUVS_INDEX_STATUS_KINDS CUVS_INDEX_STATUS_KINDS_I3E
-#define IDX_N     (CUVS_INDEX_STATUS_NCOLS + CUVS_INDEX_STATUS_NCOLS_I3E)
+#define IDX_HDR   CUVS_INDEX_STATUS_COLS CUVS_INDEX_STATUS_COLS_I3E CUVS_INDEX_STATUS_COLS_RERANK
+#define IDX_KINDS CUVS_INDEX_STATUS_KINDS CUVS_INDEX_STATUS_KINDS_I3E CUVS_INDEX_STATUS_KINDS_RERANK
+#define IDX_N     (CUVS_INDEX_STATUS_NCOLS + CUVS_INDEX_STATUS_NCOLS_I3E + CUVS_INDEX_STATUS_NCOLS_RERANK)
 
 typedef struct Row {
     char  *f[64];
@@ -580,7 +580,9 @@ test_index_status(void)
         memcpy(buf, line, ll);
         buf[ll] = '\0';
         split_row(buf, ll, f, IDX_N);
-        CHECK(cuvs_status_parse_field(IDX_KINDS[IDX_N - 1], f[IDX_N - 1], &v, &isnull) == 0);
+        int da = col_index(IDX_HDR, "dataset_attached");
+        CHECK(da >= 0);
+        CHECK(cuvs_status_parse_field(IDX_KINDS[da], f[da], &v, &isnull) == 0);
         CHECK(isnull == 1);            /* dataset_attached NULL in this release */
         rows++;
     }

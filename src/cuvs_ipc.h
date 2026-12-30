@@ -1788,7 +1788,16 @@ int cuvs_ipc_train_ivfflat(
     uint32_t    *labels_out
 );
 
-/* 3P: IVF-PQ search. */
+/* 3P: IVF-PQ search (search_mode carries CUVS_IVFPQ_RERANK_*;
+ * reply delta_merged carries CUVS_IVFPQ_REPLY_*). */
+#define CUVS_IVFPQ_RERANK_ON  0u
+#define CUVS_IVFPQ_RERANK_OFF 1u
+#define CUVS_IVFPQ_REPLY_RERANKED       1u
+#define CUVS_IVFPQ_REPLY_WIDE_ERR       2u
+#define CUVS_IVFPQ_REPLY_HEAP_RERANK    4u
+#define CUVS_IVFPQ_REPLY_CORRUPT_FB     8u
+#define CUVS_IVFPQ_REPLY_CONCURRENT_GEN 16u
+
 int cuvs_ipc_search_ivfpq(
     const char   *socket_path,
     uint32_t      db_oid,
@@ -1798,10 +1807,12 @@ int cuvs_ipc_search_ivfpq(
     int           k,
     uint32_t      metric,
     uint32_t      n_probes,
+    uint32_t      rerank_mode,
     uint64_t     *tids_out,
     float        *dist_out,
     int          *n_out,
-    uint32_t     *latency_us_out
+    uint32_t     *latency_us_out,
+    uint32_t     *flags_out
 );
 
 /* 3Q: EXTEND — write n_new vectors (+ their TIDs) to shm and ask the daemon
@@ -1943,6 +1954,10 @@ int cuvs_ipc_inject_build_oom(
 #define CUVS_MEMORY_STATUS_NCOLS_I3E 20
 #define CUVS_INDEX_STATUS_COLS_I3E "\tdataset_attached"
 #define CUVS_INDEX_STATUS_NCOLS_I3E 1
+/* Append-only after I3-E: IVF-PQ exact rerank observability. */
+#define CUVS_INDEX_STATUS_COLS_RERANK \
+    "\texact_rerank_available\texact_rerank_count\texact_rerank_fallback_count\tlast_rerank_fallback_reason"
+#define CUVS_INDEX_STATUS_NCOLS_RERANK 4
 
 /* Manual op: returns CUVS_STATUS_*; msg receives the daemon's text. */
 int cuvs_ipc_manual(const char *socket_path, uint32_t op, uint32_t db_oid,

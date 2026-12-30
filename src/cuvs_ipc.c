@@ -4147,12 +4147,15 @@ cuvs_ipc_search_ivfpq(
     int           k,
     uint32_t      metric,
     uint32_t      n_probes,
+    uint32_t      rerank_mode,
     uint64_t     *tids_out,
     float        *dist_out,
     int          *n_out,
-    uint32_t     *latency_us_out)
+    uint32_t     *latency_us_out,
+    uint32_t     *flags_out)
 {
     char shm_key[64] = "";   /* stays empty if make_shm_key fails */
+    if (flags_out) *flags_out = 0;
     int  shm_fd = -1;
     int  sock   = -1;
     int  rc     = CUVS_STATUS_ERROR;
@@ -4176,13 +4179,14 @@ cuvs_ipc_search_ivfpq(
     }
 
     CuvsCmdFrame cmd = {
-        .op        = CUVS_OP_SEARCH_IVFPQ,
-        .db_oid    = db_oid,
-        .index_oid = index_oid,
-        .k         = (uint32_t)k,
-        .metric    = metric,
-        .dim       = (uint32_t)dim,
-        .n_probes  = n_probes,
+        .op          = CUVS_OP_SEARCH_IVFPQ,
+        .db_oid      = db_oid,
+        .index_oid   = index_oid,
+        .k           = (uint32_t)k,
+        .metric      = metric,
+        .dim         = (uint32_t)dim,
+        .search_mode = rerank_mode,
+        .n_probes    = n_probes,
     };
     strncpy(cmd.shm_key, shm_key, sizeof(cmd.shm_key) - 1);
 
@@ -4199,6 +4203,8 @@ cuvs_ipc_search_ivfpq(
     rc = (int)hdr.status;
     if (latency_us_out)
         *latency_us_out = hdr.latency_us;
+    if (flags_out && hdr.status == CUVS_STATUS_OK)
+        *flags_out = hdr.delta_merged;
 
     if (hdr.status == CUVS_STATUS_OK && hdr.n_results > 0)
     {

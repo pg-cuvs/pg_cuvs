@@ -120,7 +120,7 @@ MUTATIONS = {
     'client_nbuilds_unbounded': ([(IPC_C,
         ' ||\n             out->n_builds > CUVS_MAX_ACTIVE_BUILDS))', '))')], {'obs'}),
     'dataset_attached_reported_true': ([(SERVER,
-        '                 "\\t-1\\n",', '                 "\\t1\\n",')], {'obs'}),
+        '                 "\\t-1"', '                 "\\t1"')], {'obs'}),
     # --- SQL / backend / docs ---
     'sql_blocks_differ': ([(UP,
         '    managed_spill_bytes_max bigint\n)\nAS \'MODULE_PATHNAME\', \'pg_cuvs_memory_status\'',
