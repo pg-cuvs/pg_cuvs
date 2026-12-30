@@ -2195,6 +2195,14 @@ static struct
 bool cuvs_page_resident_search;
 #ifdef CUVS_TEST_HOOKS
 static int cuvs_resident_filter_pause_ms;
+static int cuvs_test_page_sql_fail_chunk;
+static int cuvs_test_page_sql_fail_status = CUVS_STATUS_OOM_FALLBACK;
+#define CUVS_TEST_PAGE_SQL_CHUNKS_MAX 16
+static struct
+{
+    int nchunks;
+    int sizes[CUVS_TEST_PAGE_SQL_CHUNKS_MAX];
+} page_sql_batch_proof;
 #endif
 
 uint64
@@ -2631,6 +2639,15 @@ _PG_init(void)
     DefineCustomIntVariable("cuvs.test_resident_filter_pause_ms",
                              "Pause while the resident cursor holds its snapshot filter lease.",
                              NULL, &cuvs_resident_filter_pause_ms, 0, 0, 20000, PGC_SUSET,
+                             GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+    DefineCustomIntVariable("cuvs.test_page_sql_fail_chunk",
+                             "Fail this 1-based page_search_sql GPU chunk (0 = disabled).",
+                             NULL, &cuvs_test_page_sql_fail_chunk, 0, 0, 1024, PGC_SUSET,
+                             GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+    DefineCustomIntVariable("cuvs.test_page_sql_fail_status",
+                             "IPC status code injected by cuvs.test_page_sql_fail_chunk.",
+                             NULL, &cuvs_test_page_sql_fail_status,
+                             CUVS_STATUS_OOM_FALLBACK, 1, 32, PGC_SUSET,
                              GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     DefineCustomBoolVariable("cuvs.test_fold_single_step",
@@ -8837,6 +8854,25 @@ pg_cuvs_test_page_exact_stats(PG_FUNCTION_ARGS)
     appendStringInfoChar(&json, '}');
     PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(json.data)));
 }
+
+PG_FUNCTION_INFO_V1(pg_cuvs_test_page_sql_chunks);
+
+Datum
+pg_cuvs_test_page_sql_chunks(PG_FUNCTION_ARGS)
+{
+    StringInfoData buf;
+
+    if (!superuser())
+        ereport(ERROR, (errmsg("page search test diagnostics require a superuser")));
+    initStringInfo(&buf);
+    for (int i = 0; i < page_sql_batch_proof.nchunks; ++i)
+    {
+        if (i > 0)
+            appendStringInfoChar(&buf, ',');
+        appendStringInfo(&buf, "%d", page_sql_batch_proof.sizes[i]);
+    }
+    PG_RETURN_TEXT_P(cstring_to_text_with_len(buf.data, buf.len));
+}
 #endif
 
 static bool
@@ -9346,6 +9382,9 @@ page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int d
 
     if (fb_reason)
         *fb_reason = CUVS_FB_NONE;
+#ifdef CUVS_TEST_HOOKS
+    page_sql_batch_proof.nchunks = 0;
+#endif
 
     if (nq < 1)
     {
@@ -9423,6 +9462,16 @@ page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int d
         bool bad_slot = false;
 
         CHECK_FOR_INTERRUPTS();
+#ifdef CUVS_TEST_HOOKS
+        if (page_sql_batch_proof.nchunks < CUVS_TEST_PAGE_SQL_CHUNKS_MAX)
+            page_sql_batch_proof.sizes[page_sql_batch_proof.nchunks++] = chunk_nq;
+        if (cuvs_test_page_sql_fail_chunk > 0 && chunk + 1 == cuvs_test_page_sql_fail_chunk)
+        {
+            rc = cuvs_test_page_sql_fail_status;
+            count = 0;
+        }
+        else
+#endif
         /* The base page reply uses the HNSW distance unchanged (1 - dot).
          * SQL inner-product results use raw dot on both search paths. */
         rc = cuvs_ipc_search_pages_filtered(cuvs_socket_path, MyDatabaseId, index_oid, &request,

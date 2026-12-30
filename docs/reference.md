@@ -1597,12 +1597,24 @@ Regular `CREATE INDEX` and the deprecated `pg_cuvs_build_hnsw()` use a table
 > index), `daemon_down` (daemon unreachable), `page_not_loaded` (graph not
 > resident on the daemon), `page_no_bf_vectors` (resident graph lacks a
 > brute-force dataset for the requested precision), `graph_degree` (graph wider
-> than the GPU search kernel supports for the batch), `page_gpu_error`
-> (GPU/IPC search failure, including CAGRA requests with `search_k > 1024`),
-> `page_short_fill` (the GPU shortlist contained fewer than `k` visible rows
-> under the caller's snapshot), or `page_sql_exact` (other internal guards such
-> as an invalid slot or concurrent fold boundary change). When a resident page
-> graph lacks a brute-force dataset for the requested precision, the first
+> than the GPU search kernel supports for the batch), `page_gpu_error` (daemon
+> GPU/IPC search failure, including VRAM exhaustion / `OOM_FALLBACK`, CAGRA
+> requests exceeding the 1024-result kernel limit where `search_k > 1024`, or
+> an unexpected reply count), `page_short_fill` (the GPU shortlist contained
+> fewer than `k` visible rows under the caller's snapshot), or `page_sql_exact`
+> (other internal guards: extension not preloaded via
+> `shared_preload_libraries` — in which case `pg_stat_gpu_fallback` shared
+> memory is also unavailable — unreadable metapage or tail metadata,
+> `tail < folded`, slot-filter build failure, invalid slot number, or a
+> concurrent fold/rebuild boundary change during partial pending merge). When a
+> multi-chunk `pg_cuvs_batch_search` fails on any chunk (for example, a later
+> chunk hits a GPU/IPC error, an eviction or fold nonce mismatch, or
+> `page_short_fill`), results from earlier chunks are discarded and the entire
+> batch of `Q` queries is answered by single-threaded exact CPU heap search,
+> recording one entry in `pg_stat_gpu_fallback` for the failing chunk's reason;
+> on large tables and large `Q`, that whole-batch CPU fallback carries the full
+> exact-scan cost. When a resident page graph lacks a brute-force dataset for
+> the requested precision, the first
 > request uses exact heap search (`page_no_bf_vectors`). The daemon can prepare
 > the GPU copy after replying. Later requests can use the ready copy, and
 > searches continue to use the heap while GPU capacity is unavailable or a copy

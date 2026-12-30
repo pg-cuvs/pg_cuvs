@@ -86,6 +86,16 @@ SET ROLE rls_s_fowner;
 SELECT count(*) FROM pg_cuvs_batch_search('rls_s_force'::regclass, ARRAY['[0,0,0,0]'::vector], 3);
 RESET ROLE;
 
+-- Page-format builds must record page_rls for the FORCE RLS fallback above;
+-- legacy builds use the daemon RLS path and record no fallback. Binding this
+-- directly to pg_relation_size prevents alternate expected-file matching from
+-- masking a missing page_rls entry.
+SELECT (pg_relation_size('rls_s_force_idx', 'main') > 0) =
+       EXISTS (SELECT FROM pg_stat_gpu_fallback
+               WHERE index_oid = 'rls_s_force_idx'::regclass
+                 AND last_reason = 'page_rls')
+       AS force_rls_fallback_matches_format;
+
 CREATE TABLE rls_s_seen (caller text, source text, what text);
 GRANT ALL ON rls_s_seen TO PUBLIC;
 CREATE FUNCTION rls_s_name(i oid) RETURNS text LANGUAGE sql STABLE AS

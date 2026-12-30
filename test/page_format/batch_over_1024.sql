@@ -45,6 +45,12 @@ LANGUAGE sql IMMUTABLE AS $$
     FROM generate_series(0, n - 1) AS g;
 $$;
 
+SELECT current_setting('cuvs.test_page_sql_fail_chunk', true) IS NOT NULL AS has_test_hooks \gset
+\if :has_test_hooks
+CREATE FUNCTION pg_cuvs_test_page_sql_chunks() RETURNS text
+AS '$libdir/pg_cuvs', 'pg_cuvs_test_page_sql_chunks' LANGUAGE C STRICT VOLATILE;
+\endif
+
 CREATE TEMP TABLE _batch_raw (
     query_idx integer NOT NULL,
     tid       tid NOT NULL,
@@ -53,7 +59,8 @@ CREATE TEMP TABLE _batch_raw (
 );
 
 CREATE FUNCTION assert_batch_gpu(
-    label text, nq integer, k integer, expected_chunks bigint, min_recall numeric
+    label text, nq integer, k integer, expected_chunks bigint, min_recall numeric,
+    expected_chunk_spec text DEFAULT NULL
 ) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
     before_searches bigint;
@@ -74,6 +81,7 @@ DECLARE
     boundary_hits   bigint;
     boundary_total  bigint;
     recall          numeric;
+    observed_chunks text;
 BEGIN
     SELECT search_count INTO STRICT before_searches
     FROM pg_stat_gpu_search WHERE index_oid = 'batch_page_idx'::regclass;
@@ -158,6 +166,14 @@ BEGIN
         RAISE EXCEPTION '%: expected % GPU chunk(s), got search_count +% and hits +%',
             label, expected_chunks, after_searches - before_searches, after_hits - before_hits;
     END IF;
+    IF expected_chunk_spec IS NOT NULL
+       AND current_setting('cuvs.test_page_sql_fail_chunk', true) IS NOT NULL THEN
+        EXECUTE 'SELECT pg_cuvs_test_page_sql_chunks()' INTO observed_chunks;
+        IF observed_chunks IS DISTINCT FROM expected_chunk_spec THEN
+            RAISE EXCEPTION '%: expected balanced chunks %, got %',
+                label, expected_chunk_spec, observed_chunks;
+        END IF;
+    END IF;
     IF after_fb <> before_fb THEN
         RAISE EXCEPTION '%: unexpected fallback recorded (% -> %)', label, before_fb, after_fb;
     END IF;
@@ -197,22 +213,22 @@ END $$;
 
 -- 1. Default cuvs.max_batch_queries (1024): Q=1024 uses 1 GPU chunk; Q=1025 errors.
 BEGIN;
-SELECT assert_batch_gpu('default cap Q=1024', 1024, 5, 1, 0.90);
+SELECT assert_batch_gpu('default cap Q=1024', 1024, 5, 1, 0.90, '1024');
 SELECT assert_exceeds_guc('default cap Q=1025', 1025);
 COMMIT;
 
--- 2. cuvs.max_batch_queries = 2000: Q=1025 and Q=2000 use 2 GPU chunks; Q=2001 errors.
+-- 2. cuvs.max_batch_queries = 2000: Q=1025 and Q=2000 use 2 balanced GPU chunks; Q=2001 errors.
 BEGIN;
 SET LOCAL cuvs.max_batch_queries = 2000;
-SELECT assert_batch_gpu('cap 2000 Q=1025', 1025, 5, 2, 0.90);
-SELECT assert_batch_gpu('cap 2000 Q=2000', 2000, 5, 2, 0.90);
+SELECT assert_batch_gpu('cap 2000 Q=1025', 1025, 5, 2, 0.90, '513,512');
+SELECT assert_batch_gpu('cap 2000 Q=2000', 2000, 5, 2, 0.90, '1000,1000');
 SELECT assert_exceeds_guc('cap 2000 Q=2001', 2001);
 COMMIT;
 
--- 3. cuvs.max_batch_queries = 4096 (maximum): Q=4096 uses 4 GPU chunks; Q=4097 errors.
+-- 3. cuvs.max_batch_queries = 4096 (maximum): Q=4096 uses 4 balanced GPU chunks; Q=4097 errors.
 BEGIN;
 SET LOCAL cuvs.max_batch_queries = 4096;
-SELECT assert_batch_gpu('cap 4096 Q=4096', 4096, 5, 4, 0.90);
+SELECT assert_batch_gpu('cap 4096 Q=4096', 4096, 5, 4, 0.90, '1024,1024,1024,1024');
 SELECT assert_exceeds_guc('cap 4096 Q=4097', 4097);
 COMMIT;
 
@@ -266,7 +282,7 @@ BEGIN
         END LOOP;
     END IF;
 END $$;
-SELECT assert_batch_gpu('warm BF Q=1025', 1025, 5, 2, 1.00);
+SELECT assert_batch_gpu('warm BF Q=1025', 1025, 5, 2, 1.00, '513,512');
 COMMIT;
 
 -- 5a. enable_cuvs = off falls back to CPU exact search and records 'disabled'.
@@ -494,37 +510,39 @@ BEGIN
 END $$;
 
 -- 5e. Unfolded pending rows (INSERT without fold) keep exact search and record
---     'page_pending_rows'.
+--     'page_pending_rows'. Use a separate table so batch_page_idx keeps tail = folded.
+CREATE TABLE batch_pending (id integer PRIMARY KEY, v vector(8))
+    WITH (autovacuum_enabled = false);
+INSERT INTO batch_pending
+SELECT i, ARRAY[i::real, 0, 0, 0, 0, 0, 0, 0]::vector FROM generate_series(1, 64) AS i;
+CREATE INDEX batch_pending_idx ON batch_pending USING cagra (v vector_l2_ops);
 BEGIN;
-INSERT INTO batch_page (id, v) VALUES (0, '[0,0,0,0,0,0,0,0]');
+INSERT INTO batch_pending (id, v) VALUES (0, '[0,0,0,0,0,0,0,0]');
 DO $$
 DECLARE
     before_searches bigint;
     after_searches  bigint;
-    before_fb       bigint;
-    after_fb        bigint;
+    fb_cnt          bigint;
     reason          text;
     ids_q0          integer[];
 BEGIN
     SELECT search_count INTO STRICT before_searches
-    FROM pg_stat_gpu_search WHERE index_oid = 'batch_page_idx'::regclass;
-    SELECT fallback_count INTO STRICT before_fb
-    FROM pg_stat_gpu_fallback WHERE index_oid = 'batch_page_idx'::regclass;
+    FROM pg_stat_gpu_search WHERE index_oid = 'batch_pending_idx'::regclass;
 
     SELECT array_agg(t.id ORDER BY b.ord) INTO ids_q0
-    FROM pg_cuvs_batch_search('batch_page', ARRAY['[0,0,0,0,0,0,0,0]'::vector], 3)
+    FROM pg_cuvs_batch_search('batch_pending', ARRAY['[0,0,0,0,0,0,0,0]'::vector], 3)
         WITH ORDINALITY AS b(query_idx, ctid, distance, ord)
-    JOIN batch_page t ON t.ctid = b.ctid;
+    JOIN batch_pending t ON t.ctid = b.ctid;
 
     SELECT search_count INTO STRICT after_searches
-    FROM pg_stat_gpu_search WHERE index_oid = 'batch_page_idx'::regclass;
-    SELECT fallback_count, last_reason INTO STRICT after_fb, reason
-    FROM pg_stat_gpu_fallback WHERE index_oid = 'batch_page_idx'::regclass;
+    FROM pg_stat_gpu_search WHERE index_oid = 'batch_pending_idx'::regclass;
+    SELECT fallback_count, last_reason INTO STRICT fb_cnt, reason
+    FROM pg_stat_gpu_fallback WHERE index_oid = 'batch_pending_idx'::regclass;
 
     IF ids_q0 IS DISTINCT FROM ARRAY[0, 1, 2] OR after_searches <> before_searches
-       OR after_fb <> before_fb + 1 OR reason <> 'page_pending_rows' THEN
-        RAISE EXCEPTION 'pending rows fallback mismatch: ids=%, searches=%->%, fb=%->%, reason=%',
-            ids_q0, before_searches, after_searches, before_fb, after_fb, reason;
+       OR fb_cnt <> 1 OR reason <> 'page_pending_rows' THEN
+        RAISE EXCEPTION 'pending rows fallback mismatch: ids=%, searches=%->%, fb=%, reason=%',
+            ids_q0, before_searches, after_searches, fb_cnt, reason;
     END IF;
 END $$;
 ROLLBACK;
@@ -589,9 +607,312 @@ BEGIN
     END IF;
 END $$;
 
-DROP TABLE _batch_raw, batch_unload, batch_nonheap, batch_tiny, batch_page;
+-- 6a. Natural page_gpu_error: CAGRA search_k > 1024 (k = 1025 on 1200 rows)
+--     exceeds the 1024-result CAGRA kernel limit and falls back to exact heap search.
+CREATE TABLE batch_large_k (id integer PRIMARY KEY, v vector(8))
+    WITH (autovacuum_enabled = false);
+INSERT INTO batch_large_k
+SELECT i, ARRAY[i::real, 0, 0, 0, 0, 0, 0, 0]::vector FROM generate_series(1, 1200) AS i;
+CREATE INDEX batch_large_k_idx ON batch_large_k USING cagra (v vector_l2_ops);
+BEGIN;
+SET LOCAL cuvs.search_mode = 'cagra';
+DO $$
+DECLARE
+    got_cnt  bigint;
+    top3     integer[];
+    max_id   integer;
+    fb_cnt   bigint;
+    reason   text;
+BEGIN
+    SELECT count(*), (array_agg(t.id ORDER BY b.ord))[1:3], max(t.id)
+    INTO got_cnt, top3, max_id
+    FROM pg_cuvs_batch_search('batch_large_k', ARRAY['[0.25,0,0,0,0,0,0,0]'::vector], 1025)
+        WITH ORDINALITY AS b(query_idx, ctid, distance, ord)
+    JOIN batch_large_k t ON t.ctid = b.ctid;
+
+    SELECT fallback_count, last_reason INTO STRICT fb_cnt, reason
+    FROM pg_stat_gpu_fallback WHERE index_oid = 'batch_large_k_idx'::regclass;
+
+    IF got_cnt <> 1025 OR top3 IS DISTINCT FROM ARRAY[1, 2, 3] OR max_id <> 1025
+       OR fb_cnt <> 1 OR reason <> 'page_gpu_error' THEN
+        RAISE EXCEPTION 'large-k page_gpu_error mismatch: cnt=%, top3=%, max_id=%, fb=%, reason=%',
+            got_cnt, top3, max_id, fb_cnt, reason;
+    END IF;
+END $$;
+COMMIT;
+
+-- 6b. Wide graph (graph_degree = 256) on real GPU:
+--     Q = 1 is refused by the multi-CTA kernel -> exact heap search,
+--     pg_stat_gpu_search.last_status = 'graph_degree', pg_stat_gpu_fallback = 'graph_degree'.
+--     Q = 1025 stays on GPU via balanced chunks (513 + 512 >= 2 * sm_count);
+--     an unbalanced 1024 + 1 split would fail on chunk 2 with graph_degree.
+CREATE TABLE batch_wide (id integer PRIMARY KEY, v vector(8))
+    WITH (autovacuum_enabled = false);
+INSERT INTO batch_wide
+SELECT i, ARRAY[i::real, 0, 0, 0, 0, 0, 0, 0]::vector FROM generate_series(1, 300) AS i;
+CREATE INDEX batch_wide_idx ON batch_wide USING cagra (v vector_l2_ops)
+    WITH (graph_degree = 256, intermediate_graph_degree = 256);
+BEGIN;
+SET LOCAL cuvs.max_batch_queries = 4096;
+SET LOCAL cuvs.search_mode = 'cagra';
+DO $$
+DECLARE
+    real_gpu        boolean;
+    before_searches bigint;
+    after_searches  bigint;
+    before_seq      bigint;
+    after_seq       bigint;
+    got_ids         integer[];
+    fb_cnt          bigint;
+    reason          text;
+    st_status       text;
+    st_err          text;
+    total_rows      bigint;
+    distinct_q      bigint;
+    recall_num      bigint;
+    observed_chunks text;
+    wide_queries    vector[];
+BEGIN
+    SELECT EXISTS (
+        SELECT FROM pg_cuvs_hw_profile()
+        WHERE source = 'measured' AND gpu_name NOT LIKE '%PGCUVS_CPU_SHIM%'
+    ) INTO real_gpu;
+    IF NOT real_gpu THEN
+        RETURN;
+    END IF;
+
+    -- Q = 1 triggers graph_degree refusal on real GPU.
+    SELECT array_agg(t.id ORDER BY b.ord) INTO got_ids
+    FROM pg_cuvs_batch_search('batch_wide', ARRAY['[100.25,0,0,0,0,0,0,0]'::vector], 5)
+        WITH ORDINALITY AS b(query_idx, ctid, distance, ord)
+    JOIN batch_wide t ON t.ctid = b.ctid;
+
+    SELECT fallback_count, last_reason INTO STRICT fb_cnt, reason
+    FROM pg_stat_gpu_fallback WHERE index_oid = 'batch_wide_idx'::regclass;
+    SELECT last_status, last_error INTO STRICT st_status, st_err
+    FROM pg_stat_gpu_search WHERE index_oid = 'batch_wide_idx'::regclass;
+
+    IF got_ids IS DISTINCT FROM ARRAY[100, 101, 99, 102, 98]
+       OR fb_cnt <> 1 OR reason <> 'graph_degree'
+       OR st_status <> 'graph_degree'
+       OR st_err <> 'page graph_degree above GPU search width' THEN
+        RAISE EXCEPTION 'wide graph Q=1 mismatch: ids=%, fb=%, reason=%, status=%, err=%',
+            got_ids, fb_cnt, reason, st_status, st_err;
+    END IF;
+
+    -- Q = 1025 with balanced 513 + 512 chunks succeeds on GPU with zero new fallback.
+    SELECT array_agg(
+        ARRAY[(((g * 29) % 280) + 10.25)::real, 0, 0, 0, 0, 0, 0, 0]::vector ORDER BY g
+    ) INTO wide_queries
+    FROM generate_series(0, 1024) AS g;
+
+    SELECT search_count INTO STRICT before_searches
+    FROM pg_stat_gpu_search WHERE index_oid = 'batch_wide_idx'::regclass;
+    SELECT seq_scan INTO STRICT before_seq
+    FROM pg_stat_xact_user_tables WHERE relid = 'batch_wide'::regclass;
+
+    TRUNCATE _batch_raw;
+    INSERT INTO _batch_raw (query_idx, tid, distance, ord)
+    SELECT b.query_idx, b.ctid, b.distance, b.ord
+    FROM pg_cuvs_batch_search('batch_wide', wide_queries, 5)
+        WITH ORDINALITY AS b(query_idx, ctid, distance, ord);
+
+    SELECT search_count INTO STRICT after_searches
+    FROM pg_stat_gpu_search WHERE index_oid = 'batch_wide_idx'::regclass;
+    SELECT seq_scan INTO STRICT after_seq
+    FROM pg_stat_xact_user_tables WHERE relid = 'batch_wide'::regclass;
+    SELECT fallback_count INTO STRICT fb_cnt
+    FROM pg_stat_gpu_fallback WHERE index_oid = 'batch_wide_idx'::regclass;
+
+    SELECT count(*), count(DISTINCT b.query_idx),
+           count(*) FILTER (
+               WHERE t.id IN ((((b.query_idx * 29) % 280) + 10),
+                              (((b.query_idx * 29) % 280) + 11),
+                              (((b.query_idx * 29) % 280) + 9),
+                              (((b.query_idx * 29) % 280) + 12),
+                              (((b.query_idx * 29) % 280) + 8))
+           )
+    INTO total_rows, distinct_q, recall_num
+    FROM _batch_raw b
+    JOIN batch_wide t ON t.ctid = b.tid;
+
+    IF total_rows <> 1025 * 5 OR distinct_q <> 1025
+       OR (recall_num::numeric / (1025 * 5)) < 0.90
+       OR after_searches - before_searches <> 2
+       OR fb_cnt <> 1 OR after_seq <> before_seq THEN
+        RAISE EXCEPTION 'wide graph Q=1025 mismatch: rows=%, q=%, recall=%, searches=%->%, fb=%, seq=%->%',
+            total_rows, distinct_q, recall_num::numeric / (1025 * 5),
+            before_searches, after_searches, fb_cnt, before_seq, after_seq;
+    END IF;
+    IF current_setting('cuvs.test_page_sql_fail_chunk', true) IS NOT NULL THEN
+        EXECUTE 'SELECT pg_cuvs_test_page_sql_chunks()' INTO observed_chunks;
+        IF observed_chunks IS DISTINCT FROM '513,512' THEN
+            RAISE EXCEPTION 'wide graph Q=1025 chunks mismatch: got %', observed_chunks;
+        END IF;
+    END IF;
+END $$;
+COMMIT;
+
+-- 6c. Natural partial chunk failure: chunk 1 (queries 0..512) succeeds on GPU,
+--     chunk 2 (queries 513..1024) hits an unvacuumed DELETE -> page_short_fill,
+--     discarding chunk 1 partial results and answering all 1025 queries exactly.
+BEGIN;
+SET LOCAL cuvs.max_batch_queries = 4096;
+SET LOCAL cuvs.search_mode = 'brute_force';
+SET LOCAL cuvs.bf_precision = 'float32';
+SAVEPOINT before_chunk2_short;
+DELETE FROM batch_page WHERE id = 900;
+DO $$
+DECLARE
+    before_searches bigint;
+    after_searches  bigint;
+    before_fb       bigint;
+    after_fb        bigint;
+    before_seq      bigint;
+    after_seq       bigint;
+    reason          text;
+    chunk1_bad      bigint;
+    chunk2_bad      bigint;
+    total_rows      bigint;
+    split_queries   vector[];
+BEGIN
+    SELECT array_agg(
+        CASE WHEN g < 513 THEN '[100.25,0,0,0,0,0,0,0]'::vector
+             ELSE '[900.25,0,0,0,0,0,0,0]'::vector END
+        ORDER BY g
+    ) INTO split_queries
+    FROM generate_series(0, 1024) AS g;
+
+    SELECT search_count INTO STRICT before_searches
+    FROM pg_stat_gpu_search WHERE index_oid = 'batch_page_idx'::regclass;
+    SELECT fallback_count INTO STRICT before_fb
+    FROM pg_stat_gpu_fallback WHERE index_oid = 'batch_page_idx'::regclass;
+    SELECT seq_scan INTO STRICT before_seq
+    FROM pg_stat_xact_user_tables WHERE relid = 'batch_page'::regclass;
+
+    TRUNCATE _batch_raw;
+    INSERT INTO _batch_raw (query_idx, tid, distance, ord)
+    SELECT b.query_idx, b.ctid, b.distance, b.ord
+    FROM pg_cuvs_batch_search('batch_page', split_queries, 5)
+        WITH ORDINALITY AS b(query_idx, ctid, distance, ord);
+
+    SELECT search_count INTO STRICT after_searches
+    FROM pg_stat_gpu_search WHERE index_oid = 'batch_page_idx'::regclass;
+    SELECT fallback_count, last_reason INTO STRICT after_fb, reason
+    FROM pg_stat_gpu_fallback WHERE index_oid = 'batch_page_idx'::regclass;
+    SELECT seq_scan INTO STRICT after_seq
+    FROM pg_stat_xact_user_tables WHERE relid = 'batch_page'::regclass;
+
+    WITH per_q AS (
+        SELECT b.query_idx, array_agg(t.id ORDER BY b.ord) AS ids
+        FROM _batch_raw b
+        JOIN batch_page t ON t.ctid = b.tid
+        GROUP BY b.query_idx
+    )
+    SELECT (SELECT count(*) FROM _batch_raw),
+           count(*) FILTER (WHERE query_idx < 513 AND ids IS DISTINCT FROM ARRAY[100, 101, 99, 102, 98]),
+           count(*) FILTER (WHERE query_idx >= 513 AND ids IS DISTINCT FROM ARRAY[901, 899, 902, 898, 903])
+    INTO total_rows, chunk1_bad, chunk2_bad
+    FROM per_q;
+
+    IF total_rows <> 1025 * 5 OR chunk1_bad <> 0 OR chunk2_bad <> 0
+       OR after_searches - before_searches <> 2
+       OR after_fb <> before_fb + 1 OR reason <> 'page_short_fill'
+       OR after_seq <= before_seq THEN
+        RAISE EXCEPTION 'natural chunk2 short_fill mismatch: rows=%, c1_bad=%, c2_bad=%, searches=%->%, fb=%->%, reason=%, seq=%->%',
+            total_rows, chunk1_bad, chunk2_bad, before_searches, after_searches,
+            before_fb, after_fb, reason, before_seq, after_seq;
+    END IF;
+END $$;
+ROLLBACK TO SAVEPOINT before_chunk2_short;
+COMMIT;
+
+-- 6d. CUVS_TEST_HOOKS partial chunk failure: chunk 1 succeeds on GPU (+1 search_count),
+--     chunk 2 fails with injected page_gpu_error (status 2) and graph_degree (status 15).
+--     Whole batch of 1025 queries must match exact heap results with 1 fallback recorded.
+\if :has_test_hooks
+BEGIN;
+SET LOCAL cuvs.max_batch_queries = 4096;
+SET LOCAL cuvs.search_mode = 'cagra';
+DO $$
+DECLARE
+    case_rec        record;
+    before_searches bigint;
+    after_searches  bigint;
+    before_fb       bigint;
+    after_fb        bigint;
+    before_seq      bigint;
+    after_seq       bigint;
+    reason          text;
+    observed_chunks text;
+    total_rows      bigint;
+    distinct_q      bigint;
+    bad_exact       bigint;
+BEGIN
+    FOR case_rec IN
+        SELECT * FROM (VALUES
+            ('chunk2 page_gpu_error', 2,  'page_gpu_error'),
+            ('chunk2 graph_degree',   15, 'graph_degree')
+        ) AS t(label, fail_status, expected_reason)
+    LOOP
+        PERFORM set_config('cuvs.test_page_sql_fail_chunk', '2', true);
+        PERFORM set_config('cuvs.test_page_sql_fail_status', case_rec.fail_status::text, true);
+
+        SELECT search_count INTO STRICT before_searches
+        FROM pg_stat_gpu_search WHERE index_oid = 'batch_page_idx'::regclass;
+        SELECT fallback_count INTO STRICT before_fb
+        FROM pg_stat_gpu_fallback WHERE index_oid = 'batch_page_idx'::regclass;
+        SELECT seq_scan INTO STRICT before_seq
+        FROM pg_stat_xact_user_tables WHERE relid = 'batch_page'::regclass;
+
+        TRUNCATE _batch_raw;
+        INSERT INTO _batch_raw (query_idx, tid, distance, ord)
+        SELECT b.query_idx, b.ctid, b.distance, b.ord
+        FROM pg_cuvs_batch_search('batch_page', make_batch_queries(1025), 5)
+            WITH ORDINALITY AS b(query_idx, ctid, distance, ord);
+
+        SELECT search_count INTO STRICT after_searches
+        FROM pg_stat_gpu_search WHERE index_oid = 'batch_page_idx'::regclass;
+        SELECT fallback_count, last_reason INTO STRICT after_fb, reason
+        FROM pg_stat_gpu_fallback WHERE index_oid = 'batch_page_idx'::regclass;
+        SELECT seq_scan INTO STRICT after_seq
+        FROM pg_stat_xact_user_tables WHERE relid = 'batch_page'::regclass;
+        SELECT pg_cuvs_test_page_sql_chunks() INTO observed_chunks;
+
+        WITH per_q AS (
+            SELECT b.query_idx,
+                   (((b.query_idx * 37) % 1000) + 12) AS m,
+                   array_agg(t.id ORDER BY b.ord) AS ids
+            FROM _batch_raw b
+            JOIN batch_page t ON t.ctid = b.tid
+            GROUP BY b.query_idx
+        )
+        SELECT (SELECT count(*) FROM _batch_raw),
+               count(*),
+               count(*) FILTER (WHERE ids IS DISTINCT FROM ARRAY[m, m + 1, m - 1, m + 2, m - 2])
+        INTO total_rows, distinct_q, bad_exact
+        FROM per_q;
+
+        IF total_rows <> 1025 * 5 OR distinct_q <> 1025 OR bad_exact <> 0
+           OR after_searches - before_searches <> 1
+           OR observed_chunks IS DISTINCT FROM '513,512'
+           OR after_fb <> before_fb + 1
+           OR reason IS DISTINCT FROM case_rec.expected_reason
+           OR after_seq <= before_seq THEN
+            RAISE EXCEPTION '% mismatch: rows=%, q=%, bad_exact=%, searches=%->%, chunks=%, fb=%->%, reason=%, seq=%->%',
+                case_rec.label, total_rows, distinct_q, bad_exact,
+                before_searches, after_searches, observed_chunks,
+                before_fb, after_fb, reason, before_seq, after_seq;
+        END IF;
+    END LOOP;
+END $$;
+COMMIT;
+DROP FUNCTION pg_cuvs_test_page_sql_chunks();
+\endif
+
+DROP TABLE _batch_raw, batch_wide, batch_large_k, batch_unload, batch_nonheap, batch_pending, batch_tiny, batch_page;
 DROP ACCESS METHOD batch_nonheap_am;
 DROP FUNCTION assert_exceeds_guc(text, integer);
-DROP FUNCTION assert_batch_gpu(text, integer, integer, bigint, numeric);
+DROP FUNCTION assert_batch_gpu(text, integer, integer, bigint, numeric, text);
 DROP FUNCTION make_batch_queries(integer);
 \echo batch_over_1024: PASS
