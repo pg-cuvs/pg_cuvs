@@ -4740,7 +4740,7 @@ hnsw_conc_matcher_init(HnswConcMatcher *m, Relation heap, Relation target)
     m->snapshot = GetActiveSnapshot();
     Assert(m->snapshot != NULL && IsMVCCSnapshot(m->snapshot));
     Assert(!target->rd_index->indisready);
-    m->fetch = table_index_fetch_begin(heap);
+    m->fetch = cuvs_pg_table_index_fetch_begin(heap);
     m->estate = CreateExecutorState();
     m->context = GetPerTupleExprContext(m->estate);
     m->slot = table_slot_create(heap, NULL);
@@ -9143,7 +9143,11 @@ static IndexBuildResult *
 hnsw_cpu_build(Relation heap, Relation index, IndexInfo *index_info,
                const char *reason)
 {
+#if PG_VERSION_NUM >= 190000
+    const IndexAmRoutine *hnsw = GetIndexAmRoutineByAmId(get_am_oid("hnsw", false), false);
+#else
     IndexAmRoutine *hnsw = GetIndexAmRoutineByAmId(get_am_oid("hnsw", false), false);
+#endif
     ambuild_function build = hnsw->ambuild;
     ambuildempty_function build_empty = hnsw->ambuildempty;
     CuvsHnswOptions *opts = (CuvsHnswOptions *) index->rd_options;
@@ -9156,7 +9160,9 @@ hnsw_cpu_build(Relation heap, Relation index, IndexInfo *index_info,
     int guc_nestlevel = adjust_ef && heap != NULL ? NewGUCNestLevel() : 0;
     IndexBuildResult *result = NULL;
 
+#if PG_VERSION_NUM < 190000
     pfree(hnsw);
+#endif
     PG_TRY();
     {
         /* Workers reopen the index and read the catalog's unadjusted
@@ -9722,7 +9728,12 @@ cuvs_cover_buildempty(Relation indexRel)
  * When one is, only the NEW symbol may install it; test-cover-symbols checks that both
  * symbols are exported and that the SQL points at the right one.
  */
-static IndexAmRoutine *
+static
+#if PG_VERSION_NUM >= 190000
+const IndexAmRoutine *
+#else
+IndexAmRoutine *
+#endif
 cuvs_hnsw_handler_routine(bool cover)
 {
     /* Borrow pgvector's build-independent operations and read capabilities.
@@ -9737,8 +9748,20 @@ cuvs_hnsw_handler_routine(bool cover)
     if (!OidIsValid(amhandler))
         ereport(ERROR, (errmsg("pg_cuvs_hnsw: pgvector hnsw AM has no handler")));
 
+#if PG_VERSION_NUM >= 190000
+    /* PG 19 expects statically allocated IndexAmRoutine structs and never
+     * copies or frees them; pgvector's hnswhandler returns static const
+     * memory in .rodata, so copy into our own static routine before wrapping. */
+    static IndexAmRoutine routine_plain;
+    static IndexAmRoutine routine_cover;
+    const IndexAmRoutine *pgv_routine = (const IndexAmRoutine *)
+        DatumGetPointer(OidFunctionCall1(amhandler, (Datum) 0));
+    IndexAmRoutine tmp = *pgv_routine;
+    IndexAmRoutine *amroutine = &tmp;
+#else
     IndexAmRoutine *amroutine = (IndexAmRoutine *)
         DatumGetPointer(OidFunctionCall1(amhandler, (Datum) 0));
+#endif
 
     amroutine->ambuild = cuvs_hnsw_ambuild;   /* GPU CAGRA -> HNSW pages */
     amroutine->ambuildempty = cuvs_hnsw_ambuildempty;
@@ -9758,7 +9781,17 @@ cuvs_hnsw_handler_routine(bool cover)
         cuvs_cover_wrap_vacuum(amroutine);
     }
 
+#if PG_VERSION_NUM >= 190000
+    if (cover)
+    {
+        routine_cover = tmp;
+        return &routine_cover;
+    }
+    routine_plain = tmp;
+    return &routine_plain;
+#else
     return amroutine;
+#endif
 }
 
 PG_FUNCTION_INFO_V1(pg_cuvs_hnsw_handler);

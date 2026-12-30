@@ -492,6 +492,7 @@ exact_begin_impl(IndexScanDesc scan, bool subset, const ItemPointerData *cand, S
         descriptor = CreateTemplateTupleDesc(2);
         TupleDescInitEntry(descriptor, 1, "root", TIDOID, -1, 0);
         TupleDescInitEntry(descriptor, 2, "distance", FLOAT8OID, -1, 0);
+        cuvs_pg_tupledesc_finalize(descriptor);
         state->sort_in = MakeSingleTupleTableSlot(descriptor, &TTSOpsVirtual);
         state->sort_out = MakeSingleTupleTableSlot(descriptor, &TTSOpsMinimalTuple);
         state->sort_desc = descriptor;

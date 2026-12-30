@@ -595,7 +595,11 @@ cuvs_identity_oid(Oid index_oid)
 
 static object_access_hook_type prev_object_access_hook = NULL;
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL; /* ADR-063 */
+#if PG_VERSION_NUM >= 190000
+static build_simple_rel_hook_type prev_build_simple_rel_hook = NULL;
+#else
 static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
+#endif
 static planner_hook_type prev_planner_hook = NULL;
 /* Backend-local planner scope. Never changes execution GUCs or caller identity. */
 static bool cuvs_planning_short_fill_exact = false;
@@ -636,8 +640,13 @@ static PlannedStmt *cuvs_more_planner(Query *parse, const char *query_string,
 #endif
                                      );
 
+#if PG_VERSION_NUM >= 190000
+static void cuvs_exact_relation_info(PlannerInfo *root, RelOptInfo *rel,
+                                     RangeTblEntry *rte);
+#else
 static void cuvs_exact_relation_info(PlannerInfo *root, Oid relation_oid,
                                      bool inhparent, RelOptInfo *rel);
+#endif
 
 /* Forward declarations for ADR-063 Option A custom scan (defined at file end). */
 static void cuvs_filtered_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
@@ -3178,8 +3187,13 @@ _PG_init(void)
 
     prev_cuvs_utility = ProcessUtility_hook;
     ProcessUtility_hook = cuvs_process_utility;
+#if PG_VERSION_NUM >= 190000
+    prev_build_simple_rel_hook = build_simple_rel_hook;
+    build_simple_rel_hook = cuvs_exact_relation_info;
+#else
     prev_get_relation_info_hook = get_relation_info_hook;
     get_relation_info_hook = cuvs_exact_relation_info;
+#endif
 
     /* D-wedge spike (ADR-063): Option A custom scan. */
     cuvs_register_custom_scan();
@@ -7162,7 +7176,7 @@ cuvs_ambuild_is_truncate(Relation heapRel, Relation indexRel,
             if (MyBEEntry->st_progress_command == PROGRESS_COMMAND_CREATE_INDEX &&
                 MyBEEntry->st_progress_param[PROGRESS_CREATEIDX_INDEX_OID] == (int64) indexOid)
                 return false;
-            if (MyBEEntry->st_progress_command == PROGRESS_COMMAND_CLUSTER &&
+            if (MyBEEntry->st_progress_command == CUVS_PG_PROGRESS_COMMAND_CLUSTER &&
                 MyBEEntry->st_progress_command_target == heapOid)
                 return false;
         }
@@ -12641,7 +12655,7 @@ ivfpq_resolve_sql_window(IndexScanDesc scan, CuvsScanState *ss)
 
     Relation             heap = scan->heapRelation;
     BlockNumber          nblocks = RelationGetNumberOfBlocks(heap);
-    IndexFetchTableData *fetch = table_index_fetch_begin(heap);
+    IndexFetchTableData *fetch = cuvs_pg_table_index_fetch_begin(heap);
     TupleTableSlot      *slot = table_slot_create(heap, NULL);
     EState              *estate = CreateExecutorState();
     ExprContext         *ecxt = GetPerTupleExprContext(estate);
@@ -12939,65 +12953,81 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
 /* ----------------------------------------------------------------
  * Index AM handler
  * ---------------------------------------------------------------- */
+static const IndexAmRoutine cuvs_cagra_amroutine = {
+    .type            = T_IndexAmRoutine,
+    .amstrategies    = 0,
+    .amsupport       = 1,
+    .amcanmulticol   = false,
+    .amsearcharray   = false,
+    .amcanorderbyop  = true,
+    .amoptionalkey   = true,
+
+    .ambuild         = cuvs_ambuild,
+    .ambuildempty    = cuvs_ambuildempty,
+    .aminsert        = cuvs_aminsert,     /* appends pending delta */
+    .ambulkdelete    = cuvs_ambulkdelete, /* tombstone or stale fallback */
+    .amvacuumcleanup = cuvs_amvacuumcleanup,
+
+    .ambeginscan     = cuvs_beginscan,
+    .amrescan        = cuvs_rescan,
+    .amgettuple      = cuvs_gettuple,
+    .amendscan       = cuvs_endscan,
+    .amcostestimate  = cuvsamcostestimate,
+    .amoptions       = cuvs_cagra_amoptions, /* WITH (index_dir) */
+};
+
 PG_FUNCTION_INFO_V1(cuvsamhandler);
 Datum
 cuvsamhandler(PG_FUNCTION_ARGS)
 {
+#if PG_VERSION_NUM >= 190000
+    PG_RETURN_POINTER(&cuvs_cagra_amroutine);
+#else
     IndexAmRoutine *amroutine = makeNode(IndexAmRoutine);
 
-    amroutine->amstrategies      = 0;
-    amroutine->amsupport         = 1;
-    amroutine->amcanmulticol     = false;
-    amroutine->amsearcharray     = false;
-    amroutine->amcanorderbyop    = true;
-    amroutine->amoptionalkey     = true;
-
-    amroutine->ambuild           = cuvs_ambuild;
-    amroutine->ambuildempty      = cuvs_ambuildempty;
-    amroutine->aminsert          = cuvs_aminsert;     /* appends pending delta */
-    amroutine->ambulkdelete      = cuvs_ambulkdelete; /* tombstone or stale fallback */
-    amroutine->amvacuumcleanup   = cuvs_amvacuumcleanup;
-
-    amroutine->ambeginscan       = cuvs_beginscan;
-    amroutine->amrescan          = cuvs_rescan;
-    amroutine->amgettuple        = cuvs_gettuple;
-    amroutine->amendscan         = cuvs_endscan;
-    amroutine->amcostestimate    = cuvsamcostestimate;
-    amroutine->amoptions         = cuvs_cagra_amoptions; /* WITH (index_dir) */
-
+    *amroutine = cuvs_cagra_amroutine;
     PG_RETURN_POINTER(amroutine);
+#endif
 }
 
 /* ----------------------------------------------------------------
  * 3P: IVF-PQ AM handler
  * ---------------------------------------------------------------- */
+static const IndexAmRoutine cuvs_ivfpq_amroutine = {
+    .type            = T_IndexAmRoutine,
+    .amstrategies    = 0,
+    .amsupport       = 1,
+    .amcanmulticol   = false,
+    .amsearcharray   = false,
+    .amcanorderbyop  = true,
+    .amoptionalkey   = true,
+
+    .ambuild         = ivfpq_ambuild,
+    .ambuildempty    = ivfpq_ambuildempty,
+    .aminsert        = ivfpq_aminsert,
+    .ambulkdelete    = cuvs_ambulkdelete,
+    .amvacuumcleanup = cuvs_amvacuumcleanup,
+
+    .ambeginscan     = cuvs_beginscan,
+    .amrescan        = ivfpq_rescan,
+    .amgettuple      = ivfpq_gettuple,
+    .amendscan       = cuvs_endscan,
+    .amcostestimate  = cuvsamcostestimate,
+    .amoptions       = cuvs_ivfpq_amoptions,
+};
+
 PG_FUNCTION_INFO_V1(ivfpqamhandler);
 Datum
 ivfpqamhandler(PG_FUNCTION_ARGS)
 {
+#if PG_VERSION_NUM >= 190000
+    PG_RETURN_POINTER(&cuvs_ivfpq_amroutine);
+#else
     IndexAmRoutine *amroutine = makeNode(IndexAmRoutine);
 
-    amroutine->amstrategies      = 0;
-    amroutine->amsupport         = 1;
-    amroutine->amcanmulticol     = false;
-    amroutine->amsearcharray     = false;
-    amroutine->amcanorderbyop    = true;
-    amroutine->amoptionalkey     = true;
-
-    amroutine->ambuild           = ivfpq_ambuild;
-    amroutine->ambuildempty      = ivfpq_ambuildempty;
-    amroutine->aminsert          = ivfpq_aminsert;
-    amroutine->ambulkdelete      = cuvs_ambulkdelete;
-    amroutine->amvacuumcleanup   = cuvs_amvacuumcleanup;
-
-    amroutine->ambeginscan       = cuvs_beginscan;
-    amroutine->amrescan          = ivfpq_rescan;
-    amroutine->amgettuple        = ivfpq_gettuple;
-    amroutine->amendscan         = cuvs_endscan;
-    amroutine->amcostestimate    = cuvsamcostestimate;
-    amroutine->amoptions         = cuvs_ivfpq_amoptions;
-
+    *amroutine = cuvs_ivfpq_amroutine;
     PG_RETURN_POINTER(amroutine);
+#endif
 }
 
 /* ----------------------------------------------------------------
@@ -13008,33 +13038,41 @@ ivfpqamhandler(PG_FUNCTION_ARGS)
  * flat-specific: flat_ambuild (vectors-only), flat_gettuple (forces brute_force),
  * flat_amcostestimate (always exact N-cost), cuvs_flat_amoptions (precision).
  * ---------------------------------------------------------------- */
+static const IndexAmRoutine cuvs_flat_amroutine = {
+    .type            = T_IndexAmRoutine,
+    .amstrategies    = 0,
+    .amsupport       = 1,
+    .amcanmulticol   = false,
+    .amsearcharray   = false,
+    .amcanorderbyop  = true,
+    .amoptionalkey   = true,
+
+    .ambuild         = flat_ambuild,      /* vectors-only, no graph */
+    .ambuildempty    = cuvs_ambuildempty,
+    .aminsert        = cuvs_aminsert,     /* appends pending delta */
+    .ambulkdelete    = cuvs_ambulkdelete, /* tombstone or stale fallback */
+    .amvacuumcleanup = cuvs_amvacuumcleanup,
+
+    .ambeginscan     = cuvs_beginscan,
+    .amrescan        = cuvs_rescan,
+    .amgettuple      = flat_gettuple,     /* forces brute_force */
+    .amendscan       = cuvs_endscan,
+    .amcostestimate  = flat_amcostestimate, /* always exact N-cost */
+    .amoptions       = cuvs_flat_amoptions, /* WITH (index_dir, precision) */
+};
+
 PG_FUNCTION_INFO_V1(flatamhandler);
 Datum
 flatamhandler(PG_FUNCTION_ARGS)
 {
+#if PG_VERSION_NUM >= 190000
+    PG_RETURN_POINTER(&cuvs_flat_amroutine);
+#else
     IndexAmRoutine *amroutine = makeNode(IndexAmRoutine);
 
-    amroutine->amstrategies      = 0;
-    amroutine->amsupport         = 1;
-    amroutine->amcanmulticol     = false;
-    amroutine->amsearcharray     = false;
-    amroutine->amcanorderbyop    = true;
-    amroutine->amoptionalkey     = true;
-
-    amroutine->ambuild           = flat_ambuild;      /* vectors-only, no graph */
-    amroutine->ambuildempty      = cuvs_ambuildempty;
-    amroutine->aminsert          = cuvs_aminsert;     /* appends pending delta */
-    amroutine->ambulkdelete      = cuvs_ambulkdelete; /* tombstone or stale fallback */
-    amroutine->amvacuumcleanup   = cuvs_amvacuumcleanup;
-
-    amroutine->ambeginscan       = cuvs_beginscan;
-    amroutine->amrescan          = cuvs_rescan;
-    amroutine->amgettuple        = flat_gettuple;     /* forces brute_force */
-    amroutine->amendscan         = cuvs_endscan;
-    amroutine->amcostestimate    = flat_amcostestimate; /* always exact N-cost */
-    amroutine->amoptions         = cuvs_flat_amoptions;  /* WITH (index_dir, precision) */
-
+    *amroutine = cuvs_flat_amroutine;
     PG_RETURN_POINTER(amroutine);
+#endif
 }
 
 /* ----------------------------------------------------------------
@@ -16644,6 +16682,18 @@ cuvs_order_requires_exact(PlannerInfo *root)
         root->parse->limitOption == LIMIT_OPTION_WITH_TIES;
 }
 
+#if PG_VERSION_NUM >= 190000
+static void
+cuvs_exact_relation_info(PlannerInfo *root, RelOptInfo *rel,
+                         RangeTblEntry *rte)
+{
+    ListCell *lc;
+
+    if (prev_build_simple_rel_hook)
+        prev_build_simple_rel_hook(root, rel, rte);
+    if (rte->rtekind != RTE_RELATION || !cuvs_order_requires_exact(root))
+        return;
+#else
 static void
 cuvs_exact_relation_info(PlannerInfo *root, Oid relation_oid,
                          bool inhparent, RelOptInfo *rel)
@@ -16654,6 +16704,7 @@ cuvs_exact_relation_info(PlannerInfo *root, Oid relation_oid,
         prev_get_relation_info_hook(root, relation_oid, inhparent, rel);
     if (!cuvs_order_requires_exact(root))
         return;
+#endif
 
     /* Remove these AMs before path construction so enable_seqscan = off
      * cannot make an index win on planner preferences. Both CAGRA formats

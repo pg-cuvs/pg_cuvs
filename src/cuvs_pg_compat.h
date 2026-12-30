@@ -77,4 +77,18 @@ typedef BackendId cuvs_pg_proc_number_t;
 	PageAddItem((page), (Item) (item), (size), (offno), (overwrite), (is_heap))
 #endif
 
+/* PG 19 unified CLUSTER / VACUUM FULL progress reporting under PROGRESS_COMMAND_REPACK. */
+#if PG_VERSION_NUM >= 190000
+#define CUVS_PG_PROGRESS_COMMAND_CLUSTER PROGRESS_COMMAND_REPACK
+#else
+#define CUVS_PG_PROGRESS_COMMAND_CLUSTER PROGRESS_COMMAND_CLUSTER
+#endif
+
+/* PG 19 requires TupleDescFinalize() after populating a template TupleDesc. */
+#if PG_VERSION_NUM >= 190000
+#define cuvs_pg_tupledesc_finalize(desc) TupleDescFinalize(desc)
+#else
+#define cuvs_pg_tupledesc_finalize(desc) ((void) (desc))
+#endif
+
 #endif /* CUVS_PG_COMPAT_H */

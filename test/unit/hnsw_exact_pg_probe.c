@@ -86,13 +86,32 @@ hnsw_exact_probe_handler(PG_FUNCTION_ARGS)
     Oid am = get_am_oid("hnsw", false);
     HeapTuple tuple = SearchSysCache1(AMOID, ObjectIdGetDatum(am));
     Oid handler = ((Form_pg_am) GETSTRUCT(tuple))->amhandler;
-    IndexAmRoutine *routine;
 
     ReleaseSysCache(tuple);
-    routine = (IndexAmRoutine *) DatumGetPointer(OidFunctionCall1(handler, (Datum) 0));
-    routine->ambeginscan = probe_begin;
-    routine->amrescan = probe_rescan;
-    routine->amgettuple = probe_next;
-    routine->amendscan = probe_end;
-    PG_RETURN_POINTER(routine);
+#if PG_VERSION_NUM >= 190000
+    {
+        static IndexAmRoutine probe_routine;
+        const IndexAmRoutine *pgv = (const IndexAmRoutine *)
+            DatumGetPointer(OidFunctionCall1(handler, (Datum) 0));
+        IndexAmRoutine tmp = *pgv;
+
+        tmp.ambeginscan = probe_begin;
+        tmp.amrescan = probe_rescan;
+        tmp.amgettuple = probe_next;
+        tmp.amendscan = probe_end;
+        probe_routine = tmp;
+        PG_RETURN_POINTER(&probe_routine);
+    }
+#else
+    {
+        IndexAmRoutine *routine = (IndexAmRoutine *)
+            DatumGetPointer(OidFunctionCall1(handler, (Datum) 0));
+
+        routine->ambeginscan = probe_begin;
+        routine->amrescan = probe_rescan;
+        routine->amgettuple = probe_next;
+        routine->amendscan = probe_end;
+        PG_RETURN_POINTER(routine);
+    }
+#endif
 }
