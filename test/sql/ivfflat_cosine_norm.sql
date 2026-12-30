@@ -2,8 +2,9 @@
 -- normalization and zero-norm row exclusion (vector_cosine_ops & halfvec_cosine_ops).
 -- Covers:
 --   1. Rows with widely differing L2 norms (tiny-norm true nearest vs huge-norm
---      45-degree distractor vs obtuse vector): index scan order matches exact
---      cosine order and native pgvector ivfflat.
+--      45-degree distractor vs denormal-scale subnormal norm < 2.9e-39 vs
+--      obtuse vector): index scan order matches exact cosine order and native
+--      pgvector ivfflat without float32 reciprocal overflow.
 --   2. Zero-norm rows ([0,0,0,0]): excluded from exported cosine indexes
 --      (matching native pgvector ivfbuild.c / ivfutils.c), not ranked ahead of
 --      obtuse vectors.
@@ -38,7 +39,8 @@ INSERT INTO ivf_cn_vec VALUES
     (3, '[100, 100, 0, 0]'),
     (4, '[-1, 0, 0, 0]'),
     (5, '[0, 0, 0, 0]'),
-    (6, NULL);
+    (6, NULL),
+    (7, '[1e-40, 2e-40, 0, 0]');
 
 CREATE TABLE ivf_cn_vec_nat (id int primary key, v vector(4));
 INSERT INTO ivf_cn_vec_nat SELECT * FROM ivf_cn_vec;
@@ -70,12 +72,13 @@ WITH exp AS (
     SELECT array_agg(id) AS ids FROM (
         SELECT id FROM ivf_cn_vec
         WHERE v IS NOT NULL AND v <> '[0,0,0,0]'::vector(4)
-        ORDER BY (v <=> '[1,0,0,0]'::vector(4)) + 0.0 LIMIT 10
+        ORDER BY (l2_normalize(v) <=> '[1,0,0,0]'::vector(4)) + 0.0 LIMIT 10
     ) s
 )
 SELECT exp.ids AS exported_ids,
        exp.ids = exact_nz.ids AS vec_order_exact,
        exp.ids = nat.ids AS vec_matches_native,
+       array_position(exp.ids, 7) = 4 AS vec_denormal_rank_ok,
        NOT (5 = ANY(exp.ids)) AS vec_zero_excluded
 FROM exp, nat, exact_nz;
 
