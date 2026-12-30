@@ -2154,7 +2154,16 @@ typedef enum CuvsFbReason
     CUVS_FB_PAGE_NOT_LOADED, /* the daemon holds no graph of the page-format index (unloaded, evicted, or not yet recovered) */
     CUVS_FB_GRAPH_DEGREE,    /* graph_degree above the GPU-searchable multi-CTA width */
     CUVS_FB_CAGRA_SHORT_FILL, /* successful legacy CAGRA search with too few candidates */
-    CUVS_FB_HNSW_COLD_EXACT /* a different heap owns HNSW admission during a cold search */
+    CUVS_FB_HNSW_COLD_EXACT, /* a different heap owns HNSW admission during a cold search */
+    CUVS_FB_PAGE_SERIALIZABLE, /* page-format SQL search under SERIALIZABLE isolation */
+    CUVS_FB_PAGE_NON_HEAP_AM,  /* page-format SQL search on a non-heap table AM */
+    CUVS_FB_PAGE_RLS,          /* page-format SQL search with active row-level security */
+    CUVS_FB_PAGE_SNAPSHOT,     /* page-format SQL search whose snapshot cannot use the graph */
+    CUVS_FB_PAGE_PENDING,      /* page-format SQL search with unfolded pending rows */
+    CUVS_FB_PAGE_NO_BF_VECTORS, /* page-format SQL search while brute-force GPU copy is absent */
+    CUVS_FB_PAGE_SHORT_FILL,   /* page-format SQL search shortlist had fewer than k visible rows */
+    CUVS_FB_PAGE_GPU_ERROR,    /* page-format SQL search failed on the GPU/IPC path */
+    CUVS_FB_PAGE_SQL_EXACT     /* page-format SQL search exact-heap fallback (other internal guard) */
 } CuvsFbReason;
 
 #define CUVS_FB_SLOTS 128    /* > MAX_INDEXES(64); lazy slots, never freed on DROP */
@@ -2220,6 +2229,15 @@ cuvs_fb_reason_name(int r)
         case CUVS_FB_GRAPH_DEGREE: return "graph_degree";
         case CUVS_FB_CAGRA_SHORT_FILL: return "cagra_short_fill";
         case CUVS_FB_HNSW_COLD_EXACT: return "hnsw_cold_exact";
+        case CUVS_FB_PAGE_SERIALIZABLE: return "page_serializable";
+        case CUVS_FB_PAGE_NON_HEAP_AM: return "page_non_heap_am";
+        case CUVS_FB_PAGE_RLS:        return "page_rls";
+        case CUVS_FB_PAGE_SNAPSHOT:   return "page_snapshot";
+        case CUVS_FB_PAGE_PENDING:    return "page_pending_rows";
+        case CUVS_FB_PAGE_NO_BF_VECTORS: return "page_no_bf_vectors";
+        case CUVS_FB_PAGE_SHORT_FILL: return "page_short_fill";
+        case CUVS_FB_PAGE_GPU_ERROR:  return "page_gpu_error";
+        case CUVS_FB_PAGE_SQL_EXACT:  return "page_sql_exact";
         default:                  return "none";
     }
 }
@@ -3012,8 +3030,9 @@ _PG_init(void)
     DefineCustomIntVariable(
         "cuvs.max_batch_queries",
         "Maximum number of query vectors accepted by pg_cuvs_batch_search in one call.",
-        "Phase 3M. Bounds the request/reply shared-memory size (Q*dim*4 in, Q*k*12 out). "
-        "A call with more than this many queries raises an error.",
+        "Phase 3M. Bounds the query batch size accepted by pg_cuvs_batch_search (1-4096). "
+        "Page-format CAGRA indexes split calls larger than 1024 queries into balanced GPU "
+        "IPC chunks of at most 1024 queries. A call with more than this many queries raises an error.",
         &cuvs_max_batch_queries,
         1024, 1, 4096,
         PGC_USERSET,
@@ -8821,26 +8840,53 @@ pg_cuvs_test_page_exact_stats(PG_FUNCTION_ARGS)
 #endif
 
 static bool
-page_search_request(Relation index, Relation heap, Snapshot snapshot, int dim, bool resident,
-                    CuvsCagraMeta *meta, BlockNumber *blocks, CuvsPageSearchRequest *request)
+page_search_request_reason(Relation index, Relation heap, Snapshot snapshot, int dim,
+                           bool resident, CuvsCagraMeta *meta, BlockNumber *blocks,
+                           CuvsPageSearchRequest *request, int *fb_reason)
 {
-    if (!enable_cuvs || !cuvs_page_preloaded || RecoveryInProgress() ||
-        !snapshot || !IsMVCCSnapshot(snapshot))
+    if (!enable_cuvs)
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_DISABLED;
         return false;
+    }
+    if (!cuvs_page_preloaded)
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_PAGE_SQL_EXACT;
+        return false;
+    }
+    if (RecoveryInProgress() || !snapshot || !IsMVCCSnapshot(snapshot))
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_PAGE_SNAPSHOT;
+        return false;
+    }
     *blocks = RelationGetNumberOfBlocks(index);
     if (!cuvs_cagra_read_meta(index, meta))
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_PAGE_SQL_EXACT;
         return false;
+    }
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     /* The physical transition can be newer than this query's MVCC snapshot.
      * Avoid ranking its newly folded rows for a snapshot that predates it. */
     if (!resident && meta->last_fold_xid &&
         XidInMVCCSnapshot((TransactionId) meta->last_fold_xid, snapshot))
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_PAGE_SNAPSHOT;
         return false;
+    }
 #endif
     cuvs_cagra_check_query_vector_dim(meta->dim, dim);
-    if (!meta->graph_nonce || !cuvs_cagra_read_tail(index, meta, *blocks, &request->tail) ||
-        request->tail < meta->folded)
+    if (!meta->graph_nonce)
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_NO_ARTIFACT;
         return false;
+    }
+    if (!cuvs_cagra_read_tail(index, meta, *blocks, &request->tail) ||
+        request->tail < meta->folded)
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_PAGE_SQL_EXACT;
+        return false;
+    }
 
     request->length = sizeof(*request);
     request->system_identifier = GetSystemIdentifier();
@@ -8850,7 +8896,20 @@ page_search_request(Relation index, Relation heap, Snapshot snapshot, int dim, b
     request->n_slots = meta->n_slots;
     request->folded = meta->folded;
     request->dead_slots = meta->dead_slots;
-    return !resident || cuvs_cagra_history_select(index, heap, snapshot, meta, request);
+    if (resident && !cuvs_cagra_history_select(index, heap, snapshot, meta, request))
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_PAGE_SNAPSHOT;
+        return false;
+    }
+    return true;
+}
+
+static bool
+page_search_request(Relation index, Relation heap, Snapshot snapshot, int dim, bool resident,
+                    CuvsCagraMeta *meta, BlockNumber *blocks, CuvsPageSearchRequest *request)
+{
+    return page_search_request_reason(index, heap, snapshot, dim, resident,
+                                      meta, blocks, request, NULL);
 }
 
 static uint64 *
@@ -9144,7 +9203,7 @@ page_resolve_sql_rows(Relation index, Relation heap, Snapshot snapshot,
                       const CuvsCagraMeta *meta, BlockNumber blocks,
                       const CuvsResult *results, int nq, int stride, int k,
                       const uint64 *visible, int nvisible,
-                      uint64 *tids, float *dists, int *counts)
+                      uint64 *tids, float *dists, int *counts, bool *bad_slot)
 {
     size_t count = (size_t) nq * stride;
     PageVisibleTid *mapping = palloc(count * sizeof(*mapping));
@@ -9154,6 +9213,8 @@ page_resolve_sql_rows(Relation index, Relation heap, Snapshot snapshot,
     bool ordered = true;
     bool complete = true;
 
+    if (bad_slot)
+        *bad_slot = false;
     for (size_t i = 0; i < count; ++i)
         if (results[i].tid != CUVS_PAGE_SLOT_INVALID)
             mapping[nslots++].slot = results[i].tid;
@@ -9170,6 +9231,8 @@ page_resolve_sql_rows(Relation index, Relation heap, Snapshot snapshot,
         quality = cuvs_cagra_slot_tid(index, meta, blocks, number, &root);
         if (quality == CUVS_CAGRA_SLOT_BAD)
         {
+            if (bad_slot)
+                *bad_slot = true;
             pfree(mapping);
             return false;
         }
@@ -9241,15 +9304,33 @@ page_sql_index_visible(Relation index, Snapshot snapshot)
         (!TransactionIdIsCurrentTransactionId(xmin) && !XidInMVCCSnapshot(xmin, snapshot));
 }
 
+static int
+page_sql_ipc_fb_reason(int rc)
+{
+    switch (rc)
+    {
+        case CUVS_STATUS_UNAVAILABLE:
+            return CUVS_FB_DAEMON_DOWN;
+        case CUVS_STATUS_NOT_FOUND:
+            return CUVS_FB_PAGE_NOT_LOADED;
+        case CUVS_STATUS_NO_VECTORS:
+            return CUVS_FB_PAGE_NO_BF_VECTORS;
+        case CUVS_STATUS_GRAPH_DEGREE:
+            return CUVS_FB_GRAPH_DEGREE;
+        default:
+            return CUVS_FB_PAGE_GPU_ERROR;
+    }
+}
+
 static bool
 page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int dim,
                 int k, int search_mode, uint64 *visible, int nvisible, uint32 strategy,
-                uint64 *tids, float *dists)
+                uint64 *tids, float *dists, int *fb_reason)
 {
     Relation heap = table_open(heap_oid, AccessShareLock);
     Relation index = index_open(index_oid, AccessShareLock);
     Snapshot snapshot = GetActiveSnapshot();
-    CuvsCagraMeta meta;
+    CuvsCagraMeta meta = {0};
     CuvsPageSearchRequest request = {0};
     BlockNumber blocks;
     uint64 *roots = NULL;
@@ -9259,24 +9340,59 @@ page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int d
     int *pending_counts = NULL;
     uint64 tail;
     uint32 latency;
-    int search_k, count, rc;
+    int search_k, count, rc, nchunks, max_chunk;
+    int reason = CUVS_FB_NONE;
     bool ok = false;
 
+    if (fb_reason)
+        *fb_reason = CUVS_FB_NONE;
+
+    if (nq < 1)
+    {
+        reason = CUVS_FB_PAGE_SQL_EXACT;
+        goto done;
+    }
+    if (!enable_cuvs)
+    {
+        reason = CUVS_FB_DISABLED;
+        goto done;
+    }
     /* Let the executor track the heap predicate for serializable reads,
      * including rows outside the shortlist and future inserts. */
-    if (IsolationIsSerializable() ||
-        nq > 1024 || RelationGetForm(heap)->relam != HEAP_TABLE_AM_OID ||
-        check_enable_rls(heap_oid, InvalidOid, true) == RLS_ENABLED ||
-        !page_search_request(index, heap, snapshot, dim, false, &meta, &blocks, &request) ||
-        !page_sql_index_visible(index, snapshot) ||
-        (request.tail != request.folded &&
-         (!page_index_is_partial(index) || request.tail - request.folded > CUVS_PAGE_OVERLAY_MAX)))
+    if (IsolationIsSerializable())
+    {
+        reason = CUVS_FB_PAGE_SERIALIZABLE;
         goto done;
+    }
+    if (RelationGetForm(heap)->relam != HEAP_TABLE_AM_OID)
+    {
+        reason = CUVS_FB_PAGE_NON_HEAP_AM;
+        goto done;
+    }
+    if (check_enable_rls(heap_oid, InvalidOid, true) == RLS_ENABLED)
+    {
+        reason = CUVS_FB_PAGE_RLS;
+        goto done;
+    }
+    if (!page_search_request_reason(index, heap, snapshot, dim, false,
+                                    &meta, &blocks, &request, &reason))
+        goto done;
+    if (!page_sql_index_visible(index, snapshot))
+    {
+        reason = CUVS_FB_PAGE_SNAPSHOT;
+        goto done;
+    }
+    if (request.tail != request.folded &&
+        (!page_index_is_partial(index) || request.tail - request.folded > CUVS_PAGE_OVERLAY_MAX))
+    {
+        reason = CUVS_FB_PAGE_PENDING;
+        goto done;
+    }
 
     tail = request.tail;
     request.tail = request.folded;
     if (tail != request.folded)
-        pending_counts = palloc(nq * sizeof(*pending_counts));
+        pending_counts = palloc((size_t) nq * sizeof(*pending_counts));
     if (visible)
     {
         int nroots;
@@ -9286,33 +9402,88 @@ page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int d
         words = (meta.n_slots + 31) / 32;
         excluded = palloc((size_t) words * sizeof(*excluded));
         if (!cuvs_cagra_slot_filter(index, &meta, blocks, roots, nroots, excluded))
+        {
+            reason = CUVS_FB_PAGE_SQL_EXACT;
             goto done;
+        }
     }
     search_k = k + (int) Min(meta.dead_slots, (uint64) k);
-    results = palloc((size_t) nq * search_k * sizeof(*results));
-    /* The base page reply uses the HNSW distance unchanged (1 - dot).
-     * SQL inner-product results use raw dot on both search paths. */
-    rc = cuvs_ipc_search_pages_filtered(cuvs_socket_path, MyDatabaseId, index_oid, &request,
-                              queries, nq, dim, search_k, meta.metric, cuvs_itopk_size,
-                              cuvs_search_width,
-                              cuvs_cpu_hnsw_fallback && meta.metric != CUVS_METRIC_IP,
-                              search_mode, cuvs_bf_precision, 0, strategy,
-                              excluded, words, results, &count, &latency, false);
-    if (rc == CUVS_STATUS_CANCELED)
+    /* Split batches above CUVS_PAGE_SEARCH_MAX_QUERIES into balanced GPU IPC
+     * chunks so each RPC stays within the wire cap, bounds per-RPC inline UDS
+     * reply memory and daemon mutex hold time, and keeps every chunk large
+     * enough for wide CAGRA graphs (graph_degree > 224). */
+    nchunks = cuvs_batch_chunk_count(nq, CUVS_PAGE_SEARCH_MAX_QUERIES);
+    max_chunk = cuvs_batch_chunk_size(nq, nchunks, 0);
+    results = palloc((size_t) max_chunk * search_k * sizeof(*results));
+
+    ok = true;
+    for (int chunk = 0, offset = 0; ok && chunk < nchunks; ++chunk)
+    {
+        int chunk_nq = cuvs_batch_chunk_size(nq, nchunks, chunk);
+        bool bad_slot = false;
+
         CHECK_FOR_INTERRUPTS();
-    if (rc == CUVS_STATUS_OK && (nq == 1 || count == nq * search_k))
-        ok = page_resolve_sql_rows(index, heap, snapshot, &meta, blocks, results,
-                                   nq, nq == 1 ? count : search_k, k, visible, nvisible,
-                                   tids, dists, pending_counts);
+        /* The base page reply uses the HNSW distance unchanged (1 - dot).
+         * SQL inner-product results use raw dot on both search paths. */
+        rc = cuvs_ipc_search_pages_filtered(cuvs_socket_path, MyDatabaseId, index_oid, &request,
+                                  queries + (size_t) offset * dim, chunk_nq, dim, search_k,
+                                  meta.metric, cuvs_itopk_size, cuvs_search_width,
+                                  cuvs_cpu_hnsw_fallback && meta.metric != CUVS_METRIC_IP,
+                                  search_mode, cuvs_bf_precision, 0, strategy,
+                                  excluded, words, results, &count, &latency, false);
+        if (rc == CUVS_STATUS_CANCELED)
+            CHECK_FOR_INTERRUPTS();
+        if (rc != CUVS_STATUS_OK)
+        {
+            ok = false;
+            reason = page_sql_ipc_fb_reason(rc);
+            break;
+        }
+        if (chunk_nq > 1 && count != chunk_nq * search_k)
+        {
+            ok = false;
+            reason = CUVS_FB_PAGE_GPU_ERROR;
+            break;
+        }
+        if (!page_resolve_sql_rows(index, heap, snapshot, &meta, blocks, results,
+                                   chunk_nq, chunk_nq == 1 ? count : search_k, k,
+                                   visible, nvisible,
+                                   tids + (size_t) offset * k,
+                                   dists + (size_t) offset * k,
+                                   pending_counts ? pending_counts + offset : NULL,
+                                   &bad_slot))
+        {
+            ok = false;
+            reason = bad_slot ? CUVS_FB_PAGE_SQL_EXACT : CUVS_FB_PAGE_SHORT_FILL;
+            break;
+        }
+        offset += chunk_nq;
+    }
     if (ok && pending_counts)
     {
-        ok = page_merge_partial_pending(index, heap, snapshot, &meta, blocks, tail, queries,
-                                        nq, k, visible, nvisible, tids, dists, pending_counts);
-        for (int q = 0; ok && q < nq; ++q)
-            ok = pending_counts[q] == k;
+        if (!page_merge_partial_pending(index, heap, snapshot, &meta, blocks, tail, queries,
+                                        nq, k, visible, nvisible, tids, dists, pending_counts))
+        {
+            ok = false;
+            reason = CUVS_FB_PAGE_SQL_EXACT;
+        }
+        else
+        {
+            for (int q = 0; q < nq; ++q)
+            {
+                if (pending_counts[q] != k)
+                {
+                    ok = false;
+                    reason = CUVS_FB_PAGE_SHORT_FILL;
+                    break;
+                }
+            }
+        }
     }
 
 done:
+    if (!ok && fb_reason)
+        *fb_reason = reason != CUVS_FB_NONE ? reason : CUVS_FB_PAGE_SQL_EXACT;
     if (pending_counts)
         pfree(pending_counts);
     if (results)
@@ -13795,10 +13966,12 @@ cuvs_legacy_batch_fill(Oid index_oid, uint32 metric, const float *queries, int n
  * Phase 3M: pg_cuvs_batch_search(rel regclass, queries vector[], k int)
  *   RETURNS TABLE(query_idx int, ctid tid, distance float4)
  *
- * Sends Q queries to the daemon in one IPC round-trip (one batched GPU
- * dispatch) and returns up to K = min(k, n_vecs) neighbors per query.
+ * Sends Q queries to the daemon (one IPC round-trip for legacy indexes;
+ * balanced chunks of at most CUVS_PAGE_SEARCH_MAX_QUERIES for page-format
+ * indexes) and returns up to K = min(k, n_vecs) neighbors per query.
  * Legacy indexes return the daemon's stored TIDs. Page-format indexes
- * resolve the caller's visible ctids or use the exact heap search.
+ * resolve the caller's visible ctids or use the exact heap search (recording
+ * the reason in pg_stat_gpu_fallback).
  * ---------------------------------------------------------------- */
 PG_FUNCTION_INFO_V1(pg_cuvs_batch_search);
 Datum
@@ -13936,6 +14109,8 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
 #ifdef CUVS_PAGE_FORMAT
             if (page_format)
             {
+                int fb_reason = CUVS_FB_NONE;
+
                 if (page_dim != 0 && dim != page_dim)
                     cuvs_rls_rc_error(CUVS_STATUS_DIM_MISMATCH, index_oid, dim,
                                       "pg_cuvs_batch_search");
@@ -13943,8 +14118,11 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
                  * a caller row-level security applies to as well. The legacy IPC path cannot
                  * answer such an index. */
                 if (!page_search_sql(index_oid, table_oid, qbuf, Q, dim, k, cuvs_search_mode,
-                                     NULL, 0, CUVS_PAGE_FILTER_BF, tids, dists))
+                                     NULL, 0, CUVS_PAGE_FILTER_BF, tids, dists, &fb_reason))
+                {
+                    cuvs_fb_record(index_oid, fb_reason);
                     cuvs_cagra_sql_exact(index_oid, metric, dim, qbuf, Q, k, NULL, 0, tids, dists, false);
+                }
                 Kout = k;
                 rc = CUVS_STATUS_OK;
             }
@@ -15929,15 +16107,20 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
 #ifdef CUVS_PAGE_FORMAT
         if (page_format)
         {
+            int fb_reason = CUVS_FB_NONE;
+
             if (page_search_sql(index_oid, heap_oid, qvec->x, 1, dim, k, 1,
                                 filter_arr, n_filter,
                                 use_stream_bf ? CUVS_PAGE_FILTER_STREAM :
                                 use_prefilter ? CUVS_PAGE_FILTER_CAGRA : CUVS_PAGE_FILTER_BF,
-                                tids_out, dists_out))
+                                tids_out, dists_out, &fb_reason))
                 n_results = k;
             else
+            {
+                cuvs_fb_record(index_oid, fb_reason);
                 n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1, k,
                                                  filter_arr, n_filter, tids_out, dists_out, false);
+            }
             rc = CUVS_STATUS_OK;
         }
         else

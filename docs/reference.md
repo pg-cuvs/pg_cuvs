@@ -546,7 +546,7 @@ co-deploy the extension and daemon (`make install && make install-server`).
 | `cuvs.stream_bf_selectivity_threshold` | real | `0.004` | 0.0–1.0 | USERSET | Selectivity below which filtered BF streams out-of-core from `.vectors`; `0.004` is the canonical-host operational baseline, not a portable crossover. A second host measured the crossover below `0.002`; recalibrate for the deployment ([report](reports/2026-08-04-item2b-second-host-replication.md), ADR-064/082) |
 | `cuvs.stream_bf_chunk_vectors` | int | `262144` | 1–INT_MAX | USERSET | Vectors per GPU chunk in streaming BF (footprint only; result is exact for any chunking) |
 | `cuvs.filtered_knn_hook` | bool | `off` | — | USERSET | Enable the D-wedge Custom Scan hook (ADR-063 spike) |
-| `cuvs.max_batch_queries` | int | `1024` | 1–4096 | USERSET | Max query vectors per `pg_cuvs_batch_search` call |
+| `cuvs.max_batch_queries` | int | `1024` | 1–4096 | USERSET | Max query vectors accepted per `pg_cuvs_batch_search` call (calls above this setting raise SQLSTATE `54000`). Legacy indexes send the whole batch in one IPC round-trip; page-format CAGRA indexes split calls larger than 1024 queries into balanced GPU IPC chunks of at most 1024 queries each |
 | `cuvs.rls_exact_chunk_keys` | int | `1048576` | 1–67108864 | SUSET | TIDs per chunk of the exact pass of a caller a row-level security policy applies to (8 bytes each; the pass needs memory for one chunk whatever the size of the table). The result does not depend on the value; see [Row-level security and the GPU paths](#row-level-security-and-the-gpu-paths) |
 
 ### Sharding (multi-GPU)
@@ -1565,7 +1565,7 @@ Regular `CREATE INDEX` and the deprecated `pg_cuvs_build_hnsw()` use a table
 | `pg_cuvs_build_hnsw(cagra regclass, mode text DEFAULT 'nsw')` | regclass | Build a pgvector HNSW from a CAGRA index without pgvector's CPU build. Holds a `ShareLock` on the table until the transaction ends, as `CREATE INDEX` does (writes to the table wait). **Deprecated** in favor of `CREATE INDEX ... USING pg_cuvs_hnsw`; the older two-step `pg_cuvs_import_hnsw` form (empty `USING hnsw` target + import) is removed |
 | `pg_cuvs_build_ivfflat(table_oid regclass, col_or_expr text, index_name text, lists int DEFAULT 100, opclass text DEFAULT 'vector_l2_ops')` | oid | (0.9.5) Train IVF clusters on the GPU daemon and write a **new** standard CPU-served `pgvector` `ivfflat` index on `table_oid` (storing each row's original input datum, not PQ compression; WAL-logged when `RelationNeedsWAL(index_rel)` holds, skipped on unlogged tables). Holds `ShareLock` on `table_oid` until transaction end. Does **not** drop an existing `ivfpq` index: to unlock writes on a table with an `ivfpq` index, run `pg_cuvs_build_ivfflat(...)` and then `DROP INDEX` the `ivfpq` index. Supported opclasses & max dimensions: `vector_l2_ops` / `vector_ip_ops` / `vector_cosine_ops` (≤ 2000), `halfvec_l2_ops` / `halfvec_ip_ops` / `halfvec_cosine_ops` (≤ 4000), `bit_hamming_ops` (≤ 64000); pass the opclass matching the column/expression type (`halfvec` or `bit` reduces storage size relative to `vector`, while search recall depends on `lists` and `ivfflat.probes`). Prerequisites & SQLSTATEs: table owner (`42501`); `vector` extension installed (`42704`) at verified version `0.7.x` or `0.8.x` (`0A000`); allowlisted opclass (`0A000`) visible in `search_path` (`42704`); key type matches opclass (`42804`); non-system column (`0A000`) and immutable expression (`42P17`); `lists` in `1..32768` (`22023`); uniform vector dimension (`22000`) within type limit and page capacity (`54000`); configured and reachable `cuvs.socket_path` daemon when the table has live non-NULL rows (`08006`; daemon training failure `XX000`; empty typed tables build without calling the daemon). |
 | `pg_cuvs_compact(index regclass)` | void | Remove tombstoned vectors via `cuvsCagraMerge`, rebuild `.cagra`/`.tids` at the index's `graph_degree` and `intermediate_graph_degree`, drop `.tombstone`. The rebuild uses fp32 IVF-PQ kNN distances under the `build_algo` fp16 rule. If the initial NN-descent or auto merge runs out of memory, retry once with explicit IVF-PQ under that same rule. A pinned IVF-PQ failure is not retried |
-| `pg_cuvs_batch_search(rel regclass, queries vector[], k int)` | SETOF (query_idx int, ctid tid, distance real) | Q queries in one IPC/GPU dispatch; JOIN on `ctid` for visible rows, which drops HOT-updated rows (see the note below the table); honors `search_mode`/`bf_precision`. `k` is 1–2000; a CAGRA search returns at most 1024, so a call for more is answered exactly from the brute-force data of the index (an error that names the limit if that data is missing or stale) |
+| `pg_cuvs_batch_search(rel regclass, queries vector[], k int)` | SETOF (query_idx int, ctid tid, distance real) | Up to `cuvs.max_batch_queries` (default 1024, max 4096) queries in GPU batch search (one IPC/GPU dispatch on legacy indexes; balanced GPU IPC chunks of at most 1024 queries on page-format CAGRA indexes, preserving global `query_idx` `0..Q-1` and per-query distance order); JOIN on `ctid` for visible rows, which drops HOT-updated rows on legacy indexes (see the note below the table); honors `search_mode`/`bf_precision`. `k` is 1–2000; a CAGRA search returns at most 1024, so a legacy call for more is answered exactly from the brute-force data of the index (an error that names the limit if that data is missing or stale) |
 | `cuvs_filtered_knn(index regclass, query vector, filter_tids bigint[], k int)` | TABLE (ctid tid, distance float4) | Exact GPU BF restricted to a sorted TID set (`block<<16\|off`); NULL = unfiltered. Locks the index's table (`AccessShareLock`) until the transaction ends, as a scan of it does. A `ctid` join drops HOT-updated rows (see the note below the table) |
 | `cuvs_filtered_knn(index regclass, query vector, filter_tids tid[], k int)` | TABLE (ctid tid, distance float4) | Type-safe `tid[]` overload (accepts `ctid` directly; a HOT-updated row's current `ctid` does not match, see the note below the table) |
 | `pg_cuvs_gc_orphans(do_delete bool DEFAULT false)` | SETOF (db_oid oid, index_oid oid, reason text, action text) | Reconcile `index_dir` vs catalog; dry-run by default (ADR-046) |
@@ -1576,12 +1576,37 @@ Regular `CREATE INDEX` and the deprecated `pg_cuvs_build_hnsw()` use a table
 > With experimental page-format CAGRA indexes, both functions return the
 > `ctid` visible in the caller's snapshot. A `filter_tids` array matches those
 > visible `ctid` values. The GPU path checks candidates in heap block order.
-> The functions can use exact heap search, for example when the GPU shortlist
-> contains fewer than `k` visible rows. When a resident page graph lacks a
-> brute-force dataset for the requested precision, the first request uses exact
-> heap search. The daemon can prepare the GPU copy after replying. Later
-> requests can use the ready copy, and searches continue to use the heap while
-> GPU capacity is unavailable or a copy is being built.
+> For `pg_cuvs_batch_search`, `cuvs.max_batch_queries` (default `1024`, up to
+> `4096`) is the single query-count limit: calls above `cuvs.max_batch_queries`
+> raise SQLSTATE `54000`, while accepted calls larger than 1024 queries stay on
+> the GPU by splitting into balanced IPC chunks of at most 1024 queries each
+> (incrementing `pg_stat_gpu_search.search_count` and
+> `pg_cuvs_index_status().hits` once per chunk while preserving global
+> `query_idx` `0..Q-1` and per-query distance order).
+>
+> Both functions fall back to single-threaded exact CPU heap search when the
+> GPU page path cannot answer directly, and record every fallback in
+> `pg_stat_gpu_fallback` with its `last_reason`:
+> `disabled` (`enable_cuvs = off`), `page_serializable` (`SERIALIZABLE`
+> isolation, so the executor acquires heap predicate locks), `page_non_heap_am`
+> (non-heap table access method), `page_rls` (row-level security applies to the
+> caller), `page_snapshot` (snapshot cannot use the current graph, such as an
+> older snapshot predating a `REINDEX` or fold, a non-MVCC snapshot, or standby
+> recovery), `page_pending_rows` (unfolded pending rows on a non-partial index
+> or exceeding the overlay cap on a partial index), `no_artifact` (empty
+> index), `daemon_down` (daemon unreachable), `page_not_loaded` (graph not
+> resident on the daemon), `page_no_bf_vectors` (resident graph lacks a
+> brute-force dataset for the requested precision), `graph_degree` (graph wider
+> than the GPU search kernel supports for the batch), `page_gpu_error`
+> (GPU/IPC search failure, including CAGRA requests with `search_k > 1024`),
+> `page_short_fill` (the GPU shortlist contained fewer than `k` visible rows
+> under the caller's snapshot), or `page_sql_exact` (other internal guards such
+> as an invalid slot or concurrent fold boundary change). When a resident page
+> graph lacks a brute-force dataset for the requested precision, the first
+> request uses exact heap search (`page_no_bf_vectors`). The daemon can prepare
+> the GPU copy after replying. Later requests can use the ready copy, and
+> searches continue to use the heap while GPU capacity is unavailable or a copy
+> is being built.
 >
 > A copy belongs to one page graph. In a native fold build
 > (`PGCUVS_BETA3A_GPU_FOLD=1`), a fold or a compaction rebuild (VACUUM or
@@ -1593,9 +1618,12 @@ Regular `CREATE INDEX` and the deprecated `pg_cuvs_build_hnsw()` use a table
 > graph when it has capacity: it skips the copy while any other GPU job runs on
 > any device, while a build or a fold holds this device, within one second of
 > its previous attempt for that graph, or when the GPU budget or free memory
-> cannot hold it, and a later request asks again. While the index has any pending row (inserted but not yet
-> folded), these functions run the whole search as an exact heap search, even
-> when the graph has a copy. So in `brute_force` mode they return the current
+> cannot hold it, and a later request asks again. While a non-partial index has
+> any pending row (inserted but not yet folded), or a partial index has more
+> than 200,000 pending rows, these functions run the whole search as an exact
+> heap search (`page_pending_rows`), even when the graph has a copy (a partial
+> index with up to 200,000 pending rows searches its folded graph on the GPU
+> and merges the pending rows). So in `brute_force` mode they return the current
 > rows after an INSERT and, in a native fold build, after a fold or a
 > compaction, where a legacy index reports that its `.vectors` sidecar is
 > missing or stale until `REINDEX`. Without native fold, VACUUM only marks
@@ -1878,11 +1906,19 @@ reports the precision of one of them.
 
 `index_oid, fallback_count, last_reason, last_fallback_at`
 
-The only place plan-time CPU routing is visible. `last_reason` ∈ `disabled / circuit_breaker /
-stale / delete_drift / daemon_down / no_artifact / not_current / delta_unusable / tombstone_unusable /
-page_overlay_host_budget / page_not_loaded`. `page_not_loaded` is recorded at execution, when the daemon holds no
-graph of a page-format index (after `pg_cuvs_unload`, an eviction, or a restart, until the recovery sweep loads
-it again) and the scan answers exactly from the heap. While page recovery is waiting for another active recovery
+Surfaces plan-time CPU routing and execution-time CPU exact-search fallbacks.
+`last_reason` ∈ `disabled / circuit_breaker / stale / delete_drift / daemon_down /
+no_artifact / not_current / delta_unusable / tombstone_unusable / graph_degree /
+cagra_short_fill / hnsw_cold_exact / page_overlay_host_budget / page_not_loaded /
+page_serializable / page_non_heap_am / page_rls / page_snapshot /
+page_pending_rows / page_no_bf_vectors / page_short_fill / page_gpu_error /
+page_sql_exact`. The `page_*` SQL reasons (plus `disabled`, `no_artifact`,
+`daemon_down`, `page_not_loaded`, and `graph_degree`) are recorded at execution
+whenever page-format `pg_cuvs_batch_search` or `cuvs_filtered_knn` falls back to
+exact CPU heap search; `page_not_loaded` is also recorded during ordinary page
+index scans when the daemon holds no graph of a page-format index (after
+`pg_cuvs_unload`, an eviction, or a restart, until the recovery sweep loads it
+again) and the scan answers exactly from the heap. While page recovery is waiting for another active recovery
 or GPU build to release the device, the daemon logs `[page_recovery_wait] db=<d> index=<i> reason=recovery_busy|build_busy needed=<bytes>`
 (bounded to 15 s per RPC; wakes immediately on release, shutdown, or client disconnect) and surfaces a non-resident
 row in `pg_stat_gpu_search` (`resident = f`, `warmup_state = 'loading'`, `last_status = 'page_recovery_busy'`,
