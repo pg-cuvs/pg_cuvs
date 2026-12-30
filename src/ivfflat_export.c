@@ -334,6 +334,8 @@ ivf_scan_grow(IvfScanState *st, int dim)
     st->cap = new_cap;
 }
 
+static Datum ivf_make_center_datum(IvfFormatKind fmt, const float *ctr, int dim, Size *out_size);
+
 static void
 ivf_scan_callback(Relation index, ItemPointer tid, Datum *values, bool *isnull,
                   bool tupleIsAlive, void *state)
@@ -404,16 +406,31 @@ ivf_scan_callback(Relation index, ItemPointer tid, Datum *values, bool *isnull,
         double n2 = 0.0;
         for (int j = 0; j < d; j++)
             n2 += (double) dst[j] * (double) dst[j];
-        if (n2 > 0.0)
+        /* Match pgvector ivfbuild.c / ivfutils.c: skip zero-norm vectors and
+         * store L2-normalized vectors in entry tuples because ivfflat cosine
+         * scans rank stored tuples with *_negative_inner_product. Free the
+         * detoasted copy first so scan_cxt holds at most two copies per row
+         * (st->vecs plus the normalized datum) and never leaks on zero-norm rows. */
+        pfree(detoasted);
+        if (n2 == 0.0)
+        {
+            MemoryContextSwitchTo(old);
+            return;
+        }
         {
             float inv = (float) (1.0 / sqrt(n2));
+            Size  nsz = 0;
             for (int j = 0; j < d; j++)
                 dst[j] *= inv;
+            st->rows[st->n_rows].tid = *tid;
+            st->rows[st->n_rows].datum = ivf_make_center_datum(st->spec->fmt, dst, d, &nsz);
         }
     }
-
-    st->rows[st->n_rows].tid = *tid;
-    st->rows[st->n_rows].datum = PointerGetDatum(detoasted);
+    else
+    {
+        st->rows[st->n_rows].tid = *tid;
+        st->rows[st->n_rows].datum = PointerGetDatum(detoasted);
+    }
     st->n_rows++;
     MemoryContextSwitchTo(old);
 }
