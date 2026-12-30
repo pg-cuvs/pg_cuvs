@@ -887,6 +887,7 @@ page_sweep_absent_locked(uint32_t db, uint32_t index, const CuvsPageSearchReques
     page_sweep_lost_locked(head->system_identifier, db, index, head->index_nonce);
 }
 #endif
+static pthread_cond_t g_page_recovery_finished = PTHREAD_COND_INITIALIZER;
 #if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
 /* A gate protects one (db, index) namespace. File operations within it
  * always select an exact incarnation. A page DROP covers that namespace. */
@@ -959,17 +960,88 @@ page_storage_put(PageStorageScope *scope)
 static void
 page_storage_invalidate(uint32_t db, uint32_t index)
 {
+    bool invalidated = false;
+
     pthread_mutex_lock(&g_page_storage_scopes_mutex);
     for (PageStorageScope *scope = g_page_storage_scopes; scope; scope = scope->next)
         if (scope->db_oid == db && scope->index_oid == index)
         {
             ++scope->authority_epoch;
+            invalidated = true;
             break;
         }
     pthread_mutex_unlock(&g_page_storage_scopes_mutex);
+    if (invalidated)
+        pthread_cond_broadcast(&g_page_recovery_finished);
 }
 
 static bool g_page_recovery_active[CUVS_MAX_GPUS];
+
+#define CUVS_PAGE_RECOVERY_STATUS_SLOTS 128
+
+typedef struct PageRecoveryStatus
+{
+    bool     valid;
+    uint32_t db_oid;
+    uint32_t index_oid;
+    uint32_t dim;
+    uint32_t metric;
+    int64_t  n_vecs;
+    uint32_t last_status;
+    uint32_t warmup_state;
+    char     last_error[128];
+    uint64_t seq;
+} PageRecoveryStatus;
+
+static PageRecoveryStatus g_page_recovery_status[CUVS_PAGE_RECOVERY_STATUS_SLOTS];
+static uint64_t g_page_recovery_status_seq;
+
+static void
+page_recovery_status_set_locked(const CuvsCmdFrame *cmd, int64_t n_vecs,
+                                uint32_t status, uint32_t warmup_state, const char *detail)
+{
+    int slot = 0;
+    uint64_t oldest = UINT64_MAX;
+
+    for (int i = 0; i < CUVS_PAGE_RECOVERY_STATUS_SLOTS; ++i)
+    {
+        PageRecoveryStatus *cur = &g_page_recovery_status[i];
+        if (cur->valid && cur->db_oid == cmd->db_oid && cur->index_oid == cmd->index_oid)
+        {
+            slot = i;
+            break;
+        }
+        if (!cur->valid)
+        {
+            slot = i;
+            oldest = 0;
+        }
+        else if (cur->seq < oldest)
+        {
+            oldest = cur->seq;
+            slot = i;
+        }
+    }
+    PageRecoveryStatus *st = &g_page_recovery_status[slot];
+    *st = (PageRecoveryStatus) {
+        .valid = true, .db_oid = cmd->db_oid, .index_oid = cmd->index_oid,
+        .dim = cmd->dim, .metric = cmd->metric, .n_vecs = n_vecs,
+        .last_status = status, .warmup_state = warmup_state,
+        .seq = ++g_page_recovery_status_seq,
+    };
+    snprintf(st->last_error, sizeof(st->last_error), "%s", detail ? detail : "");
+}
+
+static void
+page_recovery_status_clear_locked(uint32_t db_oid, uint32_t index_oid, bool wait_only)
+{
+    for (int i = 0; i < CUVS_PAGE_RECOVERY_STATUS_SLOTS; ++i)
+        if (g_page_recovery_status[i].valid &&
+            g_page_recovery_status[i].db_oid == db_oid &&
+            g_page_recovery_status[i].index_oid == index_oid &&
+            (!wait_only || g_page_recovery_status[i].warmup_state == WARMUP_LOADING))
+            g_page_recovery_status[i].valid = false;
+}
 #endif
 static uint64_t g_page_access;
 static uint64_t g_page_fold_offer_order;
@@ -1423,6 +1495,9 @@ drop_page_graphs(uint32_t db_oid, uint32_t index_oid)
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     page_sweep_found_locked(0, db_oid, index_oid, 0);
 #endif
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
+    page_recovery_status_clear_locked(db_oid, index_oid, false);
+#endif
     return dropped;
 }
 
@@ -1553,6 +1628,10 @@ unload_page_graphs_locked(uint32_t db_oid, uint32_t index_oid, bool *busy)
             ++released;
         }
     }
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
+    if (released)
+        page_recovery_status_clear_locked(db_oid, index_oid, false);
+#endif
     return released;
 }
 
@@ -7283,6 +7362,8 @@ release_build_vram(size_t needed, int device_id)
         g_pending_build_count[device_id]--;
     if (g_rmm_pool_limits[device_id] > 0)
         g_pending_rmm_build_vram[device_id] -= needed;
+    if (g_pending_build_vram[device_id] == 0)
+        pthread_cond_broadcast(&g_page_recovery_finished);
 }
 
 #ifdef CUVS_CAGRA_FOLD_ENABLED
@@ -13809,6 +13890,9 @@ handle_build(int client_fd, const CuvsCmdFrame *cmd)
             entry->next = g_page_graphs;
             g_page_graphs = entry;
             ++g_n_page_graphs;
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
+            page_recovery_status_clear_locked(entry->db_oid, entry->index_oid, false);
+#endif
             g_page_graph_bytes[target_gpu] += final;
 #ifdef CUVS_CAGRA_FOLD_ENABLED
             if (entry->prefix_charge)
@@ -16485,10 +16569,14 @@ handle_stats(int client_fd, const CuvsCmdFrame *cmd)
 {
     pthread_mutex_lock(&g_index_mutex);
 
-    /* Bounded by g_max_indexes plus the page graphs; gather under the lock,
-     * send after unlocking. Heap-allocated — g_max_indexes can be large, so
-     * never a stack VLA. */
-    uint32_t capacity = (uint32_t)g_max_indexes + (uint32_t)g_n_page_graphs;
+    /* Bounded by g_max_indexes plus the page graphs and recovery status rows;
+     * gather under the lock, send after unlocking. Heap-allocated — g_max_indexes
+     * can be large, so never a stack VLA. */
+    uint32_t capacity = (uint32_t)g_max_indexes + (uint32_t)g_n_page_graphs
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
+        + CUVS_PAGE_RECOVERY_STATUS_SLOTS
+#endif
+        ;
     CuvsIndexStats *stats = malloc((size_t)capacity * sizeof(CuvsIndexStats));
     uint32_t n = 0;
 
@@ -16614,6 +16702,45 @@ handle_stats(int client_fd, const CuvsCmdFrame *cmd)
         s->n_extended       = (int64_t)page->folded;   /* slots folded since the base graph */
         s->page_format      = 1;
     }
+
+#if defined(CUVS_PAGE_FORMAT) || defined(CUVS_CAGRA_FOLD_ENABLED)
+    /* Non-resident page-format indexes that recently waited or deferred during
+     * recovery: surface BUSY vs OOM in pg_stat_gpu_search (last_status/last_error). */
+    for (int i = 0; i < CUVS_PAGE_RECOVERY_STATUS_SLOTS && n < capacity; ++i)
+    {
+        const PageRecoveryStatus *st = &g_page_recovery_status[i];
+        bool has_resident = false;
+
+        if (!st->valid || st->db_oid != cmd->db_oid)
+            continue;
+        if (cmd->index_oid != 0 && st->index_oid != cmd->index_oid)
+            continue;
+        for (const PageCagraGraph *page = g_page_graphs; page; page = page->next)
+            if (!page->fold_retired && page->db_oid == st->db_oid &&
+                page->index_oid == st->index_oid)
+            {
+                has_resident = true;
+                break;
+            }
+        if (has_resident)
+            continue;
+
+        CuvsIndexStats *s = &stats[n++];
+        memset(s, 0, sizeof(*s));
+        s->db_oid        = st->db_oid;
+        s->index_oid     = st->index_oid;
+        s->dim           = st->dim;
+        s->metric        = st->metric;
+        s->n_vecs        = st->n_vecs;
+        s->resident      = 0;
+        s->last_status   = st->last_status;
+        strncpy(s->last_error, st->last_error, sizeof(s->last_error) - 1);
+        s->warmup_state  = st->warmup_state;
+        s->gpu_device_id = 0xFFFFFFFF;
+        s->shard_count   = 1;
+        s->page_format   = 1;
+    }
+#endif
 
     pthread_mutex_unlock(&g_index_mutex);
 
@@ -25807,25 +25934,56 @@ page_recovery_resident_locked(const CuvsCmdFrame *cmd, const CuvsPageRecoveryReq
         finish_page_pin_publication_locked(owner);
     if (graph != owner)
         graph->fold_seen_by_pg = true;
+    page_recovery_status_clear_locked(cmd->db_oid, cmd->index_oid, false);
     defer_page_overlay_release(obsolete);
     return true;
 }
 
 static int
-page_recovery_device_locked(size_t needed)
+page_recovery_device_status_locked(size_t needed, bool *recovery_busy, bool *build_busy)
 {
+    bool saw_recovery_busy = false;
+    bool saw_build_busy = false;
+
+    if (recovery_busy)
+        *recovery_busy = false;
+    if (build_busy)
+        *build_busy = false;
     for (int i = 0; i < n_usable_gpus(); ++i)
     {
         int dev = usable_gpu(i);
         size_t limit = budget_eff_bytes(dev);
         size_t used = total_vram_used(dev);
 
-        if (!g_page_recovery_active[dev] && !g_pending_build_vram[dev] &&
-            needed < CUVS_ADMISSION_BYTES_SATURATED &&
-            (!limit || (used < limit && needed <= limit - used)) &&
-            needed <= gpu_free_vram_bytes(dev))
-            return dev;
+        if (needed >= CUVS_ADMISSION_BYTES_SATURATED)
+            continue;
+        if (!g_page_recovery_active[dev] && !g_pending_build_vram[dev])
+        {
+            if ((!limit || (used < limit && needed <= limit - used)) &&
+                needed <= gpu_free_vram_bytes(dev))
+                return dev;
+            continue;
+        }
+        /* Another recovery or build transiently occupies this GPU. Report busy
+         * only when resident usage and physical headroom leave room once pending
+         * claims settle; statically oversized requests still fail fast as no_capacity. */
+        size_t resident_used = used >= g_pending_build_vram[dev] ?
+            used - g_pending_build_vram[dev] : 0;
+        size_t free_after_pending = cuvs_admission_sat_add(gpu_free_vram_bytes(dev),
+                                                           g_pending_build_vram[dev]);
+        if ((!limit || (resident_used < limit && needed <= limit - resident_used)) &&
+            needed <= free_after_pending)
+        {
+            if (g_page_recovery_active[dev])
+                saw_recovery_busy = true;
+            else
+                saw_build_busy = true;
+        }
     }
+    if (recovery_busy)
+        *recovery_busy = saw_recovery_busy;
+    if (build_busy)
+        *build_busy = saw_build_busy;
     return -1;
 }
 
@@ -25844,6 +26002,7 @@ page_recovery_finish_claim_locked(int device, size_t needed, size_t retained)
     g_page_graph_bytes[device] += retained;
     release_build_vram(needed, device);
     g_page_recovery_active[device] = false;
+    pthread_cond_broadcast(&g_page_recovery_finished);
 }
 
 /* A compaction rebuild replaces the base within an incarnation. A graph of
@@ -26078,6 +26237,26 @@ handle_page_recovery_retire(int client_fd, const CuvsCmdFrame *cmd,
         LOG_INFO("[page_recovery_retire] db=%u index=%u retired=%u\n", cmd->db_oid, cmd->index_oid, retired);
 }
 
+/* Per-RPC daemon wait upper bound (15 s). The PG backend retries up to 4
+ * times with 100 ms backoff under a 60 s foreground retry budget (~60.3 s for
+ * GPU busy alone; up to ~75 s combined if a near-60 s heap-lock wait is
+ * followed by one 15 s daemon RPC). */
+static uint64_t
+page_recovery_wait_ms(void)
+{
+#ifdef CUVS_TEST_HOOKS
+    const char *env = getenv("CUVS_TEST_PAGE_RECOVERY_WAIT_MS");
+    if (env && env[0])
+    {
+        char *end = NULL;
+        unsigned long long parsed = strtoull(env, &end, 10);
+        if (end && *end == '\0' && parsed <= 600000ULL)
+            return (uint64_t) parsed;
+    }
+#endif
+    return 15000ULL;
+}
+
 static uint32_t
 install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
                       const CuvsPageRecoveryRequest *request, const CuvsPageRecoveryAuthority *authority, int fd)
@@ -26100,11 +26279,11 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
     CuvsCagraIndex handle = NULL;
     PageCagraGraph *entry = NULL;
     void *rows = MAP_FAILED;
-    int device, artifact_fd = -1;
+    int device = -1, artifact_fd = -1;
     PageHnswFile hnsw_file = {{0}};
     uint64_t authority_epoch;
     uint32_t status = CUVS_STATUS_ERROR;
-    bool registered = false, owns_gpu = false;
+    bool registered = false, owns_gpu = false, gate_held = false, waited = false;
     PageStorageScope *scope = NULL;
 
 #ifndef CUVS_CAGRA_FOLD_ENABLED
@@ -26125,19 +26304,167 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
         if (!shm_check_peer_owner(fd, g_peer_uid) || fstat(fd, &st) != 0 ||
             !S_ISREG(st.st_mode) || (uint64_t) st.st_size != bytes)
             return status;
-        rows = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
-        if (rows == MAP_FAILED)
-            return status;
     }
     scope = page_storage_get(cmd->db_oid, cmd->index_oid);
     if (!scope)
         goto done;
-    pthread_mutex_lock(&scope->gate);
     pthread_mutex_lock(&g_index_mutex);
     bool same_authority = page_storage_recovery_epoch_locked(scope, request, &authority_epoch);
+    bool already_serving = same_authority && !g_shutdown && !client_gone(&client_fd) &&
+        page_recovery_serving_locked(cmd, request);
+    if (already_serving)
+        page_recovery_status_clear_locked(cmd->db_oid, cmd->index_oid, false);
     pthread_mutex_unlock(&g_index_mutex);
     if (!same_authority)
         goto done;
+    if (already_serving)
+    {
+        status = CUVS_STATUS_OK;
+        goto done;
+    }
+    /* For checkpoint restores, read only the manifest first (brief gate) to
+     * learn the true persisted graph degree and VRAM footprint before waiting. */
+    if (restore)
+    {
+        pthread_mutex_lock(&scope->gate);
+        bool ok = read_page_manifest(root, cmd, request, &request->source, &manifest, NULL);
+        pthread_mutex_unlock(&scope->gate);
+        if (!ok)
+        {
+            status = CUVS_STATUS_NOT_FOUND;
+            goto done;
+        }
+        final = estimate_vram_bytes(graph_rows, cmd->dim, manifest.graph_degree);
+        needed = final;
+    }
+
+    uint64_t wait_ms = page_recovery_wait_ms();
+    uint64_t wait_deadline = 0;
+    bool wait_started = false;
+
+retry_wait:
+    /* Phase 1: wait for a free GPU without holding scope->gate, host
+     * overlay budget, or corpus mmap. */
+    pthread_mutex_lock(&g_index_mutex);
+    if (g_shutdown || scope->authority_epoch != authority_epoch || client_gone(&client_fd))
+    {
+        pthread_mutex_unlock(&g_index_mutex);
+        status = CUVS_STATUS_ERROR;
+        goto done;
+    }
+    if (page_recovery_serving_locked(cmd, request))
+    {
+        page_recovery_status_clear_locked(cmd->db_oid, cmd->index_oid, false);
+        pthread_mutex_unlock(&g_index_mutex);
+        status = CUVS_STATUS_OK;
+        goto done;
+    }
+    bool recovery_busy = false, build_busy = false;
+    device = page_recovery_device_status_locked(needed, &recovery_busy, &build_busy);
+    if (device < 0 && page_recovery_has_slot_locked(cmd, request) &&
+        (recovery_busy || build_busy))
+    {
+        if (!wait_started)
+        {
+            wait_deadline = wait_ms ? admission_mono_us() + wait_ms * UINT64_C(1000) : 0;
+            wait_started = true;
+        }
+        while (device < 0 && page_recovery_has_slot_locked(cmd, request) &&
+               (recovery_busy || build_busy) && !g_shutdown &&
+               scope->authority_epoch == authority_epoch && !client_gone(&client_fd))
+        {
+            uint64_t now = admission_mono_us();
+            if (now >= wait_deadline)
+                break;
+            if (!waited)
+            {
+                LOG_INFO("[page_recovery_wait] db=%u index=%u reason=%s needed=%zu\n",
+                         cmd->db_oid, cmd->index_oid,
+                         recovery_busy ? "recovery_busy" : "build_busy", needed);
+                waited = true;
+            }
+            page_recovery_status_set_locked(cmd, (int64_t) request->target.n_slots,
+                                            CUVS_STATUS_PAGE_RECOVERY_BUSY, WARMUP_LOADING,
+                                            recovery_busy ? "page_recovery_wait: recovery_busy"
+                                                          : "page_recovery_wait: build_busy");
+            uint64_t rem_us = wait_deadline - now;
+            uint64_t slice_us = rem_us < 50000ULL ? rem_us : 50000ULL;
+            struct timespec wake;
+            clock_gettime(CLOCK_REALTIME, &wake);
+            wake.tv_nsec += (long) (slice_us * 1000ULL);
+            if (wake.tv_nsec >= 1000000000L)
+            {
+                wake.tv_sec += wake.tv_nsec / 1000000000L;
+                wake.tv_nsec %= 1000000000L;
+            }
+            pthread_cond_timedwait(&g_page_recovery_finished, &g_index_mutex, &wake);
+            if (g_shutdown || scope->authority_epoch != authority_epoch || client_gone(&client_fd))
+                break;
+            if (page_recovery_serving_locked(cmd, request))
+            {
+                page_recovery_status_clear_locked(cmd->db_oid, cmd->index_oid, false);
+                pthread_mutex_unlock(&g_index_mutex);
+                status = CUVS_STATUS_OK;
+                goto done;
+            }
+            device = page_recovery_device_status_locked(needed, &recovery_busy, &build_busy);
+        }
+        if (g_shutdown || scope->authority_epoch != authority_epoch || client_gone(&client_fd))
+        {
+            pthread_mutex_unlock(&g_index_mutex);
+            status = CUVS_STATUS_ERROR;
+            goto done;
+        }
+    }
+    if (device < 0 || !page_recovery_has_slot_locked(cmd, request))
+    {
+        bool has_slot = page_recovery_has_slot_locked(cmd, request);
+        bool busy_defer = (device < 0 && has_slot && (recovery_busy || build_busy));
+        const char *reason = !busy_defer ? "no_capacity" :
+            (recovery_busy ? "recovery_busy" : "build_busy");
+        int reason_code = !busy_defer ? 0 : (recovery_busy ? 1 : 2);
+        uint32_t defer_status = busy_defer ? CUVS_STATUS_PAGE_RECOVERY_BUSY
+                                           : CUVS_STATUS_OOM_FALLBACK;
+        const char *defer_err = !busy_defer ? "page_recovery_defer: no_capacity"
+                              : (recovery_busy ? "page_recovery_defer: recovery_busy"
+                                               : "page_recovery_defer: build_busy");
+        page_recovery_status_set_locked(cmd, (int64_t) request->target.n_slots,
+                                        defer_status, WARMUP_FAILED, defer_err);
+        {
+            /* Searches answer from the heap meanwhile; say why, once a
+             * minute per index/reason rather than on every recovery sweep.
+             * g_index_mutex guards the remembered index. */
+            static uint32_t last_db, last_index;
+            static int last_reason;
+            static time_t last_at;
+            time_t now = time(NULL);
+
+            if (last_db != cmd->db_oid || last_index != cmd->index_oid ||
+                last_reason != reason_code || now - last_at >= 60)
+            {
+                LOG_INFO("[page_recovery_defer] db=%u index=%u no_capacity=%d "
+                         "recovery_busy=%d build_busy=%d reason=%s needed=%zu\n",
+                         cmd->db_oid, cmd->index_oid,
+                         busy_defer ? 0 : 1,
+                         (busy_defer && recovery_busy) ? 1 : 0,
+                         (busy_defer && !recovery_busy && build_busy) ? 1 : 0,
+                         reason, needed);
+                last_db = cmd->db_oid;
+                last_index = cmd->index_oid;
+                last_reason = reason_code;
+                last_at = now;
+            }
+        }
+        pthread_mutex_unlock(&g_index_mutex);
+        status = defer_status;
+        goto done;
+    }
+    pthread_mutex_unlock(&g_index_mutex);
+
+    /* Phase 2: acquire scope->gate (preserving gate -> g_index_mutex lock
+     * order), validate checkpoint, stage proxy overlay / mmap, then claim GPU. */
+    pthread_mutex_lock(&scope->gate);
+    gate_held = true;
     if (restore)
     {
         if (!read_page_manifest(root, cmd, request, &request->source, &manifest, &artifact_fd) ||
@@ -26148,6 +26475,7 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
         }
         final = estimate_vram_bytes(graph_rows, cmd->dim, manifest.graph_degree);
         needed = final;
+        memset(&hnsw_file, 0, sizeof(hnsw_file));
         /* A restored base head keeps the hnswlib file its build wrote. */
         if (!input_rows && request->source.folded == 0 &&
             request->source.graph_nonce == request->base_nonce)
@@ -26161,12 +26489,23 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
         }
         if (input_rows)
         {
+            rows = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
+            if (rows == MAP_FAILED)
+                goto done;
             status = cuvs_page_overlay_alloc(&g_page_overlay_budget, &(CuvsPageOverlayRequest) {0},
                                              bytes, &proxy);
             if (status != CUVS_STATUS_OK)
                 goto done;
             memcpy(proxy->marks, rows, bytes);
+            munmap(rows, bytes);
+            rows = MAP_FAILED;
         }
+    }
+    else if (fd >= 0)
+    {
+        rows = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
+        if (rows == MAP_FAILED)
+            goto done;
     }
     entry = calloc(1, sizeof(*entry));
     if (!entry)
@@ -26184,33 +26523,39 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
     }
     if (page_recovery_serving_locked(cmd, request))
     {
+        page_recovery_status_clear_locked(cmd->db_oid, cmd->index_oid, false);
         pthread_mutex_unlock(&g_index_mutex);
         status = CUVS_STATUS_OK;
         goto done;
     }
-    device = page_recovery_device_locked(needed);
+    device = page_recovery_device_status_locked(needed, &recovery_busy, &build_busy);
     if (device < 0 || !page_recovery_has_slot_locked(cmd, request))
     {
-        {
-            /* Searches answer from the heap meanwhile; say why, once a
-             * minute per index rather than on every recovery sweep.
-             * g_index_mutex guards the remembered index. */
-            static uint32_t last_db, last_index;
-            static time_t last_at;
-            time_t now = time(NULL);
-
-            if (last_db != cmd->db_oid || last_index != cmd->index_oid || now - last_at >= 60)
-            {
-                LOG_INFO("[page_recovery_defer] db=%u index=%u no_capacity=1 needed=%zu\n",
-                         cmd->db_oid, cmd->index_oid, needed);
-                last_db = cmd->db_oid;
-                last_index = cmd->index_oid;
-                last_at = now;
-            }
-        }
+        /* Another thread took the GPU between Phase 1 and Phase 2: drop gate,
+         * overlay budget, and mmap before looping back to wait or defer. */
         pthread_mutex_unlock(&g_index_mutex);
-        status = CUVS_STATUS_OOM_FALLBACK;
-        goto done;
+        if (artifact_fd >= 0)
+        {
+            close(artifact_fd);
+            artifact_fd = -1;
+        }
+        if (rows != MAP_FAILED)
+        {
+            munmap(rows, bytes);
+            rows = MAP_FAILED;
+        }
+        free(entry);
+        entry = NULL;
+        cuvs_page_overlay_release(proxy);
+        proxy = NULL;
+        pthread_mutex_unlock(&scope->gate);
+        gate_held = false;
+        if (!wait_started)
+        {
+            wait_deadline = wait_ms ? admission_mono_us() + wait_ms * UINT64_C(1000) : 0;
+            wait_started = true;
+        }
+        goto retry_wait;
     }
     page_recovery_reserve_locked(device, needed);
     ++g_page_recovery_owners;
@@ -26237,6 +26582,8 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
 #ifdef CUVS_TEST_HOOKS
     if (usable && proxy)
         page_overlay_test_gate("CUVS_TEST_PAGE_RECOVERY_INSTALL_FIFO");
+    if (usable)
+        page_overlay_test_gate("CUVS_TEST_PAGE_RECOVERY_HOLD_FIFO");
 #endif
     uint64_t grant_deadline = admission_mono_us() + UINT64_C(5000000);
     bool granted = usable && !g_shutdown && page_recovery_grant(client_fd, cmd, request, authority);
@@ -26246,7 +26593,10 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
         authority_epoch == scope->authority_epoch)
     {
         if (page_recovery_serving_locked(cmd, request))
+        {
+            page_recovery_status_clear_locked(cmd->db_oid, cmd->index_oid, false);
             status = CUVS_STATUS_OK;
+        }
         else if (page_recovery_has_slot_locked(cmd, request))
         {
             retire_page_recovery_locked(cmd, request, false);
@@ -26278,6 +26628,7 @@ install_page_recovery(int client_fd, const CuvsCmdFrame *cmd, const char *root,
             (void) cuvs_page_overlay_start_boot(&entry->overlay, request->boot_id, entry->folded);
             g_page_graphs = entry;
             ++g_n_page_graphs;
+            page_recovery_status_clear_locked(cmd->db_oid, cmd->index_oid, false);
             entry = NULL;
             proxy = NULL;
             handle = NULL;
@@ -26309,7 +26660,8 @@ done:
         close(artifact_fd);
     if (scope)
     {
-        pthread_mutex_unlock(&scope->gate);
+        if (gate_held)
+            pthread_mutex_unlock(&scope->gate);
         page_storage_put(scope);
     }
     if (rows != MAP_FAILED)
@@ -26317,10 +26669,15 @@ done:
     free(entry);
     cuvs_page_overlay_release(proxy);
     release_retired_page_overlays();
-    if (owns_gpu)
+    if (owns_gpu || (waited && !registered && status != CUVS_STATUS_PAGE_RECOVERY_BUSY &&
+                     status != CUVS_STATUS_OOM_FALLBACK))
     {
         pthread_mutex_lock(&g_index_mutex);
-        --g_page_recovery_owners;
+        if (owns_gpu)
+            --g_page_recovery_owners;
+        if (waited && !registered && status != CUVS_STATUS_PAGE_RECOVERY_BUSY &&
+            status != CUVS_STATUS_OOM_FALLBACK)
+            page_recovery_status_clear_locked(cmd->db_oid, cmd->index_oid, true);
         pthread_mutex_unlock(&g_index_mutex);
     }
     return status;
@@ -26823,6 +27180,7 @@ handle_page_rebuild(int client_fd, const CuvsCmdFrame *cmd)
     (void) cuvs_page_overlay_start_boot(&rebuilt->overlay, request.boot_id, 0);
     g_page_graphs = rebuilt;
     ++g_n_page_graphs;
+    page_recovery_status_clear_locked(cmd->db_oid, cmd->index_oid, false);
     g_page_graph_bytes[device] += rebuilt->bytes;
     pthread_mutex_unlock(&g_index_mutex);
     rebuilt = NULL;
@@ -28281,6 +28639,7 @@ graceful_shutdown(void)
     if (deadline)
     {
         shutdown_lock(&g_index_mutex, deadline, "index registry before save");
+        pthread_cond_broadcast(&g_page_recovery_finished);
         /* Before HNSW dropped the registry lock for its native call, the
          * initial save waited on that call using the longer save deadline. */
         while (g_hnsw_build_active || g_saving_victim)
@@ -28336,6 +28695,7 @@ graceful_shutdown(void)
     /* A slow join does not consume the GPU owners' drain window. */
     deadline = shutdown_deadline(SHUTDOWN_OWNER_SECONDS);
     shutdown_lock(&g_index_mutex, deadline, "index registry lock");
+    pthread_cond_broadcast(&g_page_recovery_finished);
     if (g_legacy_graph_jobs)
         drain_shutdown_gpu_owners_locked(&g_legacy_graph_jobs, "legacy graph preparation",
             cuvs_hnsw_monotonic_us() + SHUTDOWN_OWNER_SECONDS * UINT64_C(1000000));

@@ -1924,6 +1924,11 @@ def run(work, logs, *, u12_only=False):
     if u12_only:
         check_page_mutations(work, logs, source_on, bindir, lib, u12_only=True)
         return
+    command([sys.executable, "-B", CASES / "load_during_recovery.py",
+             "--pg-bin", bindir, "--daemon", source_on / "pg_cuvs_server",
+             "--mode", "cpu", "--port", "55437", "--cases", "bg_spool_overlap"],
+            logs / "load-during-recovery-spool.log")
+    print("load_during_recovery_spool: PASS", flush=True)
     copy_source(ROOT, source_off)
     build(source_off, 0, logs / "build-off.log")
     enabled = work / "enabled.so"
