@@ -6,6 +6,7 @@
 #include "utils/plancache.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
+#include "pgstat.h"
 #include "cuvs_hnsw_exact.h"
 #include "cuvs_hnsw_scan.h"
 #include "cuvs_cover_worker.h"
@@ -17,6 +18,19 @@
 
 static bool force_exact = false;
 static IndexAmRoutine delegate;
+
+/* Count one index search when bypassing pgvector's amgettuple (exact mode or
+ * early merge fallback). Delegated graph and merge paths are counted by
+ * pgvector's hnswgettuple(). */
+static inline void
+cuvs_hnsw_count_scan(IndexScanDesc scan)
+{
+    pgstat_count_index_scan(scan->indexRelation);
+#if PG_VERSION_NUM >= 180000
+    if (scan->instrument)
+        scan->instrument->nsearches++;
+#endif
+}
 
 int
 cuvs_hnsw_iterative_scan_pin_off(void)
@@ -287,6 +301,7 @@ cover_build_merge(IndexScanDesc scan, CuvsHnswScanState *state)
         /* the descriptor changed or the ledger cannot be read: rank the whole heap, which is always right */
         MemoryContextSwitchTo(previous);
         cover_notice(scan->indexRelation, "its ledger could not be read (a damaged page or key)", false);
+        cuvs_hnsw_count_scan(scan);
         state->exact = cuvs_hnsw_exact_begin_cover(scan);
         return;
     }
@@ -399,8 +414,10 @@ cover_next(IndexScanDesc scan, ScanDirection direction)
         if (!state->exact) {
             if (state->merge_mode)
                 cover_build_merge(scan, state);
-            else
+            else {
+                cuvs_hnsw_count_scan(scan);
                 state->exact = cuvs_hnsw_exact_begin_cover(scan);
+            }
         }
         found = cuvs_hnsw_exact_next(state->exact, &scan->xs_heaptid, &distance, &isnull);
         if (found) {
