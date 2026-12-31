@@ -87,13 +87,13 @@
 #include "storage/ipc.h"       /* shmem_request_hook, shmem_startup_hook */
 #include "storage/lwlock.h"    /* AddinShmemInitLock */
 #include "storage/shmem.h"     /* ShmemInitStruct, RequestAddinShmemSpace */
-#include "storage/spin.h"      /* slock_t — fallback-stats array guard */
 #include "utils/snapmgr.h"
 #include "access/xact.h"
 #include "access/transam.h"
 #include "access/xlog.h"
 #include "catalog/objectaccess.h"   /* object_access_hook, OAT_DROP (Phase 3G.1) */
 #include "catalog/pg_class.h"       /* RelationRelationId, RELKIND_INDEX, Form_pg_class */
+#include "catalog/pg_database.h"    /* DatabaseRelationId (fallback slot cleanup on DROP DATABASE) */
 #include "utils/syscache.h"         /* SearchSysCache1(RELOID) */
 #include "commands/dbcommands.h"    /* get_database_name (ADR-046 orphan GC) */
 #include "catalog/pg_opfamily.h"    /* OPFAMILYOID, Form_pg_opfamily */
@@ -658,6 +658,7 @@ typedef struct CuvsPendingDrop
     bool             row_left;   /* the index's pg_class row was still there at PRE_COMMIT (an internal commit of DROP INDEX CONCURRENTLY) */
     bool             empty_rebuild;   /* queued by a rebuild with no rows (to reclaim the old build), not by DROP; a later build
                                        * with rows in the same transaction takes it back */
+    bool             fb_only;    /* non-daemon AM index: reclaim fallback slot on commit without sending daemon DROP IPC */
 } CuvsPendingDrop;
 
 static List *cuvs_pending_drops = NIL;   /* of CuvsPendingDrop*, in TopMemoryContext */
@@ -1436,6 +1437,17 @@ cuvs_am_has_daemon_entry(Oid relam)
     return false;
 }
 
+/* Every pg_cuvs index AM, including AMs without daemon state (pg_cuvs_hnsw),
+ * so fallback-slot reclamation on DROP is decoupled from daemon IPC cleanup. */
+static bool
+cuvs_am_tracks_fallback(Oid relam)
+{
+    if (!OidIsValid(relam))
+        return false;
+    return cuvs_am_has_daemon_entry(relam) ||
+        relam == get_am_oid("pg_cuvs_hnsw", true);
+}
+
 static void cuvs_note_inplace_truncate(Oid relid);
 
 /* Tracks index_create()'s OAT_POST_CREATE right before index_build() so
@@ -1449,6 +1461,11 @@ static SubTransactionId cuvs_post_create_subid = InvalidSubTransactionId;
  * PreCommit_on_commit_actions() (ON COMMIT DELETE ROWS) runs after
  * XACT_EVENT_PRE_COMMIT, whereas no user TRUNCATE can run there. */
 static bool             cuvs_in_pre_commit = false;
+static Oid              cuvs_pending_db_drop = InvalidOid;
+
+static bool cuvs_fb_has_index(Oid db_oid, Oid index_oid);
+static void cuvs_fb_clear_index(Oid db_oid, Oid index_oid);
+static void cuvs_fb_clear_database(Oid db_oid);
 
 static void
 cuvs_object_access(ObjectAccessType access, Oid classId, Oid objectId,
@@ -1476,45 +1493,60 @@ cuvs_object_access(ObjectAccessType access, Oid classId, Oid objectId,
         return;
     }
 
+    if (access == OAT_DROP && classId == DatabaseRelationId && subId == 0)
+    {
+        cuvs_pending_db_drop = objectId;
+        return;
+    }
+
     if (access == OAT_DROP && classId == RelationRelationId && subId == 0)
     {
         HeapTuple tup = SearchSysCache1(RELOID, ObjectIdGetDatum(objectId));
         if (HeapTupleIsValid(tup))
         {
             Form_pg_class cf = (Form_pg_class) GETSTRUCT(tup);
-            /* Every index whose access method keeps a daemon entry and daemon files must notify the daemon of its
-             * drop, or the entry and the files orphan and a restart reloads them as zombies. */
-            if (cf->relkind == RELKIND_INDEX && cuvs_am_has_daemon_entry(cf->relam))
+            /* Every index with daemon state notifies the daemon on commit; any
+             * other pg_cuvs AM or any index holding a fallback slot queues an
+             * fb_only drop so its shared-memory fallback slot is reclaimed too. */
+            if (cf->relkind == RELKIND_INDEX)
             {
-                CuvsPendingDrop pending = {
-                    .oid = objectId, .subid = GetCurrentSubTransactionId(),
-                    .empty_rebuild = false
-                };
-                MemoryContext old;
-                CuvsPendingDrop *pd;
+                bool daemon_entry = cuvs_am_has_daemon_entry(cf->relam);
+                bool fb_only = !daemon_entry &&
+                    (cuvs_am_tracks_fallback(cf->relam) ||
+                     cuvs_fb_has_index(MyDatabaseId, objectId));
+
+                if (daemon_entry || fb_only)
+                {
+                    CuvsPendingDrop pending = {
+                        .oid = objectId, .subid = GetCurrentSubTransactionId(),
+                        .empty_rebuild = false, .fb_only = fb_only
+                    };
+                    MemoryContext old;
+                    CuvsPendingDrop *pd;
 
 #ifdef CUVS_PAGE_FORMAT
-                if (cf->relam == get_am_oid("cagra", true))
-                {
-                    /* The deletion path already holds a lock on the index.
-                     * Read reloptions before the catalog entry is removed. */
-                    Relation index = try_index_open(objectId, NoLock);
-
-                    if (index != NULL)
+                    if (daemon_entry && cf->relam == get_am_oid("cagra", true))
                     {
-                        pending.page_format = cuvs_cagra_has_pages(index);
-                        if (pending.page_format)
-                            strlcpy(pending.index_dir, cuvs_resolve_index_dir_rel(index),
-                                    sizeof(pending.index_dir));
-                        index_close(index, NoLock);
+                        /* The deletion path already holds a lock on the index.
+                         * Read reloptions before the catalog entry is removed. */
+                        Relation index = try_index_open(objectId, NoLock);
+
+                        if (index != NULL)
+                        {
+                            pending.page_format = cuvs_cagra_has_pages(index);
+                            if (pending.page_format)
+                                strlcpy(pending.index_dir, cuvs_resolve_index_dir_rel(index),
+                                        sizeof(pending.index_dir));
+                            index_close(index, NoLock);
+                        }
                     }
-                }
 #endif
-                old = MemoryContextSwitchTo(TopMemoryContext);
-                pd = palloc(sizeof(*pd));
-                *pd = pending;
-                cuvs_pending_drops = lappend(cuvs_pending_drops, pd);
-                MemoryContextSwitchTo(old);
+                    old = MemoryContextSwitchTo(TopMemoryContext);
+                    pd = palloc(sizeof(*pd));
+                    *pd = pending;
+                    cuvs_pending_drops = lappend(cuvs_pending_drops, pd);
+                    MemoryContextSwitchTo(old);
+                }
             }
             ReleaseSysCache(tup);
         }
@@ -1656,6 +1688,16 @@ cuvs_xact_callback(XactEvent event, void *arg)
                         errmsg("transactional legacy REINDEX does not support prepared transactions")));
     cuvs_finish_legacy_reindexes(event);
     cuvs_shard_xact(event);
+    if (cuvs_pending_db_drop != InvalidOid)
+    {
+        if (event == XACT_EVENT_COMMIT)
+        {
+            cuvs_fb_clear_database(cuvs_pending_db_drop);
+            cuvs_pending_db_drop = InvalidOid;
+        }
+        else if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
+            cuvs_pending_db_drop = InvalidOid;
+    }
     if (cuvs_pending_drops == NIL)
         return;
 
@@ -1719,6 +1761,13 @@ cuvs_xact_callback(XactEvent event, void *arg)
                 pd->subid = TopSubTransactionId;
                 continue;
             }
+            if (pd->fb_only)
+            {
+                cuvs_fb_clear_index(MyDatabaseId, pd->oid);
+                cuvs_pending_drops = foreach_delete_current(cuvs_pending_drops, lc);
+                pfree(pd);
+                continue;
+            }
 #ifdef CUVS_PAGE_FORMAT
             if (pd->pin_publish_nonce)
             {
@@ -1742,6 +1791,7 @@ cuvs_xact_callback(XactEvent event, void *arg)
             }
             if (pd->page_format)
             {
+                cuvs_fb_clear_index(MyDatabaseId, pd->oid);
                 rc = cuvs_ipc_drop_pages(cuvs_socket_path, MyDatabaseId, pd->oid, pd->index_dir);
                 if (rc != CUVS_STATUS_OK)
                     ereport(WARNING,
@@ -1753,6 +1803,8 @@ cuvs_xact_callback(XactEvent event, void *arg)
                 continue;
             }
 #endif
+            if (!pd->empty_rebuild)
+                cuvs_fb_clear_index(MyDatabaseId, pd->oid);
             rc = cuvs_ipc_drop(cuvs_socket_path, MyDatabaseId, pd->oid);
             if (rc == CUVS_STATUS_OK || !pd->empty_rebuild)
                 cuvs_legacy_pg_clear_any(pd->oid);
@@ -2154,23 +2206,46 @@ typedef enum CuvsFbReason
     CUVS_FB_PAGE_NOT_LOADED, /* the daemon holds no graph of the page-format index (unloaded, evicted, or not yet recovered) */
     CUVS_FB_GRAPH_DEGREE,    /* graph_degree above the GPU-searchable multi-CTA width */
     CUVS_FB_CAGRA_SHORT_FILL, /* successful legacy CAGRA search with too few candidates */
-    CUVS_FB_HNSW_COLD_EXACT /* a different heap owns HNSW admission during a cold search */
+    CUVS_FB_HNSW_COLD_EXACT, /* a different heap owns HNSW admission during a cold search */
+    CUVS_FB_PAGE_SERIALIZABLE, /* page-format SQL search under SERIALIZABLE isolation */
+    CUVS_FB_PAGE_NON_HEAP_AM,  /* page-format SQL search on a non-heap table AM */
+    CUVS_FB_PAGE_RLS,          /* page-format SQL search with active row-level security */
+    CUVS_FB_PAGE_SNAPSHOT,     /* page-format SQL search whose snapshot cannot use the graph */
+    CUVS_FB_PAGE_PENDING,      /* page-format SQL search with unfolded pending rows */
+    CUVS_FB_PAGE_NO_BF_VECTORS, /* page-format SQL search while brute-force GPU copy is absent */
+    CUVS_FB_PAGE_SHORT_FILL,   /* page-format SQL search shortlist had fewer than k visible rows */
+    CUVS_FB_PAGE_GPU_ERROR,    /* page-format SQL search failed on the GPU/IPC path */
+    CUVS_FB_PAGE_SQL_EXACT     /* page-format SQL search exact-heap fallback (other internal guard) */
 } CuvsFbReason;
 
-#define CUVS_FB_SLOTS 128    /* > MAX_INDEXES(64); lazy slots, never freed on DROP */
+/* Cluster-wide fallback-counter table (~45 KiB shmem): 1024 active (db, index)
+ * slots indexed by a 2048-bucket hash table and doubly-linked LRU list under an
+ * LWLock (LW_SHARED for snapshot/probe, LW_EXCLUSIVE for O(1) record/clear). */
+#define CUVS_FB_SLOTS    1024
+#define CUVS_FB_BUCKETS  2048
+#define CUVS_FB_NONE_IDX (-1)
 
 typedef struct CuvsFbSlot
 {
-    Oid         db_oid;          /* MyDatabaseId; InvalidOid (with index_oid) = empty */
+    Oid         db_oid;          /* MyDatabaseId; InvalidOid = empty */
     Oid         index_oid;
     uint64      fallback_count;
     int         last_reason;
     TimestampTz last_fallback_at;
+    int16       hash_next;       /* next slot in bucket chain (or free list when unused) */
+    int16       lru_prev;        /* doubly-linked LRU list (head = oldest, tail = newest) */
+    int16       lru_next;
 } CuvsFbSlot;
 
 typedef struct CuvsFbShmem
 {
-    slock_t    mutex;
+    LWLock     lock;
+    uint64     eviction_count;
+    int16      used_count;
+    int16      free_head;
+    int16      lru_head;
+    int16      lru_tail;
+    int16      buckets[CUVS_FB_BUCKETS];
     CuvsFbSlot slots[CUVS_FB_SLOTS];
 } CuvsFbShmem;
 
@@ -2186,6 +2261,14 @@ static struct
 bool cuvs_page_resident_search;
 #ifdef CUVS_TEST_HOOKS
 static int cuvs_resident_filter_pause_ms;
+static int cuvs_test_page_sql_fail_chunk;
+static int cuvs_test_page_sql_fail_status = CUVS_STATUS_OOM_FALLBACK;
+#define CUVS_TEST_PAGE_SQL_CHUNKS_MAX 16
+static struct
+{
+    int nchunks;
+    int sizes[CUVS_TEST_PAGE_SQL_CHUNKS_MAX];
+} page_sql_batch_proof;
 #endif
 
 uint64
@@ -2220,6 +2303,15 @@ cuvs_fb_reason_name(int r)
         case CUVS_FB_GRAPH_DEGREE: return "graph_degree";
         case CUVS_FB_CAGRA_SHORT_FILL: return "cagra_short_fill";
         case CUVS_FB_HNSW_COLD_EXACT: return "hnsw_cold_exact";
+        case CUVS_FB_PAGE_SERIALIZABLE: return "page_serializable";
+        case CUVS_FB_PAGE_NON_HEAP_AM: return "page_non_heap_am";
+        case CUVS_FB_PAGE_RLS:        return "page_rls";
+        case CUVS_FB_PAGE_SNAPSHOT:   return "page_snapshot";
+        case CUVS_FB_PAGE_PENDING:    return "page_pending_rows";
+        case CUVS_FB_PAGE_NO_BF_VECTORS: return "page_no_bf_vectors";
+        case CUVS_FB_PAGE_SHORT_FILL: return "page_short_fill";
+        case CUVS_FB_PAGE_GPU_ERROR:  return "page_gpu_error";
+        case CUVS_FB_PAGE_SQL_EXACT:  return "page_sql_exact";
         default:                  return "none";
     }
 }
@@ -2227,7 +2319,7 @@ cuvs_fb_reason_name(int r)
 static Size
 cuvs_fb_memsize(void)
 {
-    return sizeof(CuvsFbShmem);
+    return MAXALIGN(sizeof(CuvsFbShmem));
 }
 
 static void
@@ -2315,9 +2407,24 @@ cuvs_fb_shmem_startup(void)
     g_fb = ShmemInitStruct("pg_cuvs fallback stats", cuvs_fb_memsize(), &found);
     if (!found)
     {
-        SpinLockInit(&g_fb->mutex);
-        memset(g_fb->slots, 0, sizeof(g_fb->slots));  /* InvalidOid == 0 => all empty */
+        int i;
+
+        memset(g_fb, 0, sizeof(*g_fb));
+        LWLockInitialize(&g_fb->lock, LWLockNewTrancheId());
+        g_fb->used_count = 0;
+        g_fb->free_head = 0;
+        g_fb->lru_head = CUVS_FB_NONE_IDX;
+        g_fb->lru_tail = CUVS_FB_NONE_IDX;
+        for (i = 0; i < CUVS_FB_BUCKETS; i++)
+            g_fb->buckets[i] = CUVS_FB_NONE_IDX;
+        for (i = 0; i < CUVS_FB_SLOTS; i++)
+        {
+            g_fb->slots[i].hash_next = (i + 1 < CUVS_FB_SLOTS) ? (int16) (i + 1) : CUVS_FB_NONE_IDX;
+            g_fb->slots[i].lru_prev = CUVS_FB_NONE_IDX;
+            g_fb->slots[i].lru_next = CUVS_FB_NONE_IDX;
+        }
     }
+    LWLockRegisterTranche(g_fb->lock.tranche, "PgCuvsFallbackStats");
 #ifdef CUVS_PAGE_FORMAT
     /* A backend crash can recreate shared memory in the same postmaster. */
     cuvs_page_boot = ShmemInitStruct("pg_cuvs page boot identity",
@@ -2336,43 +2443,215 @@ cuvs_fb_shmem_startup(void)
     LWLockRelease(AddinShmemInitLock);
 }
 
-/* Record one fallback for (MyDatabaseId, index_oid). Cheap: bounded linear scan
- * under a spinlock; the timestamp is taken outside the lock. */
+static inline int
+cuvs_fb_hash(Oid db_oid, Oid index_oid)
+{
+    uint64 h = ((uint64) db_oid << 32) | (uint64) index_oid;
+
+    h ^= h >> 33;
+    h *= UINT64CONST(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    return (int) (h & (CUVS_FB_BUCKETS - 1));
+}
+
+static void
+cuvs_fb_lru_unlink_locked(int16 idx)
+{
+    CuvsFbSlot *s = &g_fb->slots[idx];
+
+    if (s->lru_prev != CUVS_FB_NONE_IDX)
+        g_fb->slots[s->lru_prev].lru_next = s->lru_next;
+    else
+        g_fb->lru_head = s->lru_next;
+
+    if (s->lru_next != CUVS_FB_NONE_IDX)
+        g_fb->slots[s->lru_next].lru_prev = s->lru_prev;
+    else
+        g_fb->lru_tail = s->lru_prev;
+
+    s->lru_prev = CUVS_FB_NONE_IDX;
+    s->lru_next = CUVS_FB_NONE_IDX;
+}
+
+static void
+cuvs_fb_lru_push_tail_locked(int16 idx)
+{
+    CuvsFbSlot *s = &g_fb->slots[idx];
+
+    s->lru_prev = g_fb->lru_tail;
+    s->lru_next = CUVS_FB_NONE_IDX;
+    if (g_fb->lru_tail != CUVS_FB_NONE_IDX)
+        g_fb->slots[g_fb->lru_tail].lru_next = idx;
+    else
+        g_fb->lru_head = idx;
+    g_fb->lru_tail = idx;
+}
+
+static void
+cuvs_fb_hash_unlink_locked(int16 idx)
+{
+    CuvsFbSlot *s = &g_fb->slots[idx];
+    int         b = cuvs_fb_hash(s->db_oid, s->index_oid);
+    int16      *pp = &g_fb->buckets[b];
+
+    while (*pp != CUVS_FB_NONE_IDX)
+    {
+        if (*pp == idx)
+        {
+            *pp = s->hash_next;
+            s->hash_next = CUVS_FB_NONE_IDX;
+            return;
+        }
+        pp = &g_fb->slots[*pp].hash_next;
+    }
+}
+
+static void
+cuvs_fb_release_slot_locked(int16 idx)
+{
+    CuvsFbSlot *s = &g_fb->slots[idx];
+
+    cuvs_fb_hash_unlink_locked(idx);
+    cuvs_fb_lru_unlink_locked(idx);
+    s->db_oid = InvalidOid;
+    s->index_oid = InvalidOid;
+    s->fallback_count = 0;
+    s->last_reason = CUVS_FB_NONE;
+    s->last_fallback_at = 0;
+    s->hash_next = g_fb->free_head;
+    g_fb->free_head = idx;
+    g_fb->used_count--;
+}
+
+/* Record one fallback for (MyDatabaseId, index_oid) in O(1) under an exclusive
+ * LWLock (the timestamp is taken outside the lock). When all slots are full,
+ * evicts the least-recently-updated entry in O(1) instead of silently dropping
+ * new fallbacks. */
 static void
 cuvs_fb_record(Oid index_oid, int reason)
 {
-    int         i, free_slot = -1;
+    int         b;
+    int16       idx;
     TimestampTz now;
 
-    if (g_fb == NULL || reason == CUVS_FB_NONE)
+    if (g_fb == NULL || reason == CUVS_FB_NONE || index_oid == InvalidOid)
         return;
 
     now = GetCurrentTimestamp();
-    SpinLockAcquire(&g_fb->mutex);
-    for (i = 0; i < CUVS_FB_SLOTS; i++)
+    b = cuvs_fb_hash(MyDatabaseId, index_oid);
+    LWLockAcquire(&g_fb->lock, LW_EXCLUSIVE);
+
+    for (idx = g_fb->buckets[b]; idx != CUVS_FB_NONE_IDX; idx = g_fb->slots[idx].hash_next)
     {
-        CuvsFbSlot *s = &g_fb->slots[i];
+        CuvsFbSlot *s = &g_fb->slots[idx];
         if (s->index_oid == index_oid && s->db_oid == MyDatabaseId)
         {
             s->fallback_count++;
             s->last_reason = reason;
             s->last_fallback_at = now;
-            SpinLockRelease(&g_fb->mutex);
+            if (idx != g_fb->lru_tail)
+            {
+                cuvs_fb_lru_unlink_locked(idx);
+                cuvs_fb_lru_push_tail_locked(idx);
+            }
+            LWLockRelease(&g_fb->lock);
             return;
         }
-        if (free_slot < 0 && s->index_oid == InvalidOid)
-            free_slot = i;
     }
-    if (free_slot >= 0)
+
+    if (g_fb->free_head != CUVS_FB_NONE_IDX)
     {
-        CuvsFbSlot *s = &g_fb->slots[free_slot];
+        idx = g_fb->free_head;
+        g_fb->free_head = g_fb->slots[idx].hash_next;
+        g_fb->used_count++;
+    }
+    else
+    {
+        idx = g_fb->lru_head;
+        cuvs_fb_hash_unlink_locked(idx);
+        cuvs_fb_lru_unlink_locked(idx);
+        g_fb->eviction_count++;
+    }
+
+    {
+        CuvsFbSlot *s = &g_fb->slots[idx];
         s->db_oid = MyDatabaseId;
         s->index_oid = index_oid;
         s->fallback_count = 1;
         s->last_reason = reason;
         s->last_fallback_at = now;
+        s->hash_next = g_fb->buckets[b];
+        g_fb->buckets[b] = idx;
+        cuvs_fb_lru_push_tail_locked(idx);
     }
-    SpinLockRelease(&g_fb->mutex);
+
+    LWLockRelease(&g_fb->lock);
+}
+
+static bool
+cuvs_fb_has_index(Oid db_oid, Oid index_oid)
+{
+    int   b;
+    int16 idx;
+    bool  found = false;
+
+    if (g_fb == NULL || index_oid == InvalidOid)
+        return false;
+
+    b = cuvs_fb_hash(db_oid, index_oid);
+    LWLockAcquire(&g_fb->lock, LW_SHARED);
+    for (idx = g_fb->buckets[b]; idx != CUVS_FB_NONE_IDX; idx = g_fb->slots[idx].hash_next)
+    {
+        if (g_fb->slots[idx].index_oid == index_oid && g_fb->slots[idx].db_oid == db_oid)
+        {
+            found = true;
+            break;
+        }
+    }
+    LWLockRelease(&g_fb->lock);
+    return found;
+}
+
+static void
+cuvs_fb_clear_index(Oid db_oid, Oid index_oid)
+{
+    int   b;
+    int16 idx;
+
+    if (g_fb == NULL || index_oid == InvalidOid)
+        return;
+
+    b = cuvs_fb_hash(db_oid, index_oid);
+    LWLockAcquire(&g_fb->lock, LW_EXCLUSIVE);
+    for (idx = g_fb->buckets[b]; idx != CUVS_FB_NONE_IDX; idx = g_fb->slots[idx].hash_next)
+    {
+        if (g_fb->slots[idx].index_oid == index_oid && g_fb->slots[idx].db_oid == db_oid)
+        {
+            cuvs_fb_release_slot_locked(idx);
+            break;
+        }
+    }
+    LWLockRelease(&g_fb->lock);
+}
+
+static void
+cuvs_fb_clear_database(Oid db_oid)
+{
+    int16 idx;
+
+    if (g_fb == NULL || db_oid == InvalidOid)
+        return;
+
+    LWLockAcquire(&g_fb->lock, LW_EXCLUSIVE);
+    idx = g_fb->lru_head;
+    while (idx != CUVS_FB_NONE_IDX)
+    {
+        int16 next = g_fb->slots[idx].lru_next;
+        if (g_fb->slots[idx].db_oid == db_oid)
+            cuvs_fb_release_slot_locked(idx);
+        idx = next;
+    }
+    LWLockRelease(&g_fb->lock);
 }
 
 /* #119: GUC assign hook — propagate cuvs.daemon_uid into cuvs_ipc.c's
@@ -2613,6 +2892,15 @@ _PG_init(void)
     DefineCustomIntVariable("cuvs.test_resident_filter_pause_ms",
                              "Pause while the resident cursor holds its snapshot filter lease.",
                              NULL, &cuvs_resident_filter_pause_ms, 0, 0, 20000, PGC_SUSET,
+                             GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+    DefineCustomIntVariable("cuvs.test_page_sql_fail_chunk",
+                             "Fail this 1-based page_search_sql GPU chunk (0 = disabled).",
+                             NULL, &cuvs_test_page_sql_fail_chunk, 0, 0, 1024, PGC_SUSET,
+                             GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
+    DefineCustomIntVariable("cuvs.test_page_sql_fail_status",
+                             "IPC status code injected by cuvs.test_page_sql_fail_chunk.",
+                             NULL, &cuvs_test_page_sql_fail_status,
+                             CUVS_STATUS_OOM_FALLBACK, 1, 32, PGC_SUSET,
                              GUC_NOT_IN_SAMPLE, NULL, NULL, NULL);
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     DefineCustomBoolVariable("cuvs.test_fold_single_step",
@@ -3012,8 +3300,9 @@ _PG_init(void)
     DefineCustomIntVariable(
         "cuvs.max_batch_queries",
         "Maximum number of query vectors accepted by pg_cuvs_batch_search in one call.",
-        "Phase 3M. Bounds the request/reply shared-memory size (Q*dim*4 in, Q*k*12 out). "
-        "A call with more than this many queries raises an error.",
+        "Phase 3M. Bounds the query batch size accepted by pg_cuvs_batch_search (1-4096). "
+        "Page-format CAGRA indexes split calls larger than 1024 queries into balanced GPU "
+        "IPC chunks of at most 1024 queries. A call with more than this many queries raises an error.",
         &cuvs_max_batch_queries,
         1024, 1, 4096,
         PGC_USERSET,
@@ -8818,29 +9107,75 @@ pg_cuvs_test_page_exact_stats(PG_FUNCTION_ARGS)
     appendStringInfoChar(&json, '}');
     PG_RETURN_DATUM(DirectFunctionCall1(jsonb_in, CStringGetDatum(json.data)));
 }
+
+PG_FUNCTION_INFO_V1(pg_cuvs_test_page_sql_chunks);
+
+Datum
+pg_cuvs_test_page_sql_chunks(PG_FUNCTION_ARGS)
+{
+    StringInfoData buf;
+
+    if (!superuser())
+        ereport(ERROR, (errmsg("page search test diagnostics require a superuser")));
+    initStringInfo(&buf);
+    for (int i = 0; i < page_sql_batch_proof.nchunks; ++i)
+    {
+        if (i > 0)
+            appendStringInfoChar(&buf, ',');
+        appendStringInfo(&buf, "%d", page_sql_batch_proof.sizes[i]);
+    }
+    PG_RETURN_TEXT_P(cstring_to_text_with_len(buf.data, buf.len));
+}
 #endif
 
 static bool
-page_search_request(Relation index, Relation heap, Snapshot snapshot, int dim, bool resident,
-                    CuvsCagraMeta *meta, BlockNumber *blocks, CuvsPageSearchRequest *request)
+page_search_request_reason(Relation index, Relation heap, Snapshot snapshot, int dim,
+                           bool resident, CuvsCagraMeta *meta, BlockNumber *blocks,
+                           CuvsPageSearchRequest *request, int *fb_reason)
 {
-    if (!enable_cuvs || !cuvs_page_preloaded || RecoveryInProgress() ||
-        !snapshot || !IsMVCCSnapshot(snapshot))
+    if (!enable_cuvs)
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_DISABLED;
         return false;
+    }
+    if (!cuvs_page_preloaded)
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_PAGE_SQL_EXACT;
+        return false;
+    }
+    if (RecoveryInProgress() || !snapshot || !IsMVCCSnapshot(snapshot))
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_PAGE_SNAPSHOT;
+        return false;
+    }
     *blocks = RelationGetNumberOfBlocks(index);
     if (!cuvs_cagra_read_meta(index, meta))
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_PAGE_SQL_EXACT;
         return false;
+    }
 #ifdef CUVS_CAGRA_FOLD_ENABLED
     /* The physical transition can be newer than this query's MVCC snapshot.
      * Avoid ranking its newly folded rows for a snapshot that predates it. */
     if (!resident && meta->last_fold_xid &&
         XidInMVCCSnapshot((TransactionId) meta->last_fold_xid, snapshot))
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_PAGE_SNAPSHOT;
         return false;
+    }
 #endif
     cuvs_cagra_check_query_vector_dim(meta->dim, dim);
-    if (!meta->graph_nonce || !cuvs_cagra_read_tail(index, meta, *blocks, &request->tail) ||
-        request->tail < meta->folded)
+    if (!meta->graph_nonce)
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_NO_ARTIFACT;
         return false;
+    }
+    if (!cuvs_cagra_read_tail(index, meta, *blocks, &request->tail) ||
+        request->tail < meta->folded)
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_PAGE_SQL_EXACT;
+        return false;
+    }
 
     request->length = sizeof(*request);
     request->system_identifier = GetSystemIdentifier();
@@ -8850,7 +9185,20 @@ page_search_request(Relation index, Relation heap, Snapshot snapshot, int dim, b
     request->n_slots = meta->n_slots;
     request->folded = meta->folded;
     request->dead_slots = meta->dead_slots;
-    return !resident || cuvs_cagra_history_select(index, heap, snapshot, meta, request);
+    if (resident && !cuvs_cagra_history_select(index, heap, snapshot, meta, request))
+    {
+        if (fb_reason) *fb_reason = CUVS_FB_PAGE_SNAPSHOT;
+        return false;
+    }
+    return true;
+}
+
+static bool
+page_search_request(Relation index, Relation heap, Snapshot snapshot, int dim, bool resident,
+                    CuvsCagraMeta *meta, BlockNumber *blocks, CuvsPageSearchRequest *request)
+{
+    return page_search_request_reason(index, heap, snapshot, dim, resident,
+                                      meta, blocks, request, NULL);
 }
 
 static uint64 *
@@ -9144,7 +9492,7 @@ page_resolve_sql_rows(Relation index, Relation heap, Snapshot snapshot,
                       const CuvsCagraMeta *meta, BlockNumber blocks,
                       const CuvsResult *results, int nq, int stride, int k,
                       const uint64 *visible, int nvisible,
-                      uint64 *tids, float *dists, int *counts)
+                      uint64 *tids, float *dists, int *counts, bool *bad_slot)
 {
     size_t count = (size_t) nq * stride;
     PageVisibleTid *mapping = palloc(count * sizeof(*mapping));
@@ -9154,6 +9502,8 @@ page_resolve_sql_rows(Relation index, Relation heap, Snapshot snapshot,
     bool ordered = true;
     bool complete = true;
 
+    if (bad_slot)
+        *bad_slot = false;
     for (size_t i = 0; i < count; ++i)
         if (results[i].tid != CUVS_PAGE_SLOT_INVALID)
             mapping[nslots++].slot = results[i].tid;
@@ -9170,6 +9520,8 @@ page_resolve_sql_rows(Relation index, Relation heap, Snapshot snapshot,
         quality = cuvs_cagra_slot_tid(index, meta, blocks, number, &root);
         if (quality == CUVS_CAGRA_SLOT_BAD)
         {
+            if (bad_slot)
+                *bad_slot = true;
             pfree(mapping);
             return false;
         }
@@ -9241,15 +9593,33 @@ page_sql_index_visible(Relation index, Snapshot snapshot)
         (!TransactionIdIsCurrentTransactionId(xmin) && !XidInMVCCSnapshot(xmin, snapshot));
 }
 
+static int
+page_sql_ipc_fb_reason(int rc)
+{
+    switch (rc)
+    {
+        case CUVS_STATUS_UNAVAILABLE:
+            return CUVS_FB_DAEMON_DOWN;
+        case CUVS_STATUS_NOT_FOUND:
+            return CUVS_FB_PAGE_NOT_LOADED;
+        case CUVS_STATUS_NO_VECTORS:
+            return CUVS_FB_PAGE_NO_BF_VECTORS;
+        case CUVS_STATUS_GRAPH_DEGREE:
+            return CUVS_FB_GRAPH_DEGREE;
+        default:
+            return CUVS_FB_PAGE_GPU_ERROR;
+    }
+}
+
 static bool
 page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int dim,
                 int k, int search_mode, uint64 *visible, int nvisible, uint32 strategy,
-                uint64 *tids, float *dists)
+                uint64 *tids, float *dists, int *fb_reason)
 {
     Relation heap = table_open(heap_oid, AccessShareLock);
     Relation index = index_open(index_oid, AccessShareLock);
     Snapshot snapshot = GetActiveSnapshot();
-    CuvsCagraMeta meta;
+    CuvsCagraMeta meta = {0};
     CuvsPageSearchRequest request = {0};
     BlockNumber blocks;
     uint64 *roots = NULL;
@@ -9259,24 +9629,62 @@ page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int d
     int *pending_counts = NULL;
     uint64 tail;
     uint32 latency;
-    int search_k, count, rc;
+    int search_k, count, rc, nchunks, max_chunk;
+    int reason = CUVS_FB_NONE;
     bool ok = false;
 
+    if (fb_reason)
+        *fb_reason = CUVS_FB_NONE;
+#ifdef CUVS_TEST_HOOKS
+    page_sql_batch_proof.nchunks = 0;
+#endif
+
+    if (nq < 1)
+    {
+        reason = CUVS_FB_PAGE_SQL_EXACT;
+        goto done;
+    }
+    if (!enable_cuvs)
+    {
+        reason = CUVS_FB_DISABLED;
+        goto done;
+    }
     /* Let the executor track the heap predicate for serializable reads,
      * including rows outside the shortlist and future inserts. */
-    if (IsolationIsSerializable() ||
-        nq > 1024 || RelationGetForm(heap)->relam != HEAP_TABLE_AM_OID ||
-        check_enable_rls(heap_oid, InvalidOid, true) == RLS_ENABLED ||
-        !page_search_request(index, heap, snapshot, dim, false, &meta, &blocks, &request) ||
-        !page_sql_index_visible(index, snapshot) ||
-        (request.tail != request.folded &&
-         (!page_index_is_partial(index) || request.tail - request.folded > CUVS_PAGE_OVERLAY_MAX)))
+    if (IsolationIsSerializable())
+    {
+        reason = CUVS_FB_PAGE_SERIALIZABLE;
         goto done;
+    }
+    if (RelationGetForm(heap)->relam != HEAP_TABLE_AM_OID)
+    {
+        reason = CUVS_FB_PAGE_NON_HEAP_AM;
+        goto done;
+    }
+    if (check_enable_rls(heap_oid, InvalidOid, true) == RLS_ENABLED)
+    {
+        reason = CUVS_FB_PAGE_RLS;
+        goto done;
+    }
+    if (!page_search_request_reason(index, heap, snapshot, dim, false,
+                                    &meta, &blocks, &request, &reason))
+        goto done;
+    if (!page_sql_index_visible(index, snapshot))
+    {
+        reason = CUVS_FB_PAGE_SNAPSHOT;
+        goto done;
+    }
+    if (request.tail != request.folded &&
+        (!page_index_is_partial(index) || request.tail - request.folded > CUVS_PAGE_OVERLAY_MAX))
+    {
+        reason = CUVS_FB_PAGE_PENDING;
+        goto done;
+    }
 
     tail = request.tail;
     request.tail = request.folded;
     if (tail != request.folded)
-        pending_counts = palloc(nq * sizeof(*pending_counts));
+        pending_counts = palloc((size_t) nq * sizeof(*pending_counts));
     if (visible)
     {
         int nroots;
@@ -9286,33 +9694,98 @@ page_search_sql(Oid index_oid, Oid heap_oid, const float *queries, int nq, int d
         words = (meta.n_slots + 31) / 32;
         excluded = palloc((size_t) words * sizeof(*excluded));
         if (!cuvs_cagra_slot_filter(index, &meta, blocks, roots, nroots, excluded))
+        {
+            reason = CUVS_FB_PAGE_SQL_EXACT;
             goto done;
+        }
     }
     search_k = k + (int) Min(meta.dead_slots, (uint64) k);
-    results = palloc((size_t) nq * search_k * sizeof(*results));
-    /* The base page reply uses the HNSW distance unchanged (1 - dot).
-     * SQL inner-product results use raw dot on both search paths. */
-    rc = cuvs_ipc_search_pages_filtered(cuvs_socket_path, MyDatabaseId, index_oid, &request,
-                              queries, nq, dim, search_k, meta.metric, cuvs_itopk_size,
-                              cuvs_search_width,
-                              cuvs_cpu_hnsw_fallback && meta.metric != CUVS_METRIC_IP,
-                              search_mode, cuvs_bf_precision, 0, strategy,
-                              excluded, words, results, &count, &latency, false);
-    if (rc == CUVS_STATUS_CANCELED)
+    /* Split batches above CUVS_PAGE_SEARCH_MAX_QUERIES into balanced GPU IPC
+     * chunks so each RPC stays within the wire cap, bounds per-RPC inline UDS
+     * reply memory and daemon mutex hold time, and keeps every chunk large
+     * enough for wide CAGRA graphs (graph_degree > 224). */
+    nchunks = cuvs_batch_chunk_count(nq, CUVS_PAGE_SEARCH_MAX_QUERIES);
+    max_chunk = cuvs_batch_chunk_size(nq, nchunks, 0);
+    results = palloc((size_t) max_chunk * search_k * sizeof(*results));
+
+    ok = true;
+    for (int chunk = 0, offset = 0; ok && chunk < nchunks; ++chunk)
+    {
+        int chunk_nq = cuvs_batch_chunk_size(nq, nchunks, chunk);
+        bool bad_slot = false;
+
         CHECK_FOR_INTERRUPTS();
-    if (rc == CUVS_STATUS_OK && (nq == 1 || count == nq * search_k))
-        ok = page_resolve_sql_rows(index, heap, snapshot, &meta, blocks, results,
-                                   nq, nq == 1 ? count : search_k, k, visible, nvisible,
-                                   tids, dists, pending_counts);
+#ifdef CUVS_TEST_HOOKS
+        if (page_sql_batch_proof.nchunks < CUVS_TEST_PAGE_SQL_CHUNKS_MAX)
+            page_sql_batch_proof.sizes[page_sql_batch_proof.nchunks++] = chunk_nq;
+        if (cuvs_test_page_sql_fail_chunk > 0 && chunk + 1 == cuvs_test_page_sql_fail_chunk)
+        {
+            rc = cuvs_test_page_sql_fail_status;
+            count = 0;
+        }
+        else
+#endif
+        /* The base page reply uses the HNSW distance unchanged (1 - dot).
+         * SQL inner-product results use raw dot on both search paths. */
+        rc = cuvs_ipc_search_pages_filtered(cuvs_socket_path, MyDatabaseId, index_oid, &request,
+                                  queries + (size_t) offset * dim, chunk_nq, dim, search_k,
+                                  meta.metric, cuvs_itopk_size, cuvs_search_width,
+                                  cuvs_cpu_hnsw_fallback && meta.metric != CUVS_METRIC_IP,
+                                  search_mode, cuvs_bf_precision, 0, strategy,
+                                  excluded, words, results, &count, &latency, false);
+        if (rc == CUVS_STATUS_CANCELED)
+            CHECK_FOR_INTERRUPTS();
+        if (rc != CUVS_STATUS_OK)
+        {
+            ok = false;
+            reason = page_sql_ipc_fb_reason(rc);
+            break;
+        }
+        if (chunk_nq > 1 && count != chunk_nq * search_k)
+        {
+            ok = false;
+            reason = CUVS_FB_PAGE_GPU_ERROR;
+            break;
+        }
+        if (!page_resolve_sql_rows(index, heap, snapshot, &meta, blocks, results,
+                                   chunk_nq, chunk_nq == 1 ? count : search_k, k,
+                                   visible, nvisible,
+                                   tids + (size_t) offset * k,
+                                   dists + (size_t) offset * k,
+                                   pending_counts ? pending_counts + offset : NULL,
+                                   &bad_slot))
+        {
+            ok = false;
+            reason = bad_slot ? CUVS_FB_PAGE_SQL_EXACT : CUVS_FB_PAGE_SHORT_FILL;
+            break;
+        }
+        offset += chunk_nq;
+    }
     if (ok && pending_counts)
     {
-        ok = page_merge_partial_pending(index, heap, snapshot, &meta, blocks, tail, queries,
-                                        nq, k, visible, nvisible, tids, dists, pending_counts);
-        for (int q = 0; ok && q < nq; ++q)
-            ok = pending_counts[q] == k;
+        if (!page_merge_partial_pending(index, heap, snapshot, &meta, blocks, tail, queries,
+                                        nq, k, visible, nvisible, tids, dists, pending_counts))
+        {
+            ok = false;
+            reason = CUVS_FB_PAGE_SQL_EXACT;
+        }
+        else
+        {
+            for (int q = 0; q < nq; ++q)
+            {
+                if (pending_counts[q] != k)
+                {
+                    ok = false;
+                    reason = CUVS_FB_PAGE_SHORT_FILL;
+                    break;
+                }
+            }
+        }
     }
 
 done:
+    if (!ok && fb_reason)
+        *fb_reason = reason != CUVS_FB_NONE ? reason : CUVS_FB_PAGE_SQL_EXACT;
     if (pending_counts)
         pfree(pending_counts);
     if (results)
@@ -13795,10 +14268,12 @@ cuvs_legacy_batch_fill(Oid index_oid, uint32 metric, const float *queries, int n
  * Phase 3M: pg_cuvs_batch_search(rel regclass, queries vector[], k int)
  *   RETURNS TABLE(query_idx int, ctid tid, distance float4)
  *
- * Sends Q queries to the daemon in one IPC round-trip (one batched GPU
- * dispatch) and returns up to K = min(k, n_vecs) neighbors per query.
+ * Sends Q queries to the daemon (one IPC round-trip for legacy indexes;
+ * balanced chunks of at most CUVS_PAGE_SEARCH_MAX_QUERIES for page-format
+ * indexes) and returns up to K = min(k, n_vecs) neighbors per query.
  * Legacy indexes return the daemon's stored TIDs. Page-format indexes
- * resolve the caller's visible ctids or use the exact heap search.
+ * resolve the caller's visible ctids or use the exact heap search (recording
+ * the reason in pg_stat_gpu_fallback).
  * ---------------------------------------------------------------- */
 PG_FUNCTION_INFO_V1(pg_cuvs_batch_search);
 Datum
@@ -13936,6 +14411,8 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
 #ifdef CUVS_PAGE_FORMAT
             if (page_format)
             {
+                int fb_reason = CUVS_FB_NONE;
+
                 if (page_dim != 0 && dim != page_dim)
                     cuvs_rls_rc_error(CUVS_STATUS_DIM_MISMATCH, index_oid, dim,
                                       "pg_cuvs_batch_search");
@@ -13943,8 +14420,11 @@ pg_cuvs_batch_search(PG_FUNCTION_ARGS)
                  * a caller row-level security applies to as well. The legacy IPC path cannot
                  * answer such an index. */
                 if (!page_search_sql(index_oid, table_oid, qbuf, Q, dim, k, cuvs_search_mode,
-                                     NULL, 0, CUVS_PAGE_FILTER_BF, tids, dists))
+                                     NULL, 0, CUVS_PAGE_FILTER_BF, tids, dists, &fb_reason))
+                {
+                    cuvs_fb_record(index_oid, fb_reason);
                     cuvs_cagra_sql_exact(index_oid, metric, dim, qbuf, Q, k, NULL, 0, tids, dists, false);
+                }
                 Kout = k;
                 rc = CUVS_STATUS_OK;
             }
@@ -14576,21 +15056,24 @@ pg_cuvs_gpu_fallback_stats(PG_FUNCTION_ARGS)
 
     if (g_fb != NULL)
     {
-        CuvsFbSlot snap[CUVS_FB_SLOTS];
-        int        i;
-        bool       is_priv = cuvs_status_is_priv();
+        CuvsFbSlot *snap = palloc(sizeof(g_fb->slots));
+        int         n = 0, i;
+        int16       idx;
+        bool        is_priv = cuvs_status_is_priv();
 
-        SpinLockAcquire(&g_fb->mutex);
-        memcpy(snap, g_fb->slots, sizeof(snap));
-        SpinLockRelease(&g_fb->mutex);
+        LWLockAcquire(&g_fb->lock, LW_SHARED);
+        for (idx = g_fb->lru_head; idx != CUVS_FB_NONE_IDX; idx = g_fb->slots[idx].lru_next)
+        {
+            if (g_fb->slots[idx].db_oid == MyDatabaseId)
+                snap[n++] = g_fb->slots[idx];
+        }
+        LWLockRelease(&g_fb->lock);
 
-        for (i = 0; i < CUVS_FB_SLOTS; i++)
+        for (i = 0; i < n; i++)
         {
             Datum values[GPU_FB_NCOLS];
             bool  nulls[GPU_FB_NCOLS];
 
-            if (snap[i].index_oid == InvalidOid || snap[i].db_oid != MyDatabaseId)
-                continue;
             if (!cuvs_stats_row_visible(is_priv, snap[i].index_oid))
                 continue;
 
@@ -14604,6 +15087,69 @@ pg_cuvs_gpu_fallback_stats(PG_FUNCTION_ARGS)
                 nulls[3] = true;
             tuplestore_putvalues(tupstore, tupdesc, values, nulls);
         }
+        pfree(snap);
+    }
+
+    return (Datum) 0;
+}
+
+/* ----------------------------------------------------------------
+ * pg_cuvs_gpu_fallback_table_stats() — cluster-wide occupancy and cumulative
+ * LRU eviction counter for the shared-memory table backing pg_stat_gpu_fallback.
+ * Cluster-wide totals follow the pg_cuvs_gpu_cache_stats() / pg_cuvs_memory_status()
+ * visibility rule: one row for superusers and members of pg_monitor or
+ * pg_read_all_stats, zero rows (not an error) for other roles or when not preloaded.
+ * ---------------------------------------------------------------- */
+#define GPU_FB_TABLE_NCOLS 3
+
+PG_FUNCTION_INFO_V1(pg_cuvs_gpu_fallback_table_stats);
+Datum
+pg_cuvs_gpu_fallback_table_stats(PG_FUNCTION_ARGS)
+{
+    ReturnSetInfo   *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+    TupleDesc        tupdesc;
+    Tuplestorestate *tupstore;
+    MemoryContext    per_query_ctx;
+    MemoryContext    oldcontext;
+
+    if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("set-valued function called in context that cannot accept a set")));
+    if (!(rsinfo->allowedModes & SFRM_Materialize))
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("materialize mode required, but it is not allowed in this context")));
+    if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("return type must be a row type")));
+
+    per_query_ctx = rsinfo->econtext->ecxt_per_query_memory;
+    oldcontext = MemoryContextSwitchTo(per_query_ctx);
+    tupstore = tuplestore_begin_heap(true, false, work_mem);
+    rsinfo->returnMode = SFRM_Materialize;
+    rsinfo->setResult  = tupstore;
+    rsinfo->setDesc    = tupdesc;
+    MemoryContextSwitchTo(oldcontext);
+
+    if (g_fb != NULL && cuvs_status_is_priv())
+    {
+        int16  used;
+        uint64 evictions;
+        Datum  values[GPU_FB_TABLE_NCOLS];
+        bool   nulls[GPU_FB_TABLE_NCOLS];
+
+        LWLockAcquire(&g_fb->lock, LW_SHARED);
+        used = g_fb->used_count;
+        evictions = g_fb->eviction_count;
+        LWLockRelease(&g_fb->lock);
+
+        memset(nulls, 0, sizeof(nulls));
+        values[0] = Int32GetDatum((int32) used);
+        values[1] = Int32GetDatum(CUVS_FB_SLOTS);
+        values[2] = Int64GetDatum((int64) evictions);
+        tuplestore_putvalues(tupstore, tupdesc, values, nulls);
     }
 
     return (Datum) 0;
@@ -15929,15 +16475,20 @@ cuvs_filtered_knn(PG_FUNCTION_ARGS)
 #ifdef CUVS_PAGE_FORMAT
         if (page_format)
         {
+            int fb_reason = CUVS_FB_NONE;
+
             if (page_search_sql(index_oid, heap_oid, qvec->x, 1, dim, k, 1,
                                 filter_arr, n_filter,
                                 use_stream_bf ? CUVS_PAGE_FILTER_STREAM :
                                 use_prefilter ? CUVS_PAGE_FILTER_CAGRA : CUVS_PAGE_FILTER_BF,
-                                tids_out, dists_out))
+                                tids_out, dists_out, &fb_reason))
                 n_results = k;
             else
+            {
+                cuvs_fb_record(index_oid, fb_reason);
                 n_results = cuvs_cagra_sql_exact(index_oid, metric, dim, qvec->x, 1, k,
                                                  filter_arr, n_filter, tids_out, dists_out, false);
+            }
             rc = CUVS_STATUS_OK;
         }
         else

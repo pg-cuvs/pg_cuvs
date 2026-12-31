@@ -1957,6 +1957,62 @@ test_cagra_graph_degree_policy(void)
     cuvs_circuit_reset_all();
 }
 
+static void
+test_batch_chunking(void)
+{
+    ASSERT(cuvs_batch_chunk_count(0, 1024) == 0, "chunk count: nq=0 -> 0");
+    ASSERT(cuvs_batch_chunk_count(10, 0) == 0, "chunk count: max_chunk=0 -> 0");
+    ASSERT(cuvs_batch_chunk_size(10, 2, -1) == 0, "chunk size: negative index -> 0");
+    ASSERT(cuvs_batch_chunk_size(10, 2, 2) == 0, "chunk size: out-of-range index -> 0");
+
+    /* Single-chunk boundaries (1..1024). */
+    ASSERT(cuvs_batch_chunk_count(1, 1024) == 1 && cuvs_batch_chunk_size(1, 1, 0) == 1,
+           "chunk: nq=1 -> [1]");
+    ASSERT(cuvs_batch_chunk_count(1024, 1024) == 1 && cuvs_batch_chunk_size(1024, 1, 0) == 1024,
+           "chunk: nq=1024 -> [1024]");
+
+    /* 1025 splits evenly (513 + 512), never leaving a 1-query tail chunk. */
+    ASSERT(cuvs_batch_chunk_count(1025, 1024) == 2 &&
+           cuvs_batch_chunk_size(1025, 2, 0) == 513 &&
+           cuvs_batch_chunk_size(1025, 2, 1) == 512,
+           "chunk: nq=1025 -> [513, 512]");
+
+    /* 2000 splits into [1000, 1000]; 4096 splits into 4 x 1024. */
+    ASSERT(cuvs_batch_chunk_count(2000, 1024) == 2 &&
+           cuvs_batch_chunk_size(2000, 2, 0) == 1000 &&
+           cuvs_batch_chunk_size(2000, 2, 1) == 1000,
+           "chunk: nq=2000 -> [1000, 1000]");
+    ASSERT(cuvs_batch_chunk_count(4096, 1024) == 4 &&
+           cuvs_batch_chunk_size(4096, 4, 0) == 1024 &&
+           cuvs_batch_chunk_size(4096, 4, 3) == 1024,
+           "chunk: nq=4096 -> 4x1024");
+
+    /* Exhaustive partition invariant across 1..4096: sum == nq, each chunk in [1..1024],
+     * spread <= 1, and every multi-chunk batch has every chunk >= 512 (>= 2*SM on A100/H100). */
+    int invariant_ok = 1;
+    for (int nq = 1; nq <= 4096 && invariant_ok; nq++)
+    {
+        int nchunks = cuvs_batch_chunk_count(nq, 1024);
+        int sum = 0;
+        int first = cuvs_batch_chunk_size(nq, nchunks, 0);
+        int last = cuvs_batch_chunk_size(nq, nchunks, nchunks - 1);
+        if (nchunks < 1 || first > 1024 || last < 1 || first - last > 1)
+            invariant_ok = 0;
+        if (nq > 1024 && last < 512)
+            invariant_ok = 0;
+        for (int c = 0; c < nchunks; c++)
+        {
+            int sz = cuvs_batch_chunk_size(nq, nchunks, c);
+            if (sz < last || sz > first)
+                invariant_ok = 0;
+            sum += sz;
+        }
+        if (sum != nq)
+            invariant_ok = 0;
+    }
+    ASSERT(invariant_ok, "chunk: partition & balance invariant holds for all nq in 1..4096");
+}
+
 int
 main(void)
 {
@@ -2003,6 +2059,7 @@ main(void)
     test_lat_histogram();
     test_metric_from_opclass();
     test_cagra_graph_degree_policy();
+    test_batch_chunking();
     test_filter_refusal();
 #ifdef CUVS_TEST_HOOKS
     test_fault_hook();

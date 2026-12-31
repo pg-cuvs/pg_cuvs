@@ -1241,7 +1241,8 @@ page_overlay_send_request(const char *socket_path, CuvsCmdFrame *cmd, CuvsPageOv
     int canceled;
 
     *connection = (PageOverlayConnection) {.sock = -1, .query_fd = -1, .supplement_fd = -1};
-    if (cmd->dim == 0 || cmd->dim > 65535 || cmd->n_vecs > 1024 || cmd->k > CUVS_PAGE_SEARCH_MAX_K)
+    if (cmd->dim == 0 || cmd->dim > 65535 || cmd->n_vecs > CUVS_PAGE_SEARCH_MAX_QUERIES ||
+        cmd->k > CUVS_PAGE_SEARCH_MAX_K)
         return CUVS_STATUS_ERROR;
     if (queries)
     {
@@ -1654,7 +1655,7 @@ cuvs_ipc_search_pages_filtered(const char *socket_path, uint32_t db_oid, uint32_
 
     *count = 0;
     *latency_us = 0;
-    if (nq < 1 || nq > 1024 || make_shm_key(key, sizeof(key)) != 0)
+    if (nq < 1 || nq > CUVS_PAGE_SEARCH_MAX_QUERIES || make_shm_key(key, sizeof(key)) != 0)
         goto done;
     fd = nq > 1 ? shm_write_query_batch(key, queries, (uint32_t) nq, dim) :
         shm_write_query(key, queries, dim);

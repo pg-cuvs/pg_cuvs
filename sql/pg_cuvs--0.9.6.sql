@@ -1210,3 +1210,20 @@ COMMENT ON FUNCTION pg_cuvs_index_status() IS
   'rerank/fallback counters, and the latest fallback reason (NULL for non-ivfpq '
   'kinds; counters and reason are NULL when not resident). Empty when the daemon '
   'is unavailable.';
+
+-- Cluster-wide occupancy and cumulative LRU eviction counter for the
+-- shared-memory table backing pg_stat_gpu_fallback (EXECUTE stays with PUBLIC;
+-- C returns one row to superusers/pg_monitor/pg_read_all_stats and zero rows otherwise).
+CREATE FUNCTION pg_cuvs_gpu_fallback_table_stats()
+RETURNS TABLE (
+    used_slots     integer,
+    max_slots      integer,
+    eviction_count bigint
+)
+AS 'MODULE_PATHNAME', 'pg_cuvs_gpu_fallback_table_stats'
+LANGUAGE C VOLATILE;
+COMMENT ON FUNCTION pg_cuvs_gpu_fallback_table_stats() IS
+  'Cluster-wide occupancy and cumulative LRU eviction count for the shared-memory '
+  'table backing pg_stat_gpu_fallback. Returns one row to superusers and members '
+  'of pg_monitor or pg_read_all_stats, and zero rows to other roles (or when '
+  'pg_cuvs is not in shared_preload_libraries).';
