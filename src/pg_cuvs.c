@@ -8622,7 +8622,15 @@ cuvs_scan_exact_continue_next(IndexScanDesc scan, CuvsScanState *ss,
 }
 
 /* Count one index search for pg_stat_*_indexes and PG 18+ EXPLAIN ANALYZE
- * (matching pgvector hnswscan.c and core AMs such as nbtree). */
+ * (matching pgvector hnswscan.c and core AMs such as nbtree).
+ *
+ * Scope: counted across index AM scans (cagra page/legacy, ivfpq, flat, and
+ * pg_cuvs_hnsw delegated/merge/exact/early-fallback paths) plus index-backed
+ * CustomScans (CuvsFilteredScan including zero-row filters, CuvsSearchMore
+ * non-fallback). Intentionally NOT counted:
+ *   - pg_cuvs_batch_search() and cuvs_filtered_knn() SRFs (explicit SQL
+ *     function calls, not planner IndexScan nodes).
+ *   - CuvsTransientBF (no-index table CustomScan; no index relation exists). */
 static inline void
 cuvs_count_index_scan(IndexScanDesc scan)
 {
@@ -16355,6 +16363,14 @@ cuvs_cs_build(CuvsFilteredScanState *state, EState *estate)
     if (ntids > 1)
         qsort(tids, (size_t)ntids, sizeof(uint64_t), compare_tid_enc);
 
+    /* Count this index-backed CustomScan once, including zero-match filters
+     * (ntids == 0), matching built-in AMs where zero-row searches still count. */
+    {
+        Relation indexRel = index_open(state->index_oid, AccessShareLock);
+        pgstat_count_index_scan(indexRel);
+        index_close(indexRel, AccessShareLock);
+    }
+
     /*
      * The qual matched nothing. Passing n_filter_tids = 0 to the daemon means
      * "no filter", so the scan would answer with the UNFILTERED top-k — rows the
@@ -16371,11 +16387,6 @@ cuvs_cs_build(CuvsFilteredScanState *state, EState *estate)
     }
 
     /* --- Step 2: GPU BF search — 3O pre-filter or D-wedge based on selectivity. --- */
-    {
-        Relation indexRel = index_open(state->index_oid, AccessShareLock);
-        pgstat_count_index_scan(indexRel);
-        index_close(indexRel, AccessShareLock);
-    }
     PgVector *qvec = DatumGetPgVector(state->query_datum);
     int       dim  = qvec->dim;
     int       k    = (int) cuvs_k;

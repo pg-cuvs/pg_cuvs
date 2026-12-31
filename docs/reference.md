@@ -1823,6 +1823,22 @@ Four views back onto SRFs. They are readable by every role; the functions decide
 which is backend-shmem sourced), so monitoring stays queryable. Counters reset on index
 rebuild/reload or daemon restart.
 
+### PostgreSQL index scan statistics (`pg_stat_user_indexes` / PG 18+ `EXPLAIN`)
+
+- **Counted once per search**: index scans on `cagra` (page-format and legacy, including CPU/exact
+  fallback and cursor continuation past `cuvs.k`), `ivfpq`, `flat`, and `pg_cuvs_hnsw` (delegated
+  graph, cover merge, `cuvs.hnsw_exact_scan = on`, and early merge-fallback paths) increment
+  `pg_stat_user_indexes.idx_scan` and, on PostgreSQL 18+, `EXPLAIN (ANALYZE)` `Index Searches`
+  (including filling in `Index Searches` on `pgvector` `0.8.0`/`0.8.1`, which increment `idx_scan`
+  but not `nsearches`). Index-backed CustomScans (`CuvsFilteredScan`, including zero-match filters
+  returning zero rows, and `CuvsSearchMore` when answering directly without falling back to the
+  child index scan) increment `pg_stat_user_indexes.idx_scan`.
+- **Intentionally not counted**:
+  - `pg_cuvs_batch_search()` and `cuvs_filtered_knn()` SRFs: explicit SQL function invocations
+    rather than planner `IndexScan` executions.
+  - `CuvsTransientBF` (`cuvs.gpu_bruteforce = on`): a no-index table CustomScan with no index
+    relation to attribute a scan to.
+
 ### `pg_stat_gpu_search` — per-index search stats (daemon-sourced)
 
 `database_oid, index_oid, index_name, dim, metric, n_vecs, vram_bytes, resident, search_count,

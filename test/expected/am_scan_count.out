@@ -1,6 +1,7 @@
--- am_scan_count.sql: verify pg_stat_user_indexes.idx_scan increments exactly
--- once per index search across all pg_cuvs AMs and scan paths, and that PG 18+
--- EXPLAIN (ANALYZE) reports Index Searches = N (not 0).
+-- am_scan_count.sql: verify pg_stat_user_indexes.idx_scan increments once per
+-- index search across pg_cuvs AMs and index-backed CustomScans, and that
+-- PG 18+ EXPLAIN (ANALYZE) reports Index Searches = N (not 0), including when
+-- pg_cuvs_hnsw delegates to pgvector 0.8.0/0.8.1.
 --
 -- Covers:
 --   1. cagra (default storage: page-format when CUVS_PAGE_FORMAT=1, legacy when 0)
@@ -8,15 +9,29 @@
 --      - LATERAL rescan (3 queries): idx_scan += 3, Index Searches: 3
 --      - exact continuation past cuvs.k (cursor fetching 10 rows with cuvs.k=4):
 --        idx_scan += 1 (no double-count when continuation begins)
---      - CuvsFilteredScan (cuvs.filtered_knn_hook=on): idx_scan += 1
+--      - CuvsFilteredScan (cuvs.filtered_knn_hook=on): matching filter AND
+--        empty filter (ntids == 0, 0 rows) each increment idx_scan by 1
 --   2. cagra forced legacy path (undeclared-dim expression index, even under PF=1)
 --      - cagra search, brute_force search_mode, cpu_hnsw_fallback: each += 1
---   3. ivfpq: single scans, LATERAL rescan (3 queries)
---   4. flat: single scans, LATERAL rescan (3 queries)
---   5. pg_cuvs_hnsw:
---      - normal delegated graph path: idx_scan += 1, Index Searches: 1
---      - exact scan path (cuvs.hnsw_exact_scan=on): idx_scan += 1, Index Searches: 1
---      - LATERAL rescan with cuvs.hnsw_exact_scan=on (3 queries): idx_scan += 3, Index Searches: 3
+--   3. CuvsSearchMore (cuvs.search_more=on on plain NOT NULL cagra index)
+--      - under PF=0, asserts CuvsSearchMore answers directly (First Attempts: 1,
+--        child never executed) and increments idx_scan by 1
+--      - under PF=1, verifies page-format scan increments idx_scan by 1
+--   4. ivfpq: single scans, LATERAL rescan (3 queries)
+--   5. flat: single scans, LATERAL rescan (3 queries)
+--   6. pg_cuvs_hnsw:
+--      - cover merge drain (CERTIFIED with non-empty ledger): idx_scan += 1,
+--        Index Searches: 1
+--      - plain delegated graph path (after pg_cuvs_cover_recertify empties the
+--        ledger): single (idx_scan += 1, Index Searches: 1) and LATERAL 3-query
+--        rescan (idx_scan += 3, Index Searches: 3)
+--      - exact scan path (cuvs.hnsw_exact_scan=on): single + LATERAL 3-query
+--      - cover_build_merge early fallback (descriptor invalidated between
+--        cover_rescan and cover_next): idx_scan += 2, Index Searches: 2
+--
+-- Intentionally excluded from index scan counting (not planner IndexScans):
+--   - pg_cuvs_batch_search() / cuvs_filtered_knn() SRFs
+--   - CuvsTransientBF (no-index table CustomScan)
 \set ON_ERROR_STOP on
 SET client_min_messages = warning;
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -79,6 +94,45 @@ BEGIN
         END IF;
     END LOOP;
     RETURN false;
+END $$;
+-- Under PF=0 (legacy index, relation size 0), assert EXPLAIN (ANALYZE) runs
+-- CuvsSearchMore directly (First Attempts: 1 and child never executed).
+-- Under PF=1 (page-format index), execute the query via Index Scan.
+CREATE FUNCTION pg_temp._asc_search_more_check(q text, idx regclass) RETURNS boolean
+LANGUAGE plpgsql AS $$
+DECLARE
+    line           text;
+    is_legacy      boolean := pg_relation_size(idx) = 0;
+    saw_more       boolean := false;
+    saw_attempt    boolean := false;
+    saw_never_exec boolean := false;
+    saw_index      boolean := false;
+BEGIN
+    FOR line IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF) ' || q LOOP
+        IF position('CuvsSearchMore' IN line) > 0 THEN
+            saw_more := true;
+        END IF;
+        IF line ~ 'First Attempts: 1$' THEN
+            saw_attempt := true;
+        END IF;
+        IF position('Index Scan using ' || idx::text IN line) > 0 THEN
+            saw_index := true;
+            IF position('never executed' IN line) > 0 THEN
+                saw_never_exec := true;
+            END IF;
+        END IF;
+    END LOOP;
+    IF is_legacy THEN
+        IF NOT (saw_more AND saw_attempt AND saw_never_exec) THEN
+            RAISE EXCEPTION 'expected direct CuvsSearchMore on legacy %, got more=% attempt=% never_exec=%',
+                idx, saw_more, saw_attempt, saw_never_exec;
+        END IF;
+    ELSE
+        IF NOT saw_index THEN
+            RAISE EXCEPTION 'expected Index Scan using % on page-format build', idx;
+        END IF;
+    END IF;
+    RETURN true;
 END $$;
 CREATE FUNCTION asc_id(v vector) RETURNS vector
 LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT v $$;
@@ -196,7 +250,7 @@ SELECT pg_temp._asc_idx_scan('asc_cagra_i') - :cagra_before AS cagra_delta_after
                       6
 (1 row)
 
--- Filtered CustomScan (CuvsFilteredScan): must increment idx_scan by 1.
+-- Filtered CustomScan (CuvsFilteredScan): non-empty match increments by 1.
 BEGIN;
 SET LOCAL cuvs.filtered_knn_hook = on;
 SET LOCAL cuvs.k = 20;
@@ -228,6 +282,41 @@ SELECT pg_temp._asc_idx_scan('asc_cagra_i') - :cagra_before AS cagra_delta_after
  cagra_delta_after_filtered 
 ----------------------------
                           7
+(1 row)
+
+-- Empty filter (ntids == 0, 0 rows): still counts as 1 index search (matching
+-- built-in AMs where a search returning zero rows increments idx_scan).
+BEGIN;
+SET LOCAL cuvs.filtered_knn_hook = on;
+SET LOCAL cuvs.k = 20;
+SELECT pg_temp._asc_plan_has(
+    'SELECT id FROM asc_cagra WHERE tag = 999 ORDER BY v <-> ''[10,3,1,0]''::vector(4) LIMIT 5',
+    'CuvsFilteredScan'
+) AS cagra_filtered_empty_plan;
+ cagra_filtered_empty_plan 
+---------------------------
+ t
+(1 row)
+
+SELECT count(*) AS cagra_filtered_empty_rows FROM (
+    SELECT id FROM asc_cagra WHERE tag = 999 ORDER BY v <-> '[10,3,1,0]'::vector(4) LIMIT 5
+) s;
+ cagra_filtered_empty_rows 
+---------------------------
+                         0
+(1 row)
+
+COMMIT;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT pg_temp._asc_idx_scan('asc_cagra_i') - :cagra_before AS cagra_delta_after_filtered_empty;
+ cagra_delta_after_filtered_empty 
+----------------------------------
+                                8
 (1 row)
 
 -- ----------------------------------------------------------------------
@@ -318,7 +407,53 @@ SELECT pg_temp._asc_idx_scan('asc_cagra_leg_i') - :leg_before AS cagra_leg_delta
 (1 row)
 
 -- ----------------------------------------------------------------------
--- 3. ivfpq AM
+-- 3. CuvsSearchMore (cuvs_more_build direct path on legacy PF=0; normal
+--    page-format scan on PF=1)
+-- ----------------------------------------------------------------------
+CREATE TABLE asc_more (id int, v vector(4) NOT NULL);
+INSERT INTO asc_more
+SELECT g, ARRAY[g, g % 7, g % 3, 0]::real[]::vector
+FROM generate_series(1, 200) g;
+CREATE INDEX asc_more_i ON asc_more USING cagra (v vector_l2_ops);
+ANALYZE asc_more;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT pg_temp._asc_idx_scan('asc_more_i') AS more_before \gset
+BEGIN;
+SET LOCAL cuvs.search_more = on;
+SET LOCAL cuvs.search_mode = 'cagra';
+SET LOCAL cuvs.k = 10;
+SET LOCAL cuvs.cagra_batch_wait_us = 0;
+SET LOCAL cuvs.shard_overfetch = 0;
+SET LOCAL cuvs.cpu_hnsw_fallback = off;
+SELECT pg_temp._asc_search_more_check(
+    'SELECT id FROM asc_more ORDER BY v <-> ''[10,3,1,0]''::vector(4) LIMIT 5',
+    'asc_more_i'
+) AS search_more_ok;
+ search_more_ok 
+----------------
+ t
+(1 row)
+
+COMMIT;
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT pg_temp._asc_idx_scan('asc_more_i') - :more_before AS search_more_delta;
+ search_more_delta 
+-------------------
+                 1
+(1 row)
+
+-- ----------------------------------------------------------------------
+-- 4. ivfpq AM
 -- ----------------------------------------------------------------------
 CREATE TABLE asc_ivfpq (id int, v vector(4));
 INSERT INTO asc_ivfpq
@@ -377,7 +512,7 @@ SELECT pg_temp._asc_idx_scan('asc_ivfpq_i') - :ivfpq_before AS ivfpq_delta_after
 (1 row)
 
 -- ----------------------------------------------------------------------
--- 4. flat AM
+-- 5. flat AM
 -- ----------------------------------------------------------------------
 CREATE TABLE asc_flat (id int, v vector(4));
 INSERT INTO asc_flat
@@ -435,13 +570,18 @@ SELECT pg_temp._asc_idx_scan('asc_flat_i') - :flat_before AS flat_delta_after_la
 (1 row)
 
 -- ----------------------------------------------------------------------
--- 5. pg_cuvs_hnsw AM (delegated graph path + exact scan path)
+-- 6. pg_cuvs_hnsw AM: cover merge drain, plain delegated graph path (single
+--    + LATERAL rescan), exact scan path (single + LATERAL), and
+--    cover_build_merge early fallback
 -- ----------------------------------------------------------------------
 CREATE TABLE asc_hnsw (id int, v vector(4));
 CREATE INDEX asc_hnsw_i ON asc_hnsw USING pg_cuvs_hnsw (v vector_l2_ops);
+BEGIN;
+SET LOCAL cuvs.cover_verify_inserts = off;
 INSERT INTO asc_hnsw
 SELECT g, ARRAY[g, g % 7, g % 3, 0]::real[]::vector
 FROM generate_series(1, 80) g;
+COMMIT;
 ANALYZE asc_hnsw;
 -- Flush insert-time cover verification lookups before measuring query scans.
 SELECT pg_stat_force_next_flush();
@@ -451,6 +591,56 @@ SELECT pg_stat_force_next_flush();
 (1 row)
 
 SELECT pg_temp._asc_idx_scan('asc_hnsw_i') AS hnsw_before \gset
+-- (a) Cover merge drain (CERTIFIED with non-empty ledger)
+SELECT (pg_cuvs_hnsw_cover_status('asc_hnsw_i')->>'class') = 'certified'
+   AND (pg_cuvs_hnsw_cover_status('asc_hnsw_i')->>'ledger_keys')::int > 0
+    AS hnsw_merge_setup;
+ hnsw_merge_setup 
+------------------
+ t
+(1 row)
+
+SELECT pg_temp._asc_explain_check(
+    'SELECT id FROM asc_hnsw ORDER BY v <-> ''[10,3,1,0]''::vector(4) LIMIT 5',
+    'asc_hnsw_i', 1
+) AS hnsw_merge_explain;
+ hnsw_merge_explain 
+--------------------
+ t
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT pg_temp._asc_idx_scan('asc_hnsw_i') - :hnsw_before AS hnsw_delta_after_merge;
+ hnsw_delta_after_merge 
+------------------------
+                      1
+(1 row)
+
+-- (b) Recertify to empty ledger so scans take the plain delegated graph path
+--     (cover_next -> state->original.amgettuple directly). Tests single scan
+--     and 3-query LATERAL rescan (verifies PG 18+ nsearches guard for pgvector
+--     0.8.0/0.8.1 and no double-count on 0.8.2+/1.0).
+SELECT pg_cuvs_cover_recertify('asc_hnsw_i') IS NOT NULL
+   AND (pg_cuvs_hnsw_cover_status('asc_hnsw_i')->>'class') = 'certified'
+   AND (pg_cuvs_hnsw_cover_status('asc_hnsw_i')->>'ledger_keys')::int = 0
+    AS hnsw_delegated_setup;
+ hnsw_delegated_setup 
+----------------------
+ t
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT pg_temp._asc_idx_scan('asc_hnsw_i') AS hnsw_del_before \gset
 SELECT pg_temp._asc_explain_check(
     'SELECT id FROM asc_hnsw ORDER BY v <-> ''[10,3,1,0]''::vector(4) LIMIT 5',
     'asc_hnsw_i', 1
@@ -466,12 +656,34 @@ SELECT pg_stat_force_next_flush();
  
 (1 row)
 
-SELECT pg_temp._asc_idx_scan('asc_hnsw_i') - :hnsw_before AS hnsw_delta_after_graph;
+SELECT pg_temp._asc_idx_scan('asc_hnsw_i') - :hnsw_del_before AS hnsw_delta_after_graph;
  hnsw_delta_after_graph 
 ------------------------
                       1
 (1 row)
 
+SELECT pg_temp._asc_explain_check(
+    'SELECT q.qid, r.id FROM (VALUES (1, ''[1,1,1,0]''::vector(4)), (2, ''[25,4,1,0]''::vector(4)), (3, ''[60,4,0,0]''::vector(4))) AS q(qid, qv) CROSS JOIN LATERAL (SELECT id FROM asc_hnsw ORDER BY v <-> q.qv LIMIT 3) r',
+    'asc_hnsw_i', 3
+) AS hnsw_graph_lateral_explain;
+ hnsw_graph_lateral_explain 
+----------------------------
+ t
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT pg_temp._asc_idx_scan('asc_hnsw_i') - :hnsw_del_before AS hnsw_delta_after_graph_lateral;
+ hnsw_delta_after_graph_lateral 
+--------------------------------
+                              4
+(1 row)
+
+-- (c) Explicit exact scan path (cuvs.hnsw_exact_scan = on): single + LATERAL
 BEGIN;
 SET LOCAL cuvs.hnsw_exact_scan = on;
 SELECT pg_temp._asc_explain_check(
@@ -490,10 +702,10 @@ SELECT pg_stat_force_next_flush();
  
 (1 row)
 
-SELECT pg_temp._asc_idx_scan('asc_hnsw_i') - :hnsw_before AS hnsw_delta_after_exact;
+SELECT pg_temp._asc_idx_scan('asc_hnsw_i') - :hnsw_del_before AS hnsw_delta_after_exact;
  hnsw_delta_after_exact 
 ------------------------
-                      2
+                      5
 (1 row)
 
 BEGIN;
@@ -514,12 +726,74 @@ SELECT pg_stat_force_next_flush();
  
 (1 row)
 
-SELECT pg_temp._asc_idx_scan('asc_hnsw_i') - :hnsw_before AS hnsw_delta_after_exact_lateral;
+SELECT pg_temp._asc_idx_scan('asc_hnsw_i') - :hnsw_del_before AS hnsw_delta_after_exact_lateral;
  hnsw_delta_after_exact_lateral 
 --------------------------------
-                              5
+                              8
+(1 row)
+
+-- (d) cover_build_merge() early fallback: populate ledger with 1 row so
+--     cover_rescan chooses merge_mode = true, then invalidate the descriptor
+--     between ExecReScanResult (which rescans the inner IndexScan) and
+--     ExecProcNode (which calls cover_next -> cover_build_merge).
+--     Iteration 1 takes normal merge drain (+1); iteration 2 sees LOST !=
+--     CERTIFIED inside cover_build_merge() and takes the early exact fallback
+--     (+1), yielding total idx_scan delta = 2 and PG 18+ Index Searches: 2.
+BEGIN;
+SET LOCAL cuvs.cover_verify_inserts = off;
+INSERT INTO asc_hnsw VALUES (81, '[81,4,0,0]');
+COMMIT;
+SELECT (pg_cuvs_hnsw_cover_status('asc_hnsw_i')->>'class') = 'certified'
+   AND (pg_cuvs_hnsw_cover_status('asc_hnsw_i')->>'ledger_keys')::int > 0
+    AS hnsw_fallback_setup;
+ hnsw_fallback_setup 
+---------------------
+ t
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT pg_temp._asc_idx_scan('asc_hnsw_i') AS hnsw_fb_before \gset
+CREATE FUNCTION pg_temp._asc_inval_on_2(qid int) RETURNS boolean
+LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    IF qid = 2 THEN
+        PERFORM pg_cuvs_cover_invalidate_all();
+    END IF;
+    RETURN true;
+END $$;
+SELECT pg_temp._asc_explain_check(
+    'SELECT q.qid, r.id FROM (VALUES (1), (2)) AS q(qid) CROSS JOIN LATERAL (SELECT id FROM (SELECT id FROM asc_hnsw ORDER BY v <-> ''[10,3,1,0]''::vector(4) LIMIT 3) s WHERE (SELECT pg_temp._asc_inval_on_2(q.qid)) OFFSET 0) r',
+    'asc_hnsw_i', 2
+) AS hnsw_merge_early_fallback_explain;
+ hnsw_merge_early_fallback_explain 
+-----------------------------------
+ t
+(1 row)
+
+SELECT (pg_cuvs_hnsw_cover_status('asc_hnsw_i')->>'class') = 'lost'
+    AS hnsw_fallback_invalidated;
+ hnsw_fallback_invalidated 
+---------------------------
+ t
+(1 row)
+
+SELECT pg_stat_force_next_flush();
+ pg_stat_force_next_flush 
+--------------------------
+ 
+(1 row)
+
+SELECT pg_temp._asc_idx_scan('asc_hnsw_i') - :hnsw_fb_before AS hnsw_delta_after_early_fallback;
+ hnsw_delta_after_early_fallback 
+---------------------------------
+                               2
 (1 row)
 
 -- Cleanup
-DROP TABLE asc_cagra, asc_cagra_leg, asc_ivfpq, asc_flat, asc_hnsw;
+DROP TABLE asc_cagra, asc_cagra_leg, asc_more, asc_ivfpq, asc_flat, asc_hnsw;
 DROP FUNCTION asc_id(vector);
