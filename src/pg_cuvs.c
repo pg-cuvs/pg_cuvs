@@ -137,6 +137,7 @@
 #include "cuvs_rls.h"
 #include "commands/progress.h"      /* PROGRESS_CREATEIDX_SUBPHASE */
 #include "utils/backend_progress.h" /* pgstat_progress_update_param */
+#include "pgstat.h"                 /* pgstat_count_index_scan */
 #include "cuvs_hnsw_progress.h"
 #include "cuvs_hnsw_build.h"
 #include "cuvs_hnsw_build_common.h"
@@ -8909,6 +8910,26 @@ cuvs_scan_exact_continue_next(IndexScanDesc scan, CuvsScanState *ss,
     }
 }
 
+/* Count one index search for pg_stat_*_indexes and PG 18+ EXPLAIN ANALYZE
+ * (matching pgvector hnswscan.c and core AMs such as nbtree).
+ *
+ * Scope: counted across index AM scans (cagra page/legacy, ivfpq, flat, and
+ * pg_cuvs_hnsw delegated/merge/exact/early-fallback paths) plus index-backed
+ * CustomScans (CuvsFilteredScan including zero-row filters, CuvsSearchMore
+ * non-fallback). Intentionally NOT counted:
+ *   - pg_cuvs_batch_search() and cuvs_filtered_knn() SRFs (explicit SQL
+ *     function calls, not planner IndexScan nodes).
+ *   - CuvsTransientBF (no-index table CustomScan; no index relation exists). */
+static inline void
+cuvs_count_index_scan(IndexScanDesc scan)
+{
+    pgstat_count_index_scan(scan->indexRelation);
+#if PG_VERSION_NUM >= 180000
+    if (scan->instrument)
+        scan->instrument->nsearches++;
+#endif
+}
+
 static IndexScanDesc
 cuvs_beginscan(Relation rel, int nkeys, int norderbys)
 {
@@ -10695,6 +10716,7 @@ page_gettuple(IndexScanDesc scan, CuvsScanState *ss)
     if (!ss->searched)
     {
         ss->searched = true;
+        cuvs_count_index_scan(scan);
         cuvs_reject_null_query(scan);
 #ifdef CUVS_TEST_HOOKS
         if (page_resident_proof.index_oid == RelationGetRelid(scan->indexRelation))
@@ -10891,6 +10913,7 @@ cuvs_gettuple(IndexScanDesc scan, ScanDirection dir)
     if (!ss->searched)
     {
         ss->searched = true;
+        cuvs_count_index_scan(scan);
         ss->short_fill_managed = executor_short_fill;
 
         /* These should normally be caught by cuvsamcostestimate before this
@@ -11304,6 +11327,7 @@ flat_gettuple(IndexScanDesc scan, ScanDirection dir)
     if (!ss->searched)
     {
         ss->searched = true;
+        cuvs_count_index_scan(scan);
 
         Oid index_oid = RelationGetRelid(scan->indexRelation);
         if (!enable_cuvs)
@@ -13180,6 +13204,7 @@ ivfpq_gettuple(IndexScanDesc scan, ScanDirection dir)
     if (!ss->searched)
     {
         ss->searched = true;
+        cuvs_count_index_scan(scan);
 
         Oid index_oid = RelationGetRelid(scan->indexRelation);
         if (!enable_cuvs)
@@ -16889,6 +16914,14 @@ cuvs_cs_build(CuvsFilteredScanState *state, EState *estate)
     if (ntids > 1)
         qsort(tids, (size_t)ntids, sizeof(uint64_t), compare_tid_enc);
 
+    /* Count this index-backed CustomScan once, including zero-match filters
+     * (ntids == 0), matching built-in AMs where zero-row searches still count. */
+    {
+        Relation indexRel = index_open(state->index_oid, AccessShareLock);
+        pgstat_count_index_scan(indexRel);
+        index_close(indexRel, AccessShareLock);
+    }
+
     /*
      * The qual matched nothing. Passing n_filter_tids = 0 to the daemon means
      * "no filter", so the scan would answer with the UNFILTERED top-k — rows the
@@ -18317,6 +18350,7 @@ cuvs_more_build(CuvsMoreState *state)
     cuvs_more_sort(state);
     state->first_visible = state->count;
     cuvs_circuit_record_success((uint32_t) oid);
+    pgstat_count_index_scan(index);
     /* The last-search statistics describe the verified initial reply. */
     cuvs_last_latency_us = initial_latency;
     cuvs_last_n_results = state->first_candidates;

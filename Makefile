@@ -60,6 +60,7 @@ REGRESS        += ivfflat_cosine_norm
 #     keeps no graph and writes its own index file format.
 REGRESS_TIER2_ONLY = partial_preflight_hnsw build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing cover_insert_shift hnsw_insert_shift hnsw_build_m hnsw_build_ef hnsw_source_conversion_file pg_cuvs_hnsw routing_golden_measured compact_graph_degree build_identity_hnsw
 REGRESS_TIER1      = $(filter-out $(REGRESS_TIER2_ONLY),$(REGRESS))
+REGRESS           += am_scan_count
 
 # #124: build_oom, build_multi_oom, build_oom_evict_to_fit, and extend_cuda_oom
 # call pg_cuvs_inject_{build,extend}_oom(), which reaches the daemon's
