@@ -1943,6 +1943,16 @@ trend against `pg_stat_gpu_search.search_count` to catch queries silently droppi
 are a relative pressure signal (the cost hook can run more than once per query), not exact query
 counts.
 
+The shared-memory table tracks up to 1,024 active `(database, index)` pairs
+cluster-wide. Entries are reclaimed on committed `DROP INDEX`, `DROP TABLE`,
+`DROP SCHEMA`, `DROP INDEX CONCURRENTLY`, and `DROP DATABASE` (rolled-back drops
+preserve their counters). Because `REINDEX CONCURRENTLY` replaces the index with
+a new OID and drops the old OID on completion, it resets that index's fallback
+counter (non-concurrent `REINDEX` and `TRUNCATE` keep the OID and counter). If
+more than 1,024 distinct indexes record fallbacks simultaneously across the
+cluster, the least-recently-updated entry is evicted so recent fallbacks stay
+visible.
+
 ### `pg_stat_gpu_shards` — per-shard placement (daemon-sourced, sharded indexes only)
 
 `database_oid, index_oid, index_name, shard_id, gpu_device_id, n_vecs, tid_offset, vram_used_mb,

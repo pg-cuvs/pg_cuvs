@@ -150,3 +150,126 @@ FROM pg_stat_gpu_fallback WHERE index_oid = 'fb_after_churn'::regclass;
 (1 row)
 
 DROP TABLE fb_churn, fb CASCADE;
+-- ----------------------------------------------------------------
+-- Test 5: LRU eviction when all 1024 shared-memory slots are occupied.
+-- Re-touching index 1 after filling 1..1024 moves it to MRU so adding
+-- 1025..1030 evicts 2..7 (not 1) and records 1025..1030.
+-- ----------------------------------------------------------------
+CREATE SCHEMA fb_lru_s;
+CREATE TEMP TABLE fb_lru_oids (seq int, oid oid);
+DO $$
+DECLARE
+    i int;
+    o oid;
+BEGIN
+    SET LOCAL enable_cuvs = off;
+    FOR i IN 1..1024 LOOP
+        EXECUTE format('CREATE TABLE fb_lru_s.t_%s (id int, v vector(4))', i);
+        EXECUTE format('CREATE INDEX idx_%s ON fb_lru_s.t_%s USING cagra (v vector_l2_ops)', i, i);
+        o := format('fb_lru_s.idx_%s', i)::regclass::oid;
+        INSERT INTO fb_lru_oids VALUES (i, o);
+        EXECUTE format('EXPLAIN SELECT id FROM fb_lru_s.t_%s ORDER BY v <-> ''[0,0,0,0]''::vector(4) LIMIT 1', i);
+    END LOOP;
+    -- Refresh index 1 so index 2 becomes the least-recently-updated slot.
+    EXECUTE 'EXPLAIN SELECT id FROM fb_lru_s.t_1 ORDER BY v <-> ''[0,0,0,0]''::vector(4) LIMIT 1';
+    FOR i IN 1025..1030 LOOP
+        EXECUTE format('CREATE TABLE fb_lru_s.t_%s (id int, v vector(4))', i);
+        EXECUTE format('CREATE INDEX idx_%s ON fb_lru_s.t_%s USING cagra (v vector_l2_ops)', i, i);
+        o := format('fb_lru_s.idx_%s', i)::regclass::oid;
+        INSERT INTO fb_lru_oids VALUES (i, o);
+        EXECUTE format('EXPLAIN SELECT id FROM fb_lru_s.t_%s ORDER BY v <-> ''[0,0,0,0]''::vector(4) LIMIT 1', i);
+    END LOOP;
+END $$;
+SELECT
+    (SELECT count(*) FROM pg_stat_gpu_fallback f JOIN fb_lru_oids l ON f.index_oid = l.oid) AS total_tracked,
+    EXISTS (SELECT FROM pg_stat_gpu_fallback f JOIN fb_lru_oids l ON f.index_oid = l.oid WHERE l.seq = 1) AS seq1_refreshed,
+    EXISTS (SELECT FROM pg_stat_gpu_fallback f JOIN fb_lru_oids l ON f.index_oid = l.oid WHERE l.seq = 2) AS seq2_present,
+    EXISTS (SELECT FROM pg_stat_gpu_fallback f JOIN fb_lru_oids l ON f.index_oid = l.oid WHERE l.seq = 7) AS seq7_present,
+    EXISTS (SELECT FROM pg_stat_gpu_fallback f JOIN fb_lru_oids l ON f.index_oid = l.oid WHERE l.seq = 8) AS seq8_present,
+    EXISTS (SELECT FROM pg_stat_gpu_fallback f JOIN fb_lru_oids l ON f.index_oid = l.oid WHERE l.seq = 1030) AS seq1030_present;
+ total_tracked | seq1_refreshed | seq2_present | seq7_present | seq8_present | seq1030_present 
+---------------+----------------+--------------+--------------+--------------+-----------------
+          1024 | t              | f            | f            | t            | t
+(1 row)
+
+DROP SCHEMA fb_lru_s CASCADE;
+SELECT count(*) AS leaked_lru_slots
+FROM pg_stat_gpu_fallback f JOIN fb_lru_oids l ON f.index_oid = l.oid;
+ leaked_lru_slots 
+------------------
+                0
+(1 row)
+
+-- ----------------------------------------------------------------
+-- Test 6: DROP DATABASE reclaims slots owned by the dropped database.
+-- Fill 520 older slots in this DB and 500 newer slots in fb_drop_db
+-- (1020/1024 total). After DROP DATABASE fb_drop_db, adding 20 new slots
+-- in this DB must NOT evict any of the 520 older slots; without
+-- DROP DATABASE reclamation, the 500 dead slots stay newer and 16 of
+-- the 520 older slots get LRU-evicted.
+-- ----------------------------------------------------------------
+SELECT current_database() AS orig_db \gset
+CREATE SCHEMA fb_db_keep_s;
+CREATE TABLE fb_db_keep_oids (seq int, oid oid);
+DO $$
+DECLARE
+    i int;
+    o oid;
+BEGIN
+    SET LOCAL enable_cuvs = off;
+    FOR i IN 1..520 LOOP
+        EXECUTE format('CREATE TABLE fb_db_keep_s.k_%s (id int, v vector(4))', i);
+        EXECUTE format('CREATE INDEX kidx_%s ON fb_db_keep_s.k_%s USING cagra (v vector_l2_ops)', i, i);
+        o := format('fb_db_keep_s.kidx_%s', i)::regclass::oid;
+        INSERT INTO fb_db_keep_oids VALUES (i, o);
+        EXECUTE format('EXPLAIN SELECT id FROM fb_db_keep_s.k_%s ORDER BY v <-> ''[0,0,0,0]''::vector(4) LIMIT 1', i);
+    END LOOP;
+END $$;
+DROP DATABASE IF EXISTS fb_drop_db WITH (FORCE);
+CREATE DATABASE fb_drop_db;
+\connect fb_drop_db
+SET client_min_messages = warning;
+SET cuvs.index_dir = '/tmp/cuvs_indexes';
+CREATE EXTENSION vector;
+CREATE EXTENSION pg_cuvs;
+DO $$
+DECLARE
+    i int;
+BEGIN
+    SET LOCAL enable_cuvs = off;
+    FOR i IN 1..500 LOOP
+        EXECUTE format('CREATE TABLE d_%s (id int, v vector(4))', i);
+        EXECUTE format('CREATE INDEX didx_%s ON d_%s USING cagra (v vector_l2_ops)', i, i);
+        EXECUTE format('EXPLAIN SELECT id FROM d_%s ORDER BY v <-> ''[0,0,0,0]''::vector(4) LIMIT 1', i);
+    END LOOP;
+END $$;
+SELECT count(*) = 500 AS drop_db_recorded FROM pg_stat_gpu_fallback;
+ drop_db_recorded 
+------------------
+ t
+(1 row)
+
+\connect :orig_db
+SET client_min_messages = warning;
+SET cuvs.index_dir = '/tmp/cuvs_indexes';
+DROP DATABASE fb_drop_db WITH (FORCE);
+DO $$
+DECLARE
+    i int;
+BEGIN
+    SET LOCAL enable_cuvs = off;
+    FOR i IN 1..20 LOOP
+        EXECUTE format('CREATE TABLE fb_db_keep_s.m_%s (id int, v vector(4))', i);
+        EXECUTE format('CREATE INDEX midx_%s ON fb_db_keep_s.m_%s USING cagra (v vector_l2_ops)', i, i);
+        EXECUTE format('EXPLAIN SELECT id FROM fb_db_keep_s.m_%s ORDER BY v <-> ''[0,0,0,0]''::vector(4) LIMIT 1', i);
+    END LOOP;
+END $$;
+SELECT count(*) = 520 AS keep_survived_after_drop_db
+FROM pg_stat_gpu_fallback f JOIN fb_db_keep_oids o ON f.index_oid = o.oid;
+ keep_survived_after_drop_db 
+-----------------------------
+ t
+(1 row)
+
+DROP SCHEMA fb_db_keep_s CASCADE;
+DROP TABLE fb_db_keep_oids;
