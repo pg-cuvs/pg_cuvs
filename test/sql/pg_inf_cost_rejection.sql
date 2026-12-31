@@ -11,7 +11,8 @@
 --      flat with a tie-breaker key (ORDER BY v <-> q1, v <-> q2, ctid LIMIT 5)
 --      must not select Incremental Sort -> Index Scan (cost=Infinity..NaN) or
 --      raise SQLSTATE 0A000 at execution, and must stay rejected under
---      seq_page_cost = 1e15.
+--      seq_page_cost = 1e15 as well as on PG 18/19 disabled_nodes=2 ties
+--      (enable_seqscan=off + enable_sort=off + parallel Gather).
 
 SET client_min_messages = warning;
 
@@ -114,6 +115,29 @@ _icr_plan_ok(
     'SELECT id FROM icr_t WHERE v IS NOT NULL',
     'icr_cagra'
 ) AS cagra_noorderby_seq1e15_safe;
+-- PG 18/19 disabled_nodes=2 tie: Sort (disabled=1) + Parallel Seq Scan
+-- (disabled=1) behind Gather (parallel_safe=false) ties Incremental Sort +
+-- Index Scan (disabled=2, parallel_safe=true). Without the 1e100 startup
+-- guard, NaN total cost yields COSTS_EQUAL and add_path()'s parallel_safe
+-- tie-breaker picks Incremental Sort -> Index Scan (cost=Infinity..NaN).
+RESET seq_page_cost;
+SET LOCAL enable_sort = off;
+SET LOCAL parallel_setup_cost = 0;
+SET LOCAL parallel_tuple_cost = 0;
+SET LOCAL min_parallel_table_scan_size = 0;
+SET LOCAL max_parallel_workers_per_gather = 2;
+SELECT _icr_plan_ok(
+    'SELECT id FROM icr_t ORDER BY v <-> ''[0,0]''::vector(2), v <-> ''[1,0]''::vector(2), ctid LIMIT 5',
+    'icr_cagra'
+) AS cagra_2key_tie_safe;
+SELECT count(*) AS cagra_2key_tie_rows FROM (
+    SELECT id FROM icr_t ORDER BY v <-> '[0,0]'::vector(2), v <-> '[1,0]'::vector(2), ctid LIMIT 5
+) s;
+SET LOCAL enable_gathermerge = off;
+SELECT _icr_plan_ok(
+    'SELECT id FROM icr_t ORDER BY v <-> ''[0,0]''::vector(2), v <-> ''[1,0]''::vector(2), ctid LIMIT 5',
+    'icr_cagra'
+) AS cagra_2key_tie_nogm_safe;
 ROLLBACK;
 
 -- ----------------------------------------------------------------------
@@ -141,6 +165,20 @@ _icr_plan_ok(
     'SELECT id FROM icr_t WHERE v IS NOT NULL',
     'icr_flat'
 ) AS flat_noorderby_seq1e15_safe;
+-- PG 18/19 disabled_nodes=2 parallel tie (same guard as cagra above).
+RESET seq_page_cost;
+SET LOCAL enable_sort = off;
+SET LOCAL parallel_setup_cost = 0;
+SET LOCAL parallel_tuple_cost = 0;
+SET LOCAL min_parallel_table_scan_size = 0;
+SET LOCAL max_parallel_workers_per_gather = 2;
+SELECT _icr_plan_ok(
+    'SELECT id FROM icr_t ORDER BY v <-> ''[0,0]''::vector(2), v <-> ''[1,0]''::vector(2), ctid LIMIT 5',
+    'icr_flat'
+) AS flat_2key_tie_safe;
+SELECT count(*) AS flat_2key_tie_rows FROM (
+    SELECT id FROM icr_t ORDER BY v <-> '[0,0]'::vector(2), v <-> '[1,0]'::vector(2), ctid LIMIT 5
+) s;
 ROLLBACK;
 
 -- Cleanup

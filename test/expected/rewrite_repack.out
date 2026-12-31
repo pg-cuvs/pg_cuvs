@@ -1,0 +1,109 @@
+-- rewrite_repack.sql: verify table rewrite operations (VACUUM FULL and CLUSTER
+-- on PG 16-19; REPACK and REPACK USING INDEX on PG 19+) across every pg_cuvs
+-- access method (cagra page-format & legacy, ivfpq, flat, pg_cuvs_hnsw).
+--
+-- Checks both:
+--   1. Populated tables (with leading rows deleted so the rewrite physically
+--      relocates surviving TIDs): rebuilt indexes are still chosen by the
+--      planner, stay current in pg_cuvs_build_identity_status() (legacy AMs),
+--      and return the exact same answers as before the rewrite and as Seq Scan.
+--   2. Empty tables (with track_activities = off): cuvs_ambuild_is_create()
+--      and cuvs_ambuild_is_truncate() must NOT misclassify VACUUM FULL / CLUSTER
+--      / REPACK as TRUNCATE, so write locks on empty ivfpq and sharded cagra
+--      indexes stay intact, while empty cagra/flat/pg_cuvs_hnsw remain usable.
+\set ECHO none
+ cagra_after_vacuum_full 
+-------------------------
+ t
+(1 row)
+
+ cagra_after_cluster 
+---------------------
+ t
+(1 row)
+
+ cagra_after_repack 
+--------------------
+ t
+(1 row)
+
+ cagra_leg_after_vacuum_full 
+-----------------------------
+ t
+(1 row)
+
+ cagra_leg_after_cluster 
+-------------------------
+ t
+(1 row)
+
+ cagra_leg_after_repack 
+------------------------
+ t
+(1 row)
+
+ ivfpq_after_vacuum_full 
+-------------------------
+ t
+(1 row)
+
+ ivfpq_after_cluster 
+---------------------
+ t
+(1 row)
+
+ ivfpq_after_repack 
+--------------------
+ t
+(1 row)
+
+ flat_after_vacuum_full 
+------------------------
+ t
+(1 row)
+
+ flat_after_cluster 
+--------------------
+ t
+(1 row)
+
+ flat_after_repack 
+-------------------
+ t
+(1 row)
+
+ hnsw_after_vacuum_full 
+------------------------
+ t
+(1 row)
+
+ hnsw_after_cluster 
+--------------------
+ t
+(1 row)
+
+ hnsw_after_repack 
+-------------------
+ t
+(1 row)
+
+ emp_ivf_locked_vf | emp_ivf_no_refill_vf | emp_sh_locked_vf 
+-------------------+----------------------+------------------
+ t                 | t                    | t
+(1 row)
+
+ emp_ivf_locked_cluster | emp_ivf_no_refill_cluster | emp_sh_locked_cluster 
+------------------------+---------------------------+-----------------------
+ t                      | t                         | t
+(1 row)
+
+ emp_ivf_locked_repack | emp_ivf_no_refill_repack | emp_sh_locked_repack 
+-----------------------+--------------------------+----------------------
+ t                     | t                        | t
+(1 row)
+
+ emp_cagra_usable | emp_flat_usable | emp_hnsw_usable 
+------------------+-----------------+-----------------
+ t                | t               | t
+(1 row)
+

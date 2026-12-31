@@ -57,7 +57,7 @@ REGRESS_OPTS   = --inputdir=test --outputdir=test
 #     structure; a Tier-2 / real-GPU concern).
 #   compact_graph_degree — the width of the compacted CAGRA graph (#261); the shim
 #     keeps no graph and writes its own index file format.
-REGRESS           += pg_inf_cost_rejection
+REGRESS           += pg_inf_cost_rejection pg18_disabled_nodes rewrite_repack
 REGRESS_TIER2_ONLY = partial_preflight_hnsw build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing cover_insert_shift hnsw_insert_shift hnsw_build_m hnsw_build_ef hnsw_source_conversion_file pg_cuvs_hnsw routing_golden_measured compact_graph_degree build_identity_hnsw
 REGRESS_TIER1      = $(filter-out $(REGRESS_TIER2_ONLY),$(REGRESS))
 
