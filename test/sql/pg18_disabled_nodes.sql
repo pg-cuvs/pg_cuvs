@@ -11,8 +11,12 @@
 --   2. When enable_seqscan = off and enable_sort = off (Sort + Seq Scan
 --      disabled_nodes = 2), the rejected index still loses and PG 18+ emits
 --      two "Disabled: true" markers (on Sort and Seq Scan).
---   3. Negative control: when enable_cuvs = on and the query matches the AM,
---      the index path is selected (disabled_nodes = 0) with NO "Disabled: true".
+--   3. Negative control (uniformly using enable_seqscan = off without cost
+--      tuning): when enable_cuvs = on and the query matches the AM, the index
+--      path is selected and the Index Scan node itself has NO "Disabled: true"
+--      (under PF=1, CuvsShortFill's fallback Seq Scan child carries Disabled:
+--      true because enable_seqscan = off, while the Index Scan node does not;
+--      all non-ShortFill plans carry 0 Disabled: true lines).
 
 \set ON_ERROR_STOP on
 SET client_min_messages = warning;
@@ -23,7 +27,7 @@ CREATE EXTENSION IF NOT EXISTS pg_cuvs;
 SET max_parallel_workers_per_gather = 0;
 SET cuvs.enable_phys_cost = off;
 
--- Assert plan rejection/acceptance and exact PG 18+ "Disabled: true" count.
+-- Assert plan rejection/acceptance and exact PG 18+ "Disabled: true" behavior.
 CREATE FUNCTION pg_temp._dn_check(
     q              text,
     idx_name       text,
@@ -35,12 +39,33 @@ DECLARE
     line           text;
     saw_index      boolean := false;
     saw_seq        boolean := false;
+    saw_shortfill  boolean := false;
+    in_index_node  boolean := false;
+    idx_indent     int     := 0;
+    idx_disabled   boolean := false;
     disabled_count int     := 0;
+    cur_indent     int;
+    expected_dis   int;
     is_pg18        boolean := current_setting('server_version_num')::int >= 180000;
 BEGIN
     FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
-        IF position(idx_name IN line) > 0 THEN
+        cur_indent := length(line) - length(ltrim(line));
+        IF position('CuvsShortFill' IN line) > 0 THEN
+            saw_shortfill := true;
+        END IF;
+
+        IF in_index_node THEN
+            IF line ~ '^\s*->' OR cur_indent <= idx_indent THEN
+                in_index_node := false;
+            ELSIF line ~ '^\s*Disabled: true$' THEN
+                idx_disabled := true;
+            END IF;
+        END IF;
+
+        IF position('Index Scan using ' || idx_name || ' ' IN line) > 0 THEN
             saw_index := true;
+            in_index_node := true;
+            idx_indent := cur_indent;
         END IF;
         IF position('Seq Scan' IN line) > 0 THEN
             saw_seq := true;
@@ -61,11 +86,22 @@ BEGIN
         IF NOT saw_index THEN
             RAISE EXCEPTION 'expected % to be chosen for: %', idx_name, q;
         END IF;
+        IF idx_disabled THEN
+            RAISE EXCEPTION 'Index Scan using % unexpectedly marked Disabled: true for: %', idx_name, q;
+        END IF;
     END IF;
 
-    IF is_pg18 AND disabled_count <> want_disabled THEN
-        RAISE EXCEPTION 'PG 18+ expected % Disabled: true line(s) for %, got % (query: %)',
-            want_disabled, idx_name, disabled_count, q;
+    IF is_pg18 THEN
+        expected_dis := want_disabled;
+        IF NOT expect_reject AND saw_shortfill THEN
+            -- CuvsShortFill attaches a fallback Seq Scan (Disabled: true under
+            -- enable_seqscan = off); the Index Scan itself was checked above.
+            expected_dis := 1;
+        END IF;
+        IF disabled_count <> expected_dis THEN
+            RAISE EXCEPTION 'PG 18+ expected % Disabled: true line(s) for %, got % (shortfill=%, query: %)',
+                expected_dis, idx_name, disabled_count, saw_shortfill, q;
+        END IF;
     END IF;
     RETURN true;
 END $$;
@@ -82,23 +118,18 @@ CREATE INDEX dn_flat  ON dn_t USING flat  (v vector_l2_ops);
 ANALYZE dn_t;
 
 -- ----------------------------------------------------------------------
--- 1. cagra: accepted (0 Disabled) vs rejected (enable_cuvs=off, no ORDER BY,
---    2-key ORDER BY, and enable_sort=off tie with 2 Disabled markers)
+-- 1. cagra: accepted (Index Scan not disabled) vs rejected (no ORDER BY,
+--    2-key ORDER BY, enable_cuvs=off, and enable_sort=off with 2 Disabled)
 -- ----------------------------------------------------------------------
 BEGIN;
 DROP INDEX dn_ivfpq, dn_flat, dn_hnsw;
+SET LOCAL enable_seqscan = off;
 
--- Negative control: with enable_seqscan = on and valid query shape, cagra is
--- chosen (CuvsShortFill fallback Seq Scan is not disabled either -> 0 Disabled).
-SET LOCAL enable_seqscan = on;
-SET LOCAL cpu_operator_cost = 5;
+-- Negative control uses enable_seqscan = off uniformly (no cost tuning).
 SELECT pg_temp._dn_check(
     'SELECT id FROM dn_t ORDER BY v <-> ''[1,1,1,0]''::vector(4) LIMIT 5',
     'dn_cagra', false, 0
 ) AS cagra_accepted_no_disabled;
-RESET cpu_operator_cost;
-
-SET LOCAL enable_seqscan = off;
 
 SELECT pg_temp._dn_check(
     'SELECT id FROM dn_t WHERE v IS NOT NULL',
