@@ -1772,9 +1772,10 @@ only the rows the policy shows it, through every path.
   `pg_cuvs_build_status()` show the rows of the indexes a caller owns, except when the policy of the
   table applies to it (the owner of a table with `FORCE ROW LEVEL SECURITY`: its own index's `hits` and
   `extend_count` would otherwise move with the rounds of a call), and every row to a superuser and to
-  `pg_monitor` and `pg_read_all_stats` members. `pg_cuvs_memory_status()` returns daemon-wide totals and so
-  follows `pg_cuvs_gpu_cache_stats()`: rows to the same group, an empty result to every other role (before,
-  `pg_read_all_stats` members and every other role got `permission denied`).
+  `pg_monitor` and `pg_read_all_stats` members. `pg_cuvs_memory_status()` and
+  `pg_cuvs_gpu_fallback_table_stats()` return daemon-wide or cluster-wide totals and so
+  follow `pg_cuvs_gpu_cache_stats()`: rows to the same group, an empty result to every other role (before,
+  `pg_read_all_stats` members and every other role got `permission denied` on `pg_cuvs_memory_status()`).
 
 **What a caller the policy applies to can still learn.** Residual side signals remain: call timing can vary with how much exact work is needed, and for an index with an expression or a predicate the batch/CAGRA path can reach its 0A000 error only after the candidate rounds decide that the table pass is required. Those signals can indicate whether many nearby rows are hidden, but they do not expose row contents or exact counts; the per-index counters that would make the rounds directly visible are filtered as described above.
 
@@ -1943,15 +1944,23 @@ trend against `pg_stat_gpu_search.search_count` to catch queries silently droppi
 are a relative pressure signal (the cost hook can run more than once per query), not exact query
 counts.
 
-The shared-memory table tracks up to 1,024 active `(database, index)` pairs
-cluster-wide. Entries are reclaimed on committed `DROP INDEX`, `DROP TABLE`,
-`DROP SCHEMA`, `DROP INDEX CONCURRENTLY`, and `DROP DATABASE` (rolled-back drops
-preserve their counters). Because `REINDEX CONCURRENTLY` replaces the index with
-a new OID and drops the old OID on completion, it resets that index's fallback
-counter (non-concurrent `REINDEX` and `TRUNCATE` keep the OID and counter). If
-more than 1,024 distinct indexes record fallbacks simultaneously across the
-cluster, the least-recently-updated entry is evicted so recent fallbacks stay
-visible.
+`pg_stat_gpu_fallback` (and `pg_cuvs_gpu_fallback_stats()`) returns only rows
+belonging to the **current database** (filtered by caller privileges and RLS).
+Its backing shared-memory table is **cluster-wide** with a **1,024 active
+`(database, index)` slot cap** and **LRU eviction** when full. Entries are
+reclaimed on committed `DROP INDEX`, `DROP TABLE`, `DROP SCHEMA`,
+`DROP INDEX CONCURRENTLY`, and `DROP DATABASE` (rolled-back drops preserve their
+counters). Because `REINDEX CONCURRENTLY` replaces the index with a new OID and
+drops the old OID on completion, it resets that index's fallback counter
+(non-concurrent `REINDEX` and `TRUNCATE` keep the OID and counter). If more than
+1,024 distinct indexes record fallbacks simultaneously across the cluster, the
+least-recently-updated entry is evicted so recent fallbacks stay visible.
+Call `pg_cuvs_gpu_fallback_table_stats()` (`used_slots, max_slots,
+eviction_count`) to inspect cluster-wide table occupancy and cumulative LRU
+evictions; like `pg_cuvs_gpu_cache_stats()` and `pg_cuvs_memory_status()`, it
+returns one row to superusers and members of `pg_monitor` or
+`pg_read_all_stats`, and zero rows to other roles (or when `pg_cuvs` is not in
+`shared_preload_libraries`).
 
 ### `pg_stat_gpu_shards` — per-shard placement (daemon-sourced, sharded indexes only)
 

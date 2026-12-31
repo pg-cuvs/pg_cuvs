@@ -2240,6 +2240,7 @@ typedef struct CuvsFbSlot
 typedef struct CuvsFbShmem
 {
     LWLock     lock;
+    uint64     eviction_count;
     int16      used_count;
     int16      free_head;
     int16      lru_head;
@@ -2569,6 +2570,7 @@ cuvs_fb_record(Oid index_oid, int reason)
         idx = g_fb->lru_head;
         cuvs_fb_hash_unlink_locked(idx);
         cuvs_fb_lru_unlink_locked(idx);
+        g_fb->eviction_count++;
     }
 
     {
@@ -15086,6 +15088,68 @@ pg_cuvs_gpu_fallback_stats(PG_FUNCTION_ARGS)
             tuplestore_putvalues(tupstore, tupdesc, values, nulls);
         }
         pfree(snap);
+    }
+
+    return (Datum) 0;
+}
+
+/* ----------------------------------------------------------------
+ * pg_cuvs_gpu_fallback_table_stats() — cluster-wide occupancy and cumulative
+ * LRU eviction counter for the shared-memory table backing pg_stat_gpu_fallback.
+ * Cluster-wide totals follow the pg_cuvs_gpu_cache_stats() / pg_cuvs_memory_status()
+ * visibility rule: one row for superusers and members of pg_monitor or
+ * pg_read_all_stats, zero rows (not an error) for other roles or when not preloaded.
+ * ---------------------------------------------------------------- */
+#define GPU_FB_TABLE_NCOLS 3
+
+PG_FUNCTION_INFO_V1(pg_cuvs_gpu_fallback_table_stats);
+Datum
+pg_cuvs_gpu_fallback_table_stats(PG_FUNCTION_ARGS)
+{
+    ReturnSetInfo   *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+    TupleDesc        tupdesc;
+    Tuplestorestate *tupstore;
+    MemoryContext    per_query_ctx;
+    MemoryContext    oldcontext;
+
+    if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo))
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("set-valued function called in context that cannot accept a set")));
+    if (!(rsinfo->allowedModes & SFRM_Materialize))
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("materialize mode required, but it is not allowed in this context")));
+    if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("return type must be a row type")));
+
+    per_query_ctx = rsinfo->econtext->ecxt_per_query_memory;
+    oldcontext = MemoryContextSwitchTo(per_query_ctx);
+    tupstore = tuplestore_begin_heap(true, false, work_mem);
+    rsinfo->returnMode = SFRM_Materialize;
+    rsinfo->setResult  = tupstore;
+    rsinfo->setDesc    = tupdesc;
+    MemoryContextSwitchTo(oldcontext);
+
+    if (g_fb != NULL && cuvs_status_is_priv())
+    {
+        int16  used;
+        uint64 evictions;
+        Datum  values[GPU_FB_TABLE_NCOLS];
+        bool   nulls[GPU_FB_TABLE_NCOLS];
+
+        LWLockAcquire(&g_fb->lock, LW_SHARED);
+        used = g_fb->used_count;
+        evictions = g_fb->eviction_count;
+        LWLockRelease(&g_fb->lock);
+
+        memset(nulls, 0, sizeof(nulls));
+        values[0] = Int32GetDatum((int32) used);
+        values[1] = Int32GetDatum(CUVS_FB_SLOTS);
+        values[2] = Int64GetDatum((int64) evictions);
+        tuplestore_putvalues(tupstore, tupdesc, values, nulls);
     }
 
     return (Datum) 0;
