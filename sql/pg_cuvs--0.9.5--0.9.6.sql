@@ -142,4 +142,18 @@ COMMENT ON FUNCTION pg_cuvs_recover_ivfflat_cosine(regclass) IS
   'Superusers may pass NULL to recover all indexes in the current database; '
   'index owners may pass a specific index.';
 
+-- Reset retry backoff/attempts on failed/contaminated/unknown indexes and spawn background recovery.
+CREATE FUNCTION pg_cuvs_retry_ivfflat_cosine_recovery(target regclass DEFAULT NULL)
+RETURNS TABLE (
+    index_oid oid, index_name text, previous_state text, new_state text
+)
+AS 'MODULE_PATHNAME', 'pg_cuvs_retry_ivfflat_cosine_recovery'
+LANGUAGE C VOLATILE;
+COMMENT ON FUNCTION pg_cuvs_retry_ivfflat_cosine_recovery(regclass) IS
+  'Reset retry backoff and attempt counters for failed, contaminated, or unknown '
+  'IVFFlat cosine indexes and immediately spawn background audit or REINDEX '
+  'INDEX CONCURRENTLY without restarting PostgreSQL (requires '
+  'shared_preload_libraries = ''pg_cuvs''). Superusers may pass NULL to retry '
+  'all eligible indexes in the current database; index owners may pass a target.';
+
 SELECT pg_cuvs_init_ivfflat_cosine_audit();

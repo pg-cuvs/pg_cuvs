@@ -103,6 +103,7 @@ bool cuvs_test_ivfflat_worker_fail_after_ccnew = false;
 int  cuvs_test_ivfflat_recover_retry_ms = 0;
 int  cuvs_test_ivfflat_recover_lease_ms = 0;
 int  cuvs_test_ivfflat_recover_long_retry_ms = 0;
+int  cuvs_test_ivfflat_audit_delay_ms = 0;
 #endif
 
 static IvfCosShmem *g_ivf_shm = NULL;
@@ -926,7 +927,7 @@ cuvs_ivfflat_cosine_on_drop(Oid relid, Oid relam)
     /*
      * Defer state-table deletion to ivf_cos_flush_pending() (after_utility /
      * XACT_EVENT_PRE_COMMIT) so OAT_DROP never assigns a top-level XID before
-     * index_drop(..., concurrent=true) checks GetTopTransactionIdIfAny().
+     * index_drop(..., concurrent=true) checks GetTopTransactionIdIfAny()!
      */
     ivf_append_pending_oid(g_pending_drop, &g_pending_drop_n, relid);
 }
@@ -960,6 +961,8 @@ ivf_cos_flush_pending(void)
         return;
     }
 
+    /* Only flush drops whose pg_class entry is already gone (leaves DROP INDEX CONCURRENTLY
+     * Phase 1/2 entries queued until Phase 3 actually drops the relation). */
     if (g_pending_drop_n > 0) {
         int keep = 0;
         for (int i = 0; i < g_pending_drop_n; i++) {
@@ -997,6 +1000,7 @@ ivf_cos_flush_pending(void)
 
         ivf_cos_refresh_opclass_cache();
         if (OidIsValid(b_ivf_am) && ivf_cos_state_table_oids(&state_relid, &pk_oid) == IVF_EXT_READY) {
+            /* Clean up state rows for completed DROP INDEX / DROP TABLE / REINDEX CONCURRENTLY _ccold drops. */
             for (int i = 0; i < n_drop; i++) {
                 Oid oid = drop_copy[i];
                 if (oid == state_relid) continue;
@@ -1196,6 +1200,20 @@ ivf_cos_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
     }
 }
 
+static bool
+ivf_caller_can_createdb(void)
+{
+    HeapTuple tup;
+    bool ok = false;
+    if (superuser()) return true;
+    tup = SearchSysCache1(AUTHOID, ObjectIdGetDatum(GetUserId()));
+    if (HeapTupleIsValid(tup)) {
+        ok = ((Form_pg_authid) GETSTRUCT(tup))->rolcreatedb;
+        ReleaseSysCache(tup);
+    }
+    return ok;
+}
+
 void
 cuvs_ivfflat_cosine_before_utility(Node *parsetree, IvfUtilityTrack *track)
 {
@@ -1223,8 +1241,25 @@ cuvs_ivfflat_cosine_before_utility(Node *parsetree, IvfUtilityTrack *track)
             if (OidIsValid(dboid)) {
                 track->is_dropdb = true;
                 track->dropdb_oid = dboid;
+                if (superuser() || object_ownercheck(DatabaseRelationId, dboid, GetUserId()))
+                    ivf_cos_worker_signal_db_exit(dboid);
             }
         }
+    } else if (IsA(parsetree, CreatedbStmt) && IsTransactionState() && ivf_caller_can_createdb()) {
+        CreatedbStmt *cstmt = (CreatedbStmt *) parsetree;
+        const char *tpl_name = "template1";
+        ListCell *lc;
+        Oid tpl_oid;
+        foreach(lc, cstmt->options) {
+            DefElem *defel = lfirst_node(DefElem, lc);
+            if (strcmp(defel->defname, "template") == 0 && defel->arg != NULL) {
+                tpl_name = defGetString(defel);
+                break;
+            }
+        }
+        tpl_oid = get_database_oid(tpl_name, true);
+        if (OidIsValid(tpl_oid))
+            ivf_cos_worker_signal_db_exit(tpl_oid);
     }
 }
 
@@ -1300,106 +1335,86 @@ ivf_check_and_maybe_recover_inner(Oid idxoid)
     loc = idxrel->rd_locator;
     persistence = idxrel->rd_rel->relpersistence;
 
-    if (g_in_ddl_rebuild > 0) {
-        RelFileNumber row_relnum = InvalidRelFileNumber;
-        char row_status[32];
-        bool found = ivf_cos_state_table_read(state_relid, pk_oid, idxoid,
-                                              &row_relnum, row_status, sizeof(row_status),
-                                              NULL, NULL, NULL);
-        bool is_clean = (found && row_relnum == loc.relNumber && strcmp(row_status, "clean") == 0);
-        index_close(idxrel, AccessShareLock);
-        return !is_clean;
-    }
+    {
+        bool need_spawn = false;
+        uint8 spawn_mode = IVF_WORKER_REBUILD;
 
-    if (g_ivf_shm) {
-        IvfCosSlot *sl;
-        /* Fast shared-lock lookup first for CLEAN entries. */
-        ivf_cos_shm_lock(LW_SHARED);
-        sl = ivf_cos_shm_find_locked(&loc, false, false);
-        if (sl && sl->state == IVF_COS_CLEAN)
-            state = IVF_COS_CLEAN;
-        ivf_cos_shm_unlock();
-
-        if (state != IVF_COS_CLEAN) {
-            ivf_cos_shm_lock(LW_EXCLUSIVE);
-            sl = ivf_cos_shm_find_locked(&loc, false, false);
-            if (sl) {
-                state = sl->state;
-                if (state != IVF_COS_CLEAN) sl->excluded_plans++;
-            }
-            ivf_cos_shm_unlock();
+        if (g_in_ddl_rebuild > 0) {
+            /* Inside CLUSTER / VACUUM FULL / REPACK internal cost estimation:
+             * still exclude non-clean indexes, but do not spawn a background
+             * worker for the table this DDL is about to rebuild. */
+            RelFileNumber row_relnum = InvalidRelFileNumber;
+            char row_status[32];
+            bool found = ivf_cos_state_table_read(state_relid, pk_oid, idxoid,
+                                                  &row_relnum, row_status, sizeof(row_status),
+                                                  NULL, NULL, NULL);
+            bool is_clean = (found && row_relnum == loc.relNumber && strcmp(row_status, "clean") == 0);
+            index_close(idxrel, AccessShareLock);
+            return !is_clean;
         }
-    }
 
-    if (state == IVF_COS_EMPTY) {
-        RelFileNumber row_relnum = InvalidRelFileNumber;
-        char row_status[32];
-        bool found = ivf_cos_state_table_read(state_relid, pk_oid, idxoid,
-                                              &row_relnum, row_status, sizeof(row_status),
-                                              NULL, NULL, NULL);
-        if (found && row_relnum == loc.relNumber && strcmp(row_status, "clean") == 0)
-            state = IVF_COS_CLEAN;
-        else if (found && strcmp(row_status, "contaminated") == 0)
-            state = IVF_COS_CONTAMINATED;
-        else
-            state = IVF_COS_UNKNOWN;
+        if (g_ivf_shm)
+            state = ivf_cos_worker_check_existing_slot(idxoid, &loc, persistence, now,
+                                                       &need_spawn, &spawn_mode);
 
-        if (g_ivf_shm) {
-            char *qname = ivf_cos_rel_qname(idxrel);
-            IvfCosSlot *sl;
-            ivf_cos_shm_lock(LW_EXCLUSIVE);
-            sl = ivf_cos_shm_find_locked(&loc, true, state == IVF_COS_CLEAN);
-            if (!sl) {
-                if (state != IVF_COS_CLEAN) slot_overflow = true;
-            } else {
-                ivf_cos_shm_set_meta(sl, idxoid,
-                                     idxrel->rd_index ? idxrel->rd_index->indrelid : InvalidOid, qname);
-                ivf_cos_shm_set_state_locked(sl, state);
-                if (state != IVF_COS_CLEAN) {
-                    if (sl->detected_at == 0) sl->detected_at = now;
-                    sl->excluded_plans++;
-                    sl->needs_audit = (state == IVF_COS_UNKNOWN);
-                    if (sl->last_error[0] == '\0') {
-                        if (persistence == RELPERSISTENCE_TEMP)
-                            strlcpy(sl->last_error, "temporary index; run REINDEX INDEX or pg_cuvs_recover_ivfflat_cosine() in owning session",
-                                    sizeof(sl->last_error));
-                        else if (RecoveryInProgress())
-                            strlcpy(sl->last_error, "standby in recovery; excluded until audited/rebuilt on primary",
-                                    sizeof(sl->last_error));
-                        else
-                            strlcpy(sl->last_error, "excluded for exact results; run pg_cuvs_recover_ivfflat_cosine() or REINDEX INDEX CONCURRENTLY",
-                                    sizeof(sl->last_error));
-                    }
+        if (state == IVF_COS_EMPTY) {
+            RelFileNumber row_relnum = InvalidRelFileNumber;
+            char row_status[32];
+            bool found = ivf_cos_state_table_read(state_relid, pk_oid, idxoid,
+                                                  &row_relnum, row_status, sizeof(row_status),
+                                                  NULL, NULL, NULL);
+            if (found && row_relnum == loc.relNumber && strcmp(row_status, "clean") == 0)
+                state = IVF_COS_CLEAN;
+            else if (found && strcmp(row_status, "contaminated") == 0)
+                state = IVF_COS_CONTAMINATED;
+            else
+                state = IVF_COS_UNKNOWN;
+
+            if (g_ivf_shm) {
+                char *qname = ivf_cos_rel_qname(idxrel);
+                IvfCosSlot *sl;
+                ivf_cos_shm_lock(LW_EXCLUSIVE);
+                sl = ivf_cos_shm_find_locked(&loc, true, state == IVF_COS_CLEAN);
+                if (!sl) {
+                    if (state != IVF_COS_CLEAN) slot_overflow = true;
+                } else {
+                    ivf_cos_shm_set_meta(sl, idxoid,
+                                         idxrel->rd_index ? idxrel->rd_index->indrelid : InvalidOid, qname);
+                    if (state != IVF_COS_CLEAN)
+                        state = ivf_cos_worker_on_new_nonclean(sl, state, persistence, now,
+                                                               &need_spawn, &spawn_mode);
+                    else
+                        ivf_cos_shm_set_state_locked(sl, IVF_COS_CLEAN);
                 }
+                ivf_cos_shm_unlock();
+                pfree(qname);
+                if (state != IVF_COS_CLEAN && !slot_overflow &&
+                    pg_atomic_fetch_add_u64(&g_ivf_shm->generation, 1) == b_local_gen)
+                    b_local_gen++;
+            } else if (state != IVF_COS_CLEAN &&
+                       !ivf_warned_oid_once(b_warned_excl_oids, &b_warned_excl_n, 64, idxoid)) {
+                char *qname = ivf_cos_rel_qname(idxrel);
+                ereport(WARNING,
+                        (errmsg("pg_cuvs: IVFFlat cosine index \"%s\" is %s; excluding index path for exact results",
+                                RelationGetRelationName(idxrel), ivf_cos_state_name(state)),
+                         errhint("Add pg_cuvs to shared_preload_libraries and restart PostgreSQL, or run SELECT * FROM pg_cuvs_recover_ivfflat_cosine('%s'); or REINDEX INDEX CONCURRENTLY %s; inspect all excluded indexes via pg_cuvs_ivfflat_cosine_recovery_status().",
+                                 qname, qname)));
+                pfree(qname);
             }
-            ivf_cos_shm_unlock();
-            pfree(qname);
-            if (state != IVF_COS_CLEAN && !slot_overflow &&
-                pg_atomic_fetch_add_u64(&g_ivf_shm->generation, 1) == b_local_gen)
-                b_local_gen++;
         }
-    }
 
-    if (slot_overflow && state != IVF_COS_CLEAN && b_warned_overflow_db != MyDatabaseId) {
-        b_warned_overflow_db = MyDatabaseId;
-        ereport(WARNING,
-                (errmsg("pg_cuvs: IVFFlat cosine recovery slot table (%d slots) is full; keeping non-clean index \"%s\" excluded for exact results",
-                        IVF_COS_SLOTS, RelationGetRelationName(idxrel)),
-                 errhint("Run SELECT * FROM pg_cuvs_recover_ivfflat_cosine(); or REINDEX INDEX CONCURRENTLY on affected indexes.")));
-    } else if (state != IVF_COS_CLEAN &&
-               !ivf_warned_oid_once(b_warned_excl_oids, &b_warned_excl_n, 64, idxoid)) {
-        char *qname = ivf_cos_rel_qname(idxrel);
-        ereport(WARNING,
-                (errmsg("pg_cuvs: IVFFlat cosine index \"%s\" is %s; excluding index path for exact results",
-                        RelationGetRelationName(idxrel), ivf_cos_state_name(state)),
-                 errhint("Run SELECT * FROM pg_cuvs_recover_ivfflat_cosine('%s'); or REINDEX INDEX CONCURRENTLY %s; inspect all excluded indexes via pg_cuvs_ivfflat_cosine_recovery_status().",
-                         qname, qname)));
-        pfree(qname);
+        if (slot_overflow && state != IVF_COS_CLEAN && b_warned_overflow_db != MyDatabaseId) {
+            b_warned_overflow_db = MyDatabaseId;
+            ereport(WARNING,
+                    (errmsg("pg_cuvs: IVFFlat cosine recovery slot table (%d slots) is full; keeping non-clean index \"%s\" excluded for exact results without spawning background recovery",
+                            IVF_COS_SLOTS, RelationGetRelationName(idxrel)),
+                     errhint("Run SELECT * FROM pg_cuvs_recover_ivfflat_cosine(); or REINDEX INDEX CONCURRENTLY on affected indexes.")));
+        }
+        index_close(idxrel, AccessShareLock);
+        if (!slot_overflow) local_put(&loc, state);
+        if (need_spawn && g_ivf_shm) ivf_cos_spawn_worker(idxoid, &loc, spawn_mode);
+        return (state != IVF_COS_CLEAN && state != IVF_COS_EMPTY);
     }
-
-    index_close(idxrel, AccessShareLock);
-    if (!slot_overflow) local_put(&loc, state);
-    return (state != IVF_COS_CLEAN && state != IVF_COS_EMPTY);
 }
 
 /* Isolate planner hook errors via internal subtransaction; fail closed to excluded. */
@@ -2110,7 +2125,11 @@ cuvs_ivfflat_cosine_recover_init(void)
     DefineCustomIntVariable("cuvs.test_ivfflat_recover_long_retry_ms",
         "Test-only hook: override post-exhaustion long retry backoff in milliseconds (0 = 1 hour).",
         NULL, &cuvs_test_ivfflat_recover_long_retry_ms, 0, 0, 3600000, PGC_SUSET, 0, NULL, NULL, NULL);
+    DefineCustomIntVariable("cuvs.test_ivfflat_audit_delay_ms",
+        "Test-only hook: interruptible delay before each background audit batch in milliseconds (0 = none).",
+        NULL, &cuvs_test_ivfflat_audit_delay_ms, 0, 0, 60000, PGC_SIGHUP, 0, NULL, NULL, NULL);
 #endif
+    cuvs_ivfflat_cosine_worker_init_gucs();
     CacheRegisterRelcacheCallback(ivf_cos_relcache_inval, 0);
     CacheRegisterSyscacheCallback(RELNAMENSP, ivf_cos_relnamensp_inval, 0);
     RegisterXactCallback(ivf_cos_xact_callback, NULL);
