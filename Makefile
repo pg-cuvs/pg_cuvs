@@ -49,7 +49,7 @@ DATA           = sql/pg_cuvs--0.1.0.sql \
 MODULE_big     = pg_cuvs
 REGRESS        = smoke upgrade_path partial_preflight partial_preflight_hnsw cpu_fallback edge_cases cpu_hnsw_fallback build_hnsw build_hnsw_edge build_hnsw_halfvec build_hnsw_packing cover_insert_shift hnsw_insert_shift hnsw_layer_status hnsw_build_m hnsw_build_ef hnsw_source_conversion hnsw_source_maintenance hnsw_source_conversion_file pg_cuvs_hnsw metrics brute_force brute_force_after_extend brute_force_after_compact pg_cuvs_batch reloption_dir gc_orphans release_hardening pending_delta delta_recall build_params variable_dimension_build drop_subxact partition_prune filter_comparison prefilter_short_fill_guard ivfpq_smoke ivfpq_drop_release ivfpq_exact_rerank empty_build_stale truncate_write build_identity build_identity_legacy build_identity_hnsw cagra_streaming cagra_dynbatch cagra_search_params cagra_graph_degree auto_compact extend_vram_fallback stream_bf_recall fallback_stat vram_accounting build_lock flat_smoke transient_bf hw_profile routing_golden routing_golden_measured multi_vector daemon_uid_owner unordered_scan no_limit_order_by no_limit_continuation null_query_vector build_cap_partial rmm_pool large_k_cagra rls_short_list rls_big_k rls_exact_ip rls_expr_index rls_expr_index_session rls_gpu_paths rls_exact_pass rls_exact_metrics rls_stats_visibility rls_reset_circuit admission_reject admission_reject_sharded compact_graph_degree compact_width_notice delta_cache_same_second delta_tail_merge shard_write_lock shard_refill shard_unsupported ivfpq_unsupported ivfflat_export flat_ivfpq_reindex_rollback legacy_reindex_savepoint_retry
 REGRESS_OPTS   = --inputdir=test --outputdir=test
-REGRESS        += ivfflat_cosine_norm
+REGRESS        += ivfflat_cosine_norm ivfflat_cosine_audit
 
 # Tier-1 CI (CPU-reference shim, PGCUVS_CPU_SHIM=1) runs a SUBSET of REGRESS.
 # Excluded = tests the shim cannot/should not reproduce on CPU:
@@ -92,7 +92,7 @@ ISOLATION_GPU  = pg_cuvs_hnsw_cic_writes pg_cuvs_hnsw_source_cic_writes
 # PGXS only knows how to build .c → .o; the .cu → .o rule is custom,
 # but the resulting object MUST be listed in OBJS to be linked into the .so.
 OBJS           = src/pg_cuvs.o src/cuvs_ipc.o src/cuvs_util.o $(WRAPPER_OBJ) src/hnsw_export.o src/cuvs_hnsw_scan.o src/cuvs_hnsw_rls.o src/cuvs_hnsw_exact.o src/cuvs_rls.o src/cuvs_build_corpus.o src/pg_cuvs_compaction.o src/cuvs_status_text.o src/cuvs_peak_meter.o src/cuvs_cagra_pages.o src/cuvs_cagra_pending_search.o src/cuvs_cagra_fold_worker.o src/cuvs_cover_admin.o src/cuvs_cover_reach_pg.o src/cuvs_cover_insert.o src/cuvs_cover_scan.o src/cuvs_cover_recert.o src/cuvs_cover_worker.o src/cuvs_cover_verify.o
-OBJS           += src/cuvs_cagra_history.o src/cuvs_cagra_resident_supply.o src/ivfflat_export.o src/cuvs_replay_digest.o
+OBJS           += src/cuvs_cagra_history.o src/cuvs_cagra_resident_supply.o src/ivfflat_export.o src/ivfflat_cosine_audit.o src/cuvs_replay_digest.o
 
 # nvcc settings (Phase 1: brute-force only; CAGRA added later)
 NVCC          ?= nvcc
@@ -2349,3 +2349,34 @@ test-unit: test-fold-prefix
 test-fold-prefix:
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -I src test/unit/test_fold_prefix.cpp -lpthread -o $@
 	./$@
+
+# IVFFlat cosine audit, exclusion, pg_upgrade, dump/restore, and recovery
+# integration suite (CPU shim; private per-run overlay, no root needed).
+# PROD_SO, HOOKS_SO, and DAEMON_BIN may be overridden; when omitted they are
+# built automatically from the current tree.
+.PHONY: test-ivfflat-cosine-auto-recover
+test-ivfflat-cosine-auto-recover: all server
+	@set -eu; \
+	stage=$$(mktemp -d "$${TMPDIR:-/tmp}/pgcuvs-autorec-stage-XXXXXX"); \
+	trap 'rm -rf "$$stage"' EXIT; \
+	prod_so="$(PROD_SO)"; \
+	if [ -z "$$prod_so" ]; then cp ./pg_cuvs.so "$$stage/pg_cuvs_prod.so"; prod_so="$$stage/pg_cuvs_prod.so"; fi; \
+	daemon_bin="$(DAEMON_BIN)"; \
+	if [ -z "$$daemon_bin" ]; then daemon_bin="$$(pwd)/pg_cuvs_server"; fi; \
+	hooks_so="$(HOOKS_SO)"; \
+	if [ -z "$$hooks_so" ]; then \
+		mkdir -p "$$stage/hooks_src"; \
+		cp -a src sql Makefile pg_cuvs.control "$$stage/hooks_src/"; \
+		rm -f "$$stage/hooks_src/src/"*.o "$$stage/hooks_src/src/"*.bc "$$stage/hooks_src/pg_cuvs.so"; \
+		$(MAKE) -C "$$stage/hooks_src" PG_CONFIG="$(PG_CONFIG)" PGCUVS_CPU_SHIM="$(PGCUVS_CPU_SHIM)" \
+			$(if $(CUVS_PAGE_FORMAT),CUVS_PAGE_FORMAT="$(CUVS_PAGE_FORMAT)") CUVS_TEST_HOOKS=1 with_llvm=no all >/dev/null; \
+		hooks_so="$$stage/hooks_src/pg_cuvs.so"; \
+	fi; \
+	python3 -B test/unit/test_ivfflat_cosine_auto_recover.py \
+		--pg-bin "$$($(PG_CONFIG) --bindir)" \
+		--prod-so "$$prod_so" \
+		--hooks-so "$$hooks_so" \
+		--daemon-bin "$$daemon_bin" \
+		--sql-dir "$$(pwd)/sql" \
+		--control "$$(pwd)/pg_cuvs.control" \
+		$(if $(AUTO_RECOVER_OUT),--output $(AUTO_RECOVER_OUT))

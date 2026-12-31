@@ -72,3 +72,74 @@ COMMENT ON FUNCTION pg_cuvs_gpu_fallback_table_stats() IS
   'table backing pg_stat_gpu_fallback. Returns one row to superusers and members '
   'of pg_monitor or pg_read_all_stats, and zero rows to other roles (or when '
   'pg_cuvs is not in shared_preload_libraries).';
+
+-- Persistent audit state for IVFFlat cosine indexes (zero index page reads in planner).
+CREATE TABLE pg_cuvs_ivfflat_cosine_state (
+    index_oid oid PRIMARY KEY, relfilenode oid NOT NULL,
+    status text NOT NULL CHECK (status IN ('clean', 'contaminated', 'recovered')),
+    audited_at timestamptz NOT NULL DEFAULT now(),
+    rebuild_in_progress boolean NOT NULL DEFAULT false,
+    pre_invalid_oids oid[] NOT NULL DEFAULT '{}'::oid[]
+);
+COMMENT ON TABLE pg_cuvs_ivfflat_cosine_state IS
+  'Persistent per-index audit state for pgvector IVFFlat vector_cosine_ops and '
+  'halfvec_cosine_ops indexes, registered with pg_extension_config_dump so '
+  'pg_upgrade preserves audit state across upgrades.';
+REVOKE ALL ON TABLE pg_cuvs_ivfflat_cosine_state FROM PUBLIC;
+GRANT SELECT ON TABLE pg_cuvs_ivfflat_cosine_state TO pg_monitor;
+SELECT pg_catalog.pg_extension_config_dump('pg_cuvs_ivfflat_cosine_state', '');
+
+CREATE FUNCTION pg_cuvs_init_ivfflat_cosine_audit()
+RETURNS void
+AS 'MODULE_PATHNAME', 'pg_cuvs_init_ivfflat_cosine_audit'
+LANGUAGE C VOLATILE;
+COMMENT ON FUNCTION pg_cuvs_init_ivfflat_cosine_audit() IS
+  'Superuser-only complete entry-page audit of existing IVFFlat cosine indexes '
+  'in the current database, recording results in pg_cuvs_ivfflat_cosine_state. '
+  'Invoked automatically by CREATE EXTENSION and ALTER EXTENSION UPDATE.';
+REVOKE ALL ON FUNCTION pg_cuvs_init_ivfflat_cosine_audit() FROM PUBLIC;
+
+-- Read-only audit of IVFFlat cosine indexes (detects unnormalized / zero-norm entries).
+CREATE FUNCTION pg_cuvs_audit_ivfflat_cosine(target regclass DEFAULT NULL)
+RETURNS TABLE (
+    index_oid oid, index_name text, opclass text, relfilenode oid,
+    needs_reindex boolean, pages_scanned bigint, tuples_scanned bigint,
+    non_unit_tuples bigint, zero_norm_tuples bigint
+)
+AS 'MODULE_PATHNAME', 'pg_cuvs_audit_ivfflat_cosine'
+LANGUAGE C VOLATILE;
+COMMENT ON FUNCTION pg_cuvs_audit_ivfflat_cosine(regclass) IS
+  'Read-only audit of pgvector IVFFlat vector_cosine_ops and halfvec_cosine_ops '
+  'indexes in the current database (or one specified index). Scans all entry '
+  'pages and flags indexes storing unnormalized or zero-norm vectors. Never '
+  'modifies index pages or triggers rebuilds.';
+
+-- Observability for IVFFlat cosine state, planner path exclusion, and recovery.
+CREATE FUNCTION pg_cuvs_ivfflat_cosine_recovery_status()
+RETURNS TABLE (
+    db_oid oid, index_oid oid, index_name text, relfilenode oid,
+    state text, excluded_plans bigint, pages_scanned bigint, attempts integer,
+    detected_at timestamptz, rebuild_started_at timestamptz,
+    recovered_at timestamptz, last_error text
+)
+AS 'MODULE_PATHNAME', 'pg_cuvs_ivfflat_cosine_recovery_status'
+LANGUAGE C VOLATILE;
+COMMENT ON FUNCTION pg_cuvs_ivfflat_cosine_recovery_status() IS
+  'Per-relfilenode status of IVFFlat cosine normalization verification, planner '
+  'path exclusion, and recovery. Superusers and pg_monitor see every database; '
+  'other roles see only indexes they own or can SELECT in the current database.';
+
+-- Manual synchronous audit and REINDEX INDEX recovery for unverified or contaminated indexes.
+CREATE FUNCTION pg_cuvs_recover_ivfflat_cosine(target regclass DEFAULT NULL)
+RETURNS TABLE (
+    index_oid oid, index_name text, action text, detail text
+)
+AS 'MODULE_PATHNAME', 'pg_cuvs_recover_ivfflat_cosine'
+LANGUAGE C VOLATILE;
+COMMENT ON FUNCTION pg_cuvs_recover_ivfflat_cosine(regclass) IS
+  'Audit and synchronously rebuild unverified or contaminated IVFFlat cosine '
+  'indexes via REINDEX INDEX, recording the resulting relfilenode as clean. '
+  'Superusers may pass NULL to recover all indexes in the current database; '
+  'index owners may pass a specific index.';
+
+SELECT pg_cuvs_init_ivfflat_cosine_audit();
