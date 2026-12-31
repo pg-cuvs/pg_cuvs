@@ -243,6 +243,12 @@ typedef struct CuvsExtraSearchReply {
 #define CUVS_PAGE_SLOT_INVALID UINT64_MAX
 #define CUVS_PAGE_BUILD_DEFER_LEGACY 1U
 #define CUVS_PAGE_SEARCH_MAX_K 4000
+/* Per-RPC query cap for page-format search opcodes (inline UDS reply).
+ * Larger SQL batches up to cuvs.max_batch_queries are split into balanced
+ * chunks of at most this size in pg_cuvs.c so daemon/backend allocations,
+ * UDS reply bursts, and g_index_mutex hold time stay bounded without
+ * changing IPC protocol v6. */
+#define CUVS_PAGE_SEARCH_MAX_QUERIES 1024
 /* The resident cursor can continue pending ranks independently of the
  * supported cuVS CAGRA kernel output width for its base graph. */
 #define CUVS_PAGE_RESIDENT_BASE_MAX_K 1024U

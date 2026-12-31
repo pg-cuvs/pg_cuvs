@@ -355,7 +355,7 @@ meets an insert of the later one.
 
 ## 8. Upgrading pgvector 0.8.x to 1.0.x
 
-pgvector 1.0.0 keeps the `HNSW_VERSION = 1` and `IVFFLAT_VERSION = 1` on-disk page and tuple layouts unchanged, so existing `pg_cuvs_hnsw` and `pg_cuvs_build_ivfflat` indexes do not require `REINDEX` solely for pgvector 1.0 compatibility. However, pgvector 1.0 changes two search defaults that `pg_cuvs` inherits directly (see `docs/reference.md` § *pgvector 1.0 default search behavior*):
+pgvector 1.0.0 keeps the `HNSW_VERSION = 1` and `IVFFLAT_VERSION = 1` on-disk page and tuple layouts unchanged, so existing `pg_cuvs_hnsw` and non-cosine (`l2`/`ip`/`hamming`) `pg_cuvs_build_ivfflat` indexes do not require `REINDEX` solely for pgvector 1.0 compatibility. **Exception for pre-fix cosine IVFFlat exports:** existing `vector_cosine_ops` and `halfvec_cosine_ops` indexes created with `pg_cuvs_build_ivfflat` before the cosine normalization fix retain unnormalized stored vectors (and any zero-norm entries), which can mis-rank results and mix with normalized post-`INSERT` rows written by `pgvector`; run `REINDEX INDEX <schema>.<index_name>;` (or drop and recreate with `pg_cuvs_build_ivfflat`) on those cosine indexes. In addition, pgvector 1.0 changes two search defaults that `pg_cuvs` inherits directly (see `docs/reference.md` § *pgvector 1.0 default search behavior*):
 
 1. **Inherited defaults for user queries (`pg_cuvs_hnsw` and `pg_cuvs_build_ivfflat`)**:
    - `pg_cuvs_hnsw` delegated scans (`LEGACY`, `OFF`, or `CERTIFIED` with `ledger_keys = 0`) inherit `hnsw.iterative_scan = strict_order`.

@@ -335,6 +335,8 @@ ivf_scan_grow(IvfScanState *st, int dim)
     st->cap = new_cap;
 }
 
+static Datum ivf_make_center_datum(IvfFormatKind fmt, const float *ctr, int dim, Size *out_size);
+
 static void
 ivf_scan_callback(Relation index, ItemPointer tid, Datum *values, bool *isnull,
                   bool tupleIsAlive, void *state)
@@ -405,16 +407,34 @@ ivf_scan_callback(Relation index, ItemPointer tid, Datum *values, bool *isnull,
         double n2 = 0.0;
         for (int j = 0; j < d; j++)
             n2 += (double) dst[j] * (double) dst[j];
-        if (n2 > 0.0)
+        /* Match pgvector ivfbuild.c / ivfutils.c (l2_normalize / halfvec_l2_normalize):
+         * skip zero-norm vectors (norm <= 0) and store L2-normalized vectors in
+         * entry tuples because ivfflat cosine scans rank stored tuples with
+         * *_negative_inner_product. Divide each element by double norm (matching
+         * pgvector's ax[i] / norm) rather than multiplying by (float)(1.0 / norm),
+         * which overflows to +Inf for denormal-scale norms below ~2.9e-39. Free
+         * the detoasted copy first so scan_cxt holds at most two copies per row
+         * (st->vecs plus the normalized datum) and never leaks on zero-norm rows. */
+        pfree(detoasted);
         {
-            float inv = (float) (1.0 / sqrt(n2));
+            double norm = sqrt(n2);
+            Size   nsz = 0;
+            if (!(norm > 0.0))
+            {
+                MemoryContextSwitchTo(old);
+                return;
+            }
             for (int j = 0; j < d; j++)
-                dst[j] *= inv;
+                dst[j] = (float) ((double) dst[j] / norm);
+            st->rows[st->n_rows].tid = *tid;
+            st->rows[st->n_rows].datum = ivf_make_center_datum(st->spec->fmt, dst, d, &nsz);
         }
     }
-
-    st->rows[st->n_rows].tid = *tid;
-    st->rows[st->n_rows].datum = PointerGetDatum(detoasted);
+    else
+    {
+        st->rows[st->n_rows].tid = *tid;
+        st->rows[st->n_rows].datum = PointerGetDatum(detoasted);
+    }
     st->n_rows++;
     MemoryContextSwitchTo(old);
 }

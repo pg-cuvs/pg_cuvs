@@ -230,8 +230,9 @@ executor (cuvs_gettuple)            daemon (handle_search)
 New plans use cost gates to choose a CPU path when an index is stale or unavailable.
 An already started scan receiving `STALE` raises SQLSTATE `55000`; it does not
 switch executor nodes or return an empty success. Other daemon errors and query
-cancellation follow their error/interrupt paths. Plan-time fallback is visible
-in `pg_stat_gpu_fallback`; daemon replies are recorded in `pg_stat_gpu_search`.
+cancellation follow their error/interrupt paths. Plan-time and execution-time
+CPU fallbacks are visible in `pg_stat_gpu_fallback`; daemon replies are
+recorded in `pg_stat_gpu_search`.
 
 ---
 
@@ -630,6 +631,8 @@ Non-obvious choices a reader will otherwise rediscover the hard way. Rationale i
   sibling directory; the default is kept to avoid breaking existing setups.
 - **The daemon has no catalog access**, so orphan artifacts (daemon-down DROP, DROP DATABASE) are
   reconciled by `pg_cuvs_gc_orphans()` / startup checks (ADR-046) rather than prevented.
-- **Fallback is not a daemon-visible counter.** Plan-time CPU routing shows up only in
-  `pg_stat_gpu_fallback`; treat it as a relative pressure signal (the cost hook can run more than
-  once per query), not an exact query count.
+- **Fallback is not a daemon-visible counter.** Plan-time CPU routing and execution-time
+  exact-search fallbacks (including page-format `pg_cuvs_batch_search` / `cuvs_filtered_knn`
+  exact heap search) show up only in `pg_stat_gpu_fallback`; treat plan-time counts as a
+  relative pressure signal (the cost hook can run more than once per query), not an exact
+  query count.

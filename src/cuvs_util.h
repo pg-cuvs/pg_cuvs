@@ -943,6 +943,26 @@ cuvs_cagra_degree_searchable(int64_t graph_degree, uint32_t itopk_size, uint32_t
     return sm_count <= 0 || (uint64_t) n_queries >= 2u * (uint64_t) sm_count;
 }
 
+/* Split nq queries into the fewest balanced chunks of at most max_chunk
+ * queries each. Balancing avoids a tiny tail chunk (e.g. 1025 -> 513 + 512
+ * instead of 1024 + 1) so wide CAGRA graphs (graph_degree > 224) stay above
+ * 2 * sm_count on every chunk and GPU occupancy stays even. */
+static inline int
+cuvs_batch_chunk_count(int nq, int max_chunk)
+{
+    if (nq <= 0 || max_chunk <= 0)
+        return 0;
+    return (nq + max_chunk - 1) / max_chunk;
+}
+
+static inline int
+cuvs_batch_chunk_size(int nq, int nchunks, int chunk_idx)
+{
+    if (nq <= 0 || nchunks <= 0 || chunk_idx < 0 || chunk_idx >= nchunks)
+        return 0;
+    return nq / nchunks + (chunk_idx < (nq % nchunks) ? 1 : 0);
+}
+
 /* ----------------------------------------------------------------
  * Phase 3L-9 / #160: micro-batch grouping (pure, daemon + test).
  *

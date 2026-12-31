@@ -6,6 +6,7 @@
 #include "utils/plancache.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
+#include "pgstat.h"
 #include "cuvs_hnsw_exact.h"
 #include "cuvs_hnsw_scan.h"
 #include "cuvs_cover_worker.h"
@@ -17,6 +18,21 @@
 
 static bool force_exact = false;
 static IndexAmRoutine delegate;
+
+/* Count one index search when bypassing pgvector's amgettuple (exact mode or
+ * early merge fallback). Delegated graph and merge paths delegate counting to
+ * pgvector's hnswgettuple(), with a PG 18+ nsearches guard for pgvector
+ * 0.8.0/0.8.1 which increment pgstat_count_index_scan() but not
+ * scan->instrument->nsearches. */
+static inline void
+cuvs_hnsw_count_scan(IndexScanDesc scan)
+{
+    pgstat_count_index_scan(scan->indexRelation);
+#if PG_VERSION_NUM >= 180000
+    if (scan->instrument)
+        scan->instrument->nsearches++;
+#endif
+}
 
 int
 cuvs_hnsw_iterative_scan_pin_off(void)
@@ -47,6 +63,7 @@ typedef struct CuvsHnswScanState {
     void *original_opaque;
     CuvsHnswExact *exact;
     bool exact_mode;
+    bool counted;               /* true once first delegated amgettuple ran this rescan */
     /* (only for an index of the new handler symbol) */
     bool cover;                 /* the index has a cover descriptor */
     bool merge_mode;            /* CERTIFIED: rank the ANN answers together with every ledger key, exactly */
@@ -287,6 +304,7 @@ cover_build_merge(IndexScanDesc scan, CuvsHnswScanState *state)
         /* the descriptor changed or the ledger cannot be read: rank the whole heap, which is always right */
         MemoryContextSwitchTo(previous);
         cover_notice(scan->indexRelation, "its ledger could not be read (a damaged page or key)", false);
+        cuvs_hnsw_count_scan(scan);
         state->exact = cuvs_hnsw_exact_begin_cover(scan);
         return;
     }
@@ -295,6 +313,10 @@ cover_build_merge(IndexScanDesc scan, CuvsHnswScanState *state)
      * default strict_order does not expand the merge candidate set up to
      * hnsw.max_scan_tuples (20,000), while preserving the caller's GUC. */
     nestlevel = cuvs_hnsw_iterative_scan_pin_off();
+#if PG_VERSION_NUM >= 180000
+    {
+        uint64 nsearches_before = scan->instrument ? scan->instrument->nsearches : 0;
+#endif
     scan->opaque = state->original_opaque;
     PG_TRY();
     {
@@ -313,6 +335,12 @@ cover_build_merge(IndexScanDesc scan, CuvsHnswScanState *state)
         scan->opaque = state;
     }
     PG_END_TRY();
+#if PG_VERSION_NUM >= 180000
+        /* pgvector 0.8.0/0.8.1 count idx_scan but not instrument->nsearches. */
+        if (scan->instrument && scan->instrument->nsearches == nsearches_before)
+            scan->instrument->nsearches++;
+    }
+#endif
     nall = nann + nledger;
     all = MemoryContextAllocHuge(cxt, (nall ? nall : 1) * sizeof(ItemPointerData));
     if (nann)
@@ -338,6 +366,7 @@ cover_rescan(IndexScanDesc scan, ScanKey keys, int nkeys,
         cuvs_hnsw_exact_end(state->exact);
         state->exact = NULL;
     }
+    state->counted = false;
     /* With the setting on, a scan either runs exactly or fails. A scan that was
      * planned before the setting changed may be one that exact mode never plans
      * (security barrier, row-level security); it must not fall back to approximate
@@ -399,8 +428,10 @@ cover_next(IndexScanDesc scan, ScanDirection direction)
         if (!state->exact) {
             if (state->merge_mode)
                 cover_build_merge(scan, state);
-            else
+            else {
+                cuvs_hnsw_count_scan(scan);
                 state->exact = cuvs_hnsw_exact_begin_cover(scan);
+            }
         }
         found = cuvs_hnsw_exact_next(state->exact, &scan->xs_heaptid, &distance, &isnull);
         if (found) {
@@ -412,6 +443,11 @@ cover_next(IndexScanDesc scan, ScanDirection direction)
         return found;
     }
 
+#if PG_VERSION_NUM >= 180000
+    {
+        bool check_nsearches = !state->counted && scan->instrument != NULL;
+        uint64 nsearches_before = check_nsearches ? scan->instrument->nsearches : 0;
+#endif
     scan->opaque = state->original_opaque;
     PG_TRY();
     {
@@ -423,6 +459,16 @@ cover_next(IndexScanDesc scan, ScanDirection direction)
         scan->opaque = state;
     }
     PG_END_TRY();
+#if PG_VERSION_NUM >= 180000
+        /* pgvector 0.8.0/0.8.1 do not increment scan->instrument->nsearches;
+         * fill it in once per rescan if pgvector left it unchanged. */
+        if (check_nsearches) {
+            state->counted = true;
+            if (scan->instrument->nsearches == nsearches_before)
+                scan->instrument->nsearches++;
+        }
+    }
+#endif
     return found;
 }
 

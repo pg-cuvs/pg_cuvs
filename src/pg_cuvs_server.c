@@ -23337,7 +23337,7 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
         request.resume_count != 0 || request.resume_distance != 0 ||
         request.reserved != 0 || cmd->dim == 0 || cmd->dim > 65535 ||
         cmd->k == 0 || cmd->k > CUVS_PAGE_SEARCH_MAX_K || cmd->search_mode > 1 || cmd->bf_precision > 1 ||
-        cmd->n_vecs < 1 || cmd->n_vecs > 1024 || batch != (cmd->n_vecs > 1) ||
+        cmd->n_vecs < 1 || cmd->n_vecs > CUVS_PAGE_SEARCH_MAX_QUERIES || batch != (cmd->n_vecs > 1) ||
         request.n_slots == 0 || request.n_slots > INT32_MAX ||
         (filtered ? cmd->n_filter_tids != (request.n_slots + 31) / 32 ||
                     cmd->use_prefilter > CUVS_PAGE_FILTER_STREAM :
@@ -23442,7 +23442,9 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
                                        &filter_mode, &short_fill_retried) :
             page_graph_search(graph, cmd, vectors, nq, k, NULL, raw);
 
-        reply.status = rc == 0 ? CUVS_STATUS_OK : CUVS_STATUS_OOM_FALLBACK;
+        reply.status = rc == 0 ? CUVS_STATUS_OK :
+            rc == CUVS_SEARCH_FAILED_GRAPH_DEGREE ? CUVS_STATUS_GRAPH_DEGREE :
+            CUVS_STATUS_OOM_FALLBACK;
         if (rc == 0)
         {
             graph->last_use = ++g_page_access;
@@ -23484,6 +23486,8 @@ handle_page_search(int client_fd, const CuvsCmdFrame *cmd)
         }
         else
             record_page_search_stat(graph, cmd, reply.status, 0, 0,
+                                    reply.status == CUVS_STATUS_GRAPH_DEGREE ?
+                                    "page graph_degree above GPU search width" :
                                     "page search failed on the GPU");
     }
     pthread_mutex_unlock(&g_index_mutex);
@@ -25752,7 +25756,8 @@ handle_page_overlay_search(int client_fd, const CuvsCmdFrame *cmd)
         goto done;
     reply.status = CUVS_STATUS_ERROR;
     if (cmd->k == 0 || cmd->k > CUVS_PAGE_SEARCH_MAX_K ||
-        (resident && cmd->k > CUVS_PAGE_RESIDENT_BASE_MAX_K) || cmd->n_vecs < 1 || cmd->n_vecs > 1024 ||
+        (resident && cmd->k > CUVS_PAGE_RESIDENT_BASE_MAX_K) || cmd->n_vecs < 1 ||
+        cmd->n_vecs > CUVS_PAGE_SEARCH_MAX_QUERIES ||
         batch != (cmd->n_vecs > 1) || cmd->search_mode > 1 || cmd->bf_precision > 1)
         goto done;
     progress.daemon_id = g_page_daemon_id;
