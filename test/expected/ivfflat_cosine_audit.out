@@ -11,6 +11,12 @@ SHOW cuvs.ivfflat_cosine_auto_recover;
  on
 (1 row)
 
+SHOW cuvs.ivfflat_cosine_max_workers;
+ cuvs.ivfflat_cosine_max_workers 
+---------------------------------
+ 2
+(1 row)
+
 -- State table must be registered with pg_extension_config_dump for pg_upgrade.
 SELECT 'pg_cuvs_ivfflat_cosine_state'::regclass::oid = ANY(extconfig) AS state_dumped_on_upgrade
 FROM pg_extension
@@ -98,12 +104,19 @@ FROM pg_cuvs_audit_ivfflat_cosine('ivf_aud_vec_nat'::regclass);
  public.ivf_aud_vec_nat | vector_cosine_ops | f             |               0 |                0
 (1 row)
 
--- Manual recovery SRF on an already-clean index reports already_clean
+-- Manual recovery and background retry SRFs on an already-clean index report already_clean / clean
 SELECT index_name, action
 FROM pg_cuvs_recover_ivfflat_cosine('ivf_aud_vec_nat'::regclass);
        index_name       |    action     
 ------------------------+---------------
  public.ivf_aud_vec_nat | already_clean
+(1 row)
+
+SELECT index_name, previous_state, new_state
+FROM pg_cuvs_retry_ivfflat_cosine_recovery('ivf_aud_vec_nat'::regclass);
+       index_name       | previous_state | new_state 
+------------------------+----------------+-----------
+ public.ivf_aud_vec_nat | clean          | clean
 (1 row)
 
 -- Non-cosine / non-index rejection
@@ -114,6 +127,8 @@ SELECT * FROM pg_cuvs_audit_ivfflat_cosine('ivf_aud_vec'::regclass);
 ERROR:  "ivf_aud_vec" is not an index
 SELECT * FROM pg_cuvs_recover_ivfflat_cosine('ivf_aud_vec_l2'::regclass);
 ERROR:  pg_cuvs_recover_ivfflat_cosine: index must use ivfflat vector_cosine_ops or halfvec_cosine_ops
+SELECT * FROM pg_cuvs_retry_ivfflat_cosine_recovery('ivf_aud_vec_l2'::regclass);
+ERROR:  pg_cuvs_retry_ivfflat_cosine_recovery: index must use ivfflat vector_cosine_ops or halfvec_cosine_ops
 \set ON_ERROR_STOP on
 -- Querying clean native & exported indexes uses Index Scan with 0 exclusions / 0 rebuild attempts
 SET enable_seqscan = off;
@@ -178,6 +193,10 @@ SELECT * FROM pg_cuvs_recover_ivfflat_cosine('ivf_aud_vec_nat'::regclass);
 ERROR:  must be owner of index ivf_aud_vec_nat
 SELECT * FROM pg_cuvs_recover_ivfflat_cosine();
 ERROR:  must be superuser to run pg_cuvs_recover_ivfflat_cosine() across all indexes
+SELECT * FROM pg_cuvs_retry_ivfflat_cosine_recovery('ivf_aud_vec_nat'::regclass);
+ERROR:  must be owner of index ivf_aud_vec_nat
+SELECT * FROM pg_cuvs_retry_ivfflat_cosine_recovery();
+ERROR:  must be superuser to run pg_cuvs_retry_ivfflat_cosine_recovery() across all indexes
 SET cuvs.ivfflat_cosine_auto_recover = off;
 ERROR:  permission denied to set parameter "cuvs.ivfflat_cosine_auto_recover"
 SELECT pg_cuvs_init_ivfflat_cosine_audit();

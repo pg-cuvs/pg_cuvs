@@ -8,6 +8,7 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_cuvs;
 
 SHOW cuvs.ivfflat_cosine_auto_recover;
+SHOW cuvs.ivfflat_cosine_max_workers;
 
 -- State table must be registered with pg_extension_config_dump for pg_upgrade.
 SELECT 'pg_cuvs_ivfflat_cosine_state'::regclass::oid = ANY(extconfig) AS state_dumped_on_upgrade
@@ -67,15 +68,18 @@ ORDER BY index_name;
 SELECT index_name, opclass, needs_reindex, non_unit_tuples, zero_norm_tuples
 FROM pg_cuvs_audit_ivfflat_cosine('ivf_aud_vec_nat'::regclass);
 
--- Manual recovery SRF on an already-clean index reports already_clean
+-- Manual recovery and background retry SRFs on an already-clean index report already_clean / clean
 SELECT index_name, action
 FROM pg_cuvs_recover_ivfflat_cosine('ivf_aud_vec_nat'::regclass);
+SELECT index_name, previous_state, new_state
+FROM pg_cuvs_retry_ivfflat_cosine_recovery('ivf_aud_vec_nat'::regclass);
 
 -- Non-cosine / non-index rejection
 \set ON_ERROR_STOP off
 SELECT * FROM pg_cuvs_audit_ivfflat_cosine('ivf_aud_vec_l2'::regclass);
 SELECT * FROM pg_cuvs_audit_ivfflat_cosine('ivf_aud_vec'::regclass);
 SELECT * FROM pg_cuvs_recover_ivfflat_cosine('ivf_aud_vec_l2'::regclass);
+SELECT * FROM pg_cuvs_retry_ivfflat_cosine_recovery('ivf_aud_vec_l2'::regclass);
 \set ON_ERROR_STOP on
 
 -- Querying clean native & exported indexes uses Index Scan with 0 exclusions / 0 rebuild attempts
@@ -112,6 +116,8 @@ WHERE index_name LIKE '%ivf_aud_%';
 SELECT * FROM pg_cuvs_audit_ivfflat_cosine('ivf_aud_vec_nat'::regclass);
 SELECT * FROM pg_cuvs_recover_ivfflat_cosine('ivf_aud_vec_nat'::regclass);
 SELECT * FROM pg_cuvs_recover_ivfflat_cosine();
+SELECT * FROM pg_cuvs_retry_ivfflat_cosine_recovery('ivf_aud_vec_nat'::regclass);
+SELECT * FROM pg_cuvs_retry_ivfflat_cosine_recovery();
 SET cuvs.ivfflat_cosine_auto_recover = off;
 SELECT pg_cuvs_init_ivfflat_cosine_audit();
 SELECT count(*) FROM pg_cuvs_ivfflat_cosine_state;

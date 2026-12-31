@@ -60,6 +60,12 @@ enum IvfAuditOutcome {
     IVF_AUDIT_UNREADABLE = 2
 };
 
+enum IvfWorkerMode {
+    IVF_WORKER_REBUILD = 0,
+    IVF_WORKER_AUDIT = 1,
+    IVF_WORKER_CLEANUP = 2
+};
+
 typedef struct {
     int64 pages, tuples, non_unit, zero_norm;
 } IvfAuditCounts;
@@ -112,6 +118,19 @@ extern Datum pg_cuvs_init_ivfflat_cosine_audit(PG_FUNCTION_ARGS);
 extern Datum pg_cuvs_audit_ivfflat_cosine(PG_FUNCTION_ARGS);
 extern Datum pg_cuvs_ivfflat_cosine_recovery_status(PG_FUNCTION_ARGS);
 extern Datum pg_cuvs_recover_ivfflat_cosine(PG_FUNCTION_ARGS);
+extern Datum pg_cuvs_retry_ivfflat_cosine_recovery(PG_FUNCTION_ARGS);
+
+/* Background audit & recovery worker entrypoints (ivfflat_cosine_worker.c) */
+extern void  cuvs_ivfflat_cosine_worker_init_gucs(void);
+extern uint8 ivf_cos_worker_check_existing_slot(Oid idxoid, const RelFileLocator *loc,
+                                                char persistence, TimestampTz now,
+                                                bool *need_spawn, uint8 *spawn_mode);
+extern uint8 ivf_cos_worker_on_new_nonclean(IvfCosSlot *sl, uint8 initial_state,
+                                            char persistence, TimestampTz now,
+                                            bool *need_spawn, uint8 *spawn_mode);
+extern void  ivf_cos_spawn_worker(Oid idxoid, const RelFileLocator *loc, uint8 mode);
+extern void  ivf_cos_worker_signal_db_exit(Oid target_db);
+extern PGDLLEXPORT void cuvs_ivfflat_cosine_recover_worker_main(Datum main_arg);
 
 /* Shared helpers exported by ivfflat_cosine_audit.c */
 extern IvfCosShmem *ivf_cos_shm(void);
@@ -148,6 +167,7 @@ extern bool cuvs_test_ivfflat_worker_fail_after_ccnew;
 extern int  cuvs_test_ivfflat_recover_retry_ms;
 extern int  cuvs_test_ivfflat_recover_lease_ms;
 extern int  cuvs_test_ivfflat_recover_long_retry_ms;
+extern int  cuvs_test_ivfflat_audit_delay_ms;
 #endif
 
 #endif /* IVFFLAT_COSINE_RECOVER_H */
