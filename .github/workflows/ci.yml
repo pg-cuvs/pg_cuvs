@@ -384,6 +384,13 @@ jobs:
           psql -d postgres -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS vector; CREATE EXTENSION IF NOT EXISTS pg_cuvs;"
           make $PAGE_MAKE_FLAGS test-hnsw-exact-pg HNSW_EXACT_USER="$USER" HNSW_EXACT_DATADIR=/var/lib/postgresql/16/main
 
+      - name: IVFFlat cosine audit, exclusion, and recovery (CPU shim)
+        if: matrix.make_flags == ''
+        timeout-minutes: 15
+        run: |
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          make $PAGE_MAKE_FLAGS PGCUVS_CPU_SHIM=1 with_llvm=no test-ivfflat-cosine-auto-recover
+
       # The benchmark harness decides which index a published number describes
       # (ownership keys, reloptions checks, the 3I build-NOTICE parser, --resume
       # row skipping). Until now this job ran no Python at all, so those rules

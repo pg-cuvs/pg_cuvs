@@ -18,6 +18,7 @@
 #include "ivfflat_export.h"
 #include "cuvs_ipc.h"
 #include "cuvs_util.h"
+#include "ivfflat_cosine_recover.h"
 
 #include "access/genam.h"
 #include "access/heapam.h"
@@ -72,54 +73,6 @@
 /* External GUC defined in src/pg_cuvs.c */
 extern char *cuvs_socket_path;
 
-/* ---- pgvector IVFFlat on-disk binary constants (pgvector src/ivfflat.h) ---- */
-#define PGV_IVFFLAT_VERSION       1u
-#define PGV_IVFFLAT_MAGIC_NUMBER  0x14FF1A7u
-#define PGV_IVFFLAT_PAGE_ID       0xFF84u
-#define PGV_IVFFLAT_MIN_LISTS     1
-#define PGV_IVFFLAT_MAX_LISTS     32768
-#define PGV_IVFFLAT_VECTOR_MAX_DIM  2000
-#define PGV_IVFFLAT_HALFVEC_MAX_DIM 4000
-#define PGV_IVFFLAT_BIT_MAX_DIM     64000
-
-typedef struct PgvIvfflatMetaPageData
-{
-    uint32 magicNumber;
-    uint32 version;
-    uint16 dimensions;
-    uint16 lists;
-} PgvIvfflatMetaPageData;
-
-typedef struct PgvIvfflatPageOpaqueData
-{
-    BlockNumber nextblkno;
-    uint16      unused;
-    uint16      page_id;
-} PgvIvfflatPageOpaqueData;
-
-/* First 8 bytes of IvfflatListData; varlena center follows immediately at offset 8. */
-typedef struct PgvIvfflatListHeader
-{
-    BlockNumber startPage;
-    BlockNumber insertPage;
-} PgvIvfflatListHeader;
-
-typedef struct PgvVector
-{
-    int32  vl_len_;
-    int16  dim;
-    int16  unused;
-    float  x[FLEXIBLE_ARRAY_MEMBER];
-} PgvVector;
-
-typedef struct PgvHalfVector
-{
-    int32   vl_len_;
-    int16   dim;
-    int16   unused;
-    uint16  x[FLEXIBLE_ARRAY_MEMBER];
-} PgvHalfVector;
-
 typedef struct IvfListLoc
 {
     BlockNumber blkno;
@@ -152,46 +105,7 @@ static const IvfOpclassSpec k_supported_opclasses[] = {
     { "bit_hamming_ops",    IVF_FMT_BIT,     CUVS_METRIC_L2,     PGV_IVFFLAT_BIT_MAX_DIM,     false },
 };
 
-/* ---- Portable IEEE 754 binary16 <-> float32 helpers ---- */
-
-static float
-ivf_half_to_float(uint16 h)
-{
-    uint32 sign = ((uint32) (h & 0x8000u)) << 16;
-    uint32 exp  = (h >> 10) & 0x1Fu;
-    uint32 mant = h & 0x03FFu;
-    uint32 bits;
-
-    if (exp == 0)
-    {
-        if (mant == 0)
-        {
-            bits = sign;
-        }
-        else
-        {
-            exp = 127 - 14;
-            while ((mant & 0x0400u) == 0)
-            {
-                mant <<= 1;
-                exp--;
-            }
-            mant &= 0x03FFu;
-            bits = sign | (exp << 23) | (mant << 13);
-        }
-    }
-    else if (exp == 31)
-    {
-        bits = sign | 0x7F800000u | (mant << 13);
-    }
-    else
-    {
-        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
-    }
-    float f;
-    memcpy(&f, &bits, sizeof(f));
-    return f;
-}
+/* ---- Portable IEEE 754 float32 -> binary16 helper ---- */
 
 static uint16
 ivf_float_to_half(float f)
@@ -406,6 +320,23 @@ ivf_scan_callback(Relation index, ItemPointer tid, Datum *values, bool *isnull,
         double n2 = 0.0;
         for (int j = 0; j < d; j++)
             n2 += (double) dst[j] * (double) dst[j];
+#ifdef CUVS_TEST_HOOKS
+        if (cuvs_test_ivfflat_skip_cosine_norm)
+        {
+            /* Test-only hook: simulate pre-fix unnormalized storage (keeps
+             * zero-norm rows and raw detoasted datums while normalizing dst
+             * for training, matching pre-fix behavior). */
+            double norm = sqrt(n2);
+            if (norm > 0.0)
+                for (int j = 0; j < d; j++)
+                    dst[j] = (float) ((double) dst[j] / norm);
+            st->rows[st->n_rows].tid = *tid;
+            st->rows[st->n_rows].datum = PointerGetDatum(detoasted);
+            st->n_rows++;
+            MemoryContextSwitchTo(old);
+            return;
+        }
+#endif
         /* Match pgvector ivfbuild.c / ivfutils.c (l2_normalize / halfvec_l2_normalize):
          * skip zero-norm vectors (norm <= 0) and store L2-normalized vectors in
          * entry tuples because ivfflat cosine scans rank stored tuples with
@@ -696,6 +627,7 @@ pg_cuvs_build_ivfflat(PG_FUNCTION_ARGS)
     if (!OidIsValid(tablespace))
         tablespace = MyDatabaseTableSpace;
 
+    cuvs_ivfflat_cosine_set_custom_build(true);
     Oid index_oid = index_create(heap_rel,
                                  index_name,
                                  InvalidOid,
@@ -716,6 +648,7 @@ pg_cuvs_build_ivfflat(PG_FUNCTION_ARGS)
                                  false,
                                  NULL);
     CommandCounterIncrement();
+    cuvs_ivfflat_cosine_set_custom_build(false);
 
     Relation index_rel = index_open(index_oid, AccessExclusiveLock);
     bool     use_wal   = RelationNeedsWAL(index_rel);
@@ -955,6 +888,12 @@ pg_cuvs_build_ivfflat(PG_FUNCTION_ARGS)
     }
 
     MemoryContextDelete(scan_cxt);
+    if (spec->normalize
+#ifdef CUVS_TEST_HOOKS
+        && !cuvs_test_ivfflat_skip_cosine_norm
+#endif
+    )
+        cuvs_ivfflat_cosine_mark_clean(index_rel);
     CacheInvalidateRelcache(index_rel);
     /* Retain ShareLock on heap_rel and AccessExclusiveLock on index_rel until
      * transaction commit/abort, matching PostgreSQL DefineIndex, so concurrent

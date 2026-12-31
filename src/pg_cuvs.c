@@ -42,6 +42,7 @@
 #include "portability/instr_time.h"
 #include "utils/tuplestore.h"
 #include "cuvs_cover_verify.h"
+#include "ivfflat_cosine_recover.h"
 #include "utils/json.h"          /* escape_json: I4 pool status text */
 #include "access/amapi.h"
 #include "access/heapam.h"
@@ -1484,12 +1485,21 @@ cuvs_object_access(ObjectAccessType access, Oid classId, Oid objectId,
         cuvs_post_create_oid = objectId;
         cuvs_post_create_cid = post_create_cid;
         cuvs_post_create_subid = GetCurrentSubTransactionId();
+        cuvs_ivfflat_cosine_on_post_create(objectId);
         return;
     }
 
     if (access == OAT_TRUNCATE && classId == RelationRelationId && subId == 0)
     {
         cuvs_note_inplace_truncate(objectId);
+        cuvs_ivfflat_cosine_on_truncate(objectId);
+        return;
+    }
+
+    if (access == OAT_POST_ALTER && classId == RelationRelationId && subId == 0)
+    {
+        ObjectAccessPostAlter *pa = (ObjectAccessPostAlter *) arg;
+        cuvs_ivfflat_cosine_on_post_alter(objectId, pa ? pa->is_internal : false);
         return;
     }
 
@@ -1514,6 +1524,8 @@ cuvs_object_access(ObjectAccessType access, Oid classId, Oid objectId,
                 bool fb_only = !daemon_entry &&
                     (cuvs_am_tracks_fallback(cf->relam) ||
                      cuvs_fb_has_index(MyDatabaseId, objectId));
+
+                cuvs_ivfflat_cosine_on_drop(objectId, cf->relam);
 
                 if (daemon_entry || fb_only)
                 {
@@ -2858,16 +2870,21 @@ cuvs_process_utility(PlannedStmt *stmt, const char *query, bool readOnlyTree,
                      QueryEnvironment *env, DestReceiver *dest, QueryCompletion *qc)
 {
     Node *saved = cuvs_utility_stmt;
+    IvfUtilityTrack ivf_track;
 
+    memset(&ivf_track, 0, sizeof(ivf_track));
     PG_TRY();
     {
         cuvs_utility_stmt = stmt->utilityStmt;
+        cuvs_ivfflat_cosine_before_utility(stmt->utilityStmt, &ivf_track);
         (prev_cuvs_utility ? prev_cuvs_utility : standard_ProcessUtility)
             (stmt, query, readOnlyTree, context, params, env, dest, qc);
+        cuvs_ivfflat_cosine_after_utility(stmt->utilityStmt, &ivf_track);
     }
     PG_FINALLY();
     {
         cuvs_utility_stmt = saved;
+        cuvs_ivfflat_cosine_cleanup_utility(&ivf_track);
     }
     PG_END_TRY();
 }
@@ -3531,6 +3548,7 @@ _PG_init(void)
         PGC_SIGHUP, 0, NULL, NULL, NULL);
 
     cuvs_cover_worker_init();
+    cuvs_ivfflat_cosine_recover_init();
 
     /* This worker and its startup-only setting belong to the postmaster.
      * A backend loading page-format support on demand can still serve and
