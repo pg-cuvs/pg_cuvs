@@ -151,8 +151,16 @@
 #include "cuvs_route_preflight.h"
 #include "cuvs_vacuum_policy.h"   /* amvacuumcleanup: no compaction on ANALYZE */
 #include "cuvs_cover_worker.h"    /* GUCs of the background recertification */
+#include "cuvs_version.h"         /* PG_CUVS_VERSION */
 
+#if PG_VERSION_NUM >= 180000
+PG_MODULE_MAGIC_EXT(
+    .name = "pg_cuvs",
+    .version = PG_CUVS_VERSION
+);
+#else
 PG_MODULE_MAGIC;
+#endif
 
 /* ----------------------------------------------------------------
  * Minimal pgvector Vector struct (avoids pgvector header dependency)
@@ -4967,8 +4975,11 @@ cuvsamcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 #if PG_VERSION_NUM >= 170000
         /* Avoid cost_index() computing Infinity - Infinity = NaN on PG 17+,
          * which propagates into Incremental Sort (cost=NaN..NaN) and beats
-         * Sort + Seq Scan even when enable_indexscan = off. Keeping total
-         * cost at +Infinity preserves rejection against any finite plan cost. */
+         * Sort + Seq Scan on PG 17 even when enable_indexscan = off, and on
+         * PG 18/19 when disabled_nodes ties at 2 (enable_seqscan=off +
+         * enable_sort=off + parallel Gather -> add_path parallel_safe tie).
+         * Keeping total cost at +Infinity preserves rejection against any
+         * finite plan cost. */
         *indexStartupCost = 1e100;
         *indexTotalCost   = get_float8_infinity();
 #else
