@@ -11,6 +11,21 @@
 
 ---
 
+## 0. Supported PostgreSQL and pgvector versions
+
+| Component | Supported range | CI coverage (PGDG latest per major/minor line) |
+|---|---|---|
+| PostgreSQL | **16, 17, 18, 19** | CPU-shim CI (`ci.yml`) runs an orthogonal PR covering set (Tier-1: `PG 16 × 0.8/1.0/page-off`, `PG 17 × 1.0`, `PG 18 × 0.8`, `PG 19 × 1.0`; page-format: PG 16 × `0.8/1.0` + PG 17/18/19 orthogonal rows; `pg-upgrade`: `16 → 17, 18, 19` on `0.8.x` & `1.0.x`). Pushes to `main`/`release/**` and `workflow_dispatch` expand to all 9 Tier-1 rows and all 8 page-format cells (adding `PG 17 × 0.8`, `PG 18 × 1.0`, `PG 19 × 0.8`). On-demand GPU Tier-2 regressions run on PostgreSQL 16. |
+| pgvector | **0.8.x, 1.0.x** | `0.8.x` and `1.0.x` across PostgreSQL 16–19 under the PR/push split above. Earlier pgvector lines (`0.5.x–0.7.x`, including the `0.7.0` `halfvec` SQL minimum) are not tested in CI. |
+
+Notes across PostgreSQL major versions:
+
+- **PostgreSQL 17+**: `index_build()` runs with `RestrictSearchPath()`; on PG 17+, `CREATE INDEX ... USING pg_cuvs_hnsw WITH (source = '...')` resolves unqualified non-numeric source index names in the heap relation's schema before falling back to `regclassin()` (PostgreSQL 16 keeps `regclassin()` unchanged). On PG 17+ (`cagra`/`flat`) and PG 17 (`pg_cuvs_hnsw`), Infinity-cost path rejections use finite `1e100` startup cost with `+Infinity` total cost to avoid `Infinity - Infinity = NaN` in `cost_index()` / `Incremental Sort` while preserving `+Infinity` rejection.
+- **PostgreSQL 18+**: the planner compares `Path.disabled_nodes` before path cost (`EXPLAIN` may show `Disabled: true`), and `initdb` enables `--data-checksums` by default — match checksum settings across source and target clusters when running `pg_upgrade` from PostgreSQL 16 or 17 (see [release-upgrade playbook](playbooks/release-upgrade.md#9-upgrading-postgresql-major-versions-with-pg_upgrade-16--17--18--19)).
+- **PostgreSQL 19**: access method handlers return `static const IndexAmRoutine` pointers; `pg_cuvs` and its `pg_cuvs_hnsw` wrapper preserve static routine lifetimes without mutating or freeing `pgvector`'s routine.
+
+---
+
 ## 1. Index access methods
 
 pg_cuvs registers four index AMs. All reuse pgvector's `vector` type and operators
@@ -2508,7 +2523,7 @@ release-version selection is separate.
 
 ### Explicit exact scans for pg_cuvs_hnsw (#203)
 
-**Status: current; CPU PostgreSQL 16 with pgvector 0.8.7 only.** `cuvs.hnsw_exact_scan` defaults to `off`. Setting it to `on` makes ordered
+**Status: current; CPU PostgreSQL 16–19 with pgvector 0.8.x and 1.0.x.** `cuvs.hnsw_exact_scan` defaults to `off`. Setting it to `on` makes ordered
 `pg_cuvs_hnsw` scans use exact SQL distances over MVCC-visible heap rows; the
 approximate graph is not read.
 
@@ -2572,18 +2587,20 @@ strict scalar `float8`.
 
 **pgvector coupling.** `pg_cuvs_hnsw` wraps pgvector's scan callbacks and relies on its
 `amrescan` copying the ordering operators into the scan descriptor and on its not using
-`scan->opaque` or `xs_orderbyvals` outside its own state. This was checked against
-pgvector 0.8.7 on PostgreSQL 16 only. If a pgvector version does not copy the ordering
+`scan->opaque` or `xs_orderbyvals` outside its own state. This is covered against
+pgvector 0.8.x and 1.0.x on PostgreSQL 16–19. If a pgvector version does not copy the ordering
 operators, the exact scan stops with the first-fetch error above instead of returning
 rows.
 
-CPU PostgreSQL 16 regressions cover this explicit mode (`make test-hnsw-exact-pg`). The automatic
+CPU PostgreSQL 16–19 regressions cover this explicit mode (`make test-hnsw-exact-pg`). The automatic
 recovery described in the next section is a separate mechanism that works without this setting.
 
 ### Cover guarantee for pg_cuvs_hnsw (#203, extension 0.9.3)
 
-**Status: current for CPU PostgreSQL 16 with pgvector 0.8.7 (regressions `test/unit/test_cover_*_pg.py`, see
-"Not verified" below). This does not close #203: it bounds which rows a search can lose, it does not make an approximate
+**Status: current for CPU PostgreSQL 16 with pgvector 0.8.7 (manual regressions `test/unit/test_cover_*_pg.py`, not run in CI; see
+"Not verified" below). On CPU PostgreSQL 16–19 with pgvector 0.8.x and 1.0.x, CI covers the pure-C cover unit tests
+(`make test-cover-format`, `test-cover-symbols`, `test-cover-reach`, `test-cover-ledger`), explicit exact scans
+(`make test-hnsw-exact-pg`), and cross-major cover persistence/recertification (`make test-pg-upgrade`). This does not close #203: it bounds which rows a search can lose, it does not make an approximate
 graph exact.**
 
 A `pg_cuvs_hnsw` graph can contain rows that no path from the entry point reaches (#203: a clustered table can lose

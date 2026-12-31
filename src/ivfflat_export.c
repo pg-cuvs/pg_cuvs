@@ -16,6 +16,7 @@
  * before writing pages.
  */
 #include "ivfflat_export.h"
+#include "cuvs_pg_compat.h"
 #include "cuvs_ipc.h"
 #include "cuvs_util.h"
 
@@ -396,7 +397,7 @@ ivf_scan_callback(Relation index, ItemPointer tid, Datum *values, bool *isnull,
     else
     {
         VarBit *vb = (VarBit *) detoasted;
-        const bits8 *bits = VARBITS(vb);
+        const uint8 *bits = VARBITS(vb);
         for (int j = 0; j < d; j++)
             dst[j] = ((bits[j >> 3] & (0x80u >> (j & 7))) != 0) ? 1.0f : 0.0f;
     }
@@ -469,11 +470,11 @@ ivf_make_center_datum(IvfFormatKind fmt, const float *ctr, int dim, Size *out_si
     VarBit *vb = (VarBit *) palloc0(sz);
     SET_VARSIZE(vb, sz);
     VARBITLEN(vb) = dim;
-    bits8 *bits = VARBITS(vb);
+    uint8 *bits = VARBITS(vb);
     for (int j = 0; j < dim; j++)
     {
         if (ctr[j] > 0.5f)
-            bits[j >> 3] |= (bits8) (0x80u >> (j & 7));
+            bits[j >> 3] |= (uint8) (0x80u >> (j & 7));
     }
     *out_size = sz;
     return PointerGetDatum(vb);
@@ -708,7 +709,13 @@ pg_cuvs_build_ivfflat(PG_FUNCTION_ARGS)
                                  tablespace,
                                  collations,
                                  opclasses,
+#if PG_VERSION_NUM >= 170000
+                                 NULL,
+#endif
                                  coloptions,
+#if PG_VERSION_NUM >= 170000
+                                 NULL,
+#endif
                                  reloptions,
                                  INDEX_CREATE_SKIP_BUILD,
                                  0,
@@ -848,8 +855,8 @@ pg_cuvs_build_ivfflat(PG_FUNCTION_ARGS)
                 page = next_page;
             }
 
-            OffsetNumber offno = PageAddItem(page, (Item) item, list_sz,
-                                             InvalidOffsetNumber, false, false);
+            OffsetNumber offno = cuvs_pg_page_add_item(page, item, list_sz,
+                                                       InvalidOffsetNumber, false, false);
             if (offno == InvalidOffsetNumber)
                 elog(ERROR, "pg_cuvs_build_ivfflat: failed to add list item %d", i);
             locs[i].blkno = BufferGetBlockNumber(buf);
@@ -918,7 +925,7 @@ pg_cuvs_build_ivfflat(PG_FUNCTION_ARGS)
                     epage = next_epage;
                 }
 
-                if (PageAddItem(epage, (Item) itup, itemsz, InvalidOffsetNumber, false, false) == InvalidOffsetNumber)
+                if (cuvs_pg_page_add_item(epage, itup, itemsz, InvalidOffsetNumber, false, false) == InvalidOffsetNumber)
                     elog(ERROR, "pg_cuvs_build_ivfflat: failed to add entry tuple");
                 pfree(itup);
             }

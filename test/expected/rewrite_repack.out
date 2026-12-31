@@ -1,0 +1,152 @@
+-- rewrite_repack.sql: verify table rewrite operations (VACUUM FULL and CLUSTER
+-- on PG 16-19; REPACK, REPACK USING INDEX, and REPACK (CONCURRENTLY) on PG 19+)
+-- across every pg_cuvs access method (cagra page-format & legacy, ivfpq, flat,
+-- pg_cuvs_hnsw).
+--
+-- Two distinct properties are verified separately:
+--   Part A (Sections 1-5, populated tables with leading rows deleted so the
+--      rewrite physically relocates surviving TIDs):
+--      - Non-concurrent VACUUM FULL / CLUSTER / PG 19 REPACK preserve Index Scan
+--        planning, build identity currency (legacy AMs), and query answers
+--        (exact match for cagra/flat/pg_cuvs_hnsw; exact-rerank ordering +
+--        overlap >= 4/5 on all-list probe for ivfpq so the check is valid on
+--        both CPU shim and real GPU PQ quantization).
+--      - PG 19 REPACK (CONCURRENTLY):
+--          * page-format cagra and non-source pg_cuvs_hnsw succeed and keep
+--            Index Scan with matching answers;
+--          * populated legacy daemon-sidecar AMs (legacy cagra, ivfpq, flat)
+--            safely detect the swapped relfilenode (current = false) and fall
+--            back to exact Seq Scan until REINDEX restores Index Scan;
+--          * source-backed pg_cuvs_hnsw (WITH source = ...) raises the
+--            documented error ("source index ... is on a different table").
+--      (Note: flat_ambuild and pg_cuvs_hnsw have no create-vs-rewrite branch
+--      in ambuild; Part A tests rebuild integrity rather than classification.)
+--   Part B (Section 6, empty tables with track_activities = off):
+--      Directly discriminates BOTH polarities of cuvs_ambuild_is_create() and
+--      cuvs_ambuild_is_truncate() via observable policy-page state and write
+--      locks on legacy cagra and ivfpq:
+--      - cuvs_ambuild_is_create() == true on CREATE INDEX (empty legacy cagra
+--        with cuvs.shard_count = 2 writes SHARD_LOCK_MAGIC, size = 8192, locked)
+--      - cuvs_ambuild_is_create() == false on VACUUM FULL / CLUSTER / REPACK
+--        (empty unsharded legacy cagra rewritten with cuvs.shard_count = 2 stays
+--        unsharded: size = 0 and INSERT succeeds)
+--      - cuvs_ambuild_is_truncate() == true on TRUNCATE (unlocks empty ivfpq
+--        with size = 8192 and sharded legacy cagra) vs == false on VACUUM FULL /
+--        CLUSTER / REPACK / REPACK (CONCURRENTLY) (restores write locks; empty
+--        ivfpq returns to size = 0).
+\set ECHO none
+ running_pg19_repack 
+---------------------
+ f
+(1 row)
+
+ cagra_after_vacuum_full 
+-------------------------
+ t
+(1 row)
+
+ cagra_after_cluster 
+---------------------
+ t
+(1 row)
+
+ cagra_after_repack 
+--------------------
+ t
+(1 row)
+
+ cagra_leg_after_vacuum_full 
+-----------------------------
+ t
+(1 row)
+
+ cagra_leg_after_cluster 
+-------------------------
+ t
+(1 row)
+
+ cagra_leg_after_repack 
+------------------------
+ t
+(1 row)
+
+ ivfpq_after_vacuum_full 
+-------------------------
+ t
+(1 row)
+
+ ivfpq_after_cluster 
+---------------------
+ t
+(1 row)
+
+ ivfpq_after_repack 
+--------------------
+ t
+(1 row)
+
+ flat_after_vacuum_full 
+------------------------
+ t
+(1 row)
+
+ flat_after_cluster 
+--------------------
+ t
+(1 row)
+
+ flat_after_repack 
+-------------------
+ t
+(1 row)
+
+ hnsw_after_vacuum_full 
+------------------------
+ t
+(1 row)
+
+ hnsw_after_cluster 
+--------------------
+ t
+(1 row)
+
+ hnsw_after_repack 
+-------------------
+ t
+(1 row)
+
+ cls_create_sharded_page | cls_create_sharded_locked 
+-------------------------+---------------------------
+ t                       | t
+(1 row)
+
+ cls_unsh_vf_not_create | cls_unsh_vf_writable 
+------------------------+----------------------
+ t                      | t
+(1 row)
+
+ cls_unsh_cluster_not_create | cls_unsh_cluster_writable 
+-----------------------------+---------------------------
+ t                           | t
+(1 row)
+
+ cls_unsh_repack_not_create | cls_unsh_repack_writable 
+----------------------------+--------------------------
+ t                          | t
+(1 row)
+
+ cls_trunc_ivf_refill_page | cls_trunc_ivf_unlocked | cls_trunc_sh_unlocked 
+---------------------------+------------------------+-----------------------
+ t                         | t                      | t
+(1 row)
+
+ emp_ivf_locked_vf | emp_ivf_no_refill_vf | emp_sh_locked_vf 
+-------------------+----------------------+------------------
+ t                 | t                    | t
+(1 row)
+
+ emp_ivf_locked_cluster | emp_ivf_no_refill_cluster | emp_sh_locked_cluster 
+------------------------+---------------------------+-----------------------
+ t                      | t                         | t
+(1 row)
+

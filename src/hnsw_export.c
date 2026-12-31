@@ -28,6 +28,7 @@
  */
 
 #include "postgres.h"
+#include "cuvs_pg_compat.h"
 #include <sys/mman.h>
 #include <time.h>
 #include "cuvs_connectivity.h"
@@ -53,6 +54,12 @@
 #include "utils/relcache.h"
 #include "utils/builtins.h"
 #include "catalog/index.h"       /* index_create, INDEX_CREATE_SKIP_BUILD, BuildIndexInfo */
+#if PG_VERSION_NUM >= 170000
+#include "catalog/namespace.h"   /* get_relname_relid */
+#endif
+#if PG_VERSION_NUM >= 170000 && PG_VERSION_NUM < 180000
+#include "utils/float.h"         /* get_float8_infinity */
+#endif
 #include "storage/lmgr.h"         /* LockRelationOid */
 #include "catalog/pg_am.h"        /* AMOID, Form_pg_am */
 #include "commands/defrem.h"     /* get_am_oid */
@@ -140,7 +147,7 @@ hnsw_refuse_sharded_source(Oid cagra_oid)
                      name ? quote_identifier(name) : "?")));
 }
 extern void cuvs_identity_oid(Oid index_oid);
-extern void cuvs_report_not_current(Oid index_oid) pg_attribute_noreturn();
+extern CUVS_PG_NORETURN_PREFIX void cuvs_report_not_current(Oid index_oid) CUVS_PG_NORETURN_SUFFIX;
 
 static uint32_t cagra_index_metric(Oid index_oid);
 
@@ -4064,8 +4071,8 @@ write_elem_pair(Page page,
      * it matches what the layout pass already assigned to e->elem_offno
      * (set_item_ptr()-encoded neighbor references elsewhere depend on that
      * assignment being correct, not on what PageAddItem happens to return). */
-    OffsetNumber eoff = PageAddItem(page, (Item)etup, esize, InvalidOffsetNumber,
-                                    false, false);
+    OffsetNumber eoff = cuvs_pg_page_add_item(page, etup, esize, InvalidOffsetNumber,
+                                              false, false);
     if (eoff == InvalidOffsetNumber)
         ereport(ERROR,
                 (errmsg("pg_cuvs: hnsw_export: element tuple does not fit on page "
@@ -4078,8 +4085,8 @@ write_elem_pair(Page page,
                         eoff, e->elem_offno)));
 
     /* Add neighbor tuple, same assertion. npage is page unless the layout split the pair (then the next page, at offno 1). */
-    OffsetNumber noff = PageAddItem(npage, (Item)ntup, nsize, InvalidOffsetNumber,
-                                    false, false);
+    OffsetNumber noff = cuvs_pg_page_add_item(npage, ntup, nsize, InvalidOffsetNumber,
+                                              false, false);
     if (noff == InvalidOffsetNumber)
         ereport(ERROR,
                 (errmsg("pg_cuvs: hnsw_export: neighbor tuple does not fit on page "
@@ -4579,8 +4586,8 @@ hnsw_check_exported_tids(HnswFillRes *res, int bytes_per_dim, const HnswPageSour
     res->tids = NULL;
 }
 
-static void hnsw_reject_missing_file_binding(void) pg_attribute_noreturn();
-static void hnsw_reject_conflicting_source_tids(void) pg_attribute_noreturn();
+static CUVS_PG_NORETURN_PREFIX void hnsw_reject_missing_file_binding(void) CUVS_PG_NORETURN_SUFFIX;
+static CUVS_PG_NORETURN_PREFIX void hnsw_reject_conflicting_source_tids(void) CUVS_PG_NORETURN_SUFFIX;
 
 static void
 hnsw_reject_conflicting_source_tids(void)
@@ -4739,7 +4746,7 @@ hnsw_conc_matcher_init(HnswConcMatcher *m, Relation heap, Relation target)
     m->snapshot = GetActiveSnapshot();
     Assert(m->snapshot != NULL && IsMVCCSnapshot(m->snapshot));
     Assert(!target->rd_index->indisready);
-    m->fetch = table_index_fetch_begin(heap);
+    m->fetch = cuvs_pg_table_index_fetch_begin(heap);
     m->estate = CreateExecutorState();
     m->context = GetPerTupleExprContext(m->estate);
     m->slot = table_slot_create(heap, NULL);
@@ -8265,7 +8272,13 @@ create_empty_hnsw(Relation heap_rel, Relation cagra_rel)
         tablespace,
         &collation,           /* collationObjectId */
         &hnsw_opclass,        /* classObjectId */
+#if PG_VERSION_NUM >= 170000
+        NULL,                 /* opclassOptions */
+#endif
         &coloption,           /* coloptions */
+#if PG_VERSION_NUM >= 170000
+        NULL,                 /* stattargets */
+#endif
         (Datum) 0,            /* reloptions: defaults (m=16, ef=64) */
         INDEX_CREATE_SKIP_BUILD,  /* flags: skip pgvector CPU build */
         0,                    /* constr_flags */
@@ -8429,7 +8442,7 @@ hnsw_page_insert_rows(Relation heap, Relation target, IndexInfo *info,
     econtext->ecxt_scantuple = slot;
     if (info->ii_Concurrent)
         predicate = ExecPrepareQual(info->ii_Predicate, estate);
-    fetch = table_index_fetch_begin(heap);
+    fetch = cuvs_pg_table_index_fetch_begin(heap);
     heap_blocks = RelationGetNumberOfBlocks(heap);
     for (uint64 i = exported; i < page->head.n_slots; ++i)
     {
@@ -8819,7 +8832,11 @@ pg_cuvs_build_hnsw(PG_FUNCTION_ARGS)
 
         /* Let PostgreSQL run expressions and predicates as the heap owner,
          * with security-restricted operations and command-local GUCs. */
+#if PG_VERSION_NUM >= 190000
+        index_build(heap_rel, target, index_info, false, false, true);
+#else
         index_build(heap_rel, target, index_info, false, false);
+#endif
         ereport(NOTICE,
                 (errmsg("pg_cuvs_hnsw: rebuilt from the heap because the source has redundant entries")));
     }
@@ -9132,7 +9149,11 @@ static IndexBuildResult *
 hnsw_cpu_build(Relation heap, Relation index, IndexInfo *index_info,
                const char *reason)
 {
+#if PG_VERSION_NUM >= 190000
+    const IndexAmRoutine *hnsw = GetIndexAmRoutineByAmId(get_am_oid("hnsw", false), false);
+#else
     IndexAmRoutine *hnsw = GetIndexAmRoutineByAmId(get_am_oid("hnsw", false), false);
+#endif
     ambuild_function build = hnsw->ambuild;
     ambuildempty_function build_empty = hnsw->ambuildempty;
     CuvsHnswOptions *opts = (CuvsHnswOptions *) index->rd_options;
@@ -9145,7 +9166,9 @@ hnsw_cpu_build(Relation heap, Relation index, IndexInfo *index_info,
     int guc_nestlevel = adjust_ef && heap != NULL ? NewGUCNestLevel() : 0;
     IndexBuildResult *result = NULL;
 
+#if PG_VERSION_NUM < 190000
     pfree(hnsw);
+#endif
     PG_TRY();
     {
         /* Workers reopen the index and read the catalog's unadjusted
@@ -9289,9 +9312,29 @@ cuvs_hnsw_ambuild_impl(Relation heapRel, Relation indexRel, IndexInfo *indexInfo
         return hnsw_cpu_build(NULL, indexRel, indexInfo, "the heap is empty");
     }
 
+#if PG_VERSION_NUM >= 170000
+    /* PG 17+ runs index_build() under RestrictSearchPath() (pg_catalog, pg_temp),
+     * so regclassin() cannot resolve unqualified names in user schemas. Resolve
+     * unqualified non-numeric names in the indexed heap's namespace first
+     * (same-table indexes always share their heap's namespace), falling back to
+     * regclassin() for schema-qualified names and numeric OID strings. */
+    Oid cagra_oid = InvalidOid;
+    if (source_name[0] != '\0' && strspn(source_name, "0123456789") != strlen(source_name))
+    {
+        List *names = stringToQualifiedNameList(source_name, NULL);
+        RangeVar *rv = makeRangeVarFromNameList(names);
+
+        if (rv->schemaname == NULL && rv->catalogname == NULL)
+            cagra_oid = get_relname_relid(rv->relname, RelationGetNamespace(heapRel));
+    }
+    if (!OidIsValid(cagra_oid))
+        cagra_oid = DatumGetObjectId(
+            DirectFunctionCall1(regclassin, CStringGetDatum((char *) source_name)));
+#else
     /* Resolve source name (schema-qualified, search_path aware) to an OID. */
     Oid cagra_oid = DatumGetObjectId(
         DirectFunctionCall1(regclassin, CStringGetDatum((char *) source_name)));
+#endif
     Relation cagra_rel;
 
     /* Source must be a cagra index on the same table we are indexing. */
@@ -9711,7 +9754,44 @@ cuvs_cover_buildempty(Relation indexRel)
  * When one is, only the NEW symbol may install it; test-cover-symbols checks that both
  * symbols are exported and that the SQL points at the right one.
  */
-static IndexAmRoutine *
+#if PG_VERSION_NUM >= 170000 && PG_VERSION_NUM < 180000
+static amcostestimate_function pgv_hnsw_amcostestimate = NULL;
+
+/*
+ * pgvector 1.0's hnswcostestimate() sets both indexStartupCost and
+ * indexTotalCost to DBL_MAX / Infinity when rejecting a scan (no ORDER BY, or
+ * no LIMIT with enable_seqscan = on). On PG 17, cost_index() then computes
+ * indexTotalCost - indexStartupCost = Infinity - Infinity = NaN, which
+ * propagates into Incremental Sort (cost=NaN..NaN) and beats Sort + Seq Scan
+ * even when enable_indexscan = off. Keeping total cost at +Infinity preserves
+ * rejection against any finite-cost plan (including extreme seq_page_cost),
+ * while using a large finite startup cost prevents Infinity - Infinity = NaN.
+ * PG 16 is unaffected, and PG 18+ rejects via Path.disabled_nodes before cost.
+ */
+static void
+cuvs_hnsw_amcostestimate(struct PlannerInfo *root, struct IndexPath *path, double loop_count,
+                         Cost *indexStartupCost, Cost *indexTotalCost,
+                         Selectivity *indexSelectivity,
+                         double *indexCorrelation, double *indexPages)
+{
+    pgv_hnsw_amcostestimate(root, path, loop_count,
+                            indexStartupCost, indexTotalCost,
+                            indexSelectivity, indexCorrelation, indexPages);
+    if (!isfinite(*indexStartupCost) || !isfinite(*indexTotalCost) ||
+        *indexStartupCost >= 1e300 || *indexTotalCost >= 1e300)
+    {
+        *indexStartupCost = 1e100;
+        *indexTotalCost = get_float8_infinity();
+    }
+}
+#endif
+
+static
+#if PG_VERSION_NUM >= 190000
+const IndexAmRoutine *
+#else
+IndexAmRoutine *
+#endif
 cuvs_hnsw_handler_routine(bool cover)
 {
     /* Borrow pgvector's build-independent operations and read capabilities.
@@ -9726,12 +9806,28 @@ cuvs_hnsw_handler_routine(bool cover)
     if (!OidIsValid(amhandler))
         ereport(ERROR, (errmsg("pg_cuvs_hnsw: pgvector hnsw AM has no handler")));
 
+#if PG_VERSION_NUM >= 190000
+    /* PG 19 expects statically allocated IndexAmRoutine structs and never
+     * copies or frees them; pgvector's hnswhandler returns static const
+     * memory in .rodata, so copy into our own static routine before wrapping. */
+    static IndexAmRoutine routine_plain;
+    static IndexAmRoutine routine_cover;
+    const IndexAmRoutine *pgv_routine = (const IndexAmRoutine *)
+        DatumGetPointer(OidFunctionCall1(amhandler, (Datum) 0));
+    IndexAmRoutine tmp = *pgv_routine;
+    IndexAmRoutine *amroutine = &tmp;
+#else
     IndexAmRoutine *amroutine = (IndexAmRoutine *)
         DatumGetPointer(OidFunctionCall1(amhandler, (Datum) 0));
+#endif
 
     amroutine->ambuild = cuvs_hnsw_ambuild;   /* GPU CAGRA -> HNSW pages */
     amroutine->ambuildempty = cuvs_hnsw_ambuildempty;
     amroutine->amoptions = cuvs_hnsw_amoptions;  /* WITH (source, mode, ...) */
+#if PG_VERSION_NUM >= 170000 && PG_VERSION_NUM < 180000
+    pgv_hnsw_amcostestimate = amroutine->amcostestimate;
+    amroutine->amcostestimate = cuvs_hnsw_amcostestimate;
+#endif
     cuvs_hnsw_pgvector_phasename = amroutine->ambuildphasename;
     amroutine->ambuildphasename = cuvs_hnsw_buildphasename;
     /* Inserts and vacuum retain pgvector's behavior. The scan wrapper keeps
@@ -9747,7 +9843,17 @@ cuvs_hnsw_handler_routine(bool cover)
         cuvs_cover_wrap_vacuum(amroutine);
     }
 
+#if PG_VERSION_NUM >= 190000
+    if (cover)
+    {
+        routine_cover = tmp;
+        return &routine_cover;
+    }
+    routine_plain = tmp;
+    return &routine_plain;
+#else
     return amroutine;
+#endif
 }
 
 PG_FUNCTION_INFO_V1(pg_cuvs_hnsw_handler);

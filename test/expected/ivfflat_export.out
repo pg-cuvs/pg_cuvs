@@ -370,8 +370,23 @@ CREATE FUNCTION _ivf_default_volatile_bit(v vector, r float8 DEFAULT random()) R
 LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN binary_quantize(v)::bit(8); END $$;
 \set ON_ERROR_STOP off
 -- Independent parity check against PostgreSQL CREATE INDEX
-CREATE INDEX ivf_pg_bad_vol ON ivf_bit USING ivfflat ((_ivf_volatile_bit(v)) bit_hamming_ops) WITH (lists = 4);
-ERROR:  functions in index expression must be marked IMMUTABLE
+-- (Return SQLERRM so PG 19's added error-cursor position stays version-neutral.)
+CREATE FUNCTION pg_temp._ivf_ddl_err(ddl text) RETURNS text
+LANGUAGE plpgsql AS $$
+BEGIN
+    EXECUTE ddl;
+    RETURN 'OK';
+EXCEPTION WHEN OTHERS THEN
+    RETURN SQLERRM;
+END $$;
+SELECT pg_temp._ivf_ddl_err(
+    'CREATE INDEX ivf_pg_bad_vol ON ivf_bit USING ivfflat ((_ivf_volatile_bit(v)) bit_hamming_ops) WITH (lists = 4)'
+) AS pg_create_index_error;
+                 pg_create_index_error                  
+--------------------------------------------------------
+ functions in index expression must be marked IMMUTABLE
+(1 row)
+
 SELECT pg_cuvs_build_ivfflat('ivf_bit'::regclass, '_ivf_volatile_bit(v)', 'ivf_bad_vol', 4, 'bit_hamming_ops');
 ERROR:  functions in index expression must be marked IMMUTABLE
 SELECT pg_cuvs_build_ivfflat('ivf_bit'::regclass, '_ivf_stable_bit(v)', 'ivf_bad_stb', 4, 'bit_hamming_ops');

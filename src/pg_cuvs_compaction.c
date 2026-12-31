@@ -105,7 +105,11 @@ compaction_exec_toplevel_utility(const char *sql)
         PortalStart(portal, NULL, 0, InvalidSnapshot);
         dest = CreateDestReceiver(DestNone);
         InitializeQueryCompletion(&qc);
+#if PG_VERSION_NUM >= 180000
+        (void) PortalRun(portal, FETCH_ALL, true, dest, dest, &qc);
+#else
         (void) PortalRun(portal, FETCH_ALL, true, true, dest, dest, &qc);
+#endif
         PortalDrop(portal, false);
         ok = true;
     }

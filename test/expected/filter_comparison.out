@@ -290,13 +290,19 @@ FROM (
 -- ----------------------------------------------------------------
 -- Test 3: Regression — hook off restores normal plan shape
 -- ----------------------------------------------------------------
+CREATE FUNCTION pg_temp._fc_plan(q text) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE line text;
+BEGIN
+    FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+        IF line !~ '^\s*Disabled: true$' THEN RETURN NEXT line; END IF;
+    END LOOP;
+END $$;
 SET cuvs.filtered_knn_hook = off;
 SET enable_seqscan = off;
-EXPLAIN (COSTS OFF)
-SELECT row_id FROM fc
-WHERE tenant_id = 1
-ORDER BY v <-> '[0.5,0.3,0.7,0.2,0.8,0.4,0.6,0.1]'::vector(8)
-LIMIT 10;
+SELECT pg_temp._fc_plan(
+    'SELECT row_id FROM fc WHERE tenant_id = 1 ORDER BY v <-> ''[0.5,0.3,0.7,0.2,0.8,0.4,0.6,0.1]''::vector(8) LIMIT 10'
+) AS "QUERY PLAN";
                                     QUERY PLAN                                    
 ----------------------------------------------------------------------------------
  Custom Scan (CuvsShortFill)

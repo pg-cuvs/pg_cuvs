@@ -4,6 +4,7 @@
 #include "fmgr.h"
 #include "funcapi.h"
 #include "access/genam.h"
+#include "access/htup_details.h"
 #include "access/relation.h"
 #include "utils/builtins.h"
 #include "utils/tuplestore.h"

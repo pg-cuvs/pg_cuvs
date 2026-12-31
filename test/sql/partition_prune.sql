@@ -35,11 +35,19 @@ SET enable_seqscan = off;
 SET max_parallel_workers_per_gather = 0;  -- deterministic serial plans for EXPLAIN golden
 SET cuvs.k = 32;
 
+CREATE FUNCTION pg_temp._pp_plan(q text) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE line text;
+BEGIN
+    FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+        IF line !~ '^\s*Disabled: true$' THEN RETURN NEXT line; END IF;
+    END LOOP;
+END $$;
+
 -- 1. PRUNING: WHERE tenant_id = 2 -> single child cagra Index Scan, NO Append.
-EXPLAIN (COSTS OFF)
-SELECT id FROM pp WHERE tenant_id = 2
-ORDER BY v <-> '[0.9,0.1,0.5,0.3,0.7,0.2,0.8,0.4,0.6,0.15,0.85,0.35,0.65,0.25,0.75,0.45]'::vector(16)
-LIMIT 10;
+SELECT pg_temp._pp_plan(
+    'SELECT id FROM pp WHERE tenant_id = 2 ORDER BY v <-> ''[0.9,0.1,0.5,0.3,0.7,0.2,0.8,0.4,0.6,0.15,0.85,0.35,0.65,0.25,0.75,0.45]''::vector(16) LIMIT 10'
+) AS "QUERY PLAN";
 
 -- 2. confinement: pruned query returns 10 rows, all from tenant 2 (wrong_tenant = 0),
 -- and actually executes via the pruned child CAGRA index (not exact fallback).

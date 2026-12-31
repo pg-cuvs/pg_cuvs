@@ -1,4 +1,5 @@
 #include "postgres.h"
+#include "cuvs_pg_compat.h"
 #include "access/heapam.h"
 #include "access/genam.h"
 #include "access/tableam.h"
@@ -379,7 +380,7 @@ exact_store(CuvsHnswExact *state, ItemPointer root)
 static void
 exact_collect_subset(CuvsHnswExact *state)
 {
-    IndexFetchTableData *fetch = table_index_fetch_begin(state->scan->heapRelation);
+    IndexFetchTableData *fetch = cuvs_pg_table_index_fetch_begin(state->scan->heapRelation);
     Size at;
 
     for (at = 0; at < state->ncand; at++) {
@@ -402,8 +403,8 @@ exact_collect_heap(CuvsHnswExact *state)
         return;
     }
     state->root_cached = false;
-    state->table_scan = table_beginscan(state->scan->heapRelation,
-                                       state->scan->xs_snapshot, 0, NULL);
+    state->table_scan = cuvs_pg_table_beginscan(state->scan->heapRelation,
+                                                state->scan->xs_snapshot, 0, NULL);
     while (table_scan_getnextslot(state->table_scan, ForwardScanDirection,
                                   state->heap_slot)) {
         ItemPointerData root;
@@ -491,6 +492,7 @@ exact_begin_impl(IndexScanDesc scan, bool subset, const ItemPointerData *cand, S
         descriptor = CreateTemplateTupleDesc(2);
         TupleDescInitEntry(descriptor, 1, "root", TIDOID, -1, 0);
         TupleDescInitEntry(descriptor, 2, "distance", FLOAT8OID, -1, 0);
+        cuvs_pg_tupledesc_finalize(descriptor);
         state->sort_in = MakeSingleTupleTableSlot(descriptor, &TTSOpsVirtual);
         state->sort_out = MakeSingleTupleTableSlot(descriptor, &TTSOpsMinimalTuple);
         state->sort_desc = descriptor;

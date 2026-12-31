@@ -112,8 +112,11 @@ class Server:
         self.data = base / 'data'
         self.sock = Path(tempfile.mkdtemp(prefix='crs'))
         self.port = port
-        subprocess.run([str(self.pgbin / 'initdb'), '-D', str(self.data), '-A', 'trust', '-U', 'postgres'], check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        initdb = str(self.pgbin / 'initdb')
+        cmd = [initdb, '-D', str(self.data), '-A', 'trust', '-U', 'postgres']
+        if '--no-data-checksums' in subprocess.check_output([initdb, '--help'], text=True):
+            cmd.append('--no-data-checksums')
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def start(self):
         opts = f'-p {self.port} -k {self.sock} -c listen_addresses= -c max_connections=40 -c autovacuum=off -c max_wal_size=200MB -c min_wal_size=32MB'

@@ -41,9 +41,16 @@ SELECT reloptions FROM pg_class WHERE relname = 'rd_cagra';
 -- PROOF OF FIX: the planner picks the GPU Index Scan even though this session
 -- never SET cuvs.index_dir — the directory comes from the index reloption.
 -- Assert deterministic PLAN SHAPE only (COSTS OFF; never cost numbers).
+CREATE FUNCTION pg_temp._rd_plan(q text) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE line text;
+BEGIN
+    FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+        IF line !~ '^\s*Disabled: true$' THEN RETURN NEXT line; END IF;
+    END LOOP;
+END $$;
 SET enable_seqscan = off;
-EXPLAIN (COSTS OFF)
-SELECT id FROM rd ORDER BY embedding <-> '[1,0,0,0]'::vector LIMIT 5;
+SELECT pg_temp._rd_plan('SELECT id FROM rd ORDER BY embedding <-> ''[1,0,0,0]''::vector LIMIT 5') AS "QUERY PLAN";
                           QUERY PLAN                           
 ---------------------------------------------------------------
  Custom Scan (CuvsShortFill)

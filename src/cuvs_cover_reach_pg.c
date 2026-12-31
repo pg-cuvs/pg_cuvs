@@ -1,5 +1,6 @@
 /* PostgreSQL side of the structural reachability walk: page access, interrupts, cost-based delay and spill memory. */
 #include "postgres.h"
+#include "cuvs_pg_compat.h"
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -82,7 +83,7 @@ pg_reach_delay(void *c)
 	PgReach    *r = c;
 
 	CHECK_FOR_INTERRUPTS();
-	vacuum_delay_point();
+	cuvs_pg_vacuum_delay_point();
 	/* A statement that needs more than we hold (ALTER TABLE, DROP INDEX, TRUNCATE) queues behind this walk, and every reader and writer that
 	 * arrives after it queues behind that statement: stop, the walk is only repeated later. */
 	if (r->yield_heap != NULL && pg_reach_others_wait(r->yield_heap))
@@ -239,7 +240,7 @@ cuvs_cover_reach_default_limits(uint64 *ram_limit, uint64 *spill_limit)
 {
 	int			kb = maintenance_work_mem;
 
-	if (IsAutoVacuumWorkerProcess() && autovacuum_work_mem != -1)
+	if (cuvs_pg_is_autovacuum_worker() && autovacuum_work_mem != -1)
 		kb = autovacuum_work_mem;
 	*ram_limit = (uint64) kb * 1024u;
 #ifdef CUVS_COVER_RECERT_TEST_GATE
