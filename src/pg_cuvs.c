@@ -94,6 +94,7 @@
 #include "access/xlog.h"
 #include "catalog/objectaccess.h"   /* object_access_hook, OAT_DROP (Phase 3G.1) */
 #include "catalog/pg_class.h"       /* RelationRelationId, RELKIND_INDEX, Form_pg_class */
+#include "catalog/pg_database.h"    /* DatabaseRelationId (fallback slot cleanup on DROP DATABASE) */
 #include "utils/syscache.h"         /* SearchSysCache1(RELOID) */
 #include "commands/dbcommands.h"    /* get_database_name (ADR-046 orphan GC) */
 #include "catalog/pg_opfamily.h"    /* OPFAMILYOID, Form_pg_opfamily */
@@ -1449,6 +1450,10 @@ static SubTransactionId cuvs_post_create_subid = InvalidSubTransactionId;
  * PreCommit_on_commit_actions() (ON COMMIT DELETE ROWS) runs after
  * XACT_EVENT_PRE_COMMIT, whereas no user TRUNCATE can run there. */
 static bool             cuvs_in_pre_commit = false;
+static Oid              cuvs_pending_db_drop = InvalidOid;
+
+static void cuvs_fb_clear_index(Oid db_oid, Oid index_oid);
+static void cuvs_fb_clear_database(Oid db_oid);
 
 static void
 cuvs_object_access(ObjectAccessType access, Oid classId, Oid objectId,
@@ -1473,6 +1478,12 @@ cuvs_object_access(ObjectAccessType access, Oid classId, Oid objectId,
     if (access == OAT_TRUNCATE && classId == RelationRelationId && subId == 0)
     {
         cuvs_note_inplace_truncate(objectId);
+        return;
+    }
+
+    if (access == OAT_DROP && classId == DatabaseRelationId && subId == 0)
+    {
+        cuvs_pending_db_drop = objectId;
         return;
     }
 
@@ -1656,6 +1667,16 @@ cuvs_xact_callback(XactEvent event, void *arg)
                         errmsg("transactional legacy REINDEX does not support prepared transactions")));
     cuvs_finish_legacy_reindexes(event);
     cuvs_shard_xact(event);
+    if (cuvs_pending_db_drop != InvalidOid)
+    {
+        if (event == XACT_EVENT_COMMIT)
+        {
+            cuvs_fb_clear_database(cuvs_pending_db_drop);
+            cuvs_pending_db_drop = InvalidOid;
+        }
+        else if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
+            cuvs_pending_db_drop = InvalidOid;
+    }
     if (cuvs_pending_drops == NIL)
         return;
 
@@ -1742,6 +1763,7 @@ cuvs_xact_callback(XactEvent event, void *arg)
             }
             if (pd->page_format)
             {
+                cuvs_fb_clear_index(MyDatabaseId, pd->oid);
                 rc = cuvs_ipc_drop_pages(cuvs_socket_path, MyDatabaseId, pd->oid, pd->index_dir);
                 if (rc != CUVS_STATUS_OK)
                     ereport(WARNING,
@@ -1753,6 +1775,8 @@ cuvs_xact_callback(XactEvent event, void *arg)
                 continue;
             }
 #endif
+            if (!pd->empty_rebuild)
+                cuvs_fb_clear_index(MyDatabaseId, pd->oid);
             rc = cuvs_ipc_drop(cuvs_socket_path, MyDatabaseId, pd->oid);
             if (rc == CUVS_STATUS_OK || !pd->empty_rebuild)
                 cuvs_legacy_pg_clear_any(pd->oid);
@@ -2166,13 +2190,14 @@ typedef enum CuvsFbReason
     CUVS_FB_PAGE_SQL_EXACT     /* page-format SQL search exact-heap fallback (other internal guard) */
 } CuvsFbReason;
 
-#define CUVS_FB_SLOTS 128    /* > MAX_INDEXES(64); lazy slots, never freed on DROP */
+#define CUVS_FB_SLOTS 1024   /* matches daemon default --max-indexes; freed on DROP, LRU-evicted if full */
 
 typedef struct CuvsFbSlot
 {
     Oid         db_oid;          /* MyDatabaseId; InvalidOid (with index_oid) = empty */
     Oid         index_oid;
     uint64      fallback_count;
+    uint64      last_seq;        /* monotonic touch sequence for LRU eviction */
     int         last_reason;
     TimestampTz last_fallback_at;
 } CuvsFbSlot;
@@ -2180,6 +2205,7 @@ typedef struct CuvsFbSlot
 typedef struct CuvsFbShmem
 {
     slock_t    mutex;
+    uint64     seq;
     CuvsFbSlot slots[CUVS_FB_SLOTS];
 } CuvsFbShmem;
 
@@ -2342,6 +2368,7 @@ cuvs_fb_shmem_startup(void)
     if (!found)
     {
         SpinLockInit(&g_fb->mutex);
+        g_fb->seq = 0;
         memset(g_fb->slots, 0, sizeof(g_fb->slots));  /* InvalidOid == 0 => all empty */
     }
 #ifdef CUVS_PAGE_FORMAT
@@ -2363,11 +2390,15 @@ cuvs_fb_shmem_startup(void)
 }
 
 /* Record one fallback for (MyDatabaseId, index_oid). Cheap: bounded linear scan
- * under a spinlock; the timestamp is taken outside the lock. */
+ * under a spinlock; the timestamp is taken outside the lock. When all slots are
+ * occupied, evicts the least-recently-updated entry instead of silently dropping
+ * new fallbacks. */
 static void
 cuvs_fb_record(Oid index_oid, int reason)
 {
-    int         i, free_slot = -1;
+    int         i, free_slot = -1, lru_slot = 0;
+    uint64      lru_seq = PG_UINT64_MAX;
+    uint64      seq;
     TimestampTz now;
 
     if (g_fb == NULL || reason == CUVS_FB_NONE)
@@ -2375,6 +2406,7 @@ cuvs_fb_record(Oid index_oid, int reason)
 
     now = GetCurrentTimestamp();
     SpinLockAcquire(&g_fb->mutex);
+    seq = ++g_fb->seq;
     for (i = 0; i < CUVS_FB_SLOTS; i++)
     {
         CuvsFbSlot *s = &g_fb->slots[i];
@@ -2383,20 +2415,65 @@ cuvs_fb_record(Oid index_oid, int reason)
             s->fallback_count++;
             s->last_reason = reason;
             s->last_fallback_at = now;
+            s->last_seq = seq;
             SpinLockRelease(&g_fb->mutex);
             return;
         }
         if (free_slot < 0 && s->index_oid == InvalidOid)
             free_slot = i;
+        else if (s->index_oid != InvalidOid && s->last_seq < lru_seq)
+        {
+            lru_seq = s->last_seq;
+            lru_slot = i;
+        }
     }
-    if (free_slot >= 0)
     {
-        CuvsFbSlot *s = &g_fb->slots[free_slot];
+        CuvsFbSlot *s = &g_fb->slots[free_slot >= 0 ? free_slot : lru_slot];
         s->db_oid = MyDatabaseId;
         s->index_oid = index_oid;
         s->fallback_count = 1;
+        s->last_seq = seq;
         s->last_reason = reason;
         s->last_fallback_at = now;
+    }
+    SpinLockRelease(&g_fb->mutex);
+}
+
+static void
+cuvs_fb_clear_index(Oid db_oid, Oid index_oid)
+{
+    int i;
+
+    if (g_fb == NULL || index_oid == InvalidOid)
+        return;
+
+    SpinLockAcquire(&g_fb->mutex);
+    for (i = 0; i < CUVS_FB_SLOTS; i++)
+    {
+        CuvsFbSlot *s = &g_fb->slots[i];
+        if (s->index_oid == index_oid && s->db_oid == db_oid)
+        {
+            memset(s, 0, sizeof(*s));
+            break;
+        }
+    }
+    SpinLockRelease(&g_fb->mutex);
+}
+
+static void
+cuvs_fb_clear_database(Oid db_oid)
+{
+    int i;
+
+    if (g_fb == NULL || db_oid == InvalidOid)
+        return;
+
+    SpinLockAcquire(&g_fb->mutex);
+    for (i = 0; i < CUVS_FB_SLOTS; i++)
+    {
+        CuvsFbSlot *s = &g_fb->slots[i];
+        if (s->db_oid == db_oid)
+            memset(s, 0, sizeof(*s));
     }
     SpinLockRelease(&g_fb->mutex);
 }
@@ -14803,12 +14880,12 @@ pg_cuvs_gpu_fallback_stats(PG_FUNCTION_ARGS)
 
     if (g_fb != NULL)
     {
-        CuvsFbSlot snap[CUVS_FB_SLOTS];
-        int        i;
-        bool       is_priv = cuvs_status_is_priv();
+        CuvsFbSlot *snap = palloc(sizeof(g_fb->slots));
+        int         i;
+        bool        is_priv = cuvs_status_is_priv();
 
         SpinLockAcquire(&g_fb->mutex);
-        memcpy(snap, g_fb->slots, sizeof(snap));
+        memcpy(snap, g_fb->slots, sizeof(g_fb->slots));
         SpinLockRelease(&g_fb->mutex);
 
         for (i = 0; i < CUVS_FB_SLOTS; i++)
@@ -14831,6 +14908,7 @@ pg_cuvs_gpu_fallback_stats(PG_FUNCTION_ARGS)
                 nulls[3] = true;
             tuplestore_putvalues(tupstore, tupdesc, values, nulls);
         }
+        pfree(snap);
     }
 
     return (Datum) 0;
